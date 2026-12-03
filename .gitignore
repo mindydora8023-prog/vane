@@ -5,6 +5,9 @@ resources/rules/*.txt
 resources/geo/*.metadb
 resources/geo/*.dat
 
+# The portable release folder build-win.ps1 -Release assembles.
+/dist/
+
 # Node / Tauri
 desktop/node_modules/
 desktop/dist/

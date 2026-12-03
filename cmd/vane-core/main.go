@@ -149,24 +149,37 @@ func defaultDataDir() string {
 	return filepath.Join(home, ".vane")
 }
 
-// defaultAssetsDir looks for the resources folder beside the executable first and
-// in the working directory second, so a development run from the repo root and an
-// installed run both find the rule data.
+// defaultAssetsDir finds the rule data and the engine.
+//
+// The order is the release layout first: a portable copy is a folder holding the
+// executables beside `resources\`, so that is what an installed run must find. The
+// working directory and the repository follow, which is what makes a development run
+// from the repo root work without arguments.
 func defaultAssetsDir() string {
 	if exe, err := os.Executable(); err == nil {
-		candidate := filepath.Join(filepath.Dir(exe), "resources")
-		if hasEngine(candidate) {
+		if candidate := filepath.Join(filepath.Dir(exe), "resources"); hasAssets(candidate) {
 			return candidate
 		}
 	}
-	if hasEngine("resources") {
+	if hasAssets("resources") {
 		return "resources"
+	}
+	const repo = `E:\vane\resources`
+	if hasAssets(repo) {
+		return repo
 	}
 	return "resources"
 }
 
-// hasEngine reports whether a directory looks like the assets folder.
-func hasEngine(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, "bin", "mihomo.exe"))
+// hasAssets reports whether a directory looks like a complete assets folder.
+//
+// Both the engine and the country database are checked, because either one missing
+// is a start failure the user would have to diagnose from an engine error. A directory
+// with only half of it is not the folder we are looking for.
+func hasAssets(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "bin", "mihomo.exe")); err != nil {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, "geo", "geoip.metadb"))
 	return err == nil
 }

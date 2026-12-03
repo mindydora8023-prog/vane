@@ -58,17 +58,23 @@ export const useSnapshotStore = create<SnapshotState>((set) => ({
   applySnapshot: (snapshot) =>
     set((state) => {
       if (!state.snapshot) return { snapshot }
-      // Two reasons a snapshot can be stale: it was delivered out of order (lower
-      // revision, lower timestamp) or it is a duplicate. Both are dropped.
+
+      // A different instanceId means a different core run: revision and every counter
+      // in the snapshot belong to a process that is gone, so the snapshot is accepted
+      // whole rather than compared against the old watermark.
       //
-      // The timestamp is the second condition because revision alone is not enough:
-      // a restarted core begins again at revision 0, and a `revision <= current` test
-      // would then discard every snapshot from the new core forever, leaving the UI
-      // showing a proxy that no longer exists. A newer timestamp is unambiguous
-      // evidence that this snapshot is from a later moment, whatever its revision.
-      const newerRevision = snapshot.revision > state.snapshot.revision
-      const newerMoment = snapshot.generatedAt > state.snapshot.generatedAt
-      if (!newerRevision && !newerMoment) return {}
+      // This is the check the revision comparison cannot make. A restarted core begins
+      // again at revision 0, and comparing revisions alone would discard every
+      // snapshot from the new core forever, leaving the UI showing a proxy that no
+      // longer exists. The timestamp test that used to stand in for this worked, but
+      // it was a guess about clock ordering; an identity is a fact.
+      if (snapshot.instanceId !== state.snapshot.instanceId) return { snapshot }
+
+      if (snapshot.revision <= state.snapshot.revision) {
+        // Same run, older or duplicate revision. Dropping it is what keeps the UI from
+        // stepping backwards.
+        return {}
+      }
       return { snapshot }
     }),
 
@@ -186,7 +192,14 @@ export const useUIStore = create<UIState>((set) => ({
 /** applyEvent routes one socket frame to the store that owns it. */
 export function applyEvent(event: Event): void {
   if (event.type === 'snapshot' && event.snapshot) {
+    const previous = useSnapshotStore.getState().snapshot
     useSnapshotStore.getState().applySnapshot(event.snapshot)
+    // A new core run invalidates the ring and the per-route nodes: they described the
+    // process that has gone. Clearing them first is what keeps the overview from
+    // showing the old core's throughput beside the new core's routes.
+    if (previous && previous.instanceId !== event.snapshot.instanceId) {
+      useTickStore.getState().reset()
+    }
     useTickStore.getState().seedFromSnapshot(event.snapshot)
     return
   }

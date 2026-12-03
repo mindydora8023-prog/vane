@@ -306,20 +306,29 @@ fn find_core_exe() -> Result<PathBuf, String> {
 
 /// find_assets_dir locates the rule data and the engine.
 ///
-/// Beside the core first (an installed layout), then the repository's resources
-/// directory (a development layout). Getting this wrong is not fatal - the core
-/// reports which asset it is missing - but it is the difference between a working
-/// first run and an error a user has to diagnose.
+/// A portable copy is a folder holding the executables beside `resources\`, so that
+/// comes first, then the shell's own directory, then the repository's resources
+/// directory for a development run. Getting this wrong is not fatal - the core reports
+/// which asset it is missing - but it is the difference between a working first run
+/// and an error a user has to diagnose.
 fn find_assets_dir(core_exe: &Path) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = core_exe.parent() {
-        let beside = dir.join("resources");
-        if beside.join("geo").join("geoip.metadb").is_file() {
-            return beside;
+        candidates.push(dir.join("resources"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("resources"));
         }
     }
-    let repo = PathBuf::from(r"E:\vane\resources");
-    if repo.join("geo").join("geoip.metadb").is_file() {
-        return repo;
+    candidates.push(PathBuf::from(r"E:\vane\resources"));
+
+    for candidate in candidates {
+        if candidate.join("bin").join("mihomo.exe").is_file()
+            && candidate.join("geo").join("geoip.metadb").is_file()
+        {
+            return candidate;
+        }
     }
     PathBuf::from("resources")
 }
@@ -375,4 +384,122 @@ fn read_status(stream: &mut TcpStream) -> Option<u16> {
     // "HTTP/1.1 200 OK" — the status is the second token.
     let line = head.lines().next()?;
     line.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    //! The exit rule is the one thing in this file that can break a user's machine,
+    //! so it is tested against a real socket rather than by reading the code: a
+    //! portable browser-style double must not receive the shutdown, and a core this
+    //! app started must.
+
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+
+    /// A loopback listener that records the request it is sent.
+    ///
+    /// It reads the whole head - request line and headers up to the blank line - and
+    /// answers with a 200, so a test can assert on any header rather than on whichever
+    /// one happens to come second.
+    fn fake_core() -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a test listener");
+        let endpoint = listener.local_addr().expect("address").to_string();
+        let (sender, receiver) = channel();
+
+        std::thread::spawn(move || {
+            // One connection is all the shutdown path makes.
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let done = line.trim().is_empty();
+                            head.push_str(&line);
+                            if done {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = sender.send(head);
+
+                let mut writer = stream;
+                let _ = writer.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+                let _ = writer.flush();
+            }
+        });
+
+        (endpoint, receiver)
+    }
+
+    /// manager_with installs a connection without starting a core.
+    fn manager_with(endpoint: &str, token: &str, managed: bool) -> CoreManager {
+        let manager = CoreManager::new();
+        manager.set_connection(CoreConnection {
+            endpoint: endpoint.to_string(),
+            token: token.to_string(),
+            managed,
+        });
+        manager
+    }
+
+    #[test]
+    fn an_external_core_is_never_shut_down() {
+        let (endpoint, receiver) = fake_core();
+        let manager = manager_with(&endpoint, "external-token", false);
+
+        manager.shutdown_if_managed();
+
+        // Nothing was sent: the listener would have produced a request line, and the
+        // receive times out rather than blocking, which is the assertion itself.
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(400)).is_err(),
+            "an external core received a request; the UI must only detach from it"
+        );
+    }
+
+    #[test]
+    fn a_managed_core_receives_a_shutdown() {
+        let (endpoint, receiver) = fake_core();
+        let manager = manager_with(&endpoint, "owned-token", true);
+
+        manager.shutdown_if_managed();
+
+        let head = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the managed core should have been asked to stop");
+        assert!(
+            head.starts_with("POST /v1/shutdown"),
+            "expected a shutdown POST, got {head:?}"
+        );
+        assert!(
+            head.contains("Authorization: Bearer owned-token"),
+            "the shutdown should carry the token, got {head:?}"
+        );
+    }
+
+    #[test]
+    fn status_distinguishes_starting_from_failed() {
+        let manager = CoreManager::new();
+        assert!(
+            matches!(manager.status(), Ok(None)),
+            "a manager with no connection and no error is still starting"
+        );
+
+        manager.set_error("no runtime.json".to_string());
+        assert_eq!(
+            manager.status().unwrap_err(),
+            "no runtime.json",
+            "a recorded failure must be reported, not hidden behind None"
+        );
+    }
 }

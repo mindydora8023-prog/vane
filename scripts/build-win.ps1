@@ -44,8 +44,9 @@ if ($LASTEXITCODE -ne 0) {
 # --- 2. Go: the core and the CLI --------------------------------------------
 # Both are built with CGO off: neither links a C library, and a pure-Go binary is a
 # single file with no redistributable to place beside it.
-Write-Host 'building vane-core and vane' -ForegroundColor Cyan
+Write-Host 'building vane-core, vane-service and vane' -ForegroundColor Cyan
 $coreOut = Join-Path $root 'desktop\src-tauri\bin\vane-core.exe'
+$svcOut = Join-Path $root 'desktop\src-tauri\bin\vane-service.exe'
 $cliOut = Join-Path $root 'resources\bin\vane.exe'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $coreOut) | Out-Null
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cliOut) | Out-Null
@@ -55,6 +56,8 @@ Push-Location (Join-Path $root 'cmd')
 try {
     & go build -trimpath -o $coreOut ./vane-core
     if ($LASTEXITCODE -ne 0) { throw 'vane-core build failed' }
+    & go build -trimpath -o $svcOut ./vane-service
+    if ($LASTEXITCODE -ne 0) { throw 'vane-service build failed' }
     & go build -trimpath -o $cliOut ./vane
     if ($LASTEXITCODE -ne 0) { throw 'vane CLI build failed' }
 }
@@ -80,23 +83,58 @@ Write-Host 'building the Tauri shell' -ForegroundColor Cyan
 Push-Location (Join-Path $root 'desktop\src-tauri')
 try {
     if ($Release) {
-        & cargo build --release
+        & cargo build --release --bin vane-desktop
         if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }
-        $exe = Join-Path $PWD 'target\release\vane.exe'
+        $exe = Join-Path $PWD 'target\release\vane-desktop.exe'
     }
     else {
-        & cargo build
+        & cargo build --bin vane-desktop
         if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
-        $exe = Join-Path $PWD 'target\debug\vane.exe'
+        $exe = Join-Path $PWD 'target\debug\vane-desktop.exe'
     }
 }
 finally {
     Pop-Location
 }
 
+# --- 5. the portable release -------------------------------------------------
+# A folder that runs from anywhere: the executables beside a resources\ directory,
+# which is the layout vane-core prefers and the only layout that needs no installer.
+# No NSIS package is produced; this repository is not distributed.
+$portable = $null
+if ($Release) {
+    Write-Host 'assembling the portable release' -ForegroundColor Cyan
+    $portable = Join-Path $root 'dist\vane-win-x64'
+    if (Test-Path $portable) { Remove-Item -LiteralPath $portable -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $portable | Out-Null
+
+    foreach ($path in @($exe, $coreOut, $svcOut, $cliOut)) {
+        if (-not (Test-Path $path)) { throw "missing $path" }
+        Copy-Item -LiteralPath $path -Destination $portable -Force
+    }
+
+    # resources\ holds the engine and the rule data. The CLI is not copied into it:
+    # resources\bin\ is the engine's folder, and a second program there would be
+    # misleading to anyone reading the layout.
+    $resSrc = Join-Path $root 'resources'
+    $resDst = Join-Path $portable 'resources'
+    New-Item -ItemType Directory -Force -Path (Join-Path $resDst 'bin') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $resDst 'geo') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $resDst 'rules') | Out-Null
+
+    Copy-Item -LiteralPath (Join-Path $resSrc 'bin\mihomo.exe') -Destination (Join-Path $resDst 'bin') -Force
+    Copy-Item -LiteralPath (Join-Path $resSrc 'geo\geoip.metadb') -Destination (Join-Path $resDst 'geo') -Force
+    Copy-Item -Path (Join-Path $resSrc 'rules\*.mrs') -Destination (Join-Path $resDst 'rules') -Force
+    Copy-Item -LiteralPath (Join-Path $resSrc 'manifest.json') -Destination $resDst -Force
+
+    $ruleCount = @(Get-ChildItem (Join-Path $resDst 'rules') -Filter *.mrs).Count
+    Write-Host ("  resources: {0} .mrs files, mihomo.exe, geoip.metadb" -f $ruleCount) -ForegroundColor DarkGray
+}
+
 Write-Host ''
 Write-Host 'built:' -ForegroundColor Green
-foreach ($path in @($coreOut, $cliOut, $exe)) {
+$artifacts = @($coreOut, $svcOut, $cliOut, $exe)
+foreach ($path in $artifacts) {
     if (Test-Path $path) {
         $size = [math]::Round((Get-Item $path).Length / 1MB, 2)
         Write-Host ("  {0}  ({1} MB)" -f $path, $size)
@@ -104,4 +142,8 @@ foreach ($path in @($coreOut, $cliOut, $exe)) {
     else {
         Write-Host ("  MISSING: {0}" -f $path) -ForegroundColor Red
     }
+}
+if ($portable) {
+    Write-Host ''
+    Write-Host ("portable release: {0}" -f $portable) -ForegroundColor Green
 }

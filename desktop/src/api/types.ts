@@ -191,6 +191,8 @@ export interface SyncView {
 
 /** Everything the first screen needs. */
 export interface Snapshot {
+  /** Identifies this core run; a change means the process was replaced. */
+  instanceId: string
   revision: number
   generatedAt: number
   version: string

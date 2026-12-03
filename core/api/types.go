@@ -66,6 +66,11 @@ const (
 // Snapshot is everything the first screen needs. It is rebuilt whenever
 // something changes and sent whole; the UI never assembles it from parts.
 type Snapshot struct {
+	// InstanceID identifies this core run. Every start has a new one, which is how a
+	// client notices that the process it was talking to has been replaced: revision
+	// begins again at zero, and a client that only compared revisions would keep
+	// dropping the new core's snapshots as "old".
+	InstanceID string `json:"instanceId"`
 	// Revision increases with every change, so a client can drop an older
 	// snapshot it received after a newer one.
 	Revision int64 `json:"revision"`

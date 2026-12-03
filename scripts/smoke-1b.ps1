@@ -136,6 +136,9 @@ try {
     $body = $snap.Body | ConvertFrom-Json
     Check 'noSystemProxy is in force' ([bool]$body.takeover.noSystemProxy) "takeover.noSystemProxy=$($body.takeover.noSystemProxy)"
     Check 'the snapshot carries routes' ($body.routes.Count -gt 0) "routes=$($body.routes.Count)"
+    # A client needs the run's identity to tell a restarted core from a stale one, so
+    # the field must be there and non-empty from the first snapshot.
+    Check 'the snapshot identifies its core run' ([bool]$body.instanceId) "instanceId='$($body.instanceId)'"
     # Revision starts at 0 and only increases on a mutation, so an untouched core is
     # expected to report 0. What matters here is that the field is present and sane.
     Check 'the snapshot reports a revision' ($null -ne $body.revision -and $body.revision -ge 0) "revision=$($body.revision)"

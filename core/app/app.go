@@ -78,6 +78,9 @@ type App struct {
 	compileResult *routes.CompileResult
 	// providerNodes maps a provider id to the node names the engine reported.
 	providerNodes map[string][]string
+	// instanceID identifies this run. It is generated once, at construction, so two
+	// cores - or the same core restarted - are never mistaken for one another.
+	instanceID string
 	// revision increases with every mutation.
 	revision int64
 	// runtimePath is where runtime.json lives.
@@ -154,6 +157,7 @@ func New(opts Options) (*App, error) {
 		mon:           monitor.New(),
 		workDir:       workDir,
 		providerNodes: map[string][]string{},
+		instanceID:    randomToken(),
 		shutdownCh:    make(chan struct{}),
 		subscribers:   map[int]chan api.Event{},
 		revision:      0,
@@ -562,6 +566,7 @@ func (a *App) Snapshot() *api.Snapshot {
 	local := a.store.Local()
 
 	snap := &api.Snapshot{
+		InstanceID:  a.instanceID,
 		Revision:    revision,
 		GeneratedAt: time.Now().UnixMilli(),
 		Version:     a.opts.Version,
