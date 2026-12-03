@@ -1,0 +1,1256 @@
+// Package app wires the parts together and owns the lifecycle: pick ports, start
+// the engine, serve the API, tick once a second, and put everything back on the
+// way out.
+//
+// It is the only package that knows about all the others, which keeps the
+// knowledge in one place instead of spread through the API handlers.
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/vane-proxy/vane/core/api"
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/monitor"
+	"github.com/vane-proxy/vane/core/platform"
+	"github.com/vane-proxy/vane/core/provider"
+	"github.com/vane-proxy/vane/core/routes"
+	"github.com/vane-proxy/vane/core/runtimeinfo"
+)
+
+// Options configure one run.
+type Options struct {
+	// DataDir holds the settings, provider downloads and runtime.json.
+	DataDir string
+	// AssetsDir holds the shipped rule data: rules/, geo/geoip.metadb.
+	AssetsDir string
+	// BinaryPath is the engine executable.
+	BinaryPath string
+	// NoSystemProxy forbids every read and write of the machine's proxy. Every
+	// development and test run sets it.
+	NoSystemProxy bool
+	// MixedPort overrides the configured proxy port, for a run that must not
+	// take the configured one.
+	MixedPort int
+	// Version is reported by the API.
+	Version string
+	// Log receives the core's own diagnostics, not the engine's.
+	Log *log.Logger
+}
+
+// App is one running core.
+type App struct {
+	opts   Options
+	store  *config.Store
+	driver engine.Driver
+	proxy  *platform.ProxyManager
+	mon    *monitor.Monitor
+
+	// workDir is the engine's directory inside the data directory.
+	workDir string
+
+	mu sync.RWMutex
+	// controller is the running engine's client, nil when it is not running.
+	controller *engine.Controller
+	// controllerAddr and controllerSecret are kept here rather than read back from
+	// runtime.json, so a reload can reuse the same handshake and a snapshot is
+	// never built from a file.
+	controllerAddr   string
+	controllerSecret string
+	// runtime is what was published for clients to find us.
+	runtime runtimeinfo.Info
+	// engineErr is why the engine is not running.
+	engineErr string
+	// compileResult is the last compiled plan, for the snapshot's warnings and
+	// lock state.
+	compileResult *routes.CompileResult
+	// providerNodes maps a provider id to the node names the engine reported.
+	providerNodes map[string][]string
+	// revision increases with every mutation.
+	revision int64
+	// runtimePath is where runtime.json lives.
+	runtimePath string
+
+	// shuttingDown is set by Shutdown so background loops stop.
+	shuttingDown atomic.Bool
+	shutdownOnce sync.Once
+	// shutdownCh closes on shutdown.
+	shutdownCh chan struct{}
+
+	// subscribers receive events. Each has its own buffered channel; a slow
+	// reader drops events rather than blocking the tick loop.
+	subscribers map[int]chan api.Event
+	nextSub     int
+	subMu       sync.Mutex
+
+	// lastSampleAt is when the tick loop last pushed a throughput sample.
+	lastSampleAt time.Time
+	// lastUp and lastDown are the engine's cumulative byte counters at that time,
+	// so a rate is the difference.
+	lastUp   int64
+	lastDown int64
+	// todayAnchor is the local date today's totals belong to.
+	todayAnchor time.Time
+}
+
+// New loads the settings and prepares the run, without starting the engine.
+func New(opts Options) (*App, error) {
+	if opts.DataDir == "" {
+		return nil, errors.New("app: no data directory")
+	}
+	if opts.Log == nil {
+		opts.Log = log.New(os.Stderr, "vane-core: ", log.LstdFlags)
+	}
+	store, err := config.OpenStore(opts.DataDir)
+	if err != nil {
+		return nil, err
+	}
+
+	// A port given on the command line wins over the saved one, and is not saved:
+	// a run with an override is a run that should not change the settings.
+	if opts.MixedPort != 0 {
+		local := store.Local()
+		local.MixedPort = opts.MixedPort
+		// UpdateLocal would write it; this run must not.
+		if err := local.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	local := store.Local()
+	port := local.MixedPort
+	if opts.MixedPort != 0 {
+		port = opts.MixedPort
+	}
+
+	// The backend is chosen here, once, and this is the only place that decides
+	// whether the machine may be touched.
+	var backend platform.SysProxyBackend
+	if opts.NoSystemProxy {
+		backend = platform.NoopSysProxyBackend{}
+	}
+
+	workDir := filepath.Join(opts.DataDir, "core")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return nil, fmt.Errorf("app: create engine dir: %w", err)
+	}
+
+	return &App{
+		opts:          opts,
+		store:         store,
+		driver:        engine.NewProcessDriver(),
+		proxy:         platform.NewProxyManager(backend, opts.DataDir, port),
+		mon:           monitor.New(),
+		workDir:       workDir,
+		providerNodes: map[string][]string{},
+		shutdownCh:    make(chan struct{}),
+		subscribers:   map[int]chan api.Event{},
+		revision:      0,
+		todayAnchor:   time.Now(),
+	}, nil
+}
+
+// Start brings up the engine, publishes runtime.json and starts the loops.
+func (a *App) Start(ctx context.Context) error {
+	// A change a previous run did not get to undo is undone before anything else.
+	if !a.opts.NoSystemProxy {
+		if restored, err := a.proxy.RestoreOnStart(); err != nil {
+			a.opts.Log.Printf("restore system proxy: %v", err)
+		} else if restored {
+			a.opts.Log.Printf("restored the system proxy a previous run left behind")
+		}
+	}
+
+	if err := a.startEngine(ctx); err != nil {
+		// A failed engine start is not fatal: the API still serves, so the UI can
+		// show why and let the user fix it.
+		a.setEngineErr(err)
+		a.opts.Log.Printf("engine did not start: %v", err)
+	}
+
+	// runtime.json is written by PublishRuntime, once the API server has bound its
+	// port. Writing it here with a port that had merely been chosen would leave a
+	// window in which the file named an address nothing was listening on.
+	//
+	// The loops start now so the UI sees traffic as soon as it connects.
+	go a.tickLoop()
+
+	if !a.opts.NoSystemProxy {
+		go a.watchdogLoop()
+	}
+	return nil
+}
+
+// APIEndpoint is the address the API should listen on, and the token it must
+// require. It is only meaningful after PublishRuntime.
+func (a *App) APIEndpoint() (string, string) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.runtime.APIEndpoint, a.runtime.APIToken
+}
+
+// APIToken returns the token the API must require.
+func (a *App) APIToken() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.runtime.APIToken
+}
+
+// NewToken returns a fresh per-run API token. The caller passes it to the API
+// server and to PublishRuntime, so the token in runtime.json is the one the server
+// actually checks.
+func NewToken() string { return randomToken() }
+
+// Done closes when the app has shut down, so a caller waiting on it exits.
+func (a *App) Done() <-chan struct{} { return a.shutdownCh }
+
+// PublishRuntime writes runtime.json for a bound API address.
+//
+// The address comes from the listener that is actually bound, not from a port
+// chosen beforehand, so the file can never name a port nothing is on. The token is
+// the caller's, so what the file publishes is what the server requires.
+func (a *App) PublishRuntime(apiAddr, token string) error {
+	a.mu.RLock()
+	controllerAddr := a.controllerAddr
+	controllerSecret := a.controllerSecret
+	a.mu.RUnlock()
+
+	info := runtimeinfo.Info{
+		PID:                os.Getpid(),
+		APIEndpoint:        apiAddr,
+		APIToken:           token,
+		ControllerEndpoint: controllerAddr,
+		ControllerSecret:   controllerSecret,
+		MixedPort:          a.mixedPort(),
+		NoSystemProxy:      a.opts.NoSystemProxy,
+		StartedAt:          time.Now(),
+	}
+	if err := runtimeinfo.Write(a.opts.DataDir, info); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.runtime = info
+	a.runtimePath = runtimeinfo.Path(a.opts.DataDir)
+	a.mu.Unlock()
+	return nil
+}
+
+// startEngine compiles the config and starts the engine, and keeps the controller
+// it needs to talk to it.
+func (a *App) startEngine(ctx context.Context) error {
+	controllerAddr, err := engine.PickFreeLoopbackAddr()
+	if err != nil {
+		return err
+	}
+	secret := randomToken()
+
+	shared := a.store.Shared()
+	local := a.store.Local()
+	if a.opts.MixedPort != 0 {
+		local.MixedPort = a.opts.MixedPort
+	}
+
+	res, err := routes.Compile(routes.CompileInput{
+		Shared:           shared,
+		Local:            local,
+		AssetsDir:        a.opts.AssetsDir,
+		RuleSetsDir:      filepath.Join(a.opts.DataDir, "rulesets"),
+		ProvidersDir:     filepath.Join(a.opts.DataDir, "providers"),
+		WorkDir:          a.workDir,
+		ControllerAddr:   controllerAddr,
+		ControllerSecret: secret,
+		PinnedNode:       local.FixedNodes,
+		ProviderNodes:    a.providerNodes,
+	})
+	if err != nil {
+		return err
+	}
+
+	info, err := a.driver.Start(ctx, engine.RunConfig{
+		ConfigBytes:      res.ConfigYAML,
+		WorkDir:          a.workDir,
+		ControllerAddr:   controllerAddr,
+		ControllerSecret: secret,
+		Mode:             engineMode(local.TakeoverMethod),
+		BinaryPath:       a.opts.BinaryPath,
+	})
+	if err != nil {
+		a.mu.Lock()
+		a.compileResult = res
+		a.mu.Unlock()
+		return err
+	}
+
+	a.mu.Lock()
+	a.controller = engine.NewController(info.ControllerEndpoint, info.ControllerSecret)
+	a.controllerAddr = info.ControllerEndpoint
+	a.controllerSecret = info.ControllerSecret
+	a.compileResult = res
+	a.engineErr = ""
+	a.mu.Unlock()
+
+	// The engine lost its node names on a restart, so they are read back.
+	a.refreshProviderNodes(ctx)
+	return nil
+}
+
+// refreshProviderNodes asks the engine which nodes each provider has, so a route's
+// node list is real rather than empty.
+func (a *App) refreshProviderNodes(ctx context.Context) {
+	a.mu.RLock()
+	controller := a.controller
+	a.mu.RUnlock()
+	if controller == nil {
+		return
+	}
+	proxies, err := controller.GetProxies(ctx)
+	if err != nil {
+		return
+	}
+
+	// A provider's nodes all carry its suffix, which is how they are told apart.
+	shared := a.store.Shared()
+	nodes := map[string][]string{}
+	for _, p := range shared.Providers {
+		var names []string
+		for name, proxy := range proxies {
+			if p.Suffix != "" && len(name) > len(p.Suffix) &&
+				name[len(name)-len(p.Suffix):] == p.Suffix {
+				names = append(names, name)
+				continue
+			}
+			_ = proxy
+		}
+		if len(names) > 0 {
+			nodes[p.ID] = names
+		}
+	}
+	a.mu.Lock()
+	a.providerNodes = nodes
+	a.mu.Unlock()
+}
+
+// tickLoop pushes a throughput sample and a tick event every second, and resets
+// today's totals at local midnight.
+func (a *App) tickLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.shutdownCh:
+			return
+		case now := <-ticker.C:
+			a.tick(now)
+		}
+	}
+}
+
+// tick performs one second of work.
+func (a *App) tick(now time.Time) {
+	// Midnight: today's totals start again.
+	if now.Day() != a.todayAnchor.Day() || now.Month() != a.todayAnchor.Month() ||
+		now.Year() != a.todayAnchor.Year() {
+		a.mon.ResetToday()
+		a.todayAnchor = now
+	}
+
+	a.mu.RLock()
+	controller := a.controller
+	a.mu.RUnlock()
+
+	var upBps, downBps int64
+	var conns int
+	routeNodes := map[string]api.TickRoute{}
+
+	if controller != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		proxies, err := controller.GetProxies(ctx)
+		if err != nil {
+			cancel()
+			// The engine stopped answering. That is the state the status light is
+			// for, so it is recorded rather than logged and forgotten.
+			a.setEngineErr(err)
+			a.broadcastSnapshot()
+			return
+		}
+		routeStats := a.routeStats(proxies)
+		for groupID, stat := range routeStats {
+			routeNodes[groupID] = api.TickRoute{
+				Node: stat.node, Delay: stat.delay, FailedNodes: stat.failed,
+			}
+		}
+		conn, connErr := controller.GetConnections(ctx)
+		cancel()
+		if connErr == nil {
+			conns = len(conn.Connections)
+			// The engine reports cumulative bytes for this run, so a rate is the
+			// difference since the last reading. A closing connection takes its
+			// bytes out of the sum, which is why a negative difference reads as
+			// zero rather than as negative traffic.
+			elapsed := now.Sub(a.lastSampleAt)
+			if !a.lastSampleAt.IsZero() {
+				upBps = rate(a.lastUp, conn.UploadTotal, elapsed)
+				downBps = rate(a.lastDown, conn.DownloadTotal, elapsed)
+				a.mon.AddTraffic(
+					maxInt64(0, conn.UploadTotal-a.lastUp),
+					maxInt64(0, conn.DownloadTotal-a.lastDown),
+				)
+			}
+			a.lastSampleAt = now
+			a.lastUp = conn.UploadTotal
+			a.lastDown = conn.DownloadTotal
+		}
+		a.mu.Lock()
+		a.engineErr = ""
+		a.mu.Unlock()
+	}
+
+	a.mon.SetActive(conns)
+
+	counters := a.mon.Counters()
+	sample := monitor.Sample{TS: now.UnixMilli(), UpBps: upBps, DownBps: downBps}
+	a.mon.PushSample(now, upBps, downBps)
+
+	a.broadcast(api.Event{
+		Type: api.EventTick,
+		Tick: &api.Tick{
+			TS:         now.UnixMilli(),
+			Counters:   counters,
+			Sample:     sample,
+			RouteNodes: routeNodes,
+		},
+	})
+}
+
+// maxInt64 returns the larger of two values.
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// routeStats reads each route group's node and delay out of the proxy table.
+type routeStat struct {
+	node   string
+	delay  int
+	failed int
+}
+
+func (a *App) routeStats(proxies engine.Proxies) map[string]routeStat {
+	out := map[string]routeStat{}
+	shared := a.store.Shared()
+	for _, g := range shared.RouteGroups {
+		if g.Action != config.ActionProxy {
+			continue
+		}
+		selector, ok := proxies[routes.OutboundSelector(g.ID)]
+		if !ok {
+			continue
+		}
+		stat := routeStat{node: selector.Now}
+		// The delay is whatever the engine last measured for that node.
+		if now, ok := proxies[selector.Now]; ok {
+			if len(now.History) > 0 {
+				stat.delay = now.History[len(now.History)-1].Delay
+				if stat.delay <= 0 {
+					stat.failed = 1
+				}
+			}
+			// A failing node is one whose last test had no delay.
+			if len(now.History) > 0 && now.History[len(now.History)-1].Delay <= 0 {
+				stat.failed = 1
+			}
+		}
+		out[g.ID] = stat
+	}
+	return out
+}
+
+// watchdogLoop measures the system proxy every two seconds, so a change by another
+// program is noticed while the user is still wondering why nothing loads.
+func (a *App) watchdogLoop() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	last := ""
+	for {
+		select {
+		case <-a.shutdownCh:
+			return
+		case <-ticker.C:
+			status := a.proxy.Check()
+			if string(status) != last {
+				last = string(status)
+				a.broadcastSnapshot()
+			}
+		}
+	}
+}
+
+// Subscribe returns a channel of events and a function to stop receiving them.
+func (a *App) Subscribe() (<-chan api.Event, func()) {
+	events := make(chan api.Event, 8)
+
+	a.subMu.Lock()
+	id := a.nextSub
+	a.nextSub++
+	a.subscribers[id] = events
+	a.subMu.Unlock()
+
+	// The first event is always a whole snapshot, so a client that connects late is
+	// not left with only the ticks.
+	select {
+	case events <- api.Event{Type: api.EventSnapshot, Snapshot: a.Snapshot()}:
+	default:
+	}
+
+	return events, func() {
+		a.subMu.Lock()
+		delete(a.subscribers, id)
+		a.subMu.Unlock()
+	}
+}
+
+// broadcast sends an event to every subscriber. A subscriber whose buffer is full
+// misses the event rather than slowing the tick loop: a stalled UI must not stall
+// the proxy.
+func (a *App) broadcast(event api.Event) {
+	a.subMu.Lock()
+	defer a.subMu.Unlock()
+	for _, ch := range a.subscribers {
+		select {
+		case ch <- event:
+		default:
+		}
+	}
+}
+
+// broadcastSnapshot sends a new snapshot to every subscriber.
+func (a *App) broadcastSnapshot() {
+	a.mu.Lock()
+	a.revision++
+	a.mu.Unlock()
+	a.broadcast(api.Event{Type: api.EventSnapshot, Snapshot: a.Snapshot()})
+}
+
+// BroadcastSnapshot sends a new snapshot to every connected UI. It is exported for
+// the API, whose handlers change the store directly and then need the client to
+// see it.
+func (a *App) BroadcastSnapshot() { a.broadcastSnapshot() }
+
+// Snapshot builds the whole first-screen state.
+func (a *App) Snapshot() *api.Snapshot {
+	a.mu.RLock()
+	controller := a.controller
+	engineErr := a.engineErr
+	res := a.compileResult
+	revision := a.revision
+	a.mu.RUnlock()
+
+	shared := a.store.Shared()
+	local := a.store.Local()
+
+	snap := &api.Snapshot{
+		Revision:    revision,
+		GeneratedAt: time.Now().UnixMilli(),
+		Version:     a.opts.Version,
+		Mode:        api.ProxyMode(local.Mode),
+		LockEffective: local.LockEffective(),
+		LockWarning:   local.LockWarning(),
+		Health:        api.HealthUntaken,
+		Alerts:        []api.AlertView{},
+		Entries:       []api.EntryView{},
+		Providers:     []api.ProviderView{},
+		Routes:        []api.RouteView{},
+		Speed:         a.mon.Window(),
+		Counters:      a.mon.Counters(),
+		Sync:          api.SyncView{Status: "not-configured"},
+	}
+	if snap.Speed == nil {
+		snap.Speed = []monitor.Sample{}
+	}
+	if res != nil {
+		snap.ImportedRouting = res.ImportedRouting
+	}
+
+	snap.Takeover = api.TakeoverView{
+		Enabled:       local.TakeoverEnabled,
+		Method:        local.TakeoverMethod,
+		EngineRunning: controller != nil && engineErr == "",
+		EngineError:   engineErr,
+		MixedPort:     a.mixedPort(),
+		ProxyBackend:  a.proxy.Backend(),
+		NoSystemProxy: a.opts.NoSystemProxy,
+	}
+
+	// Entries: the system proxy's measured state, and the local port.
+	sysStatus, sysErr := a.proxy.Status()
+	snap.Entries = append(snap.Entries, api.EntryView{
+		Kind:   "system-proxy",
+		Label:  "系统代理",
+		Status: sysStatus,
+		Detail: entryDetail(sysStatus, a.mixedPort(), sysErr),
+		Server: fmt.Sprintf("127.0.0.1:%d", a.mixedPort()),
+	})
+	if local.TakeoverMethod == config.TakeoverTUN && local.TakeoverEnabled {
+		snap.Entries = append(snap.Entries, api.EntryView{
+			Kind: "tun", Label: "TUN",
+			Status: api.EntryActive, Detail: "TUN 已接管流量。",
+		})
+	}
+	snap.Entries = append(snap.Entries, api.EntryView{
+		Kind:   "port",
+		Label:  "本地端口",
+		Status: api.EntryActive,
+		Detail: fmt.Sprintf("监听 127.0.0.1:%d", a.mixedPort()),
+		Server: fmt.Sprintf("127.0.0.1:%d", a.mixedPort()),
+	})
+
+	// Providers.
+	metas, _ := provider.LoadMeta(a.opts.DataDir)
+	for _, p := range shared.Providers {
+		view := api.ProviderView{
+			ID: p.ID, Name: p.Name, Kind: p.Kind, Enabled: p.Enabled,
+			URL: p.URL, UpdateHours: p.UpdateHours,
+			HasImportedRouting: p.HasImportedRouting,
+		}
+		if meta, ok := metas[p.ID]; ok {
+			view.NodeCount = meta.NodeCount
+			view.FetchedAt = meta.Fetched.UnixMilli()
+			view.LastError = meta.LastError
+			view.Usage = api.UsageView{
+				Used: meta.Usage.Used(), Total: meta.Usage.Total,
+				Remaining: meta.Usage.Remaining(),
+			}
+			if !meta.Usage.Expire.IsZero() {
+				view.Usage.ExpireAt = meta.Usage.Expire.UnixMilli()
+			}
+		}
+		snap.Providers = append(snap.Providers, view)
+	}
+
+	// Routes.
+	var proxies engine.Proxies
+	if controller != nil && engineErr == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		proxies, _ = controller.GetProxies(ctx)
+		cancel()
+	}
+	shadowed := map[string]map[string]string{}
+	for _, g := range shared.RouteGroups {
+		shadowed[g.ID] = routes.FindShadowed(g.Rules)
+	}
+	for _, g := range shared.RouteGroups {
+		snap.Routes = append(snap.Routes, a.routeView(g, proxies, shadowed[g.ID], res))
+	}
+
+	// Which groups have no working node, for the status light.
+	var failedGroups []string
+	var expiring []string
+	for _, r := range snap.Routes {
+		if r.Action == config.ActionProxy && len(r.Nodes) > 0 && r.FailedNodes == len(r.Nodes) {
+			failedGroups = append(failedGroups, r.ID)
+		}
+	}
+	for _, p := range snap.Providers {
+		if p.Usage.ExpireAt > 0 && time.Until(time.UnixMilli(p.Usage.ExpireAt)) < 72*time.Hour {
+			expiring = append(expiring, p.ID)
+		}
+	}
+
+	decision := monitor.Decide(monitor.Input{
+		TakeoverEnabled:   local.TakeoverEnabled,
+		EngineRunning:     controller != nil && engineErr == "",
+		EngineError:       engineErr,
+		SysProxyStatus:    sysStatus,
+		FailedGroups:      failedGroups,
+		ExpiringProviders: expiring,
+	})
+	snap.Health = decision.Health
+	snap.Alerts = decision.Alerts
+	if snap.Alerts == nil {
+		snap.Alerts = []api.AlertView{}
+	}
+	return snap
+}
+
+// routeView builds one route's row.
+func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
+	shadowed map[string]string, res *routes.CompileResult) api.RouteView {
+
+	view := api.RouteView{
+		ID: g.ID, Name: g.Name, Action: g.Action, Policy: g.Policy,
+		TargetURL: g.TargetURL, ExpectedStatus: g.ExpectedStatus,
+		Outbound:  routes.OutboundSelector(g.ID),
+		Locked:    g.Locked,
+		Builtin:   g.Builtin,
+		Nodes:     []api.NodeView{},
+		Services:  []api.ServiceView{},
+		Rules:     []api.RuleView{},
+		RuleSets:  []api.RuleSetView{},
+	}
+	if g.Action != config.ActionProxy {
+		view.Outbound = string(g.Action)
+	}
+	if res != nil {
+		for _, plan := range res.Groups {
+			if plan.ID == g.ID {
+				view.RuleCount = plan.RuleCount
+				view.LockEffective = plan.LockEffective
+				break
+			}
+		}
+	}
+	if g.Locked && !view.LockEffective {
+		view.LockWarning = a.store.Local().LockWarning()
+	}
+
+	for _, ref := range g.Services {
+		if svc, ok := routes.ServiceByID(string(ref)); ok {
+			view.Services = append(view.Services, api.ServiceView{ID: svc.ID, Name: svc.Name})
+		}
+	}
+
+	// The user's rules, with their shadow marks.
+	for _, rule := range g.Rules {
+		rv := api.RuleView{
+			ID: rule.ID, Text: rule.Text, Type: rule.Type, Value: rule.Value,
+			Resolve: rule.Resolve, Disabled: rule.Disabled,
+			ShadowedReason: shadowed[rule.ID],
+		}
+		view.Rules = append(view.Rules, rv)
+	}
+
+	// The external rule sets belonging to this group.
+	for _, rs := range a.store.Shared().RuleSets {
+		if rs.GroupID != g.ID {
+			continue
+		}
+		view.RuleSets = append(view.RuleSets, api.RuleSetView{
+			ID: rs.ID, Name: rs.Name, GroupID: rs.GroupID, Enabled: rs.Enabled, URL: rs.URL,
+		})
+	}
+
+	// The nodes it can choose from, and the one in use.
+	if proxies != nil && g.Action == config.ActionProxy {
+		if selector, ok := proxies[routes.OutboundSelector(g.ID)]; ok {
+			view.CurrentNode = selector.Now
+			if current, ok := proxies[selector.Now]; ok && len(current.History) > 0 {
+				view.CurrentDelay = current.History[len(current.History)-1].Delay
+			}
+			// The selector's members are the automatic groups; the nodes come from
+			// those groups' own lists.
+			seen := map[string]bool{}
+			for _, member := range selector.All {
+				sub, ok := proxies[member]
+				if !ok {
+					continue
+				}
+				// An automatic group's members are the nodes.
+				candidates := sub.All
+				if len(candidates) == 0 {
+					candidates = []string{member}
+				}
+				for _, name := range candidates {
+					if seen[name] || name == "DIRECT" || name == "REJECT" ||
+						name == routes.OutboundAuto(g.ID) || name == routes.OutboundFallback(g.ID) {
+						continue
+					}
+					seen[name] = true
+					node := api.NodeView{Name: name, Selected: name == selector.Now}
+					if p, ok := proxies[name]; ok && len(p.History) > 0 {
+						node.Delay = p.History[len(p.History)-1].Delay
+						node.Failed = node.Delay <= 0
+					}
+					if node.Failed {
+						view.FailedNodes++
+					}
+					view.Nodes = append(view.Nodes, node)
+				}
+			}
+		}
+	}
+	return view
+}
+
+// entryDetail words an entry's status.
+func entryDetail(status api.EntryStatus, port int, errText string) string {
+	switch status {
+	case api.EntryActive:
+		return fmt.Sprintf("指向 127.0.0.1:%d", port)
+	case api.EntryTampered:
+		return "已被其他程序改掉，流量没有经过 Vane"
+	case api.EntryError:
+		if errText != "" {
+			return errText
+		}
+		return "读取失败"
+	}
+	return "未使用"
+}
+
+// --- mutations --------------------------------------------------------------
+
+// SetTakeover turns takeover on or off.
+func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
+	local := a.store.Local()
+	if method != "" {
+		local.TakeoverMethod = method
+	}
+	if local.TakeoverMethod == "" {
+		local.TakeoverMethod = config.TakeoverSystemProxy
+	}
+
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = enabled
+		if method != "" {
+			c.TakeoverMethod = method
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if enabled && local.TakeoverMethod == config.TakeoverSystemProxy && !a.opts.NoSystemProxy {
+		if err := a.proxy.Enable(nil); err != nil {
+			return err
+		}
+	}
+	if !enabled && !a.opts.NoSystemProxy {
+		if err := a.proxy.Disable(); err != nil {
+			a.opts.Log.Printf("disable system proxy: %v", err)
+		}
+	}
+
+	// TUN changes the compiled config, so the engine is reloaded either way.
+	if err := a.reload(ctxBackground()); err != nil {
+		a.opts.Log.Printf("reload after takeover change: %v", err)
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// Repair re-points the system proxy at Vane.
+func (a *App) Repair() error {
+	if a.opts.NoSystemProxy {
+		return fmt.Errorf("app: this run was started with --no-system-proxy, so it will not touch the system proxy")
+	}
+	if err := a.proxy.Repair(nil); err != nil {
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// SetMode switches the engine's mode.
+func (a *App) SetMode(mode config.EngineMode) error {
+	switch mode {
+	case config.EngineModeRule, config.EngineModeGlobal, config.EngineModeDirect:
+	default:
+		return fmt.Errorf("app: unknown mode %q", mode)
+	}
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		c.Mode = mode
+		return nil
+	}); err != nil {
+		return err
+	}
+	a.mu.RLock()
+	controller := a.controller
+	a.mu.RUnlock()
+	if controller != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := controller.SetMode(ctx, string(mode)); err != nil {
+			// The mode is saved even if the engine did not take it; the next
+			// reload applies it from the config.
+			a.opts.Log.Printf("set mode on the engine: %v", err)
+		}
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// SelectNode points a route group at a node, or back at an automatic group.
+func (a *App) SelectNode(groupID, target string) error {
+	g, ok := a.store.Shared().GroupByID(groupID)
+	if !ok {
+		return fmt.Errorf("app: no route group %q", groupID)
+	}
+	if g.Action != config.ActionProxy {
+		return fmt.Errorf("app: %q does not choose a node", g.Name)
+	}
+
+	// Map a short target onto the compiled name.
+	outbound := target
+	switch target {
+	case api.TargetAuto:
+		outbound = routes.OutboundAuto(groupID)
+	case api.TargetFallback:
+		outbound = routes.OutboundFallback(groupID)
+	}
+
+	a.mu.RLock()
+	controller := a.controller
+	a.mu.RUnlock()
+	if controller == nil {
+		// Without an engine the choice is only remembered, which is what happens
+		// before the first start.
+		return a.store.UpdateLocal(func(c *config.LocalConfig) error {
+			if c.FixedNodes == nil {
+				c.FixedNodes = map[string]string{}
+			}
+			c.FixedNodes[groupID] = target
+			return nil
+		})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// A selector move needs no reload, which is why choosing a node is instant and
+	// why open connections survive it.
+	if err := controller.SelectProxy(ctx, routes.OutboundSelector(groupID), outbound); err != nil {
+		return err
+	}
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		if c.FixedNodes == nil {
+			c.FixedNodes = map[string]string{}
+		}
+		c.FixedNodes[groupID] = target
+		return nil
+	}); err != nil {
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// SetPolicy changes how a group picks its node.
+func (a *App) SetPolicy(groupID string, policy config.Policy) error {
+	switch policy {
+	case config.PolicyAuto, config.PolicyFallback, config.PolicyFixed:
+	default:
+		return fmt.Errorf("app: unknown policy %q", policy)
+	}
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID == groupID {
+				c.RouteGroups[i].Policy = policy
+				return nil
+			}
+		}
+		return fmt.Errorf("app: no route group %q", groupID)
+	}); err != nil {
+		return err
+	}
+	// The policy decides which automatic group the selector points at, which is a
+	// selector move, not a config change.
+	target := api.TargetAuto
+	if policy == config.PolicyFallback {
+		target = api.TargetFallback
+	}
+	if policy != config.PolicyFixed {
+		if err := a.SelectNode(groupID, target); err != nil {
+			a.opts.Log.Printf("move selector after policy change: %v", err)
+		}
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// SetLock turns a group's exit lock on or off and says whether it can be kept.
+func (a *App) SetLock(groupID string, locked bool) (warning string, err error) {
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID == groupID {
+				c.RouteGroups[i].Locked = locked
+				return nil
+			}
+		}
+		return fmt.Errorf("app: no route group %q", groupID)
+	}); err != nil {
+		return "", err
+	}
+	if err := a.reload(ctxBackground()); err != nil {
+		return "", err
+	}
+	a.broadcastSnapshot()
+
+	if locked {
+		// The boundary, said once: a lock is only a promise under TUN or a VPN.
+		if warning := a.store.Local().LockWarning(); warning != "" {
+			return warning, nil
+		}
+	}
+	return "", nil
+}
+
+// Reorder sets the route group order.
+func (a *App) Reorder(ids []string) error {
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		if len(ids) != len(c.RouteGroups) {
+			return fmt.Errorf("app: the new order names %d groups, there are %d", len(ids), len(c.RouteGroups))
+		}
+		byID := map[string]config.RouteGroupSpec{}
+		for _, g := range c.RouteGroups {
+			byID[g.ID] = g
+		}
+		next := make([]config.RouteGroupSpec, 0, len(ids))
+		for _, id := range ids {
+			g, ok := byID[id]
+			if !ok {
+				return fmt.Errorf("app: no route group %q", id)
+			}
+			next = append(next, g)
+			delete(byID, id)
+		}
+		if len(byID) != 0 {
+			return errors.New("app: the new order leaves a group out")
+		}
+		c.RouteGroups = next
+		return nil
+	}); err != nil {
+		return err
+	}
+	return a.reload(ctxBackground())
+}
+
+// AddRule adds a rule to a group.
+func (a *App) AddRule(groupID, text string) (api.RuleView, error) {
+	id := "r-" + shortHash(text+groupID)
+	rule, err := routes.NewUserRule(id, text)
+	if err != nil {
+		return api.RuleView{}, err
+	}
+	if groupID == config.GroupDefault {
+		// The fallback group catches everything, so a rule in it could never
+		// change an outcome.
+		return api.RuleView{}, errors.New("app: 其他流量 不接受规则，它的规则不会改变任何去向")
+	}
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID == groupID {
+				c.RouteGroups[i].Rules = append(c.RouteGroups[i].Rules, rule)
+				return nil
+			}
+		}
+		return fmt.Errorf("app: no route group %q", groupID)
+	}); err != nil {
+		return api.RuleView{}, err
+	}
+	if err := a.reload(ctxBackground()); err != nil {
+		return api.RuleView{}, err
+	}
+	a.broadcastSnapshot()
+	return api.RuleView{
+		ID: rule.ID, Text: rule.Text, Type: rule.Type, Value: rule.Value,
+		Resolve: rule.Resolve, Disabled: rule.Disabled,
+	}, nil
+}
+
+// RemoveRule deletes a rule.
+func (a *App) RemoveRule(groupID, ruleID string) error {
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID != groupID {
+				continue
+			}
+			rules := c.RouteGroups[i].Rules
+			for j := range rules {
+				if rules[j].ID == ruleID {
+					c.RouteGroups[i].Rules = append(rules[:j], rules[j+1:]...)
+					return nil
+				}
+			}
+			return fmt.Errorf("app: no rule %q in %q", ruleID, groupID)
+		}
+		return fmt.Errorf("app: no route group %q", groupID)
+	}); err != nil {
+		return err
+	}
+	return a.reload(ctxBackground())
+}
+
+// TestAddress answers where a host would go, using the same rule order the
+// compiler produces.
+func (a *App) TestAddress(host string) (api.RuleTestResult, error) {
+	shared := a.store.Shared()
+	local := a.store.Local()
+	local.MixedPort = a.mixedPort()
+
+	result := routes.ExplainHost(shared, local, host)
+	out := api.RuleTestResult{
+		Host: host, GroupID: result.GroupID, GroupName: result.GroupName,
+		Action: result.Action, Outbound: result.Outbound, Note: result.Note,
+	}
+	if result.Matched != nil {
+		out.Matched = &api.RuleTestHit{Rule: result.Matched.Rule, Source: result.Matched.Source}
+	}
+	return out, nil
+}
+
+// reload recompiles and applies the config, keeping the controller address and
+// secret so the engine is reachable before and after.
+func (a *App) reload(ctx context.Context) error {
+	shared := a.store.Shared()
+	local := a.store.Local()
+	if a.opts.MixedPort != 0 {
+		local.MixedPort = a.opts.MixedPort
+	}
+
+	a.mu.RLock()
+	controllerAddr := a.controllerAddr
+	secret := a.controllerSecret
+	a.mu.RUnlock()
+	if controllerAddr == "" {
+		// Nothing running to reload; the next start compiles fresh.
+		return nil
+	}
+
+	// Recompile with the same address, so a reload does not need a new handshake.
+	res, err := routes.Compile(routes.CompileInput{
+		Shared:           shared,
+		Local:            local,
+		AssetsDir:        a.opts.AssetsDir,
+		RuleSetsDir:      filepath.Join(a.opts.DataDir, "rulesets"),
+		ProvidersDir:     filepath.Join(a.opts.DataDir, "providers"),
+		WorkDir:          a.workDir,
+		ControllerAddr:   controllerAddr,
+		ControllerSecret: secret,
+		PinnedNode:       local.FixedNodes,
+		ProviderNodes:    a.providerNodes,
+	})
+	if err != nil {
+		return err
+	}
+	if err := a.driver.Reload(ctx, res.ConfigYAML); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.compileResult = res
+	a.mu.Unlock()
+	return nil
+}
+
+// --- helpers ----------------------------------------------------------------
+
+// mixedPort is the port in use, honouring a command-line override.
+func (a *App) mixedPort() int {
+	if a.opts.MixedPort != 0 {
+		return a.opts.MixedPort
+	}
+	return a.store.Local().MixedPort
+}
+
+// MixedPort is the port this run uses, for a banner or a client.
+func (a *App) MixedPort() int { return a.mixedPort() }
+
+// setEngineErr records why the engine is not answering.
+func (a *App) setEngineErr(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err == nil {
+		a.engineErr = ""
+		return
+	}
+	a.engineErr = err.Error()
+}
+
+// Controller is the running engine's client, for the parts of the API that need
+// the engine directly.
+func (a *App) Controller() *engine.Controller {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.controller
+}
+
+// Reload recompiles and applies the config, for a change the API made through the
+// store rather than through an app operation.
+func (a *App) Reload() error { return a.reload(ctxBackground()) }
+
+// Store exposes the settings, for the API's settings handlers.
+func (a *App) Store() *config.Store { return a.store }
+
+// Monitor exposes the rolling figures.
+func (a *App) Monitor() *monitor.Monitor { return a.mon }
+
+// Shutdown stops the engine, restores the machine and removes runtime.json.
+func (a *App) Shutdown(ctx context.Context) error {
+	var err error
+	a.shutdownOnce.Do(func() {
+		a.shuttingDown.Store(true)
+		close(a.shutdownCh)
+
+		// The system proxy goes back before the engine stops, so nothing is left
+		// pointing at a port that is closing.
+		if !a.opts.NoSystemProxy {
+			if proxyErr := a.proxy.Disable(); proxyErr != nil {
+				a.opts.Log.Printf("restore system proxy: %v", proxyErr)
+				err = proxyErr
+			}
+		}
+		if stopErr := a.driver.Stop(ctx); stopErr != nil && err == nil {
+			err = stopErr
+		}
+		if removeErr := runtimeinfo.Remove(a.opts.DataDir); removeErr != nil && err == nil {
+			err = removeErr
+		}
+	})
+	return err
+}
+
+// optionsExtras is where the tick loop's rate accounting lives, kept out of tick
+// so the arithmetic is testable.
+func rate(previous, current int64, elapsed time.Duration) int64 {
+	if elapsed <= 0 {
+		return 0
+	}
+	// A negative difference means a connection closed and took its bytes with it,
+	// which is not negative traffic.
+	delta := current - previous
+	if delta < 0 {
+		delta = 0
+	}
+	return int64(float64(delta) / elapsed.Seconds())
+}
+
+// engineMode maps a takeover method onto the engine's own mode. A TUN run and a
+// system-proxy run both use rule mode; the distinction lives in the config.
+func engineMode(config.TakeoverMethod) engine.Mode { return engine.ModeSystemProxy }
+
+// randomToken is a fresh secret for one run, so a stale runtime.json cannot be
+// reused.
+func randomToken() string {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		// A predictable token would be worse than none, but there is nothing to do
+		// about a broken entropy source at this point. The API is loopback-only,
+		// which is the real boundary.
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+// shortHash is a short, stable id for a generated object.
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:4])
+}
+
+// ctxBackground is a convenience for mutations that do not have a request context,
+// with a bound so a wedged engine cannot hang a handler forever.
+func ctxBackground() context.Context {
+	ctx, _ := context.WithTimeout(context.Background(), 20*time.Second)
+	return ctx
+}

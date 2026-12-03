@@ -1,0 +1,500 @@
+package api
+
+// The server's tests drive the HTTP surface through a fake app, so they check the
+// contract the UI will actually use: status codes, shapes, the bearer token, and
+// the WebSocket's first two frames.
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/monitor"
+)
+
+// fakeApp satisfies App with in-memory state.
+type fakeApp struct {
+	store  *config.Store
+	snap   *Snapshot
+	events chan Event
+	// mu guards calls: the shutdown handler runs in its own goroutine after the
+	// reply is sent, so a test that polls calls while the handler writes them is a
+	// genuine race, not a test artefact.
+	mu    sync.Mutex
+	calls []string
+	// lockWarning is what SetLock returns, for the boundary test.
+	lockWarning string
+}
+
+// record appends one call.
+func (f *fakeApp) record(call string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+}
+
+// callsSnapshot returns a copy of the recorded calls.
+func (f *fakeApp) callsSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+func newFakeApp(t *testing.T) *fakeApp {
+	t.Helper()
+	store, err := config.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	return &fakeApp{
+		store:  store,
+		snap:   &Snapshot{Routes: []RouteView{}, Providers: []ProviderView{}, Alerts: []AlertView{}},
+		events: make(chan Event, 4),
+	}
+}
+
+func (f *fakeApp) Snapshot() *Snapshot { return f.snap }
+
+func (f *fakeApp) Subscribe() (<-chan Event, func()) {
+	// One snapshot then one tick, which is what a client must see.
+	f.events <- Event{Type: EventSnapshot, Snapshot: f.snap}
+	f.events <- Event{Type: EventTick, Tick: &Tick{TS: time.Now().UnixMilli()}}
+	return f.events, func() {}
+}
+
+func (f *fakeApp) Shutdown(context.Context) error { f.record("shutdown"); return nil }
+func (f *fakeApp) SetTakeover(enabled bool, method config.TakeoverMethod) error {
+	f.record("takeover")
+	return nil
+}
+func (f *fakeApp) Repair() error { f.record("repair"); return nil }
+func (f *fakeApp) SetMode(mode config.EngineMode) error {
+	f.record("mode:" + string(mode))
+	return nil
+}
+func (f *fakeApp) SelectNode(groupID, target string) error {
+	f.record("select:" + groupID + "=" + target)
+	return nil
+}
+func (f *fakeApp) SetPolicy(groupID string, policy config.Policy) error {
+	f.record("policy:" + groupID + "=" + string(policy))
+	return nil
+}
+func (f *fakeApp) SetLock(groupID string, locked bool) (string, error) {
+	f.record("lock:" + groupID)
+	return f.lockWarning, nil
+}
+func (f *fakeApp) Reorder(ids []string) error {
+	f.record("reorder:" + strings.Join(ids, ","))
+	return nil
+}
+func (f *fakeApp) AddRule(groupID, text string) (RuleView, error) {
+	f.record("addrule:" + groupID)
+	return RuleView{ID: "r-1", Text: text, Type: "DOMAIN-SUFFIX", Value: "example.com"}, nil
+}
+func (f *fakeApp) RemoveRule(groupID, ruleID string) error {
+	f.record("delrule:" + groupID + "/" + ruleID)
+	return nil
+}
+func (f *fakeApp) TestAddress(host string) (RuleTestResult, error) {
+	return RuleTestResult{
+		Host: host, GroupID: "ai", GroupName: "AI 服务",
+		Action: config.ActionProxy, Outbound: "vane-ai",
+		Matched: &RuleTestHit{Rule: "DOMAIN-SUFFIX,example.com,vane-ai", Source: "user"},
+	}, nil
+}
+func (f *fakeApp) Store() *config.Store      { return f.store }
+func (f *fakeApp) Controller() *engine.Controller { return nil }
+func (f *fakeApp) Reload() error             { f.calls = append(f.calls, "reload"); return nil }
+func (f *fakeApp) BroadcastSnapshot()        {}
+
+// newTestServer returns a server and its URL.
+func newTestServer(t *testing.T) (*Server, *fakeApp, string) {
+	t.Helper()
+	app := newFakeApp(t)
+	srv, err := NewServer(app, monitor.New(), "test-token")
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Listen("127.0.0.1:0"); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+	return srv, app, "http://" + srv.Addr()
+}
+
+// do performs an authorized request.
+func do(t *testing.T, method, url, token string, body string) *http.Response {
+	t.Helper()
+	var reader *strings.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	} else {
+		reader = strings.NewReader("")
+	}
+	req, err := http.NewRequest(method, url, reader)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	return resp
+}
+
+func TestAuthIsRequired(t *testing.T) {
+	_, _, url := newTestServer(t)
+
+	// No token.
+	resp := do(t, "GET", url+"/v1/snapshot", "", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no token: want 401, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Wrong token.
+	resp = do(t, "GET", url+"/v1/snapshot", "wrong", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token: want 401, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// The right one.
+	resp = do(t, "GET", url+"/v1/snapshot", "test-token", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("right token: want 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestSnapshotIsValidJSON(t *testing.T) {
+	_, _, url := newTestServer(t)
+	resp := do(t, "GET", url+"/v1/snapshot", "test-token", "")
+	defer resp.Body.Close()
+
+	var got Snapshot
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("snapshot is not decodable: %v", err)
+	}
+}
+
+func TestMethodNotAllowed(t *testing.T) {
+	// A wrong verb must say so rather than be treated as a read.
+	_, _, url := newTestServer(t)
+	resp := do(t, "POST", url+"/v1/snapshot", "test-token", "{}")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("want 405, got %d", resp.StatusCode)
+	}
+}
+
+func TestTakeoverAndMode(t *testing.T) {
+	_, app, url := newTestServer(t)
+
+	resp := do(t, "POST", url+"/v1/takeover", "test-token", `{"enabled":true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("takeover: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = do(t, "POST", url+"/v1/mode", "test-token", `{"mode":"global"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mode: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	joined := strings.Join(app.callsSnapshot(), ";")
+	if !strings.Contains(joined, "takeover") || !strings.Contains(joined, "mode:global") {
+		t.Fatalf("calls: %s", joined)
+	}
+}
+
+func TestModeRejectsUnknown(t *testing.T) {
+	app := newFakeApp(t)
+	// The fake records without validating, so this checks the server's decoding
+	// rather than the app's rules: a body that is not a request is refused.
+	srv, _ := NewServer(app, nil, "t")
+	if err := srv.Listen("127.0.0.1:0"); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer srv.Close(context.Background())
+	url := "http://" + srv.Addr()
+
+	resp := do(t, "POST", url+"/v1/mode", "t", "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty body: want 400, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = do(t, "POST", url+"/v1/mode", "t", "{not json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad JSON: want 400, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestLockReportsTheBoundary(t *testing.T) {
+	app := newFakeApp(t)
+	// The app reports that a lock cannot be kept, which is what a system-proxy run
+	// must say.
+	app.lockWarning = "系统代理模式下无法阻止程序绕过代理直连"
+	srv, _ := NewServer(app, nil, "t")
+	if err := srv.Listen("127.0.0.1:0"); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer srv.Close(context.Background())
+	url := "http://" + srv.Addr()
+
+	resp := do(t, "POST", url+"/v1/routes/ai/lock", "t", `{"locked":true}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("lock: %d", resp.StatusCode)
+	}
+	var got WarningResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !got.OK {
+		t.Fatal("the lock was not accepted")
+	}
+	// The warning is the promise made visible.
+	if got.Warning == "" {
+		t.Fatal("a lock that cannot be kept must carry a warning")
+	}
+}
+
+func TestReorder(t *testing.T) {
+	_, app, url := newTestServer(t)
+	resp := do(t, "POST", url+"/v1/routes/reorder", "test-token",
+		`{"ids":["block","ai","streaming","dev","direct","default"]}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reorder: %d", resp.StatusCode)
+	}
+	if !strings.Contains(strings.Join(app.callsSnapshot(), ";"), "reorder:block,ai,streaming,dev,direct,default") {
+		t.Fatalf("calls: %v", app.callsSnapshot())
+	}
+}
+
+func TestRulesAddTestDelete(t *testing.T) {
+	_, app, url := newTestServer(t)
+
+	resp := do(t, "POST", url+"/v1/rules", "test-token",
+		`{"groupId":"ai","text":"DOMAIN-SUFFIX,example.com"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("add rule: %d", resp.StatusCode)
+	}
+	var rule RuleView
+	if err := json.NewDecoder(resp.Body).Decode(&rule); err != nil {
+		t.Fatalf("decode rule: %v", err)
+	}
+	resp.Body.Close()
+	if rule.ID == "" {
+		t.Fatal("the added rule has no id")
+	}
+
+	resp = do(t, "POST", url+"/v1/rules/test", "test-token", `{"host":"api.example.com"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("test: %d", resp.StatusCode)
+	}
+	var result RuleTestResult
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	resp.Body.Close()
+	if result.GroupID != "ai" {
+		t.Fatalf("result: %+v", result)
+	}
+
+	resp = do(t, "DELETE", url+"/v1/rules/ai/"+rule.ID, "test-token", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if !strings.Contains(strings.Join(app.callsSnapshot(), ";"), "delrule:ai/"+rule.ID) {
+		t.Fatalf("calls: %v", app.callsSnapshot())
+	}
+}
+
+func TestRuleTestRequiresAHost(t *testing.T) {
+	_, _, url := newTestServer(t)
+	resp := do(t, "POST", url+"/v1/rules/test", "test-token", `{"host":"  "}`)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("want 400, got %d", resp.StatusCode)
+	}
+}
+
+func TestProvidersInlineAddAndDelete(t *testing.T) {
+	_, _, url := newTestServer(t)
+
+	// A real Shadowsocks link, so the provider package has something to wrap.
+	body := `{"name":"pasted","kind":"inline","enabled":true,
+	  "links":["ss://YWVzLTEyOC1nY206c2VjcmV0@192.0.2.1:443#HK-01"]}`
+	resp := do(t, "POST", url+"/v1/providers", "test-token", body)
+	if resp.StatusCode != http.StatusOK {
+		var e ErrorResponse
+		json.NewDecoder(resp.Body).Decode(&e)
+		resp.Body.Close()
+		t.Fatalf("add provider: %d %s", resp.StatusCode, e.Error)
+	}
+	var view ProviderView
+	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
+		t.Fatalf("decode provider: %v", err)
+	}
+	resp.Body.Close()
+	if view.NodeCount != 1 {
+		t.Fatalf("node count: %d", view.NodeCount)
+	}
+
+	resp = do(t, "DELETE", url+"/v1/providers/"+view.ID, "test-token", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete provider: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestSettingsRoundTrip(t *testing.T) {
+	_, app, url := newTestServer(t)
+
+	resp := do(t, "GET", url+"/v1/settings", "test-token", "")
+	var got SettingsView
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	resp.Body.Close()
+	if got.Local.MixedPort != config.DefaultMixedPort {
+		t.Fatalf("mixed port: %d", got.Local.MixedPort)
+	}
+
+	// A patch touches only the field it names.
+	resp = do(t, "PATCH", url+"/v1/settings/local", "test-token", `{"allowLan":true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("patch: %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if !app.store.Local().AllowLan {
+		t.Fatal("the patch did not apply")
+	}
+	if app.store.Local().MixedPort != config.DefaultMixedPort {
+		t.Fatal("the patch changed a field it did not name")
+	}
+}
+
+func TestConnectionsEmptyWhenNoEngine(t *testing.T) {
+	// Without an engine the list is empty rather than an error: the UI shows an
+	// empty list, not a failure.
+	_, _, url := newTestServer(t)
+	resp := do(t, "GET", url+"/v1/connections", "test-token", "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("want 200, got %d", resp.StatusCode)
+	}
+	var got ConnectionsView
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Items == nil {
+		t.Fatal("items must be an empty array, not null")
+	}
+}
+
+func TestWebSocketDeliversSnapshotThenTick(t *testing.T) {
+	_, _, url := newTestServer(t)
+
+	wsURL := "ws" + strings.TrimPrefix(url, "http") + "/v1/events?token=test-token"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	// The first frame must be a whole snapshot, so a client connecting late is not
+	// left assembling state from ticks.
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, payload, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	var first Event
+	if err := json.Unmarshal(payload, &first); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if first.Type != EventSnapshot || first.Snapshot == nil {
+		t.Fatalf("first frame is not a snapshot: %+v", first)
+	}
+
+	// And the next is a tick.
+	_, payload, err = conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read tick: %v", err)
+	}
+	var second Event
+	if err := json.Unmarshal(payload, &second); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if second.Type != EventTick || second.Tick == nil {
+		t.Fatalf("second frame is not a tick: %+v", second)
+	}
+}
+
+func TestWebSocketRejectsBadToken(t *testing.T) {
+	_, _, url := newTestServer(t)
+	wsURL := "ws" + strings.TrimPrefix(url, "http") + "/v1/events?token=nope"
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err == nil {
+		conn.Close()
+		t.Fatal("a bad token was accepted")
+	}
+	if resp != nil && resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("want 401, got %d", resp.StatusCode)
+	}
+}
+
+func TestShutdownIsAcknowledged(t *testing.T) {
+	_, app, url := newTestServer(t)
+	resp := do(t, "POST", url+"/v1/shutdown", "test-token", "{}")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("want 200, got %d", resp.StatusCode)
+	}
+	// The shutdown runs in the background after the reply, so give it a moment.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(strings.Join(app.callsSnapshot(), ";"), "shutdown") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("shutdown was never called")
+}
+
+func TestBodyLimit(t *testing.T) {
+	_, _, url := newTestServer(t)
+	// A body over the cap is refused rather than read.
+	big := `{"text":"` + strings.Repeat("a", maxBodyBytes+10) + `"}`
+	resp := do(t, "POST", url+"/v1/rules", "test-token", big)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("want 413, got %d", resp.StatusCode)
+	}
+}

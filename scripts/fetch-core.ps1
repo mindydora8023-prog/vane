@@ -182,7 +182,10 @@ $manifest = [ordered]@{
     generatedAt   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     files         = @($script:Existing.Values | Sort-Object { $_.name })
 }
-$manifest | ConvertTo-Json -Depth 6 | Set-Content -Path $manifestPath -Encoding UTF8
+$json = $manifest | ConvertTo-Json -Depth 6
+# Written as UTF-8 without a BOM: a BOM is legal in JSON's whitespace rules but
+# some readers refuse it, and Go's encoding/json is one of them.
+[System.IO.File]::WriteAllText($manifestPath, $json, (New-Object System.Text.UTF8Encoding $false))
 Write-Host ""
 Write-Host ("manifest: {0} files -> {1}" -f $manifest.files.Count, $manifestPath)
 foreach ($f in $manifest.files) {

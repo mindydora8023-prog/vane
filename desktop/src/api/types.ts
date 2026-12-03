@@ -1,0 +1,425 @@
+/**
+ * Vane's local API contract — FROZEN for Phase 1B.
+ *
+ * This file is the Windows UI's view of the core. It is checked against
+ * `core/api/types.go` by `core/api/contract_test.go`, which fails on any field
+ * the two sides disagree about, in either direction: a field the UI reads and the
+ * core does not send, or a field the core sends and the UI silently drops.
+ *
+ * Rules for changing it:
+ *
+ *   1. Change `core/api/types.go` first, then this file, then run
+ *      `go test ./api/`.
+ *   2. Adding a field is a change to both. Removing one is a change to both plus
+ *      a migration note, because a UI build that predates the removal will read
+ *      `undefined` where it expected a value.
+ *   3. Never widen a union here that the core does not also produce. A string the
+ *      core never sends is a case the UI will never exercise, which means it is
+ *      dead code that looks live.
+ */
+
+/** The one status light. */
+export type HealthState = 'untaken' | 'ok' | 'degraded' | 'error'
+
+/** A proxy entry's measured state, not its switch position. */
+export type EntryStatus = 'unused' | 'active' | 'tampered' | 'error'
+
+/** How traffic reaches Vane. */
+export type TakeoverMethod = 'system-proxy' | 'tun'
+
+/** The engine's own mode. */
+export type ProxyMode = 'rule' | 'global' | 'direct'
+
+/** What a route group does with the traffic its rules recognise. */
+export type Action = 'proxy' | 'direct' | 'reject'
+
+/** How a proxied route group picks its node. */
+export type Policy = 'auto' | 'fallback' | 'fixed'
+
+/** Where a provider's nodes come from. */
+export type ProviderKind = 'subscription' | 'file' | 'inline'
+
+/** One thing worth telling the user. */
+export interface AlertView {
+  code: string
+  severity: 'info' | 'warning' | 'critical'
+  message: string
+  action: 'repair_sysproxy' | 'restart_engine' | 'open_providers' | 'pick_node' | ''
+  groupId?: string
+}
+
+/** The takeover switch and what it is doing. */
+export interface TakeoverView {
+  enabled: boolean
+  method: TakeoverMethod
+  engineRunning: boolean
+  engineError: string
+  mixedPort: number
+  proxyBackend: string
+  noSystemProxy: boolean
+}
+
+/** One way traffic can reach Vane, with its measured state. */
+export interface EntryView {
+  kind: string
+  label: string
+  status: EntryStatus
+  detail: string
+  server?: string
+}
+
+/** A subscription's quota. */
+export interface UsageView {
+  used: number
+  total: number
+  remaining: number
+  expireAt: number
+}
+
+/** One node source. */
+export interface ProviderView {
+  id: string
+  name: string
+  kind: ProviderKind
+  enabled: boolean
+  url?: string
+  nodeCount: number
+  usage: UsageView
+  fetchedAt: number
+  lastError?: string
+  hasImportedRouting: boolean
+  updateHours: number
+}
+
+/** One node as a route group sees it. */
+export interface NodeView {
+  name: string
+  provider?: string
+  delay: number
+  failed: boolean
+  selected: boolean
+}
+
+/** One built-in rule set a group uses. */
+export interface ServiceView {
+  id: string
+  name: string
+}
+
+/** One of the user's rules. */
+export interface RuleView {
+  id: string
+  text: string
+  type: string
+  value: string
+  resolve: boolean
+  disabled: boolean
+  shadowedReason?: string
+}
+
+/** One external rule list. */
+export interface RuleSetView {
+  id: string
+  name: string
+  groupId: string
+  enabled: boolean
+  url?: string
+  ruleCount: number
+  skipped: number
+  updatedAt: number
+  lastError?: string
+}
+
+/** One route group: what it recognises and where it sends it. */
+export interface RouteView {
+  id: string
+  name: string
+  action: Action
+  policy: Policy
+  targetUrl: string
+  expectedStatus?: string
+  outbound: string
+  ruleCount: number
+  nodes: NodeView[]
+  currentNode: string
+  currentDelay: number
+  locked: boolean
+  lockEffective: boolean
+  lockWarning?: string
+  services: ServiceView[]
+  rules: RuleView[]
+  ruleSets: RuleSetView[]
+  builtin: boolean
+  failedNodes: number
+}
+
+/** One second of throughput. */
+export interface SpeedSample {
+  ts: number
+  upBps: number
+  downBps: number
+}
+
+/** Today's and this run's totals. */
+export interface Counters {
+  upToday: number
+  downToday: number
+  upRun: number
+  downRun: number
+  activeConns: number
+}
+
+/** The choice a conflict asks for. */
+export interface SyncConflictView {
+  remoteDevice: string
+  remoteTime: number
+  localHash: string
+  remoteHash: string
+}
+
+/** The WebDAV state. */
+export interface SyncView {
+  configured: boolean
+  status: string
+  lastSyncAt: number
+  remoteHash: string
+  baseHash: string
+  conflict?: SyncConflictView
+  canUndo: boolean
+  lastMessage?: string
+}
+
+/** Everything the first screen needs. */
+export interface Snapshot {
+  revision: number
+  generatedAt: number
+  version: string
+  health: HealthState
+  alerts: AlertView[]
+  takeover: TakeoverView
+  mode: ProxyMode
+  entries: EntryView[]
+  providers: ProviderView[]
+  routes: RouteView[]
+  counters: Counters
+  speed: SpeedSample[]
+  sync: SyncView
+  lockEffective: boolean
+  lockWarning: string
+  importedRouting: string
+}
+
+/** One route's live state, in a tick. */
+export interface TickRoute {
+  node: string
+  delay: number
+  failedNodes: number
+}
+
+/** The once-a-second update. */
+export interface Tick {
+  ts: number
+  counters: Counters
+  sample: SpeedSample
+  routeNodes: Record<string, TickRoute>
+}
+
+/** One message on the WebSocket stream. */
+export interface Event {
+  type: 'snapshot' | 'tick'
+  snapshot?: Snapshot
+  tick?: Tick
+}
+
+/** One live connection. */
+export interface ConnectionItem {
+  id: string
+  upload: number
+  download: number
+  started: number
+  chains: string[]
+  rule: string
+  rulePayload: string
+  network: string
+  host: string
+  destIp?: string
+  destPort?: string
+  process?: string
+  routeGroup?: string
+  sourceIp?: string
+}
+
+/** The connection list. */
+export interface ConnectionsView {
+  upTotal: number
+  downTotal: number
+  items: ConnectionItem[]
+}
+
+/** One engine log line. */
+export interface LogEntry {
+  ts: number
+  level: string
+  payload: string
+}
+
+/** The log list. */
+export interface LogsView {
+  items: LogEntry[]
+}
+
+/** The rule that decided an address. */
+export interface RuleTestHit {
+  rule: string
+  source: string
+}
+
+/** Where an address would go. */
+export interface RuleTestResult {
+  host: string
+  matched?: RuleTestHit
+  groupId?: string
+  groupName?: string
+  action: Action
+  outbound?: string
+  note?: string
+}
+
+/** The device-only half of the settings, without secrets. */
+export interface LocalSettingsView {
+  mixedPort: number
+  allowLan: boolean
+  takeoverMethod: TakeoverMethod
+  mode: ProxyMode
+  tunStrictDns: boolean
+  themeOverride: string
+  appRules: AppRule[]
+  excludedApps: string[]
+}
+
+/** Sends one program's traffic to one route group. Local only. */
+export interface AppRule {
+  groupId: string
+  process: string
+  disabled?: boolean
+}
+
+/** The preferences that follow the user between devices. */
+export interface GeneralPrefs {
+  speedTestIntervalSec: number
+  speedTestConcurrency: number
+  logLevel: string
+  theme: string
+  language: string
+}
+
+/** The two settings files, as the settings page sees them. */
+export interface SettingsView {
+  general: GeneralPrefs
+  local: LocalSettingsView
+}
+
+/** Turns takeover on or off. */
+export interface TakeoverRequest {
+  enabled: boolean
+  method?: TakeoverMethod
+}
+
+/** Switches the engine's mode. */
+export interface ModeRequest {
+  mode: ProxyMode
+}
+
+/** Adds or updates a provider. */
+export interface ProviderRequest {
+  name: string
+  kind: ProviderKind
+  url?: string
+  links?: string[]
+  fileName?: string
+  enabled: boolean
+  updateHours?: number
+}
+
+/** Changes one provider. */
+export interface ProviderPatch {
+  name?: string
+  enabled?: boolean
+  updateHours?: number
+}
+
+/** Points a route group at one node, or at its automatic group. */
+export interface SelectNodeRequest {
+  node: string
+}
+
+/** Changes how a group picks its node. */
+export interface PolicyRequest {
+  policy: Policy
+}
+
+/** Turns a group's exit lock on or off. */
+export interface LockRequest {
+  locked: boolean
+}
+
+/** Sets the route group order: the list is the priority. */
+export interface ReorderRequest {
+  ids: string[]
+}
+
+/** Adds a rule to a group. */
+export interface RuleRequest {
+  groupId: string
+  text: string
+}
+
+/** Asks where an address would go. */
+export interface RuleTestRequest {
+  host: string
+}
+
+/** Adds an external rule list. */
+export interface RuleSetRequest {
+  name: string
+  groupId: string
+  url?: string
+  content?: string
+  enabled: boolean
+}
+
+/** Changes the device-only settings, one field at a time. */
+export interface LocalSettingsPatch {
+  mixedPort?: number
+  allowLan?: boolean
+  tunStrictDns?: boolean
+  themeOverride?: string
+}
+
+/** Changes the synced preferences, one field at a time. */
+export interface SharedSettingsPatch {
+  speedTestIntervalSec?: number
+  speedTestConcurrency?: number
+  logLevel?: string
+  theme?: string
+}
+
+/** What a failed request returns. */
+export interface ErrorResponse {
+  error: string
+}
+
+/** Acknowledges a change with nothing else to say. */
+export interface OKResponse {
+  ok: boolean
+}
+
+/** Acknowledges a change that worked but has something to say. */
+export interface WarningResponse {
+  ok: boolean
+  warning?: string
+}
+
+/** The automatic targets a selector can be moved to. */
+export const TargetAuto = 'auto'
+export const TargetFallback = 'fallback'

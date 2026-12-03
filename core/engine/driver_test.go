@@ -130,8 +130,16 @@ func TestCoreHasNoMihomoDependency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	if strings.Contains(string(data), "metacubex/mihomo") {
-		t.Fatal("core/go.mod depends on mihomo; the core must stay buildable without it")
+	// Only a require line counts. The file may mention mihomo in a comment
+	// saying it must not be depended on.
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "//") {
+			continue
+		}
+		if strings.Contains(line, "metacubex/mihomo") {
+			t.Fatalf("core/go.mod requires mihomo (%q); the core must stay buildable without it", line)
+		}
 	}
 
 	// Walk every .go file under the module and fail on an mihomo import, so a
@@ -149,12 +157,32 @@ func TestCoreHasNoMihomoDependency(t *testing.T) {
 		if readErr != nil {
 			return nil
 		}
-		if strings.Contains(string(body), `"github.com/metacubex/mihomo`) {
+		if importsMihomo(string(body)) {
 			t.Errorf("%s imports mihomo; move it to cmd/android-bridge", path)
 		}
 		return nil
 	})
 
+}
+
+// importsMihomo reports whether a Go file's import block names mihomo. It looks
+// at the import statements rather than the whole file, so a comment or a string
+// that mentions the module is not mistaken for a dependency.
+func importsMihomo(src string) bool {
+	const needle = "github.com/metacubex/mihomo"
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.Contains(trimmed, needle) {
+			continue
+		}
+		// An import line starts with a quote, or with an alias then a quote.
+		if strings.HasPrefix(trimmed, `"`) || strings.HasPrefix(trimmed, "`") ||
+			strings.Contains(trimmed, ` "`) || strings.HasPrefix(trimmed, "_ ") ||
+			strings.HasPrefix(trimmed, ". ") {
+			return true
+		}
+	}
+	return false
 }
 
 // moduleRoot walks up from the test's directory to the directory holding

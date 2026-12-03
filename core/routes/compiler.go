@@ -1,0 +1,950 @@
+package routes
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/vane-proxy/vane/core/config"
+)
+
+// Outbound names Vane writes for a route group. A proxied group gets a selector
+// the user can point anywhere, plus the automatic group the selector falls back
+// to. The prefix keeps Vane's names clear of a provider's nodes and of an
+// imported config's own groups.
+const outboundPrefix = "vane-"
+
+// OutboundSelector is the outbound name a route group's rules send to.
+func OutboundSelector(groupID string) string { return outboundPrefix + groupID }
+
+// OutboundAuto is the automatic (url-test) group under a selector.
+func OutboundAuto(groupID string) string { return outboundPrefix + groupID + "-auto" }
+
+// OutboundFallback is the ordered-failover group under a selector.
+func OutboundFallback(groupID string) string { return outboundPrefix + groupID + "-fallback" }
+
+// ProviderNameFor is the name a provider or rule provider is known by in the
+// config: the file's stem, so it matches the staged file's name.
+func ProviderNameFor(file string) string { return strings.TrimSuffix(file, filepath.Ext(file)) }
+
+// RuleSetProviderName is the name a Vane rule set is known by.
+func RuleSetProviderName(id string) string { return "rs-" + id }
+
+// CompileInput is everything needed to build a runtime config.
+type CompileInput struct {
+	// Shared is the synced configuration: providers, groups, rules, rule sets.
+	Shared config.SharedConfig
+	// Local is this device's configuration: port, mode, per-app rules.
+	Local config.LocalConfig
+	// AssetsDir holds the shipped rule data: geosite-*.mrs, geoip-*.mrs and
+	// geoip.metadb.
+	AssetsDir string
+	// RuleSetsDir holds the rule sets Vane fetched itself. They are copied into
+	// the work directory so the engine reads only files it owns.
+	RuleSetsDir string
+	// ProvidersDir holds the downloaded provider files: one YAML or base64 link
+	// list per provider, named by ProviderSpec.FileName. They are copied into the
+	// work directory because mihomo resolves a provider's path relative to its own
+	// directory.
+	ProvidersDir string
+	// WorkDir is the engine's directory. Rule and provider files are staged into
+	// it, so mihomo's path check accepts them and a missing asset is noticed
+	// here rather than at engine start.
+	WorkDir string
+	// ControllerAddr and ControllerSecret are Vane's, not the config's.
+	ControllerAddr   string
+	ControllerSecret string
+	// PinnedNode maps a route group id to the node the user picked by hand.
+	PinnedNode map[string]string
+	// ProviderNodes maps a provider id to the node names it currently holds, so
+	// a fallback group can order them. It may be empty before the engine runs.
+	ProviderNodes map[string][]string
+}
+
+// GroupPlan is what the compiler did for one route group, for the UI to show.
+type GroupPlan struct {
+	ID        string        `json:"id"`
+	Name      string        `json:"name"`
+	Action    config.Action `json:"action"`
+	Outbound  string        `json:"outbound"`
+	RuleCount int           `json:"ruleCount"`
+	// Locked is what the user asked for; LockEffective is what can be kept.
+	Locked        bool `json:"locked"`
+	LockEffective bool `json:"lockEffective"`
+}
+
+// CompileResult is the compiled config and what to tell the user about it.
+type CompileResult struct {
+	ConfigYAML   []byte
+	RuleCount    int
+	StagedAssets []string
+	// Warnings are things the user should see: a missing asset, a service that
+	// does not exist, an imported config that could not be read.
+	Warnings []string
+	// Groups is what happened to each route group, in priority order.
+	Groups []GroupPlan
+	// LockEffective is true when every lock in force can actually be kept.
+	LockEffective bool
+	// LockWarning explains a lock that cannot be honoured, or "".
+	LockWarning string
+	// ImportedRouting names the provider whose routing is in use, or "".
+	ImportedRouting string
+}
+
+// --- YAML shapes -----------------------------------------------------------
+
+type outbound struct {
+	Name           string   `yaml:"name"`
+	Type           string   `yaml:"type"`
+	Proxies        []string `yaml:"proxies,omitempty"`
+	Use            []string `yaml:"use,omitempty"`
+	URL            string   `yaml:"url,omitempty"`
+	Interval       int      `yaml:"interval,omitempty"`
+	Lazy           *bool    `yaml:"lazy,omitempty"`
+	Filter         string   `yaml:"filter,omitempty"`
+	ExpectedStatus string   `yaml:"expected-status,omitempty"`
+	// EmptyFallback keeps a group of zero nodes from being an error. DIRECT is
+	// honest when nothing is locked; REJECT when the user asked for a lock.
+	EmptyFallback string `yaml:"empty-fallback,omitempty"`
+}
+
+type dnsConfig struct {
+	Enable        bool     `yaml:"enable"`
+	IPv6          bool     `yaml:"ipv6"`
+	EnhancedMode  string   `yaml:"enhanced-mode"`
+	FakeIPRange   string   `yaml:"fake-ip-range,omitempty"`
+	DefaultServer []string `yaml:"default-nameserver,omitempty"`
+	Nameserver    []string `yaml:"nameserver,omitempty"`
+	Fallback      []string `yaml:"fallback,omitempty"`
+}
+
+type tunConfig struct {
+	Enable              bool     `yaml:"enable"`
+	Stack               string   `yaml:"stack"`
+	AutoRoute           bool     `yaml:"auto-route"`
+	AutoDetectInterface bool     `yaml:"auto-detect-interface"`
+	StrictRoute         bool     `yaml:"strict-route,omitempty"`
+	DNSHijack           []string `yaml:"dns-hijack,omitempty"`
+}
+
+type profile struct {
+	StoreSelected bool `yaml:"store-selected"`
+	StoreFakeIP   bool `yaml:"store-fake-ip"`
+}
+
+type runtimeConfig struct {
+	MixedPort  int    `yaml:"mixed-port"`
+	AllowLan   bool   `yaml:"allow-lan"`
+	Mode       string `yaml:"mode"`
+	LogLevel   string `yaml:"log-level"`
+	IPv6       bool   `yaml:"ipv6"`
+	// Offline by construction: rule providers are files and the country database
+	// beside the app is the one used, so nothing fetches at startup.
+	GeodataMode     bool   `yaml:"geodata-mode"`
+	GeoAutoUpdate   bool   `yaml:"geo-auto-update"`
+	FindProcessMode string `yaml:"find-process-mode"`
+	UnifiedDelay    bool   `yaml:"unified-delay"`
+	TCPConcurrent   bool   `yaml:"tcp-concurrent"`
+	ExternalControl string `yaml:"external-controller"`
+	Secret          string `yaml:"secret"`
+	Profile         profile    `yaml:"profile"`
+	DNS             dnsConfig  `yaml:"dns"`
+	TUN             *tunConfig `yaml:"tun,omitempty"`
+
+	Proxies     []map[string]any `yaml:"proxies,omitempty"`
+	ProxyGroups []outbound       `yaml:"proxy-groups"`
+	Rules       []string         `yaml:"rules"`
+	// Provider blocks are maps rather than typed structs because Vane's own
+	// entries and an imported config's entries share them: an imported config may
+	// use fields Vane does not model, and rewriting it into Vane's types would
+	// silently drop them.
+	RuleProviders  map[string]any `yaml:"rule-providers,omitempty"`
+	ProxyProviders map[string]any `yaml:"proxy-providers,omitempty"`
+	SubRules       []map[string]any `yaml:"sub-rules,omitempty"`
+}
+
+// --- Compile ---------------------------------------------------------------
+
+// Compile builds the runtime configuration.
+func Compile(in CompileInput) (*CompileResult, error) {
+	shared := in.Shared
+	if err := shared.Validate(); err != nil {
+		return nil, err
+	}
+	local := in.Local
+	if err := local.Validate(); err != nil {
+		return nil, err
+	}
+	if in.WorkDir == "" {
+		return nil, fmt.Errorf("routes: no work directory")
+	}
+
+	res := &CompileResult{
+		LockEffective: local.LockEffective(),
+		LockWarning:   local.LockWarning(),
+	}
+
+	cfg := runtimeConfig{
+		MixedPort:       local.MixedPort,
+		AllowLan:        local.AllowLan,
+		Mode:            string(local.Mode),
+		LogLevel:        logLevel(shared.General.LogLevel),
+		IPv6:            false,
+		GeodataMode:     false,
+		GeoAutoUpdate:   false,
+		FindProcessMode: "always",
+		UnifiedDelay:    true,
+		TCPConcurrent:   false,
+		ExternalControl: in.ControllerAddr,
+		Secret:          in.ControllerSecret,
+		Profile:         profile{StoreSelected: true, StoreFakeIP: true},
+		DNS: dnsConfig{
+			Enable:        true,
+			IPv6:          false,
+			EnhancedMode:  "fake-ip",
+			FakeIPRange:   "198.18.0.1/16",
+			DefaultServer: []string{"223.5.5.5", "119.29.29.29"},
+			Nameserver:    []string{"https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"},
+			Fallback:      []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+		},
+		ProxyGroups: []outbound{},
+		Rules:       []string{},
+	}
+
+	// A TUN block on a machine that cannot provide a device makes the whole
+	// config fail to load, so it is written only when TUN is actually in use.
+	if local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN {
+		cfg.TUN = &tunConfig{
+			Enable:              true,
+			Stack:               "mixed",
+			AutoRoute:           true,
+			AutoDetectInterface: true,
+			// strict-route is what stops a query to another adapter's resolver from
+			// slipping around the tunnel. It needs elevation, which TUN has.
+			StrictRoute: local.TUNStrictDNS,
+			DNSHijack:   []string{"any:53"},
+		}
+	}
+
+	// A provider's own routing replaces Vane's, and only one can be in use. If it
+	// cannot be read, fall through to Vane's routing with a warning rather than
+	// hand the engine a config with no rules.
+	importedOK := false
+	if shared.ImportedRoutingProviderID != "" {
+		if warn := applyImportedRouting(in, &cfg); warn != "" {
+			res.Warnings = append(res.Warnings, warn)
+		} else {
+			importedOK = true
+			res.ImportedRouting = shared.ImportedRoutingProviderID
+			res.Warnings = append(res.Warnings,
+				"正在使用该订阅自带的路由：Vane 的路由组和规则已暂停。")
+		}
+	}
+
+	if importedOK {
+		res.RuleCount = len(cfg.Rules)
+	} else {
+		if err := buildVaneRouting(in, &cfg, res); err != nil {
+			return nil, err
+		}
+	}
+
+	// Rule data is staged before the YAML is written, so a missing asset is an
+	// error the user can act on rather than a config the engine refuses. An
+	// imported config brings its own rule providers, so only the country
+	// database is staged for it.
+	rp, staged, err := stageRuleProviders(in, !importedOK)
+	if err != nil {
+		return nil, err
+	}
+	res.StagedAssets = staged
+	if len(rp) > 0 && cfg.RuleProviders == nil {
+		cfg.RuleProviders = rp
+	}
+
+	body, err := yaml.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("routes: encode config: %w", err)
+	}
+	header := "# Generated by Vane. Edits are overwritten; change the app's settings instead.\n"
+	res.ConfigYAML = append([]byte(header), body...)
+	return res, nil
+}
+
+// ruleLinesFor builds the rule lines in group order, with the per-app rules first.
+// The compiler and the address test both go through it, so what "test an address"
+// walks is exactly the order the engine was given.
+func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig) (lines []ruleLine, counts map[string]int, warnings []string) {
+	counts = map[string]int{}
+	for _, g := range shared.RouteGroups {
+		counts[g.ID] = 0
+	}
+
+	for _, g := range shared.RouteGroups {
+		target := outboundFor(g)
+
+		for _, raw := range g.Rules {
+			if raw.Disabled {
+				continue
+			}
+			r := normalizeRule(raw)
+			if r.Type == "" {
+				warnings = append(warnings,
+					fmt.Sprintf("%s：规则「%s」无法识别，已跳过。", g.Name, raw.Text))
+				continue
+			}
+			lines = append(lines, ruleLine{
+				Type: r.Type, Value: r.Value, Target: target,
+				NoResolve: !r.Resolve, Source: "user",
+			})
+			counts[g.ID]++
+		}
+
+		for _, ref := range g.Services {
+			svc, ok := ServiceByID(string(ref))
+			if !ok {
+				warnings = append(warnings,
+					fmt.Sprintf("%s：没有名为 %q 的内置规则集，已跳过。", g.Name, ref))
+				continue
+			}
+			for _, asset := range svc.Assets {
+				lines = append(lines, ruleLine{
+					Type: "RULE-SET", Value: ProviderNameFor(asset.File), Target: target,
+					NoResolve: true, Source: svc.Name,
+				})
+				counts[g.ID]++
+			}
+		}
+
+		for _, rs := range shared.RuleSets {
+			if rs.GroupID != g.ID || !rs.Enabled || rs.FileName == "" {
+				continue
+			}
+			lines = append(lines, ruleLine{
+				Type: "RULE-SET", Value: RuleSetProviderName(rs.ID), Target: target,
+				NoResolve: true, Source: rs.Name,
+			})
+			counts[g.ID]++
+		}
+	}
+
+	// Per-app rules are local and go before everything else, so an app the user
+	// singled out goes where they said.
+	var head []ruleLine
+	for _, ar := range local.AppRules {
+		if ar.Disabled || ar.Process == "" {
+			continue
+		}
+		g, ok := shared.GroupByID(ar.GroupID)
+		if !ok {
+			warnings = append(warnings,
+				fmt.Sprintf("按应用分流：找不到路由组 %q，已跳过 %s。", ar.GroupID, ar.Process))
+			continue
+		}
+		head = append(head, ruleLine{
+			Type: "PROCESS-NAME", Value: ar.Process, Target: outboundFor(g),
+			Source: "app",
+		})
+	}
+	return append(head, lines...), counts, warnings
+}
+
+// ExplainHost answers where a host would go, using the same rule order the
+// compiler produces. The UI's "test an address" calls this, so it cannot drift
+// from what the engine actually does.
+func ExplainHost(shared config.SharedConfig, local config.LocalConfig, host string) TestResult {
+	lines, _, _ := ruleLinesFor(shared, local)
+	groups := map[string]config.RouteGroupSpec{}
+	for _, g := range shared.RouteGroups {
+		groups[OutboundSelector(g.ID)] = g
+	}
+	return Test(lines, groups, host)
+}
+
+// buildVaneRouting writes Vane's own outbounds and rules, in group order.
+func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult) error {
+	shared := in.Shared
+
+	// Providers first: their node names are needed to order a fallback group.
+	providers, providerNames, err := enabledProviders(in)
+	if err != nil {
+		return err
+	}
+	if len(providers) > 0 {
+		cfg.ProxyProviders = providers
+	}
+
+	lines, counts, warnings := ruleLinesFor(shared, in.Local)
+	res.Warnings = append(res.Warnings, warnings...)
+
+	cfg.ProxyGroups = nil
+	for _, g := range shared.RouteGroups {
+		cfg.ProxyGroups = append(cfg.ProxyGroups, outboundsFor(g, in, providerNames)...)
+		res.Groups = append(res.Groups, GroupPlan{
+			ID: g.ID, Name: g.Name, Action: g.Action, Outbound: outboundFor(g),
+			RuleCount: counts[g.ID],
+			Locked:    g.Locked,
+			// A lock written on a group is only kept when the device owns the
+			// network stack; that is the boundary the UI must not overstate.
+			LockEffective: g.Locked && res.LockEffective,
+		})
+	}
+
+	var rules []string
+	for _, line := range lines {
+		rules = append(rules, line.String())
+	}
+
+	// The catch-all is always last and always the default group. Writing it here
+	// rather than as a rule means it cannot be shadowed or removed.
+	def, ok := shared.GroupByID(config.GroupDefault)
+	if !ok {
+		return fmt.Errorf("routes: the config has no default group")
+	}
+	cfg.Rules = append(rules, "MATCH,"+outboundFor(def))
+	res.RuleCount = len(cfg.Rules)
+	return nil
+}
+
+// outboundFor is the target name a group's traffic goes to.
+func outboundFor(g config.RouteGroupSpec) string {
+	switch g.Action {
+	case config.ActionReject:
+		return "REJECT"
+	case config.ActionDirect:
+		return "DIRECT"
+	}
+	return OutboundSelector(g.ID)
+}
+
+// outboundsFor writes one group's selector and the automatic groups it points
+// at. A reject or direct group needs no automatic group of its own.
+func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []string) []outbound {
+	if g.Action != config.ActionProxy {
+		return []outbound{{
+			Name: OutboundSelector(g.ID), Type: "select",
+			Proxies: []string{outboundFor(g)},
+		}}
+	}
+
+	url := g.TargetURL
+	if url == "" {
+		url = "https://www.gstatic.com/generate_204"
+	}
+	interval := 300
+	if in.Shared.General.SpeedTestIntervalSec > 0 {
+		interval = in.Shared.General.SpeedTestIntervalSec
+	}
+	lazy := true
+
+	var use []string
+	for _, name := range providerNames {
+		id := strings.TrimPrefix(name, "p-")
+		if len(g.ProviderFilter) > 0 && !contains(g.ProviderFilter, id) && !contains(g.ProviderFilter, name) {
+			continue
+		}
+		use = append(use, name)
+	}
+	sort.Strings(use)
+
+	// A locked group that cannot be honoured still gets the lock written, so
+	// turning TUN on later starts enforcing it without another edit. What it does
+	// not get is the claim that it works now.
+	emptyFallback := "DIRECT"
+	if g.Locked {
+		emptyFallback = "REJECT"
+	}
+
+	common := outbound{
+		Use:            use,
+		URL:            url,
+		Interval:       interval,
+		Lazy:           &lazy,
+		Filter:         regionFilter(g.RegionFilter),
+		ExpectedStatus: g.ExpectedStatus,
+		EmptyFallback:  emptyFallback,
+	}
+	// A group with neither `use` nor `proxies` is refused by mihomo. A fresh
+	// install has no providers yet, so the automatic groups must still name
+	// something: DIRECT normally, REJECT when the user asked for a lock.
+	if len(use) == 0 {
+		common.Use = nil
+		common.Proxies = []string{emptyFallback}
+	}
+
+	auto := common
+	auto.Name, auto.Type = OutboundAuto(g.ID), "url-test"
+
+	fb := common
+	fb.Name, fb.Type = OutboundFallback(g.ID), "fallback"
+	// A fallback group walks its list in order. mihomo accepts `use` on a
+	// fallback group and takes provider nodes in provider order, so it needs no
+	// node names here; naming them explicitly is only an improvement once they
+	// are known, which is what ProviderNodes carries.
+	var explicit []string
+	for _, id := range use {
+		for _, node := range in.ProviderNodes[id] {
+			if regionMatches(g.RegionFilter, node) {
+				explicit = append(explicit, node)
+			}
+		}
+	}
+	if len(explicit) > 0 {
+		fb.Use = nil
+		fb.Proxies = explicit
+	}
+
+	var selector outbound
+	selector.Name, selector.Type = OutboundSelector(g.ID), "select"
+
+	switch g.Policy {
+	case config.PolicyFixed:
+		// A fixed group holds the pinned node and nothing that moves by itself.
+		selector.Proxies = []string{"DIRECT"}
+		if pinned := in.PinnedNode[g.ID]; pinned != "" {
+			selector.Proxies = []string{pinned}
+		}
+		if g.Locked {
+			// A locked fixed group must never resolve to a direct leak.
+			selector.Proxies = replaceDirect(selector.Proxies, "REJECT")
+		}
+		return []outbound{selector}
+	}
+
+	// The selector lists both automatic groups and every node, so the UI can
+	// move it between "auto", "fallback" and one specific node through the
+	// controller without rewriting and reloading the config.
+	selector.Proxies = []string{OutboundAuto(g.ID), OutboundFallback(g.ID)}
+	if g.Policy == config.PolicyFallback {
+		selector.Proxies = []string{OutboundFallback(g.ID), OutboundAuto(g.ID)}
+	}
+	// `include-all-proxies` would add every node beneath the automatic groups;
+	// the provider filter is what the group's own choice of nodes is.
+	selector.Use = use
+	selector.Filter = regionFilter(g.RegionFilter)
+	selector.EmptyFallback = emptyFallback
+
+	return []outbound{selector, auto, fb}
+}
+
+// enabledProviders returns the proxy-provider block and its names, and stages each
+// enabled provider's file into the work directory.
+//
+// The staging is not optional. mihomo resolves a provider's `path` relative to its
+// own working directory, so a file left in the data directory under another name
+// would make the engine refuse the whole config with a message about a missing
+// provider.
+func enabledProviders(in CompileInput) (map[string]any, []string, error) {
+	shared := in.Shared
+	out := map[string]any{}
+	var names []string
+
+	providersDir := filepath.Join(in.WorkDir, "providers")
+	if err := os.MkdirAll(providersDir, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("routes: create providers dir: %w", err)
+	}
+
+	for _, p := range shared.Providers {
+		if !p.Enabled || p.FileName == "" {
+			continue
+		}
+		if in.ProvidersDir != "" {
+			src := filepath.Join(in.ProvidersDir, p.FileName)
+			if _, statErr := os.Stat(src); statErr == nil {
+				if err := copyFile(src, filepath.Join(providersDir, p.FileName)); err != nil {
+					return nil, nil, fmt.Errorf("routes: provider %s: %w", p.Name, err)
+				}
+			} else {
+				// Enabled but never downloaded. Leaving it out is right: a file
+				// provider with a missing path is a hard error in the engine.
+				continue
+			}
+		}
+
+		name := ProviderNameFor(p.FileName)
+		entry := map[string]any{
+			"type": "file",
+			// Relative to the engine's working directory, where the file was
+			// staged.
+			"path": "./providers/" + p.FileName,
+		}
+		if p.Suffix != "" {
+			// The suffix keeps one provider's "HK-01" from colliding with
+			// another's. No interval: Vane updates the file itself and reloads,
+			// where an interval would have the engine re-read it behind Vane's
+			// back.
+			entry["override"] = map[string]any{"additional-suffix": p.Suffix}
+		}
+		out[name] = entry
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return out, names, nil
+}
+
+// assetPath finds a shipped asset, preferring the layout fetch-core.ps1 writes
+// (rules/ and geo/ subdirectories) and falling back to a flat directory, so a
+// hand-assembled asset folder still works.
+func assetPath(assetsDir, file string) string {
+	sub := "rules"
+	if strings.HasSuffix(file, ".metadb") {
+		sub = "geo"
+	}
+	nested := filepath.Join(assetsDir, sub, file)
+	if _, err := os.Stat(nested); err == nil {
+		return nested
+	}
+	return filepath.Join(assetsDir, file)
+}
+
+// stageRuleProviders copies every referenced rule asset into the work directory
+// and returns the rule-providers block.
+//
+// A referenced asset missing from the asset directory is a hard error. A rule
+// provider pointing at a missing file makes mihomo refuse the whole config, and
+// its message does not say which rule set was the problem.
+//
+// With stageRules false only the country database is staged: an imported config
+// brings its own rule providers, so copying Vane's .mrs files would be dead
+// weight in the engine's directory.
+func stageRuleProviders(in CompileInput, stageRules bool) (map[string]any, []string, error) {
+	out := map[string]any{}
+	var staged []string
+
+	// The country database GEOIP rules read. It is memory-mapped, so it costs
+	// nothing until a rule needs a country. Both Vane's rules and an imported
+	// config's GEOIP rules need it.
+	if err := copyFile(assetPath(in.AssetsDir, "geoip.metadb"),
+		filepath.Join(in.WorkDir, "geoip.metadb")); err != nil {
+		return nil, nil, fmt.Errorf("routes: geoip.metadb: %w", err)
+	}
+	staged = append(staged, "geoip.metadb")
+
+	if !stageRules {
+		return out, staged, nil
+	}
+
+	rulesDir := filepath.Join(in.WorkDir, "rules")
+	if err := os.MkdirAll(rulesDir, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("routes: create rules dir: %w", err)
+	}
+
+	// Only the assets the config's services actually name are staged, so an
+	// unused rule set costs neither a copy nor memory in the engine.
+	wanted := map[string]Behavior{}
+	for _, g := range in.Shared.RouteGroups {
+		for _, ref := range g.Services {
+			svc, ok := ServiceByID(string(ref))
+			if !ok {
+				continue
+			}
+			for _, asset := range svc.Assets {
+				wanted[asset.File] = asset.Behavior
+			}
+		}
+	}
+
+	for file, behavior := range wanted {
+		src := assetPath(in.AssetsDir, file)
+		dst := filepath.Join(rulesDir, file)
+		if err := copyFile(src, dst); err != nil {
+			return nil, nil, fmt.Errorf("routes: rule data %s: %w", file, err)
+		}
+		staged = append(staged, file)
+		out[ProviderNameFor(file)] = map[string]any{
+			"type":     "file",
+			"behavior": string(behavior),
+			"format":   "mrs",
+			"path":     "./rules/" + file,
+		}
+	}
+
+	// Rule sets Vane fetched itself: a sanitised text payload, not .mrs.
+	if in.RuleSetsDir != "" {
+		rsDst := filepath.Join(in.WorkDir, "rulesets")
+		if err := os.MkdirAll(rsDst, 0o700); err != nil {
+			return nil, nil, fmt.Errorf("routes: create rulesets dir: %w", err)
+		}
+		for _, rs := range in.Shared.RuleSets {
+			if !rs.Enabled || rs.FileName == "" {
+				continue
+			}
+			src := filepath.Join(in.RuleSetsDir, rs.FileName)
+			if _, statErr := os.Stat(src); statErr != nil {
+				// Never downloaded: the config must still load.
+				continue
+			}
+			if err := copyFile(src, filepath.Join(rsDst, rs.FileName)); err != nil {
+				return nil, nil, fmt.Errorf("routes: rule set %s: %w", rs.ID, err)
+			}
+			staged = append(staged, rs.FileName)
+			out[RuleSetProviderName(rs.ID)] = map[string]any{
+				"type":     "file",
+				"behavior": "domain",
+				"path":     "./rulesets/" + rs.FileName,
+			}
+		}
+	}
+
+	sort.Strings(staged)
+	return out, staged, nil
+}
+
+// applyImportedRouting replaces Vane's routing with a provider's own. It returns
+// a warning on failure, having changed nothing, so the caller can fall back.
+func applyImportedRouting(in CompileInput, cfg *runtimeConfig) string {
+	var spec config.ProviderSpec
+	found := false
+	for _, p := range in.Shared.Providers {
+		if p.ID == in.Shared.ImportedRoutingProviderID {
+			spec, found = p, true
+			break
+		}
+	}
+	if !found {
+		return "订阅自带路由：找不到该 Provider，已退回 Vane 的路由。"
+	}
+	if spec.FileName == "" {
+		return fmt.Sprintf("订阅自带路由：%s 还没有下载内容，已退回 Vane 的路由。", spec.Name)
+	}
+
+	body, err := os.ReadFile(filepath.Join(in.WorkDir, "providers", spec.FileName))
+	if err != nil {
+		return fmt.Sprintf("订阅自带路由：读取 %s 失败，已退回 Vane 的路由。", spec.Name)
+	}
+
+	var imported struct {
+		Proxies        []map[string]any `yaml:"proxies"`
+		ProxyGroups    []map[string]any `yaml:"proxy-groups"`
+		Rules          []string         `yaml:"rules"`
+		SubRules       []map[string]any `yaml:"sub-rules"`
+		RuleProviders  map[string]any   `yaml:"rule-providers"`
+		ProxyProviders map[string]any   `yaml:"proxy-providers"`
+	}
+	if err := yaml.Unmarshal(body, &imported); err != nil {
+		return fmt.Sprintf("订阅自带路由：%s 不是可读的配置，已退回 Vane 的路由。", spec.Name)
+	}
+	if len(imported.ProxyGroups) == 0 || len(imported.Rules) == 0 {
+		return fmt.Sprintf("订阅自带路由：%s 没有自带的代理组或规则，已退回 Vane 的路由。", spec.Name)
+	}
+
+	// The config's nodes go at the top level under their own names: a group's
+	// `proxies:` cannot name a provider's nodes. Unchanged names also mean no group
+	// reference has to be rewritten.
+	cfg.Proxies = imported.Proxies
+
+	cfg.ProxyGroups = nil
+	for _, g := range imported.ProxyGroups {
+		cfg.ProxyGroups = append(cfg.ProxyGroups, outboundFromMap(g))
+	}
+	cfg.Rules = imported.Rules
+	cfg.SubRules = imported.SubRules
+
+	// Its own rule and proxy providers, minus their paths: a path names a file on
+	// someone else's machine, so the engine downloads them itself.
+	cfg.RuleProviders = stripPaths(imported.RuleProviders)
+	cfg.ProxyProviders = stripPaths(imported.ProxyProviders)
+	return ""
+}
+
+// outboundFromMap reads the fields Vane needs to expose a group, keeping the rest
+// of the group as its author intended.
+func outboundFromMap(m map[string]any) outbound {
+	g := outbound{}
+	if name, ok := m["name"].(string); ok {
+		g.Name = name
+	}
+	if typ, ok := m["type"].(string); ok {
+		g.Type = typ
+	}
+	if proxies, ok := m["proxies"].([]any); ok {
+		for _, p := range proxies {
+			if s, ok := p.(string); ok {
+				g.Proxies = append(g.Proxies, s)
+			}
+		}
+	}
+	if use, ok := m["use"].([]any); ok {
+		for _, u := range use {
+			if s, ok := u.(string); ok {
+				g.Use = append(g.Use, s)
+			}
+		}
+	}
+	if url, ok := m["url"].(string); ok {
+		g.URL = url
+	}
+	if f, ok := m["filter"].(string); ok {
+		g.Filter = f
+	}
+	if es, ok := m["expected-status"].(string); ok {
+		g.ExpectedStatus = es
+	}
+	if fb, ok := m["empty-fallback"].(string); ok {
+		g.EmptyFallback = fb
+	}
+	return g
+}
+
+// stripPaths copies a providers block without its `path` keys.
+func stripPaths(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for name, raw := range in {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			out[name] = raw
+			continue
+		}
+		clean := make(map[string]any, len(m))
+		for k, v := range m {
+			if k == "path" {
+				continue
+			}
+			clean[k] = v
+		}
+		// A file provider with no path cannot work here; skip it rather than hand
+		// the engine a broken entry.
+		if t, _ := clean["type"].(string); t == "file" {
+			continue
+		}
+		out[name] = clean
+	}
+	return out
+}
+
+// regionFilter turns region names into the regular expression mihomo applies to
+// node names.
+func regionFilter(regions []string) string {
+	if len(regions) == 0 {
+		return ""
+	}
+	var alts []string
+	for _, r := range regions {
+		alts = append(alts, regionAliases(r)...)
+	}
+	if len(alts) == 0 {
+		return ""
+	}
+	return "(?i)(" + strings.Join(alts, "|") + ")"
+}
+
+// regionAliasesTable is the spellings a region appears as in node names. Node
+// names use both languages, so both are matched.
+var regionAliasesTable = map[string][]string{
+	"hk": {"香港", "HK", "Hong Kong", "HongKong"},
+	"tw": {"台湾", "台灣", "TW", "Taiwan"},
+	"jp": {"日本", "JP", "Japan", "Tokyo", "Osaka"},
+	"sg": {"新加坡", "狮城", "SG", "Singapore"},
+	"us": {"美国", "US", "USA", "United States", "Los Angeles", "Seattle", "San Jose"},
+	"kr": {"韩国", "韓國", "KR", "Korea", "Seoul"},
+	"uk": {"英国", "UK", "GB", "United Kingdom", "London"},
+	"de": {"德国", "DE", "Germany", "Frankfurt"},
+	"fr": {"法国", "FR", "France", "Paris"},
+	"ca": {"加拿大", "CA", "Canada", "Toronto"},
+	"au": {"澳大利亚", "AU", "Australia", "Sydney"},
+	"ru": {"俄罗斯", "RU", "Russia", "Moscow"},
+	"in": {"印度", "IN", "India", "Mumbai"},
+	"tr": {"土耳其", "TR", "Turkey", "Istanbul"},
+}
+
+func regionAliases(region string) []string {
+	key := strings.ToLower(strings.TrimSpace(region))
+	if aliases, ok := regionAliasesTable[key]; ok {
+		return aliases
+	}
+	if strings.TrimSpace(region) == "" {
+		return nil
+	}
+	return []string{region}
+}
+
+// regionMatches reports whether a node name looks like it is in one of the
+// regions, for the ordered list a fallback group needs.
+func regionMatches(regions []string, node string) bool {
+	if len(regions) == 0 {
+		return true
+	}
+	lower := strings.ToLower(node)
+	for _, r := range regions {
+		for _, alias := range regionAliases(r) {
+			if strings.Contains(lower, strings.ToLower(alias)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// replaceDirect swaps a DIRECT entry for the given outbound, so a locked group
+// cannot resolve to a direct connection.
+func replaceDirect(proxies []string, replacement string) []string {
+	out := make([]string, 0, len(proxies))
+	for _, p := range proxies {
+		if strings.EqualFold(p, "DIRECT") {
+			out = append(out, replacement)
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// logLevel clamps the stored level to what mihomo accepts.
+func logLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug", "info", "warning", "error", "silent":
+		return strings.ToLower(strings.TrimSpace(level))
+	}
+	return "warning"
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// copyFile copies src to dst atomically, skipping the copy when dst already has
+// the same size and is not older. Rule data is large and rarely changes, so
+// re-copying it on every reload would be waste.
+func copyFile(src, dst string) error {
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if dstInfo, statErr := os.Stat(dst); statErr == nil &&
+		dstInfo.Size() == srcInfo.Size() && !dstInfo.ModTime().Before(srcInfo.ModTime()) {
+		return nil
+	}
+	body, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
+}

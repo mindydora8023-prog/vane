@@ -1,0 +1,508 @@
+// Package api is Vane's local API: one HTTP server with a WebSocket stream, on a
+// loopback port chosen at startup.
+//
+// Both front ends use it and nothing else. The Windows UI speaks it over HTTP
+// from Tauri's webview; the Android UI speaks the same API from Kotlin, reaching
+// it through the VPN service's binder. That is the reason the contract is frozen
+// before either UI is written: the two apps are different renderers of one
+// document, and the document is this package.
+//
+// Two rules the types follow:
+//
+//   - No pointer fields in responses unless absence means something the UI must
+//     distinguish. A missing value the UI must render is a lie waiting to happen.
+//   - Every field the UI needs is present in one snapshot, so first paint does not
+//     require five round trips.
+package api
+
+import (
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/monitor"
+	"github.com/vane-proxy/vane/core/platform"
+)
+
+// HealthState is the one status light.
+type HealthState = monitor.Health
+
+// Health values, re-exported so a client can be read against one package.
+const (
+	HealthUntaken  = monitor.HealthUntaken
+	HealthOK       = monitor.HealthOK
+	HealthDegraded = monitor.HealthDegraded
+	HealthError    = monitor.HealthError
+)
+
+// EntryStatus is a proxy entry's measured state.
+type EntryStatus = platform.EntryStatus
+
+// Entry status values.
+const (
+	EntryUnused   = platform.EntryUnused
+	EntryActive   = platform.EntryActive
+	EntryTampered = platform.EntryTampered
+	EntryError    = platform.EntryError
+)
+
+// TakeoverMethod is how traffic reaches Vane.
+type TakeoverMethod = config.TakeoverMethod
+
+// Takeover methods.
+const (
+	TakeoverSystemProxy = config.TakeoverSystemProxy
+	TakeoverTUN         = config.TakeoverTUN
+)
+
+// ProxyMode is the engine's mode.
+type ProxyMode = engine.ProxyMode
+
+// Proxy modes.
+const (
+	ProxyModeRule   = engine.ProxyModeRule
+	ProxyModeGlobal = engine.ProxyModeGlobal
+	ProxyModeDirect = engine.ProxyModeDirect
+)
+
+// Snapshot is everything the first screen needs. It is rebuilt whenever
+// something changes and sent whole; the UI never assembles it from parts.
+type Snapshot struct {
+	// Revision increases with every change, so a client can drop an older
+	// snapshot it received after a newer one.
+	Revision int64 `json:"revision"`
+	// GeneratedAt is Unix milliseconds.
+	GeneratedAt int64 `json:"generatedAt"`
+
+	// Version is the core's version.
+	Version string `json:"version"`
+
+	Health  HealthState `json:"health"`
+	Alerts  []AlertView `json:"alerts"`
+	Takeover TakeoverView `json:"takeover"`
+	Mode    ProxyMode `json:"mode"`
+
+	// Entries are how traffic reaches Vane, each measured.
+	Entries []EntryView `json:"entries"`
+
+	Providers []ProviderView `json:"providers"`
+	Routes    []RouteView    `json:"routes"`
+
+	// Counters are today's totals and the live connection count.
+	Counters monitor.Counters `json:"counters"`
+	// Speed is the last minute of throughput.
+	Speed []monitor.Sample `json:"speed"`
+
+	// Sync is the WebDAV state, filled in Phase 2. It is here from the start so
+	// the UI's shape does not change when sync arrives.
+	Sync SyncView `json:"sync"`
+
+	// LockEffective reports whether exit locks are actually enforceable, which
+	// depends on the takeover method. The UI must not claim otherwise.
+	LockEffective bool   `json:"lockEffective"`
+	LockWarning   string `json:"lockWarning"`
+
+	// ImportedRouting names the provider whose routing is in use, or "".
+	ImportedRouting string `json:"importedRouting"`
+}
+
+// AlertView is one thing worth telling the user.
+type AlertView = monitor.Alert
+
+// TakeoverView is the takeover switch and what it is doing.
+type TakeoverView struct {
+	Enabled bool           `json:"enabled"`
+	Method  TakeoverMethod `json:"method"`
+	// EngineRunning and EngineError describe the engine, which is separate from
+	// whether the machine's proxy points at it.
+	EngineRunning bool   `json:"engineRunning"`
+	EngineError   string `json:"engineError"`
+	// MixedPort is the local proxy port, for a user configuring another program.
+	MixedPort int `json:"mixedPort"`
+	// ProxyBackend names the mechanism, e.g. "wininet" or "noop".
+	ProxyBackend string `json:"proxyBackend"`
+	// NoSystemProxy records that the core was told never to touch the system
+	// proxy, as every development run is.
+	NoSystemProxy bool `json:"noSystemProxy"`
+}
+
+// EntryView is one way traffic can reach Vane, with its measured state.
+type EntryView struct {
+	// Kind is "system-proxy", "tun" or "port".
+	Kind   string      `json:"kind"`
+	Label  string      `json:"label"`
+	Status EntryStatus `json:"status"`
+	// Detail explains the status in one line: the address it points at, or why
+	// it is not working.
+	Detail string `json:"detail"`
+	// Server is the address the entry uses, when it has one.
+	Server string `json:"server,omitempty"`
+}
+
+// ProviderView is one node source.
+type ProviderView struct {
+	ID      string               `json:"id"`
+	Name    string               `json:"name"`
+	Kind    config.ProviderKind  `json:"kind"`
+	Enabled bool                 `json:"enabled"`
+	// URL is the subscription address. It is shown so the user can tell two
+	// subscriptions apart; the token inside it is theirs either way.
+	URL string `json:"url,omitempty"`
+	// NodeCount is how many nodes the last download held.
+	NodeCount int `json:"nodeCount"`
+	// Usage is the subscription's quota, when the server reported one.
+	Usage UsageView `json:"usage"`
+	// FetchedAt is Unix milliseconds of the last successful download, 0 if never.
+	FetchedAt int64 `json:"fetchedAt"`
+	// LastError is why the last update failed, "" when it did not.
+	LastError string `json:"lastError,omitempty"`
+	// HasImportedRouting says whether "use its routing" is on offer.
+	HasImportedRouting bool `json:"hasImportedRouting"`
+	// UpdateHours is the automatic refresh interval, 0 for only by hand.
+	UpdateHours int `json:"updateHours"`
+}
+
+// UsageView is a subscription's quota.
+type UsageView struct {
+	Used  int64 `json:"used"`
+	Total int64 `json:"total"`
+	// Remaining is -1 when the server did not say.
+	Remaining int64 `json:"remaining"`
+	// ExpireAt is Unix milliseconds, 0 when unknown.
+	ExpireAt int64 `json:"expireAt"`
+}
+
+// RouteView is one route group: what it recognises and where it sends it.
+type RouteView struct {
+	ID     string        `json:"id"`
+	Name   string        `json:"name"`
+	Action config.Action `json:"action"`
+	Policy config.Policy `json:"policy"`
+	// TargetURL and ExpectedStatus are the group's probe.
+	TargetURL      string `json:"targetUrl"`
+	ExpectedStatus string `json:"expectedStatus,omitempty"`
+
+	// Outbound is the compiled target name, for the controller's proxy table.
+	Outbound string `json:"outbound"`
+	// RuleCount is how many rules the group contributes.
+	RuleCount int `json:"ruleCount"`
+
+	// Nodes are the node names the group can choose from, when the engine has
+	// reported them.
+	Nodes []NodeView `json:"nodes"`
+	// CurrentNode is the node in use, "" when none.
+	CurrentNode string `json:"currentNode"`
+	// CurrentDelay is that node's delay in ms, 0 when not measured.
+	CurrentDelay int `json:"currentDelay"`
+
+	// Locked is what the user asked for; LockEffective is what can be kept.
+	Locked        bool   `json:"locked"`
+	LockEffective bool   `json:"lockEffective"`
+	// LockWarning explains an unenforceable lock. It is the sentence the UI shows
+	// instead of a lock badge it cannot back up.
+	LockWarning string `json:"lockWarning,omitempty"`
+
+	// Services are the built-in rule sets the group recognises.
+	Services []ServiceView `json:"services"`
+	// Rules are the user's own rules.
+	Rules []RuleView `json:"rules"`
+	// RuleSets are the external lists belonging to this group.
+	RuleSets []RuleSetView `json:"ruleSets"`
+	// Builtin marks the groups Vane ships with, which cannot be deleted.
+	Builtin bool `json:"builtin"`
+	// FailedNodes is how many of its nodes are currently failing.
+	FailedNodes int `json:"failedNodes"`
+}
+
+// NodeView is one node as a route group sees it.
+type NodeView struct {
+	Name     string `json:"name"`
+	Provider string `json:"provider,omitempty"`
+	// Delay is milliseconds, 0 when not measured.
+	Delay int `json:"delay"`
+	// Failed is true when the engine's last test failed.
+	Failed bool `json:"failed"`
+	// Selected is true for the node the group is using.
+	Selected bool `json:"selected"`
+}
+
+// ServiceView is one built-in rule set a group uses.
+type ServiceView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// RuleView is one of the user's rules.
+type RuleView struct {
+	ID string `json:"id"`
+	// Text is the rule as the user wrote it.
+	Text string `json:"text"`
+	Type string `json:"type"`
+	Value string `json:"value"`
+	Resolve  bool `json:"resolve"`
+	Disabled bool `json:"disabled"`
+	// ShadowedReason is set when an earlier rule makes this one unreachable. An
+	// empty string means it can match.
+	ShadowedReason string `json:"shadowedReason,omitempty"`
+}
+
+// RuleSetView is one external rule list.
+type RuleSetView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	GroupID   string `json:"groupId"`
+	Enabled   bool   `json:"enabled"`
+	URL       string `json:"url,omitempty"`
+	RuleCount int    `json:"ruleCount"`
+	// Skipped is how many lines the last update dropped as unusable.
+	Skipped int `json:"skipped"`
+	// UpdatedAt is Unix milliseconds, 0 if never.
+	UpdatedAt int64  `json:"updatedAt"`
+	LastError string `json:"lastError,omitempty"`
+}
+
+// SyncView is the WebDAV state. Phase 1A fills only the "not configured" case;
+// Phase 2 adds the rest without changing the shape.
+type SyncView struct {
+	Configured bool   `json:"configured"`
+	Status     string `json:"status"`
+	// LastSyncAt is Unix milliseconds, 0 if never.
+	LastSyncAt int64 `json:"lastSyncAt"`
+	// RemoteHash and BaseHash are what conflict detection compares.
+	RemoteHash string `json:"remoteHash"`
+	BaseHash   string `json:"baseHash"`
+	// Conflict describes an unresolved conflict, when there is one.
+	Conflict *SyncConflictView `json:"conflict,omitempty"`
+	CanUndo  bool              `json:"canUndo"`
+	Message  string            `json:"lastMessage,omitempty"`
+}
+
+// SyncConflictView is the choice a conflict asks for.
+type SyncConflictView struct {
+	RemoteDevice string `json:"remoteDevice"`
+	RemoteTime   int64  `json:"remoteTime"`
+	LocalHash    string `json:"localHash"`
+	RemoteHash   string `json:"remoteHash"`
+}
+
+// Tick is the once-a-second update. It carries only what changes every second, so
+// it stays small: the chart, the totals, the connection count and the current
+// node of each route.
+type Tick struct {
+	TS       int64            `json:"ts"`
+	Counters monitor.Counters `json:"counters"`
+	// Sample is this second's throughput, appended to the snapshot's window.
+	Sample monitor.Sample `json:"sample"`
+	// RouteNodes maps a group id to the node it is using, so a node that fails
+	// over is visible without a whole snapshot.
+	RouteNodes map[string]TickRoute `json:"routeNodes"`
+}
+
+// TickRoute is one route's live state.
+type TickRoute struct {
+	Node         string `json:"node"`
+	Delay        int    `json:"delay"`
+	FailedNodes  int    `json:"failedNodes"`
+}
+
+// Event is one message on the WebSocket stream.
+type Event struct {
+	// Type is "snapshot" or "tick".
+	Type string `json:"type"`
+	// Snapshot is set when Type is "snapshot".
+	Snapshot *Snapshot `json:"snapshot,omitempty"`
+	// Tick is set when Type is "tick".
+	Tick *Tick `json:"tick,omitempty"`
+}
+
+// Event type names.
+const (
+	EventSnapshot = "snapshot"
+	EventTick     = "tick"
+)
+
+// ConnectionItem is one live connection.
+type ConnectionItem struct {
+	ID       string `json:"id"`
+	Upload   int64  `json:"upload"`
+	Download int64  `json:"download"`
+	// Started is Unix milliseconds.
+	Started int64    `json:"started"`
+	Chains  []string `json:"chains"`
+	Rule    string   `json:"rule"`
+	RulePayload string `json:"rulePayload"`
+	// Network is "tcp" or "udp".
+	Network string `json:"network"`
+	Host    string `json:"host"`
+	DestIP  string `json:"destIp,omitempty"`
+	DestPort string `json:"destPort,omitempty"`
+	// Process is the app that opened it, when the platform can say.
+	Process string `json:"process,omitempty"`
+	// RouteGroup is the group the connection's chain reaches, when Vane can map
+	// it back from the outbound name.
+	RouteGroup string `json:"routeGroup,omitempty"`
+	// SourceIP is the client, which differs from the local machine in gateway
+	// use.
+	SourceIP string `json:"sourceIp,omitempty"`
+}
+
+// ConnectionsView is the connection list.
+type ConnectionsView struct {
+	UpTotal   int64            `json:"upTotal"`
+	DownTotal int64            `json:"downTotal"`
+	Items     []ConnectionItem `json:"items"`
+}
+
+// LogsView is the log list.
+type LogsView struct {
+	Items []monitor.LogEntry `json:"items"`
+}
+
+// RuleTestResult answers "where would this address go".
+type RuleTestResult struct {
+	Host      string        `json:"host"`
+	Matched   *RuleTestHit  `json:"matched,omitempty"`
+	GroupID   string        `json:"groupId,omitempty"`
+	GroupName string        `json:"groupName,omitempty"`
+	Action    config.Action `json:"action"`
+	Outbound  string        `json:"outbound,omitempty"`
+	// Note explains a partial answer, such as an undecidable GEOIP rule.
+	Note string `json:"note,omitempty"`
+}
+
+// RuleTestHit names the rule that matched.
+type RuleTestHit struct {
+	Rule   string `json:"rule"`
+	Source string `json:"source"`
+}
+
+// SettingsView is the two settings files, as the settings page sees them.
+type SettingsView struct {
+	General config.GeneralPrefs `json:"general"`
+	Local   LocalSettingsView   `json:"local"`
+}
+
+// LocalSettingsView is the device-only half, without secrets.
+type LocalSettingsView struct {
+	MixedPort      int            `json:"mixedPort"`
+	AllowLan       bool           `json:"allowLan"`
+	TakeoverMethod TakeoverMethod `json:"takeoverMethod"`
+	Mode           ProxyMode      `json:"mode"`
+	TUNStrictDNS   bool           `json:"tunStrictDns"`
+	ThemeOverride  string         `json:"themeOverride"`
+	AppRules       []config.AppRule `json:"appRules"`
+	ExcludedApps   []string       `json:"excludedApps"`
+}
+
+// --- requests ---------------------------------------------------------------
+
+// TakeoverRequest turns takeover on or off.
+type TakeoverRequest struct {
+	Enabled bool `json:"enabled"`
+	// Method may be empty to keep the current one.
+	Method TakeoverMethod `json:"method,omitempty"`
+}
+
+// ModeRequest switches the engine's mode.
+type ModeRequest struct {
+	Mode ProxyMode `json:"mode"`
+}
+
+// ProviderRequest adds or updates a provider.
+type ProviderRequest struct {
+	Name        string              `json:"name"`
+	Kind        config.ProviderKind `json:"kind"`
+	URL         string              `json:"url,omitempty"`
+	Links       []string            `json:"links,omitempty"`
+	FileName    string              `json:"fileName,omitempty"`
+	Enabled     bool                `json:"enabled"`
+	UpdateHours int                 `json:"updateHours,omitempty"`
+}
+
+// ProviderPatch changes one provider.
+type ProviderPatch struct {
+	Name        *string `json:"name,omitempty"`
+	Enabled     *bool   `json:"enabled,omitempty"`
+	UpdateHours *int    `json:"updateHours,omitempty"`
+}
+
+// SelectNodeRequest points a route group at one node, or at its automatic group.
+type SelectNodeRequest struct {
+	// Node is a node name, or one of the automatic targets below.
+	Node string `json:"node"`
+}
+
+// The automatic targets a selector can be moved to.
+const (
+	TargetAuto     = "auto"
+	TargetFallback = "fallback"
+)
+
+// PolicyRequest changes how a group picks its node.
+type PolicyRequest struct {
+	Policy config.Policy `json:"policy"`
+}
+
+// LockRequest turns a group's exit lock on or off.
+type LockRequest struct {
+	Locked bool `json:"locked"`
+}
+
+// ReorderRequest sets the route group order. The list must name every group.
+type ReorderRequest struct {
+	IDs []string `json:"ids"`
+}
+
+// RuleRequest adds a rule to a group.
+type RuleRequest struct {
+	GroupID string `json:"groupId"`
+	Text    string `json:"text"`
+}
+
+// RuleTestRequest asks where an address would go.
+type RuleTestRequest struct {
+	Host string `json:"host"`
+}
+
+// RuleSetRequest adds an external rule list.
+type RuleSetRequest struct {
+	Name    string `json:"name"`
+	GroupID string `json:"groupId"`
+	URL     string `json:"url,omitempty"`
+	// Content is a pasted list, for a set with no URL.
+	Content string `json:"content,omitempty"`
+	Enabled bool   `json:"enabled"`
+}
+
+// LocalSettingsPatch changes the device-only settings. Only the fields present
+// are applied, which is what lets a settings page save one field at a time.
+type LocalSettingsPatch struct {
+	MixedPort     *int    `json:"mixedPort,omitempty"`
+	AllowLan      *bool   `json:"allowLan,omitempty"`
+	TUNStrictDNS  *bool   `json:"tunStrictDns,omitempty"`
+	ThemeOverride *string `json:"themeOverride,omitempty"`
+}
+
+// SharedSettingsPatch changes the synced preferences.
+type SharedSettingsPatch struct {
+	SpeedTestIntervalSec *int    `json:"speedTestIntervalSec,omitempty"`
+	SpeedTestConcurrency *int    `json:"speedTestConcurrency,omitempty"`
+	LogLevel             *string `json:"logLevel,omitempty"`
+	Theme                *string `json:"theme,omitempty"`
+}
+
+// ErrorResponse is what a failed request returns, so the UI can show the reason
+// rather than a status code.
+type ErrorResponse struct {
+	Error string `json:"error"`
+}
+
+// OKResponse acknowledges a change that has nothing else to say.
+type OKResponse struct {
+	OK bool `json:"ok"`
+}
+
+// WarningResponse acknowledges a change that worked but has something to say,
+// such as a lock that cannot be enforced.
+type WarningResponse struct {
+	OK      bool   `json:"ok"`
+	Warning string `json:"warning,omitempty"`
+}

@@ -1,0 +1,685 @@
+package api
+
+// The HTTP surface. It is deliberately boring: plain net/http with a small
+// hand-written router, because the route table is fixed and small, and a
+// framework would be more moving parts than the routes it describes.
+//
+// The security model is one bearer token, held in memory and published only in a
+// file readable by this user. Nothing listens on anything but loopback. There is
+// no CORS policy that allows a remote origin, and no endpoint that takes a URL to
+// fetch on the caller's behalf: the one place a remote fetch happens is a
+// subscription the user added, which is a deliberate act.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/monitor"
+)
+
+// maxBodyBytes caps a request body. Every request here is a small JSON document;
+// a large one is a mistake or an attack, not a use case.
+const maxBodyBytes = 1 << 20
+
+// Server serves Vane's local API.
+type Server struct {
+	app   App
+	// monitor is where the log ring lives. It is separate from App because the log
+	// list is a viewer concern, not an operation.
+	monitor *monitor.Monitor
+	token   string
+	http    *http.Server
+	// listener is kept so the address can be read after binding, which is how a
+	// port chosen by the OS is reported.
+	listener net.Listener
+}
+
+// App is what the server needs from the application. It is an interface so the
+// server's tests can drive it without an engine.
+type App interface {
+	Snapshot() *Snapshot
+	Subscribe() (<-chan Event, func())
+	Shutdown(ctx context.Context) error
+
+	SetTakeover(enabled bool, method config.TakeoverMethod) error
+	Repair() error
+	SetMode(mode config.EngineMode) error
+	SelectNode(groupID, target string) error
+	SetPolicy(groupID string, policy config.Policy) error
+	SetLock(groupID string, locked bool) (string, error)
+	Reorder(ids []string) error
+	AddRule(groupID, text string) (RuleView, error)
+	RemoveRule(groupID, ruleID string) error
+	TestAddress(host string) (RuleTestResult, error)
+
+	Store() *config.Store
+	Controller() *engine.Controller
+	// Reload recompiles and applies a config change the handler made through the
+	// store, so the engine reflects it.
+	Reload() error
+	// BroadcastSnapshot pushes the new state to every connected UI.
+	BroadcastSnapshot()
+}
+
+// NewServer returns a server for app. The token is required: an API with no token
+// would let any program on this machine drive the proxy.
+//
+// mon may be nil, in which case the log view is empty; the server's tests use that
+// to avoid the monitor.
+func NewServer(app App, mon *monitor.Monitor, token string) (*Server, error) {
+	if token == "" {
+		return nil, errors.New("api: a token is required")
+	}
+	return &Server{app: app, monitor: mon, token: token}, nil
+}
+
+// Listen binds the loopback port and serves in the background.
+func (s *Server) Listen(addr string) error {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("api: listen: %w", err)
+	}
+	s.listener = listener
+	s.http = &http.Server{
+		Handler:           s.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		// No write timeout: the WebSocket stream is long-lived by design.
+	}
+	go func() {
+		// A closed listener is the normal end of a shutdown.
+		_ = s.http.Serve(listener)
+	}()
+	return nil
+}
+
+// Addr is the address actually bound, which is what callers need when they asked
+// for port 0.
+func (s *Server) Addr() string {
+	if s.listener == nil {
+		return ""
+	}
+	return s.listener.Addr().String()
+}
+
+// Close stops the server.
+func (s *Server) Close(ctx context.Context) error {
+	if s.http == nil {
+		return nil
+	}
+	return s.http.Shutdown(ctx)
+}
+
+// handler builds the router.
+func (s *Server) handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/v1/snapshot", s.auth(s.handleSnapshot))
+	mux.HandleFunc("/v1/events", s.auth(s.handleEvents))
+	mux.HandleFunc("/v1/takeover", s.auth(s.handleTakeover))
+	mux.HandleFunc("/v1/takeover/repair", s.auth(s.handleRepair))
+	mux.HandleFunc("/v1/mode", s.auth(s.handleMode))
+	mux.HandleFunc("/v1/providers", s.auth(s.handleProviders))
+	mux.HandleFunc("/v1/providers/", s.auth(s.handleProviderByID))
+	mux.HandleFunc("/v1/routes", s.auth(s.handleRoutes))
+	// Registered before /v1/routes/ so that "/v1/routes/reorder" is not read as a
+	// group named "reorder". ServeMux prefers the longer pattern, but being explicit
+	// keeps the intent visible.
+	mux.HandleFunc("/v1/routes/reorder", s.auth(s.handleRouteReorder))
+	mux.HandleFunc("/v1/routes/", s.auth(s.handleRouteByID))
+	mux.HandleFunc("/v1/rules", s.auth(s.handleRules))
+	mux.HandleFunc("/v1/rules/test", s.auth(s.handleRuleTest))
+	mux.HandleFunc("/v1/rules/", s.auth(s.handleRuleByID))
+	mux.HandleFunc("/v1/rulesets", s.auth(s.handleRuleSets))
+	mux.HandleFunc("/v1/rulesets/", s.auth(s.handleRuleSetByID))
+	mux.HandleFunc("/v1/connections", s.auth(s.handleConnections))
+	mux.HandleFunc("/v1/connections/", s.auth(s.handleConnectionByID))
+	mux.HandleFunc("/v1/logs", s.auth(s.handleLogs))
+	mux.HandleFunc("/v1/settings", s.auth(s.handleSettings))
+	mux.HandleFunc("/v1/settings/", s.auth(s.handleSettingsByScope))
+	mux.HandleFunc("/v1/shutdown", s.auth(s.handleShutdown))
+
+	return mux
+}
+
+// auth requires the bearer token.
+//
+// The WebSocket route also accepts ?token=, because a browser's WebSocket API
+// cannot set headers. Both are checked in constant time, so a timing attack on
+// the token learns nothing.
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := ""
+		if header := r.Header.Get("Authorization"); header != "" {
+			if after, ok := strings.CutPrefix(header, "Bearer "); ok {
+				token = after
+			}
+		}
+		if token == "" {
+			token = r.URL.Query().Get("token")
+		}
+		if !constantTimeEqual(token, s.token) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// constantTimeEqual compares two strings without leaking their length through
+// timing beyond the length itself, which is not secret here.
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var diff byte
+	for i := 0; i < len(a); i++ {
+		diff |= a[i] ^ b[i]
+	}
+	return diff == 0
+}
+
+// handleSnapshot returns the whole state.
+func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	writeJSON(w, s.app.Snapshot())
+}
+
+// handleEvents is the WebSocket stream: one snapshot, then a tick a second.
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+
+	upgrader := websocket.Upgrader{
+		// The API is loopback-only and token-authenticated, so an origin check
+		// would add nothing: a page that could reach this port could already read
+		// the token only from this user's file.
+		CheckOrigin:     func(*http.Request) bool { return true },
+		ReadBufferSize:  1024,
+		WriteBufferSize: 4096,
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	events, unsubscribe := s.app.Subscribe()
+	defer unsubscribe()
+
+	// A reader is needed so a client disconnect is noticed, since a write alone
+	// does not always fail promptly.
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	ping := time.NewTicker(30 * time.Second)
+	defer ping.Stop()
+
+	for {
+		select {
+		case <-closed:
+			return
+		case <-r.Context().Done():
+			return
+		case <-ping.C:
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+				return
+			}
+		case event, ok := <-events:
+			if !ok {
+				return
+			}
+			payload, err := json.Marshal(event)
+			if err != nil {
+				continue
+			}
+			// A slow client must not stall the core, so the write has a deadline.
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// handleTakeover turns takeover on or off.
+func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req TakeoverRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := s.app.SetTakeover(req.Enabled, req.Method); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleRepair re-points the system proxy at Vane.
+func (s *Server) handleRepair(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	if err := s.app.Repair(); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleMode switches the engine's mode.
+func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req ModeRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := s.app.SetMode(config.EngineMode(req.Mode)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleRoutes lists the route groups.
+func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	writeJSON(w, s.app.Snapshot().Routes)
+}
+
+// handleRouteByID serves /v1/routes/{id}/{action}. The actions are selector moves,
+// policy changes and the exit lock; all three are the same group, changed
+// differently.
+func (s *Server) handleRouteByID(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/routes/")
+	parts := strings.Split(rest, "/")
+	if len(parts) < 1 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "no route group named")
+		return
+	}
+	groupID := parts[0]
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+
+	switch action {
+	case "":
+		// The group itself.
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "use GET")
+			return
+		}
+		for _, group := range s.app.Snapshot().Routes {
+			if group.ID == groupID {
+				writeJSON(w, group)
+				return
+			}
+		}
+		writeError(w, http.StatusNotFound, "no such route group")
+
+	case "select":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req SelectNodeRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := s.app.SelectNode(groupID, req.Node); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, OKResponse{OK: true})
+
+	case "policy":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req PolicyRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := s.app.SetPolicy(groupID, req.Policy); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, OKResponse{OK: true})
+
+	case "lock":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req LockRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		warning, err := s.app.SetLock(groupID, req.Locked)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		// The warning is the boundary made visible: the lock was accepted, and it
+		// cannot be kept under a system proxy.
+		writeJSON(w, WarningResponse{OK: true, Warning: warning})
+
+	case "reorder":
+		// Handled by its own route, which is registered before this one.
+		writeError(w, http.StatusMethodNotAllowed, "use POST /v1/routes/reorder")
+
+	default:
+		writeError(w, http.StatusNotFound, "unknown action "+action)
+	}
+}
+
+// handleRouteReorder sets the route group order: the list is the priority.
+func (s *Server) handleRouteReorder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req ReorderRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := s.app.Reorder(req.IDs); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleRules adds a rule.
+func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req RuleRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	rule, err := s.app.AddRule(req.GroupID, req.Text)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, rule)
+}
+
+// handleRuleByID serves /v1/rules/{groupID}/{ruleID}.
+func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/v1/rules/reorder" {
+		writeError(w, http.StatusNotFound, "use POST /v1/routes/reorder")
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/rules/")
+	parts := strings.Split(rest, "/")
+	if len(parts) != 2 {
+		writeError(w, http.StatusNotFound, "want /v1/rules/{group}/{rule}")
+		return
+	}
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "use DELETE")
+		return
+	}
+	if err := s.app.RemoveRule(parts[0], parts[1]); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleRuleTest answers where a host would go.
+func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req RuleTestRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Host) == "" {
+		writeError(w, http.StatusBadRequest, "no host given")
+		return
+	}
+	result, err := s.app.TestAddress(req.Host)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, result)
+}
+
+// handleConnections lists the live connections.
+func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
+	controller := s.app.Controller()
+	if controller == nil {
+		writeJSON(w, ConnectionsView{Items: []ConnectionItem{}})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		conns, err := controller.GetConnections(ctx)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		view := ConnectionsView{
+			UpTotal: conns.UploadTotal, DownTotal: conns.DownloadTotal,
+			Items: make([]ConnectionItem, 0, len(conns.Connections)),
+		}
+		for _, c := range conns.Connections {
+			view.Items = append(view.Items, connectionItem(c))
+		}
+		writeJSON(w, view)
+
+	case http.MethodDelete:
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if err := controller.CloseAllConnections(ctx); err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		writeJSON(w, OKResponse{OK: true})
+
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "use GET or DELETE")
+	}
+}
+
+// connectionItem maps the engine's connection onto the API's shape.
+func connectionItem(c engine.Connection) ConnectionItem {
+	item := ConnectionItem{
+		ID: c.ID, Upload: c.Upload, Download: c.Download,
+		Chains: c.Chains, Rule: c.Rule, RulePayload: c.RulePayload,
+		Network: c.Metadata.Network, Host: c.Metadata.Host,
+		DestIP: c.Metadata.DestinationIP, DestPort: c.Metadata.DestinationPort,
+		Process: c.Metadata.Process, SourceIP: c.Metadata.SourceIP,
+	}
+	if started, err := time.Parse(time.RFC3339, c.Start); err == nil {
+		item.Started = started.UnixMilli()
+	}
+	if item.Chains == nil {
+		item.Chains = []string{}
+	}
+	return item
+}
+
+// handleConnectionByID closes one connection.
+func (s *Server) handleConnectionByID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeError(w, http.StatusMethodNotAllowed, "use DELETE")
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/connections/")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "no connection id")
+		return
+	}
+	controller := s.app.Controller()
+	if controller == nil {
+		writeError(w, http.StatusServiceUnavailable, "the engine is not running")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := controller.CloseConnection(ctx, id); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleLogs returns the kept log lines.
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	// The level filter is the query string, so a UI can ask for warnings only.
+	level := r.URL.Query().Get("level")
+	writeJSON(w, LogsView{Items: s.logLines(level)})
+}
+
+// handleSettings returns both settings files.
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	writeJSON(w, settingsView(s.app))
+}
+
+// handleSettingsByScope patches the shared or local settings.
+func (s *Server) handleSettingsByScope(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch {
+		writeError(w, http.StatusMethodNotAllowed, "use PATCH")
+		return
+	}
+	scope := strings.TrimPrefix(r.URL.Path, "/v1/settings/")
+	switch scope {
+	case "local":
+		var patch LocalSettingsPatch
+		if !decode(w, r, &patch) {
+			return
+		}
+		if err := patchLocal(s.app, patch); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	case "shared":
+		var patch SharedSettingsPatch
+		if !decode(w, r, &patch) {
+			return
+		}
+		if err := patchShared(s.app, patch); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	default:
+		writeError(w, http.StatusNotFound, "unknown settings scope")
+		return
+	}
+	writeJSON(w, settingsView(s.app))
+}
+
+// handleShutdown stops the core. It answers before shutting down, so the caller
+// sees a reply rather than a dropped connection.
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_ = s.app.Shutdown(ctx)
+	}()
+}
+
+// --- small helpers ----------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	// The API is for local clients only, and caching a snapshot in a browser would
+	// show stale state.
+	w.Header().Set("Cache-Control", "no-store")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		// Nothing useful is left to do: the status line is already sent.
+		return
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(ErrorResponse{Error: message})
+}
+
+// decode reads a JSON body, answering with a useful error. A body that is not what
+// the caller meant is a bug worth reporting precisely, so the decoder's own
+// message is kept.
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not read the body")
+		return false
+	}
+	if len(body) > maxBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "the body is too large")
+		return false
+	}
+	if len(body) == 0 {
+		// Every POST/PATCH of this API carries a body; an empty one means the
+		// caller forgot it.
+		writeError(w, http.StatusBadRequest, "an empty body is not a request")
+		return false
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false
+	}
+	return true
+}
