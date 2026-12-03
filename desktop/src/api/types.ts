@@ -263,6 +263,97 @@ export interface SyncView {  configured: boolean
   lastMessage?: string
 }
 
+/** The WebDAV setup, without any secret. */
+export interface SyncConfigView {
+  configured: boolean
+  url?: string
+  remotePath?: string
+  username?: string
+  deviceName?: string
+  autoSync: boolean
+  /** Whether a password is stored. The value itself is never sent. */
+  hasPassword: boolean
+  /** Whether the snapshot passphrase is stored. */
+  hasPassphrase: boolean
+  /** How the secrets are protected, e.g. "dpapi". */
+  backend: string
+}
+
+/**
+ * Sets up sync. An empty password or passphrase keeps the stored one, so the page can save
+ * an unrelated edit without the secret making a round trip.
+ */
+export interface SyncConfigRequest {
+  url: string
+  remotePath?: string
+  username?: string
+  /** Leave empty to keep the stored password. */
+  password?: string
+  /** Leave empty to keep the stored passphrase. */
+  passphrase?: string
+  deviceName?: string
+  autoSync?: boolean
+}
+
+/** Settles a conflict by keeping one side. */
+export interface SyncResolveRequest {
+  /** "local" or "remote". */
+  choice: string
+}
+
+/** One MCP tool call waiting for a person. */
+export interface MCPApprovalView {
+  id: string
+  tool: string
+  summary: string
+  /** The redacted call, so the dialog can show what would happen. */
+  arguments?: unknown
+  /** Unix milliseconds. */
+  createdAt: number
+  /** Unix milliseconds. A request past this has been refused. */
+  expiresAt: number
+}
+
+/** One MCP tool and the policy in force. */
+export interface MCPToolPolicyView {
+  name: string
+  default: string
+  effective: string
+  summary?: string
+  description: string
+}
+
+/** The whole MCP policy table. */
+export interface MCPPolicyView {
+  tools: MCPToolPolicyView[]
+  /** Whether a window is open to approve a request. */
+  activeUi: boolean
+}
+
+/** Changes one tool's policy. */
+export interface MCPPolicyUpdateRequest {
+  tool: string
+  /** "allow", "ask" or "deny". */
+  policy: string
+}
+
+/** Asks the core to run one tool. */
+export interface MCPCallRequest {
+  tool: string
+  arguments?: Record<string, unknown>
+}
+
+/** A tool's result, already redacted. */
+export interface MCPCallResponse {
+  result?: unknown
+  error?: string
+}
+
+/** Answers a pending approval request. */
+export interface MCPApprovalDecisionRequest {
+  approve: boolean
+}
+
 /** Everything the first screen needs. */
 export interface Snapshot {
   /** Identifies this core run; a change means the process was replaced. */
@@ -286,6 +377,14 @@ export interface Snapshot {
   uwpLoopback: UWPLoopbackView
   /** vane-service's state, which is what makes TUN possible. */
   service: ServiceStatusView
+  /**
+   * MCP tool calls waiting for a person to approve them.
+   *
+   * They arrive in the snapshot rather than in a separate poll, so a client that holds the
+   * state also holds the request: a dialog that arrived one poll late would be a dialog a
+   * person has to be asked twice.
+   */
+  mcpApprovals: MCPApprovalView[]
   lockEffective: boolean
   lockWarning: string
   importedRouting: string

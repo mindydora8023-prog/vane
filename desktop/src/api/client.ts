@@ -18,6 +18,9 @@ import type {
   ExitProbeResult,
   LocalSettingsPatch,
   LogsView,
+  MCPApprovalDecisionRequest,
+  MCPPolicyUpdateRequest,
+  MCPPolicyView,
   ModeRequest,
   OKResponse,
   PolicyRequest,
@@ -35,6 +38,9 @@ import type {
   SettingsView,
   SharedSettingsPatch,
   Snapshot,
+  SyncConfigRequest,
+  SyncConfigView,
+  SyncResolveRequest,
   WarningResponse,
 } from './types'
 
@@ -154,6 +160,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 const get = <T>(path: string) => request<T>('GET', path)
 const post = <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {})
+const put = <T>(path: string, body: unknown) => request<T>('PUT', path, body)
 const patch = <T>(path: string, body: unknown) => request<T>('PATCH', path, body)
 const del = <T>(path: string, body?: unknown) => request<T>('DELETE', path, body)
 
@@ -229,8 +236,39 @@ export const api = {
   patchLocal: (body: LocalSettingsPatch) => patch<SettingsView>('/v1/settings/local', body),
   patchShared: (body: SharedSettingsPatch) => patch<SettingsView>('/v1/settings/shared', body),
 
+  /**
+   * The encrypted snapshot on WebDAV.
+   *
+   * The password and the passphrase go in once and are never read back: the view reports
+   * only whether one is stored. Saving an unrelated field with an empty secret keeps the
+   * stored one, which is why a form does not have to resend it.
+   */
+  syncConfig: () => get<SyncConfigView>('/v1/sync/config'),
+  saveSyncConfig: (body: SyncConfigRequest) => put<SyncConfigView>('/v1/sync/config', body),
+  clearSyncConfig: () => del<OKResponse>('/v1/sync/config'),
+  testSync: (body?: SyncConfigRequest) => post<OKResponse>('/v1/sync/test', body ?? {}),
+  syncNow: () => post<SyncRunReply>('/v1/sync/now'),
+  resolveSync: (choice: SyncResolveRequest['choice']) =>
+    post<SyncRunReply>('/v1/sync/resolve', { choice } satisfies SyncResolveRequest),
+  undoSync: () => post<OKResponse>('/v1/sync/undo'),
+
+  /** The MCP policy table, and answering one approval request. */
+  mcpPolicy: () => get<MCPPolicyView>('/v1/mcp/policy'),
+  updateMCPPolicy: (tool: string, policy: string) =>
+    put<MCPPolicyView>('/v1/mcp/policy', { tool, policy } satisfies MCPPolicyUpdateRequest),
+  decideMCPApproval: (id: string, approve: boolean) =>
+    post<OKResponse>(`/v1/mcp/approvals/${encodeURIComponent(id)}/decide`, {
+      approve,
+    } satisfies MCPApprovalDecisionRequest),
+
   /** Shut the core down. Only the shell calls this, and only for a core it owns. */
   shutdown: () => post<OKResponse>('/v1/shutdown'),
+}
+
+/** The reply from a sync exchange, which says whether this device was replaced. */
+interface SyncRunReply {
+  ok: boolean
+  pulled: boolean
 }
 
 /**

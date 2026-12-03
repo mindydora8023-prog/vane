@@ -31,6 +31,7 @@ import (
 	"github.com/vane-proxy/vane/core/routes"
 	"github.com/vane-proxy/vane/core/runtimeinfo"
 	"github.com/vane-proxy/vane/core/service"
+	vanesync "github.com/vane-proxy/vane/core/sync"
 )
 
 // Options configure one run.
@@ -101,6 +102,14 @@ type App struct {
 	// serviceCaller and serviceStatus are the elevated service's state, cached.
 	serviceCaller service.Caller
 	serviceStatus api.ServiceStatusView
+
+	// --- Phase 2B state --------------------------------------------------------
+	// syncMgr owns the encrypted snapshot exchange.
+	syncMgr *vanesync.Manager
+	// mcpBroker is the approval gate for MCP tool calls.
+	mcpBroker mcpBroker
+	// autoSyncTimer is the debounced automatic sync, nil when none is armed.
+	autoSyncTimer *time.Timer
 	// runtimePath is where runtime.json lives.
 	runtimePath string
 
@@ -182,6 +191,7 @@ func New(opts Options) (*App, error) {
 		todayAnchor:   time.Now(),
 	}
 	a.initPhase2()
+	a.initPhase2B()
 	return a, nil
 }
 
@@ -623,7 +633,10 @@ func (a *App) Snapshot() *api.Snapshot {
 		Routes:        []api.RouteView{},
 		Speed:         a.mon.Window(),
 		Counters:      a.mon.Counters(),
-		Sync:          api.SyncView{Status: "not-configured"},
+		Sync:          a.SyncView(),
+		// Always a list, never nil: the UI reads it as an array on every paint, and nil
+		// would serialise as absent rather than empty.
+		MCPApprovals: a.MCPApprovalsView(),
 	}
 	if snap.Speed == nil {
 		snap.Speed = []monitor.Sample{}
@@ -1258,6 +1271,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	a.shutdownOnce.Do(func() {
 		a.shuttingDown.Store(true)
 		close(a.shutdownCh)
+		// A pending automatic sync is cancelled before anything else: it would write to
+		// a data directory that is being torn down.
+		a.stopAutoSync()
 
 		// The system proxy goes back before the engine stops, so nothing is left
 		// pointing at a port that is closing.

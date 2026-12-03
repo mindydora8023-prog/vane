@@ -48,6 +48,19 @@ var contractTypes = map[string]reflect.Type{
 	"SpeedProbeRequest":    reflect.TypeOf(SpeedProbeRequest{}),
 	"ExitProbeRequest":     reflect.TypeOf(ExitProbeRequest{}),
 	"AppRuleRequest":       reflect.TypeOf(AppRuleRequest{}),
+
+	// Phase 2B: the sync setup, the MCP policy table and the approval gate.
+	"SyncConfigView":              reflect.TypeOf(SyncConfigView{}),
+	"SyncConfigRequest":           reflect.TypeOf(SyncConfigRequest{}),
+	"SyncResolveRequest":          reflect.TypeOf(SyncResolveRequest{}),
+	"MCPApprovalView":             reflect.TypeOf(MCPApprovalView{}),
+	"MCPToolPolicyView":           reflect.TypeOf(MCPToolPolicyView{}),
+	"MCPPolicyView":               reflect.TypeOf(MCPPolicyView{}),
+	"MCPPolicyUpdateRequest":      reflect.TypeOf(MCPPolicyUpdateRequest{}),
+	"MCPCallRequest":              reflect.TypeOf(MCPCallRequest{}),
+	"MCPCallResponse":             reflect.TypeOf(MCPCallResponse{}),
+	"MCPApprovalDecisionRequest":  reflect.TypeOf(MCPApprovalDecisionRequest{}),
+
 	"Snapshot":             reflect.TypeOf(Snapshot{}),
 	"TickRoute":            reflect.TypeOf(TickRoute{}),
 	"Tick":                 reflect.TypeOf(Tick{}),

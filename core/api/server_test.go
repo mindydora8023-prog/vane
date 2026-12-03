@@ -42,6 +42,14 @@ type fakeApp struct {
 	loopbackAdded    int
 	devnet           DevNetView
 	service          ServiceStatusView
+
+	// Phase 2B answers and failures.
+	syncConfig SyncConfigView
+	syncErr    error
+	syncPulled bool
+	mcpActiveUI bool
+	mcpErr      error
+	mcpCallErr  error
 }
 
 // record appends one call.
@@ -97,6 +105,82 @@ func (f *fakeApp) ExemptUWPLoopback() (int, error) {
 func (f *fakeApp) ServiceStatus() ServiceStatusView {
 	f.record("ServiceStatus")
 	return f.service
+}
+
+// --- Phase 2B methods --------------------------------------------------------
+
+func (f *fakeApp) SyncConfigView() SyncConfigView {
+	f.record("SyncConfigView")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.syncConfig
+}
+
+func (f *fakeApp) UpdateSyncConfig(req SyncConfigRequest) (SyncConfigView, error) {
+	f.record("UpdateSyncConfig:" + req.URL)
+	if f.syncErr != nil {
+		return SyncConfigView{}, f.syncErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncConfig.Configured = req.URL != ""
+	f.syncConfig.URL = req.URL
+	f.syncConfig.HasPassphrase = req.Passphrase != "" || f.syncConfig.HasPassphrase
+	return f.syncConfig, nil
+}
+
+func (f *fakeApp) ClearSyncConfig() error {
+	f.record("ClearSyncConfig")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncConfig = SyncConfigView{}
+	return f.syncErr
+}
+
+func (f *fakeApp) TestSync(_ context.Context, _ *SyncConfigRequest) error {
+	f.record("TestSync")
+	return f.syncErr
+}
+
+func (f *fakeApp) SyncNow(_ context.Context) (bool, error) {
+	f.record("SyncNow")
+	return f.syncPulled, f.syncErr
+}
+
+func (f *fakeApp) ResolveSync(_ context.Context, choice string) (bool, error) {
+	f.record("ResolveSync:" + choice)
+	return f.syncPulled, f.syncErr
+}
+
+func (f *fakeApp) UndoSync(_ context.Context) error {
+	f.record("UndoSync")
+	return f.syncErr
+}
+
+func (f *fakeApp) MCPPolicyView() MCPPolicyView {
+	f.record("MCPPolicyView")
+	return MCPPolicyView{Tools: []MCPToolPolicyView{}, ActiveUI: f.mcpActiveUI}
+}
+
+func (f *fakeApp) UpdateMCPPolicy(tool, policy string) error {
+	f.record("UpdateMCPPolicy:" + tool + ":" + policy)
+	return f.mcpErr
+}
+
+func (f *fakeApp) DecideMCPApproval(id string, approve bool) error {
+	f.record("DecideMCPApproval:" + id)
+	if f.mcpErr != nil {
+		return f.mcpErr
+	}
+	return nil
+}
+
+func (f *fakeApp) ExecuteMCPTool(_ context.Context, tool string, _ map[string]any) (any, error) {
+	f.record("ExecuteMCPTool:" + tool)
+	if f.mcpCallErr != nil {
+		return nil, f.mcpCallErr
+	}
+	return map[string]any{"tool": tool}, nil
 }
 
 // callsSnapshot returns a copy of the recorded calls.

@@ -305,6 +305,16 @@ var (
 	errTestReload   = testError("app: the engine is not running")
 	errTestAppRule  = testError("app: no route group \"nope\"")
 	errTestSafeMode = testError("app: 安全调试模式（--no-system-proxy）下禁止修改 UWP 回环豁免")
+
+	// The Phase 2B failures, one per status class so the mapping is checked against a
+	// message that reads like the one a user would see.
+	errTestSync           = testError("sync: a passphrase is required")
+	errTestPolicy         = testError("app: \"maybe\" is not a policy (want allow, ask or deny)")
+	errTestDenied         = testError("app: the request to run \"vane_set_mode\" was denied")
+	errTestTimedOut       = testError("app: the request to run \"vane_set_mode\" timed out; nobody answered")
+	errTestBadInput       = testError("app: vane_set_mode needs a mode")
+	errTestNotImplemented = testError("app: the tool \"vane_future\" is not implemented")
+	errTestExpired        = testError("vane: no approval request \"gone\" is waiting; it may have expired")
 )
 
 // testError is a plain error for a test fixture.

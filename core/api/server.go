@@ -88,6 +88,31 @@ type App interface {
 	ExemptUWPLoopback() (int, error)
 	// ServiceStatus reports the elevated service's state.
 	ServiceStatus() ServiceStatusView
+
+	// --- Phase 2B ------------------------------------------------------------
+	// SyncConfigView is the WebDAV setup, with every secret reduced to "is one stored".
+	SyncConfigView() SyncConfigView
+	// UpdateSyncConfig stores the server and the credentials.
+	UpdateSyncConfig(req SyncConfigRequest) (SyncConfigView, error)
+	// ClearSyncConfig forgets the server and the credentials.
+	ClearSyncConfig() error
+	// TestSync checks the server without changing anything.
+	TestSync(ctx context.Context, req *SyncConfigRequest) error
+	// SyncNow exchanges the encrypted snapshot with the remote.
+	SyncNow(ctx context.Context) (bool, error)
+	// ResolveSync settles a conflict by keeping one side.
+	ResolveSync(ctx context.Context, choice string) (bool, error)
+	// UndoSync restores the configuration a pull replaced.
+	UndoSync(ctx context.Context) error
+
+	// MCPPolicyView is the tool policy table.
+	MCPPolicyView() MCPPolicyView
+	// UpdateMCPPolicy changes one tool's policy.
+	UpdateMCPPolicy(tool, policy string) error
+	// DecideMCPApproval answers a pending request.
+	DecideMCPApproval(id string, approve bool) error
+	// ExecuteMCPTool runs one tool through the policy gate.
+	ExecuteMCPTool(ctx context.Context, tool string, args map[string]any) (any, error)
 }
 
 // NewServer returns a server for app. The token is required: an API with no token
@@ -177,6 +202,16 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/app-rules/", s.auth(s.handleAppRuleByProcess))
 	mux.HandleFunc("/v1/uwp/loopback/exempt", s.auth(s.handleExemptLoopback))
 	mux.HandleFunc("/v1/service/status", s.auth(s.handleServiceStatus))
+
+	// Phase 2B: the encrypted snapshot exchange and the MCP approval gate.
+	mux.HandleFunc("/v1/sync/config", s.auth(s.handleSyncConfig))
+	mux.HandleFunc("/v1/sync/test", s.auth(s.handleSyncTest))
+	mux.HandleFunc("/v1/sync/now", s.auth(s.handleSyncNow))
+	mux.HandleFunc("/v1/sync/resolve", s.auth(s.handleSyncResolve))
+	mux.HandleFunc("/v1/sync/undo", s.auth(s.handleSyncUndo))
+	mux.HandleFunc("/v1/mcp/policy", s.auth(s.handleMCPPolicy))
+	mux.HandleFunc("/v1/mcp/call", s.auth(s.handleMCPCall))
+	mux.HandleFunc("/v1/mcp/approvals/", s.auth(s.handleMCPApprovalByID))
 
 	// CORS wraps the whole router: a preflight must be answered before auth, and
 	// every response to a local page needs the origin header.

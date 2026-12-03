@@ -107,6 +107,14 @@ type Snapshot struct {
 	// Service is vane-service's state, which is what makes TUN possible.
 	Service ServiceStatusView `json:"service"`
 
+	// MCPApprovals are the MCP tool calls waiting for a person to approve them.
+	//
+	// They are part of the snapshot rather than a separate poll so a client that already
+	// holds the state also holds the request: a dialog that arrives one poll late is a
+	// dialog a person has to be asked twice. The list is always present, empty when
+	// nothing is waiting, so the UI never has to distinguish absent from empty.
+	MCPApprovals []MCPApprovalView `json:"mcpApprovals"`
+
 	// LockEffective reports whether exit locks are actually enforceable, which
 	// depends on the takeover method. The UI must not claim otherwise.
 	LockEffective bool   `json:"lockEffective"`

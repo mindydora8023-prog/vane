@@ -12,6 +12,7 @@
 import { useEffect } from 'react'
 import { useSnapshotStore, useTickStore, useUIStore, type Tab } from '../store/stores'
 import { AlertBar } from '../components/AlertBar'
+import { ApprovalBar } from '../components/ApprovalBar'
 import { StatusDot, healthLabel, formatRate } from '../components/primitives'
 import { OverviewPage } from '../pages/OverviewPage'
 import { ActivityPage } from '../pages/ActivityPage'
@@ -184,6 +185,9 @@ export function MainWindow() {
       </header>
 
       <AlertBar onPickRoute={() => setTab('overview')} />
+      {/* An MCP approval sits under the alerts and above the page: it has a deadline, so
+          it must be visible whatever tab is open, but it must not take the window away. */}
+      <ApprovalBar />
 
       <main style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: 10 }}>
         {tab === 'overview' ? <OverviewPage /> : null}

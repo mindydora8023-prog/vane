@@ -109,6 +109,32 @@ func (s *Store) UpdateShared(fn func(*SharedConfig) error) error {
 	return nil
 }
 
+// ReplaceShared writes a whole shared configuration, as a sync pull does.
+//
+// It exists next to UpdateShared because the two are different operations: Update
+// applies a change to what is here, and a pull replaces it with what another device has.
+// Expressing a pull as an update would mean diffing the two configurations, and a diff
+// that got a removal wrong would leave the user's own rule behind.
+func (s *Store) ReplaceShared(next SharedConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// A snapshot written by a newer build may use fields this one does not know, and
+	// applying it would silently drop them on the next save. Refusing is honest.
+	if next.SchemaVersion > SchemaVersion {
+		return fmt.Errorf("config: the snapshot is schema version %d, this build writes %d",
+			next.SchemaVersion, SchemaVersion)
+	}
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if err := writeJSON(filepath.Join(s.dir, SharedFileName), next); err != nil {
+		return err
+	}
+	s.shared = next
+	return nil
+}
+
 // UpdateLocal applies fn to the local config and writes it.
 func (s *Store) UpdateLocal(fn func(*LocalConfig) error) error {
 	s.mu.Lock()
@@ -208,10 +234,18 @@ func (c LocalConfig) clone() LocalConfig {
 	out := c
 	out.AppRules = append([]AppRule(nil), c.AppRules...)
 	out.ExcludedApps = append([]string(nil), c.ExcludedApps...)
+	out.DevNetDisabled = append([]string(nil), c.DevNetDisabled...)
+	out.DevNetExtra = append([]string(nil), c.DevNetExtra...)
 	if c.FixedNodes != nil {
 		out.FixedNodes = make(map[string]string, len(c.FixedNodes))
 		for k, v := range c.FixedNodes {
 			out.FixedNodes[k] = v
+		}
+	}
+	if c.MCPToolPolicy != nil {
+		out.MCPToolPolicy = make(map[string]string, len(c.MCPToolPolicy))
+		for k, v := range c.MCPToolPolicy {
+			out.MCPToolPolicy[k] = v
 		}
 	}
 	return out

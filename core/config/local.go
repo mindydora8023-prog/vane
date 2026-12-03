@@ -84,6 +84,11 @@ type LocalConfig struct {
 	DevNetDisabled []string `json:"devnetDisabled,omitempty"`
 	// DevNetExtra are suffixes and CIDRs the user added by hand.
 	DevNetExtra []string `json:"devnetExtra,omitempty"`
+	// MCPToolPolicy overrides an MCP tool's default policy, keyed by tool name. It is
+	// local because whether an agent may change this machine's proxy is this machine's
+	// decision: a policy synced from a desktop to a phone would grant permissions nobody
+	// asked for on the phone.
+	MCPToolPolicy map[string]string `json:"mcpToolPolicy,omitempty"`
 	// ThemeOverride is "light", "dark" or "system".
 	ThemeOverride string `json:"themeOverride,omitempty"`
 	// DefaultMixedPort is what a fresh install uses.

@@ -16,6 +16,7 @@ import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import { Button, Empty, Pill, Section, inputStyle } from '../components/primitives'
 import { Phase2Cards } from './SettingsPhase2'
+import { MCPPolicyCard, WebDAVSyncCard } from './SettingsPhase2B'
 
 type ThemeChoice = 'system' | 'light' | 'dark'
 
@@ -25,7 +26,6 @@ function toThemeChoice(value: string): ThemeChoice {
 }
 
 export function SettingsPage() {
-  const sync = useSnapshotStore((state) => state.snapshot?.sync)
   const showToast = useUIStore((state) => state.showToast)
 
   const [settings, setSettings] = useState<SettingsView | null>(null)
@@ -237,33 +237,11 @@ export function SettingsPage() {
         </div>
       </Section>
 
-      <Section
-        title="WebDAV 同步"
-        right={<Pill colour="var(--text-faint)">Phase 2</Pill>}
-      >        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ color: 'var(--text-muted)' }}>状态</span>
-            <span>{sync?.configured ? sync.status || '已配置' : '未配置'}</span>
-            {sync?.configured && sync.lastSyncAt > 0 ? (
-              <span className="tnum" style={{ color: 'var(--text-faint)', fontSize: 10.5 }}>
-                上次同步 {new Date(sync.lastSyncAt).toLocaleString('zh-CN')}
-              </span>
-            ) : null}
-            {sync?.canUndo ? <Pill colour="var(--warn)">可撤销同步</Pill> : null}
-          </div>
-          {sync?.lastMessage ? (
-            <span style={{ color: 'var(--text-faint)', fontSize: 10.5 }} className="selectable">
-              {sync.lastMessage}
-            </span>
-          ) : null}
-          <span style={{ color: 'var(--text-faint)', fontSize: 10.5, lineHeight: 1.55 }}>
-            加密单文件快照同步（content_hash / base_hash、30 秒防抖、两选一冲突处理）在 Phase 2 实装。
-            {sync?.conflict
-              ? ` 当前存在冲突：${sync.conflict.remoteDevice} · ${new Date(sync.conflict.remoteTime).toLocaleString('zh-CN')}`
-              : ''}
-          </span>
-        </div>
-      </Section>
+      {/* The snapshot exchange and the agent policy are separate cards because they are
+          separate permissions: one is where the settings travel, the other is who may
+          change them. Both are live rather than placeholders. */}
+      <WebDAVSyncCard />
+      <MCPPolicyCard />
       <Phase2Cards />
     </div>
   )
