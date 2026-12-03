@@ -1,4 +1,4 @@
-﻿# <copyright>
+# <copyright>
 # End-to-end smoke test for Phase 1A.
 #
 # It runs the real vane-core and vane binaries against a temp data directory with
@@ -10,7 +10,7 @@
 #   * the CLI's reads and writes go through the real API
 #   * a lock warns instead of claiming protection it cannot give
 #   * the WebSocket delivers a snapshot and then a tick
-#   * stop leaves no vane-core, no mihomo.exe and no runtime.json behind
+#   * stop leaves no vane-core, no engine child and no runtime.json behind
 #
 # Any failure exits non-zero with the step that failed.
 #
@@ -182,11 +182,11 @@ if ($frames[1].type -ne 'tick') { Fail "second frame is '$($frames[1].type)', ex
 if (-not $frames[1].tick) { Fail 'the tick frame carries no tick' }
 Ok "frames: $($frames[0].type), $($frames[1].type)"
 
-# The mihomo child must be recorded before stop so its exit can be checked.
+# The engine child must be recorded before stop so its exit can be checked.
 #
 # Scoped by parent process id on purpose: another client on this machine runs its
-# own mihomo.exe (the host's Bowel proxy does), and a check by name alone would
-# find that one and either mistake it for a leak or, worse, kill it.
+# own engine, and a check by name alone would find that one and either mistake it
+# for a leak or, worse, kill it.
 $mihomoPids = @()
 Get-CimInstance Win32_Process -Filter "Name='mihomo.exe' AND ParentProcessId=$($proc.Id)" -ErrorAction SilentlyContinue |
     ForEach-Object { $mihomoPids += $_.ProcessId }
@@ -227,7 +227,7 @@ if ($alive.Count -gt 0) {
 Ok 'no engine process survived'
 
 Step 'result'
-Write-Host 'PASS — Phase 1A end-to-end' -ForegroundColor Green
+Write-Host 'PASS - Phase 1A end-to-end' -ForegroundColor Green
 
 # Leave the temp directories only if the run failed, so they can be inspected.
 Remove-Item -Recurse -Force $bin, $data -ErrorAction SilentlyContinue

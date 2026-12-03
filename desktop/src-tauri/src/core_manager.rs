@@ -1,0 +1,378 @@
+//! Finding or starting Vane's core, and knowing whether we may stop it.
+//!
+//! The distinction that matters is ownership. A core this app started is one this
+//! app may stop. A core that was already running - because a user started it from a
+//! terminal, or because another copy of the UI is attached to it - must survive this
+//! app exiting, or closing the window would kill the proxy for everything on the
+//! machine.
+//!
+//! Two habits keep this safe on a machine that is being used for real work:
+//!
+//!   * A development build always passes `--no-system-proxy`, so no test of the UI
+//!     can point WinINet at a proxy that is about to exit.
+//!   * The HTTP probe is a hand-written loopback request, not a client crate. It
+//!     only ever talks to 127.0.0.1, it needs no TLS, and it is 40 lines rather than
+//!     a dependency tree.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// What the UI needs to reach the core.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreConnection {
+    /// host:port, no scheme.
+    pub endpoint: String,
+    pub token: String,
+    /// True when this app started the core and is therefore allowed to stop it.
+    pub managed: bool,
+}
+
+/// The subset of runtime.json this app reads. Field names match the Go side.
+#[derive(Debug, Deserialize)]
+struct RuntimeFile {
+    #[serde(rename = "pid")]
+    _pid: u32,
+    #[serde(rename = "apiEndpoint")]
+    api_endpoint: String,
+    #[serde(rename = "apiToken")]
+    api_token: String,
+}
+
+/// The manager holds the child handle, if any, and the connection the UI uses.
+pub struct CoreManager {
+    state: Mutex<State>,
+}
+
+struct State {
+    connection: Option<CoreConnection>,
+    child: Option<Child>,
+    /// Why the last discovery attempt failed, if it did. The UI shows this instead
+    /// of waiting forever on a poll that will never be satisfied.
+    startup_error: Option<String>,
+}
+
+impl CoreManager {
+    pub fn new() -> Self {
+        CoreManager {
+            state: Mutex::new(State {
+                connection: None,
+                child: None,
+                startup_error: None,
+            }),
+        }
+    }
+
+    /// status is what the webview polls while the core boots.
+    ///
+    /// Three answers, three meanings: a connection means go, an error means the
+    /// startup failed and the message is worth showing, and `None` means still
+    /// working - keep waiting. Collapsing these into one `Option` would leave the UI
+    /// unable to tell "slow" from "broken".
+    pub fn status(&self) -> Result<Option<CoreConnection>, String> {
+        let Ok(state) = self.state.lock() else {
+            return Err("the core manager lock is poisoned".to_string());
+        };
+        if let Some(connection) = &state.connection {
+            return Ok(Some(connection.clone()));
+        }
+        match &state.startup_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(None),
+        }
+    }
+
+    /// set_error records a startup failure for the UI to report.
+    pub fn set_error(&self, error: String) {
+        if let Ok(mut state) = self.state.lock() {
+            state.startup_error = Some(error);
+        }
+    }
+
+    /// discover_or_start finds a running core, or starts one and waits for it.
+    ///
+    /// It is called once at startup, off the main thread, so the window can paint
+    /// while the engine comes up.
+    pub fn discover_or_start(&self) -> Result<CoreConnection, String> {
+        // A core that is already running is preferred: starting a second one would
+        // fight over the port and the data directory.
+        if let Some(connection) = read_running_core() {
+            if probe(&connection.endpoint, &connection.token, Duration::from_millis(1500)) {
+                self.set_connection(connection.clone());
+                return Ok(connection);
+            }
+            // A stale runtime.json is a file, not a running core. Left in place: the
+            // core that owns the data directory may replace it on its next start.
+        }
+
+        let started = self.start_owned_core()?;
+        // A success after an earlier failure must not leave the old error behind: the
+        // UI would keep showing a failure for a core that is now serving.
+        if let Ok(mut state) = self.state.lock() {
+            state.startup_error = None;
+        }
+        Ok(started)
+    }
+
+    /// start_owned_core launches vane-core.exe and waits for it to answer.
+    fn start_owned_core(&self) -> Result<CoreConnection, String> {
+        let exe = find_core_exe()?;
+        let data_dir = data_dir();
+        let assets = find_assets_dir(&exe);
+
+        let mut command = Command::new(&exe);
+        command
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--assets-dir")
+            .arg(&assets)
+            // Never a console window: mihomo is a console program and would flash
+            // one, and vane-core would keep one in the taskbar.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // The safety rule of the whole development mode. A debug build, or a run
+        // with VANE_DEV_SAFE set, must not touch this machine's proxy: the UI being
+        // tested may be closed at any moment, and a proxy left pointing at a dead
+        // port is a machine with no internet.
+        let dev_safe = cfg!(debug_assertions) || std::env::var("VANE_DEV_SAFE").is_ok();
+        if dev_safe {
+            command.arg("--no-system-proxy");
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW = 0x08000000.
+            command.creation_flags(0x0800_0000);
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("could not start {}: {err}", exe.display()))?;
+
+        // Wait for runtime.json and a healthy controller. A fresh core takes about a
+        // second to compile its config and start the engine; 20 s is generous, and
+        // failing sooner than that would turn a slow disk into an error.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut last_error = String::from("runtime.json never appeared");
+        while Instant::now() < deadline {
+            // A core that has already exited will never write runtime.json. Noticing
+            // that turns a 20 s hang into an immediate, accurate message - which is
+            // the difference between "the engine is stuck" and "the engine is broken".
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!("vane-core exited before it was ready ({status})"));
+            }
+            if let Some(connection) = read_running_core() {
+                if probe(&connection.endpoint, &connection.token, Duration::from_millis(1200)) {
+                    let owned = CoreConnection {
+                        managed: true,
+                        ..connection
+                    };
+                    self.set_connection(owned.clone());
+                    self.state_for_child(child);
+                    return Ok(owned);
+                }
+                last_error = "the core started but its API did not answer".to_string();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        // A core that never came up must not be left running.
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(format!("vane-core did not become ready: {last_error}"))
+    }
+
+    /// state_for_child records the child handle so shutdown can end it.
+    fn state_for_child(&self, child: Child) {
+        if let Ok(mut state) = self.state.lock() {
+            state.child = Some(child);
+        }
+    }
+
+    fn set_connection(&self, connection: CoreConnection) {
+        if let Ok(mut state) = self.state.lock() {
+            state.connection = Some(connection);
+        }
+    }
+
+    /// shutdown_if_managed stops the core, and only if this app started it.
+    ///
+    /// An external core is left alone on purpose: a user who started `vane-core` by
+    /// hand, or another UI attached to it, did not ask for it to end when this window
+    /// closes.
+    pub fn shutdown_if_managed(&self) {
+        let (managed, endpoint, token) = {
+            let Ok(state) = self.state.lock() else { return };
+            match &state.connection {
+                Some(connection) if connection.managed => (
+                    true,
+                    connection.endpoint.clone(),
+                    connection.token.clone(),
+                ),
+                _ => (false, String::new(), String::new()),
+            }
+        };
+        if !managed {
+            return;
+        }
+
+        // Ask politely first, so the core restores the machine's proxy and stops its
+        // engine in order.
+        let _ = http_post(&endpoint, &token, "/v1/shutdown", Duration::from_secs(3));
+
+        // Then wait for the process, and end it if it is still there. The core has
+        // its own timeout for a wedged engine, so this is the backstop rather than
+        // the normal path.
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(child) = state.child.as_mut() {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        Ok(None) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            state.child = None;
+        }
+    }
+}
+
+/// data_dir is where runtime.json lives: %LOCALAPPDATA%\Vane, overridable for a
+/// development run that must not touch the real data.
+pub fn data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("VANE_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        return Path::new(&base).join("Vane");
+    }
+    PathBuf::from(".vane")
+}
+
+/// read_running_core reads runtime.json, if there is one.
+fn read_running_core() -> Option<CoreConnection> {
+    let path = data_dir().join("runtime.json");
+    let body = fs::read_to_string(&path).ok()?;
+    let parsed: RuntimeFile = serde_json::from_str(&body).ok()?;
+    if parsed.api_endpoint.is_empty() || parsed.api_token.is_empty() {
+        return None;
+    }
+    Some(CoreConnection {
+        endpoint: parsed.api_endpoint,
+        token: parsed.api_token,
+        managed: false,
+    })
+}
+
+/// find_core_exe looks for vane-core.exe beside this executable, then in the
+/// repository's build output, so a development run finds the binary it just built.
+fn find_core_exe() -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("vane-core.exe"));
+            candidates.push(dir.join("bin").join("vane-core.exe"));
+        }
+    }
+    // A development run: the workspace's own build output.
+    candidates.push(PathBuf::from(r"E:\vane\desktop\src-tauri\bin\vane-core.exe"));
+    candidates.push(PathBuf::from(r"E:\vane\resources\bin\vane-core.exe"));
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("找不到 vane-core.exe；请先运行 scripts/build-win.ps1".to_string())
+}
+
+/// find_assets_dir locates the rule data and the engine.
+///
+/// Beside the core first (an installed layout), then the repository's resources
+/// directory (a development layout). Getting this wrong is not fatal - the core
+/// reports which asset it is missing - but it is the difference between a working
+/// first run and an error a user has to diagnose.
+fn find_assets_dir(core_exe: &Path) -> PathBuf {
+    if let Some(dir) = core_exe.parent() {
+        let beside = dir.join("resources");
+        if beside.join("geo").join("geoip.metadb").is_file() {
+            return beside;
+        }
+    }
+    let repo = PathBuf::from(r"E:\vane\resources");
+    if repo.join("geo").join("geoip.metadb").is_file() {
+        return repo;
+    }
+    PathBuf::from("resources")
+}
+
+/// probe asks the core whether it is alive, over a hand-written loopback request.
+///
+/// A `GET /v1/snapshot` with the bearer token is the strongest check available: it
+/// proves the port is ours, the token is current and the app behind it is serving. A
+/// bare TCP connect would pass against a stale listener.
+fn probe(endpoint: &str, token: &str, timeout: Duration) -> bool {
+    let response = http_get(endpoint, token, "/v1/snapshot", timeout);
+    matches!(response, Some(status) if status == 200)
+}
+
+/// http_get performs a minimal HTTP/1.1 GET and returns the status code.
+fn http_get(endpoint: &str, token: &str, path: &str, timeout: Duration) -> Option<u16> {
+    let mut stream = connect(endpoint, timeout)?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    read_status(&mut stream)
+}
+
+/// http_post performs a minimal HTTP/1.1 POST with an empty JSON body.
+fn http_post(endpoint: &str, token: &str, path: &str, timeout: Duration) -> Option<u16> {
+    let mut stream = connect(endpoint, timeout)?;
+    let body = "{}";
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).ok()?;
+    read_status(&mut stream)
+}
+
+/// connect opens a loopback socket with a read and write timeout.
+fn connect(endpoint: &str, timeout: Duration) -> Option<TcpStream> {
+    let addr: SocketAddr = endpoint.to_socket_addrs().ok()?.next()?;
+    // Never a name lookup beyond the address itself: this only ever talks to the
+    // core, which is on loopback.
+    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    Some(stream)
+}
+
+/// read_status reads enough of the response to take the status line.
+fn read_status(stream: &mut TcpStream) -> Option<u16> {
+    let mut buffer = [0u8; 512];
+    let read = stream.read(&mut buffer).ok()?;
+    let head = String::from_utf8_lossy(&buffer[..read]);
+    // "HTTP/1.1 200 OK" — the status is the second token.
+    let line = head.lines().next()?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}

@@ -149,7 +149,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/settings/", s.auth(s.handleSettingsByScope))
 	mux.HandleFunc("/v1/shutdown", s.auth(s.handleShutdown))
 
-	return mux
+	// CORS wraps the whole router: a preflight must be answered before auth, and
+	// every response to a local page needs the origin header.
+	return s.cors(mux)
 }
 
 // auth requires the bearer token.

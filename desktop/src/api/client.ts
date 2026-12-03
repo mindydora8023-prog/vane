@@ -1,0 +1,270 @@
+/**
+ * The HTTP and WebSocket client for Vane's local API.
+ *
+ * Everything here is typed by `types.ts`, which is frozen and checked against the
+ * Go side by `core/api/contract_test.go`. Nothing in this file invents a field.
+ *
+ * The connection is discovered at startup: the shell either finds a running core or
+ * starts one, and hands this module `{ endpoint, token, managed }`. The token is
+ * never logged, never put in a URL that is logged, and never stored outside memory.
+ */
+
+import { invoke } from '@tauri-apps/api/core'
+import type {
+  ConnectionsView,
+  Event,
+  LocalSettingsPatch,
+  LogsView,
+  ModeRequest,
+  OKResponse,
+  PolicyRequest,
+  ProviderPatch,
+  ProviderRequest,
+  ProviderView,
+  ReorderRequest,
+  RuleRequest,
+  RuleSetRequest,
+  RuleSetView,
+  RuleTestResult,
+  RuleView,
+  SelectNodeRequest,
+  SettingsView,
+  SharedSettingsPatch,
+  Snapshot,
+  WarningResponse,
+} from './types'
+
+/** What the shell tells us about the core it found or started. */
+export interface CoreConnection {
+  endpoint: string
+  token: string
+  /** True when this app started the core and is therefore responsible for it. */
+  managed: boolean
+}
+
+let connection: CoreConnection | null = null
+
+/** How long the webview waits for the shell to find or start a core. */
+const CONNECT_TIMEOUT_MS = 22_000
+const CONNECT_POLL_MS = 200
+
+/** inTauri is true when this page is running inside the Tauri webview. */
+function inTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms))
+
+/** asMessage turns whatever `invoke` rejected with into a readable line. */
+function asMessage(error: unknown): string {
+  if (typeof error === 'string' && error.trim()) return error
+  if (error instanceof Error && error.message) return error.message
+  return '无法连接本地核心'
+}
+
+/**
+ * connect discovers the core through the Tauri shell.
+ *
+ * The shell starts the engine on a background thread, so the first few polls answer
+ * "not yet". Polling instead of reading once is what makes a cold start orderly: the
+ * window paints immediately, and the UI switches to live data when the core is up
+ * rather than failing on the first call and staying failed.
+ *
+ * A backend error is rethrown, not swallowed: silently falling back to a tokenless
+ * endpoint would produce a UI that looks connected and can never load anything.
+ *
+ * In a plain browser (`pnpm dev` without Tauri) there is no shell to ask, so the
+ * fixed dev endpoint without a token is returned. That path exists only to work on
+ * layout, and it cannot drive a real core because it has no token.
+ */
+export async function connect(): Promise<CoreConnection> {
+  if (connection) return connection
+
+  if (!inTauri()) {
+    connection = { endpoint: '127.0.0.1:17890', token: '', managed: false }
+    return connection
+  }
+
+  const deadline = Date.now() + CONNECT_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    let found: CoreConnection | null
+    try {
+      found = await invoke<CoreConnection | null>('get_core_connection')
+    } catch (error) {
+      throw new Error(asMessage(error))
+    }
+    if (found) {
+      connection = found
+      return connection
+    }
+    await sleep(CONNECT_POLL_MS)
+  }
+  throw new Error('等待本地核心启动超时；请检查 vane-core 是否被拦截。')
+}
+
+/** getConnection returns the resolved connection, or throws if connect was skipped. */
+export function getConnection(): CoreConnection {
+  if (!connection) throw new Error('client: connect() has not finished')
+  return connection
+}
+
+function base(): string {
+  return `http://${getConnection().endpoint}`
+}
+
+/**
+ * request performs one API call.
+ *
+ * The error message is the API's own `{"error": "..."}`, so a caller can show the
+ * reason rather than a status code. A 401 is called out separately because it means
+ * the token was rejected, which is a different problem from a bad request.
+ */
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const { token } = getConnection()
+  const headers: Record<string, string> = {}
+  if (token) headers.Authorization = `Bearer ${token}`
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+
+  const response = await fetch(base() + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+
+  if (response.status === 401) {
+    throw new Error('本地 API 拒绝了访问令牌；核心可能已重启。')
+  }
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`
+    try {
+      const parsed = (await response.json()) as { error?: string }
+      if (parsed.error) message = parsed.error
+    } catch {
+      // A non-JSON error body is not worth more than the status.
+    }
+    throw new Error(message)
+  }
+  if (response.status === 204) return undefined as T
+  return (await response.json()) as T
+}
+
+const get = <T>(path: string) => request<T>('GET', path)
+const post = <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {})
+const patch = <T>(path: string, body: unknown) => request<T>('PATCH', path, body)
+const del = <T>(path: string, body?: unknown) => request<T>('DELETE', path, body)
+
+/** The read side. */
+export const api = {
+  snapshot: () => get<Snapshot>('/v1/snapshot'),
+  routes: () => get<Snapshot['routes']>('/v1/routes'),
+  providers: () => get<ProviderView[]>('/v1/providers'),
+  connections: () => get<ConnectionsView>('/v1/connections'),
+  logs: (level?: string) => get<LogsView>(level ? `/v1/logs?level=${encodeURIComponent(level)}` : '/v1/logs'),
+  settings: () => get<SettingsView>('/v1/settings'),
+
+  /** Takeover, mode, and repair. */
+  setTakeover: (enabled: boolean, method?: string) =>
+    post<OKResponse>('/v1/takeover', { enabled, ...(method ? { method } : {}) }),
+  repair: () => post<OKResponse>('/v1/takeover/repair'),
+  setMode: (mode: ModeRequest['mode']) => post<OKResponse>('/v1/mode', { mode }),
+
+  /** Providers. */
+  addProvider: (body: ProviderRequest) => post<ProviderView>('/v1/providers', body),
+  patchProvider: (id: string, body: ProviderPatch) => patch<OKResponse>(`/v1/providers/${id}`, body),
+  deleteProvider: (id: string) => del<OKResponse>(`/v1/providers/${id}`),
+  refreshProvider: (id: string) => post<ProviderView>(`/v1/providers/${id}/refresh`),
+  useImportedRouting: (id: string) => post<OKResponse>(`/v1/providers/${id}/use-imported`),
+
+  /** Routes: order, node, policy, lock. */
+  reorder: (ids: string[]) => post<OKResponse>('/v1/routes/reorder', { ids } satisfies ReorderRequest),
+  selectNode: (groupId: string, node: string) =>
+    post<OKResponse>(`/v1/routes/${groupId}/select`, { node } satisfies SelectNodeRequest),
+  setPolicy: (groupId: string, policy: PolicyRequest['policy']) =>
+    post<OKResponse>(`/v1/routes/${groupId}/policy`, { policy } satisfies PolicyRequest),
+  setLock: (groupId: string, locked: boolean) =>
+    post<WarningResponse>(`/v1/routes/${groupId}/lock`, { locked }),
+
+  /** Rules and rule sets. */
+  addRule: (groupId: string, text: string) =>
+    post<RuleView>('/v1/rules', { groupId, text } satisfies RuleRequest),
+  deleteRule: (groupId: string, ruleId: string) => del<OKResponse>(`/v1/rules/${groupId}/${ruleId}`),
+  testAddress: (host: string) => post<RuleTestResult>('/v1/rules/test', { host }),
+  addRuleSet: (body: RuleSetRequest) => post<RuleSetView>('/v1/rulesets', body),
+  deleteRuleSet: (id: string) => del<OKResponse>(`/v1/rulesets/${id}`),
+  refreshRuleSet: (id: string) => post<RuleSetView>(`/v1/rulesets/${id}/refresh`),
+
+  /** Connections and logs. */
+  closeConnection: (id: string) => del<OKResponse>(`/v1/connections/${id}`),
+  closeAllConnections: () => del<OKResponse>('/v1/connections'),
+
+  /** Settings. */
+  patchLocal: (body: LocalSettingsPatch) => patch<SettingsView>('/v1/settings/local', body),
+  patchShared: (body: SharedSettingsPatch) => patch<SettingsView>('/v1/settings/shared', body),
+
+  /** Shut the core down. Only the shell calls this, and only for a core it owns. */
+  shutdown: () => post<OKResponse>('/v1/shutdown'),
+}
+
+/**
+ * openEvents streams snapshots and ticks.
+ *
+ * A browser WebSocket cannot set an Authorization header, so the token goes in the
+ * query string, which the API accepts for this endpoint alone. The URL is never
+ * logged: the token is in it.
+ */
+export function openEvents(
+  onEvent: (event: Event) => void,
+  onStatus: (connected: boolean) => void,
+): () => void {
+  let socket: WebSocket | null = null
+  let closed = false
+  let attempt = 0
+  let retryTimer: number | undefined
+
+  const open = () => {
+    if (closed) return
+    const { endpoint, token } = getConnection()
+    try {
+      socket = new WebSocket(`ws://${endpoint}/v1/events?token=${encodeURIComponent(token)}`)
+    } catch {
+      scheduleRetry()
+      return
+    }
+
+    socket.onopen = () => {
+      attempt = 0
+      onStatus(true)
+    }
+    socket.onmessage = (message) => {
+      try {
+        onEvent(JSON.parse(message.data as string) as Event)
+      } catch {
+        // A frame that is not JSON is not one of ours; ignore it rather than tear
+        // down a working stream.
+      }
+    }
+    socket.onclose = () => {
+      onStatus(false)
+      scheduleRetry()
+    }
+    socket.onerror = () => {
+      // onclose follows, which is where the retry is scheduled.
+    }
+  }
+
+  const scheduleRetry = () => {
+    if (closed) return
+    // Backoff up to 5s: a core that restarts should be picked up quickly, and a
+    // core that is gone should not be hammered.
+    const delay = Math.min(5000, 250 * 2 ** attempt)
+    attempt += 1
+    retryTimer = window.setTimeout(open, delay)
+  }
+
+  open()
+  return () => {
+    closed = true
+    if (retryTimer !== undefined) window.clearTimeout(retryTimer)
+    socket?.close()
+  }
+}
