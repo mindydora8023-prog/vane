@@ -1,0 +1,32 @@
+# Build outputs and downloaded assets
+resources/bin/*.exe
+resources/rules/*.mrs
+resources/rules/*.txt
+resources/geo/*.metadb
+resources/geo/*.dat
+
+# Node / Tauri
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/libs/*.aar
+android/app/libs/*.jar
+
+# Go
+*.exe
+!resources/bin/
+*.test
+
+# Runtime scratch
+.tmp/
+runtime.json
+*.log
+*.bak
+*.old
