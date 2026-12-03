@@ -162,6 +162,11 @@ type RouteGroupSpec struct {
 	// this node", for sites that answer 403 to a place they do not serve and
 	// 401 to any other. Without it a working node reads as broken.
 	ExpectedStatus string `json:"expectedStatus,omitempty"`
+	// RefusedStatus is the HTTP status that means the site refused this node's
+	// location. Empty means 403 only. It is separate from ExpectedStatus because
+	// the two are not opposites: an API answers 401 to a request with no key, so
+	// 401 is expected and a healthy answer, not a region block.
+	RefusedStatus string `json:"refusedStatus,omitempty"`
 	// Services are the built-in rule sets this group recognises.
 	Services []ServiceRef `json:"services,omitempty"`
 	// Rules are the user's own rules, tried before the services.

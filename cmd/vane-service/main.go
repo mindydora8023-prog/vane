@@ -69,7 +69,7 @@ func main() {
 
 	switch {
 	case *install:
-		if err := runInstall(exePath, logger); err != nil {
+		if err := runInstall(exePath, *userSID, logger); err != nil {
 			fatal(logger, "%v", err)
 		}
 		logger.Printf("installed; TUN can now be turned on without another prompt")
@@ -135,7 +135,7 @@ func serve(ctx context.Context, opts serveOptions) error {
 	// can be replaced by writing to the install folder.
 	expected := ""
 	if opts.VerifyDigest {
-		manifest := filepath.Join(opts.ServiceDir, "resources", "manifest.json")
+		_, manifest := service.ResolveServiceAssets(opts.ServiceDir)
 		digest, err := service.ExpectedEngineSHA256FromManifest(manifest)
 		if err != nil {
 			return fmt.Errorf("cannot verify the engine: %w", err)
@@ -163,17 +163,33 @@ func serve(ctx context.Context, opts serveOptions) error {
 	return service.Serve(ctx, listener, supervisor.Handle)
 }
 
-// runInstall registers the service.
-func runInstall(exePath string, logger *log.Logger) error {
+// runInstall stages the portable folder into ProgramData and registers the service.
+func runInstall(exePath, userSID string, logger *log.Logger) error {
 	if !service.Elevated() {
 		return fmt.Errorf("installing a service needs administrator rights; " +
 			"run this from an elevated prompt, or install from Vane's settings, which asks once")
 	}
-	if err := service.ValidateInstallPath(exePath); err != nil {
+	sid := userSID
+	if sid == "" {
+		resolved, err := service.CurrentUserSID()
+		if err != nil {
+			return fmt.Errorf("cannot determine which account the pipe should admit: %w", err)
+		}
+		sid = resolved
+	}
+	logger.Printf("staging %s into %s", exePath, service.DefaultInstallDir())
+	staged, err := service.StageAndInstall(service.StageInstallOptions{
+		SourceExe: exePath,
+		TargetDir: service.DefaultInstallDir(),
+		UserSID:   sid,
+		Version:   version,
+		Backend:   service.NewSCMBackend(),
+	})
+	if err != nil {
 		return err
 	}
-	logger.Printf("installing %s", exePath)
-	return service.NewSCMBackend().Install(exePath, version)
+	logger.Printf("registered %s", staged)
+	return nil
 }
 
 // fatal prints and exits. A service that returns an error to the SCM reports it as a

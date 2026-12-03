@@ -26,8 +26,14 @@ type scmBackend struct{}
 func NewSCMBackend() SCMBackend { return scmBackend{} }
 
 // Install registers the service.
-func (scmBackend) Install(exePath string, version string) error {
-	if err := ValidateInstallPath(exePath); err != nil {
+func (scmBackend) Install(opts InstallOptions) error {
+	if err := ValidateInstallPath(opts.ExePath); err != nil {
+		return err
+	}
+	// The SID is validated here as well as in StageAndInstall, because it becomes a
+	// command-line argument: a value containing a space or a quote would change which
+	// arguments the service is started with.
+	if _, err := BuildPipeSDDL(opts.UserSID); err != nil {
 		return err
 	}
 
@@ -48,20 +54,23 @@ func (scmBackend) Install(exePath string, version string) error {
 
 	service, err := manager.CreateService(
 		ServiceName,
-		exePath,
+		opts.ExePath,
 		mgr.Config{
 			DisplayName: DisplayName,
 			Description: "Runs Vane's TUN engine with the rights a TUN device needs.",
 			StartType:   mgr.StartManual,
 		},
-		"run",
+		// The SID is passed through because the SCM starts the service as LocalSystem.
+		// Without it, the service would resolve its own SID, build the pipe's ACL for
+		// SYSTEM, and lock out the user who installed it - a pipe nobody can connect to.
+		"-user-sid", opts.UserSID,
 	)
 	if err != nil {
 		return fmt.Errorf("service: create the service: %w", err)
 	}
 	defer service.Close()
 
-	_ = version // The version is in the executable's own banner; the SCM has no field.
+	_ = opts.Version // The version is in the executable's own banner; the SCM has no field.
 	return nil
 }
 

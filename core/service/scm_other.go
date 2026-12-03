@@ -15,7 +15,7 @@ func NewSCMBackend() SCMBackend { return unsupportedSCM{} }
 
 type unsupportedSCM struct{}
 
-func (unsupportedSCM) Install(string, string) error { return ErrUnsupported }
+func (unsupportedSCM) Install(InstallOptions) error { return ErrUnsupported }
 func (unsupportedSCM) Uninstall() error             { return ErrUnsupported }
 func (unsupportedSCM) Status() (SCMStatus, error) {
 	return SCMStatus{Error: ErrUnsupported.Error()}, nil

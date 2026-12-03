@@ -146,6 +146,13 @@ export interface RouteView {
   policy: Policy
   targetUrl: string
   expectedStatus?: string
+  /**
+   * The status that means the site refused this node's location. Empty means 403 only.
+   *
+   * Separate from expectedStatus because the two are not opposites: an API answers 401
+   * to a request with no key, so 401 is expected and a healthy answer, not a refusal.
+   */
+  refusedStatus?: string
   outbound: string
   ruleCount: number
   nodes: NodeView[]

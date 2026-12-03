@@ -20,12 +20,50 @@ import (
 	"strings"
 )
 
-// EngineRelativePath is where the engine must live inside the service's directory.
+// EngineRelativePath is where the engine lives inside a portable install's directory.
 //
 // It is a constant, not a parameter: a caller supplies a config, and the program that
 // reads it is chosen here. That is the whole point - if a path could come from the
 // request, the SHA-256 check would be protecting a file the attacker also chooses.
 const EngineRelativePath = `resources\bin\mihomo.exe`
+
+// BuildInstallDirSDDL produces the security descriptor for the protected install folder.
+//
+// It is a protected DACL (D:P) so inherited permissions from ProgramData cannot widen it.
+// Administrators and SYSTEM get full control; Builtin Users get read and execute, which
+// is what a client needs to connect to the pipe and what the engine needs to load. There
+// is deliberately no write ACE for anyone below administrator: the folder holds the
+// executable the elevated service runs, so write access to it is equivalent to running
+// code as SYSTEM.
+func BuildInstallDirSDDL() string {
+	// OICI: object and container inherit, so the files inside inherit this DACL.
+	// GRGX: generic read and generic execute.
+	return "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;BU)"
+}
+
+// ResolveServiceAssets locates the engine and manifest for a service directory.
+//
+// Two layouts are supported, and only two:
+//
+//	protected (installed)  <dir>\mihomo.exe + <dir>\manifest.json
+//	portable (dev/release) <dir>\resources\bin\mihomo.exe + <dir>\resources\manifest.json
+//
+// The protected layout is checked first because it is the one an installed service runs
+// from, and a portable folder that happens to sit inside it must not shadow it.
+func ResolveServiceAssets(serviceDir string) (enginePath, manifestPath string) {
+	flatEngine := filepath.Join(serviceDir, "mihomo.exe")
+	flatManifest := filepath.Join(serviceDir, "manifest.json")
+	if fileExists(flatEngine) && fileExists(flatManifest) {
+		return flatEngine, flatManifest
+	}
+	return filepath.Join(serviceDir, EngineRelativePath), filepath.Join(serviceDir, "resources", "manifest.json")
+}
+
+// fileExists reports whether path names an existing file.
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
 
 // sidPattern is the shape of a Windows SID in string form.
 //
@@ -69,11 +107,16 @@ func redactSID(sid string) string {
 }
 
 // ValidateProtectedBinary resolves a candidate path and refuses anything outside the
-// service's own engine directory.
+// service's own engine locations.
 //
 // The checks are ordered from cheapest to most informative, and symlinks are resolved
 // before the prefix test: a link inside the directory that points outside would
 // otherwise pass a lexical comparison and run a program from anywhere on disk.
+//
+// Two layouts are accepted, matching ResolveServiceAssets: the protected install folder
+// (the engine beside the manifest) and the portable folder (the engine in resources\bin).
+// The protected layout is tighter - the engine must be exactly <dir>\mihomo.exe - because
+// that folder is the one whose write permission is administrator-only.
 func ValidateProtectedBinary(serviceDir, candidatePath string) (string, error) {
 	if strings.TrimSpace(serviceDir) == "" {
 		return "", errors.New("service: no service directory")
@@ -81,7 +124,8 @@ func ValidateProtectedBinary(serviceDir, candidatePath string) (string, error) {
 	if strings.TrimSpace(candidatePath) == "" {
 		// The default is the protected location, which is the only path a request ever
 		// needs to reach.
-		candidatePath = filepath.Join(serviceDir, EngineRelativePath)
+		enginePath, _ := ResolveServiceAssets(serviceDir)
+		candidatePath = enginePath
 	}
 
 	// A relative candidate is taken relative to the service directory, never to the
@@ -112,9 +156,10 @@ func ValidateProtectedBinary(serviceDir, candidatePath string) (string, error) {
 		candidate = realCandidate
 	}
 
-	allowed := filepath.Join(realRoot, "resources", "bin")
-	if !isWithin(candidate, allowed) {
-		return "", fmt.Errorf("service: %s is not inside %s", filepath.Base(candidate), allowed)
+	portableBin := filepath.Join(realRoot, "resources", "bin")
+	flatEngine := filepath.Join(realRoot, "mihomo.exe")
+	if !isWithin(candidate, portableBin) && !strings.EqualFold(candidate, flatEngine) {
+		return "", fmt.Errorf("service: %s is not inside %s", filepath.Base(candidate), portableBin)
 	}
 	if ext := strings.ToLower(filepath.Ext(candidate)); ext != ".exe" {
 		return "", fmt.Errorf("service: %s is not an executable", filepath.Base(candidate))

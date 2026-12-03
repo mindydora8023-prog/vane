@@ -34,9 +34,14 @@ type Status string
 const (
 	// StatusOK means the site answered with an expected status in a measured time.
 	StatusOK Status = "ok"
-	// StatusRefused means the site answered 401 or 403: the node works, and this
-	// site will not serve it from here. It is not a failure and must not be shown
-	// as one, or a user would keep replacing a node that is fine.
+	// StatusRefused means the site answered with a refusal status: the node works,
+	// and this site will not serve it from here. It is not a failure and must not
+	// be shown as one, or a user would keep replacing a node that is fine.
+	//
+	// Which codes count as a refusal depends on the route. By default only 403 is
+	// one - a region block - because 401 is what an API answers to any request
+	// without a key, which is a healthy node. A route may name more; see
+	// ClassifyStatus.
 	StatusRefused Status = "refused"
 	// StatusTimeout means nothing answered before the deadline.
 	StatusTimeout Status = "timeout"
@@ -79,6 +84,11 @@ type HTTPProber struct {
 	ProxyAddr string
 	// Expected is the status description a successful answer matches.
 	Expected string
+	// Refused is the status description that means the site refused this node's
+	// location. Empty means 403 only, which is the region block a site sends and,
+	// by deliberate omission, not 401: 401 is what an API answers to a request with
+	// no key, and a node that gets 401 from api.openai.com is working.
+	Refused string
 	// Timeout bounds one request.
 	Timeout time.Duration
 	// Client may be supplied by a test; when nil, one is built from ProxyAddr.
@@ -97,8 +107,12 @@ type Target struct {
 	// URL is the site to ask. Empty falls back to a generate_204.
 	URL string
 	// Expected is the status description that means success for this route: "401",
-	// "200,204" or "200-299".
+	// "401/405", "200,204" or "200-299".
 	Expected string
+	// Refused is the status description that means the site refused this node's
+	// location. Empty means 403 only; a route may name others, but 401 is never
+	// assumed to be one.
+	Refused string
 }
 
 // RunTargets measures each target with a bounded number in flight, preserving order.
@@ -162,7 +176,8 @@ func RunTargets(ctx context.Context, targets []Target, concurrency int, fn func(
 // statusMatcher decides whether an answer counts as success.
 //
 // The descriptions are the ones the routing config already accepts, so a route's
-// expected status and its speed test agree: "401", "200,204", "200-299". An empty
+// expected status and its speed test agree: "401", "200,204", "200-299". mihomo also
+// writes a list with slashes ("401/405"), so both separators are understood. An empty
 // description means 2xx, which is what a generate_204 or a 200 page gives.
 type statusMatcher struct {
 	single  int
@@ -172,13 +187,16 @@ type statusMatcher struct {
 	generic bool
 }
 
+// statusListSeparator splits a status description on both separators the config uses.
+var statusListSeparator = func(r rune) bool { return r == ',' || r == '/' }
+
 func parseExpected(spec string) statusMatcher {
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
 		return statusMatcher{low: 200, high: 299, generic: true}
 	}
 	m := statusMatcher{set: map[int]bool{}}
-	for _, part := range strings.Split(spec, ",") {
+	for _, part := range strings.FieldsFunc(spec, statusListSeparator) {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -216,6 +234,44 @@ func (m statusMatcher) match(code int) bool {
 		return true
 	}
 	return m.low != 0 && code >= m.low && code <= m.high
+}
+
+// MatchesExpected reports whether code is an answer the route's expectation accepts.
+//
+// It is exported because the controller path classifies an answer it never sees: mihomo's
+// delay endpoint reports a delay for a match that Vane then has to label. Both paths must
+// agree on what "expected" means, so both ask this.
+func MatchesExpected(expected string, code int) bool {
+	return parseExpected(expected).match(code)
+}
+
+// DefaultRefusedStatus is the status description a route refuses on when it names none.
+//
+// 403 only. 401 is deliberately absent: an API answers 401 to any request without a key,
+// so a node that gets 401 from api.openai.com is working and calling it refused would send
+// a user replacing a node that is fine.
+const DefaultRefusedStatus = "403"
+
+// ClassifyStatus turns an answer into an outcome, in the order that matters.
+//
+// The expectation wins over the refusal. A route that expects 401 is healthy when it gets
+// one, and that must be decided before any refusal rule runs, or the two would disagree
+// about the same code.
+func ClassifyStatus(code int, expected, refused string) (Status, string) {
+	if MatchesExpected(expected, code) {
+		return StatusOK, ""
+	}
+	refusal := strings.TrimSpace(refused)
+	if refusal == "" {
+		refusal = DefaultRefusedStatus
+	}
+	if MatchesExpected(refusal, code) {
+		// The node reached the site, and the site refused the location. Calling it an
+		// error would send a user looking for a better node when the node is fine and
+		// the site is the constraint.
+		return StatusRefused, fmt.Sprintf("站点拒绝该节点位置（HTTP %d）", code)
+	}
+	return StatusError, fmt.Sprintf("非预期状态 HTTP %d", code)
 }
 
 // client returns the HTTP client to use, building one from ProxyAddr when needed.
@@ -296,20 +352,7 @@ func (p *HTTPProber) Probe(ctx context.Context, node, testURL string) (Result, e
 	result.DelayMs = int(elapsed / time.Millisecond)
 	result.HTTPStatus = resp.StatusCode
 
-	matcher := parseExpected(p.Expected)
-	switch {
-	case matcher.match(resp.StatusCode):
-		result.Status = StatusOK
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		// The distinction that makes this useful: the node reached the site, and the
-		// site refused the location. Calling it an error would send a user looking
-		// for a better node when the node is fine and the site is the constraint.
-		result.Status = StatusRefused
-		result.Error = fmt.Sprintf("站点拒绝该节点位置（HTTP %d）", resp.StatusCode)
-	default:
-		result.Status = StatusError
-		result.Error = fmt.Sprintf("非预期状态 HTTP %d", resp.StatusCode)
-	}
+	result.Status, result.Error = ClassifyStatus(resp.StatusCode, p.Expected, p.Refused)
 	return result, nil
 }
 

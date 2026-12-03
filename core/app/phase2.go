@@ -349,6 +349,7 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 					Node:     node,
 					URL:      testURL,
 					Expected: group.ExpectedStatus,
+					Refused:  group.RefusedStatus,
 				},
 			})
 		}
@@ -426,13 +427,18 @@ type controllerProber struct {
 // expected=403 turns the same node into a success. A node is not broken; the site is
 // refusing its location, and saying so is the difference between a useful list and a
 // misleading one.
+//
+// The expectation is tried first and alone, and 401 is never treated as a refusal unless
+// the route says it is. An API answers 401 to any request without a key, so a node that
+// gets 401 from api.openai.com is working; re-probing it as a refusal would report a
+// healthy node as a region block.
 func (p *controllerProber) probe(ctx context.Context, target probe.Target) probe.Result {
 	out := probe.Result{Node: target.Node, TestedAt: time.Now().UnixMilli()}
 	if target.URL == "" {
 		target.URL = "https://www.gstatic.com/generate_204"
 	}
 
-	// 1. The route's own expectation.
+	// 1. The route's own expectation. A match here is the answer, full stop.
 	delay, err := p.controller.TestDelay(ctx, target.Node, target.URL, p.timeout, target.Expected)
 	if err == nil && delay.Delay > 0 {
 		out.Status = probe.StatusOK
@@ -441,25 +447,26 @@ func (p *controllerProber) probe(ctx context.Context, target probe.Target) probe
 		return out
 	}
 
-	// The caller gave up: no point spending two more requests on its behalf.
+	// The caller gave up: no point spending more requests on its behalf.
 	if ctx.Err() != nil {
 		out.Status = probe.StatusTimeout
 		out.Error = "已取消"
 		return out
 	}
 
-	// 2. Was it a refusal rather than a failure? A 403 and a 401 mean different things
-	// about where the node is, so each is tried unless the route already expected it.
-	for _, code := range []string{"403", "401"} {
-		if strings.Contains(target.Expected, code) {
+	// 2. Was it a refusal rather than a failure? Only the codes this route names as a
+	// refusal are tried, and a code the route already expects is skipped: the two
+	// cannot both describe the same answer.
+	for _, code := range refusalCodes(target.Refused) {
+		if probe.MatchesExpected(target.Expected, code) {
 			continue
 		}
-		refused, refusedErr := p.controller.TestDelay(ctx, target.Node, target.URL, p.timeout, code)
+		refused, refusedErr := p.controller.TestDelay(ctx, target.Node, target.URL, p.timeout, strconv.Itoa(code))
 		if refusedErr == nil && refused.Delay > 0 {
 			out.Status = probe.StatusRefused
 			out.DelayMs = refused.Delay
-			out.HTTPStatus = expectedStatusNumber(code)
-			out.Error = fmt.Sprintf("站点拒绝该节点位置（HTTP %s）", code)
+			out.HTTPStatus = code
+			out.Error = fmt.Sprintf("站点拒绝该节点位置（HTTP %d）", code)
 			return out
 		}
 		if ctx.Err() != nil {
@@ -476,6 +483,41 @@ func (p *controllerProber) probe(ctx context.Context, target probe.Target) probe
 	out.Status = probe.StatusError
 	out.Error = "节点没有响应"
 	return out
+}
+
+// refusalCodes is the status codes worth re-probing as a refusal.
+//
+// A route that names none refuses on 403 alone: 403 is what a site sends to a place it
+// does not serve. 401 is deliberately not in the default, because an API answers 401 to
+// any request without a key and a node that gets one is healthy.
+func refusalCodes(refused string) []int {
+	spec := strings.TrimSpace(refused)
+	if spec == "" {
+		spec = probe.DefaultRefusedStatus
+	}
+	var codes []int
+	for _, part := range strings.FieldsFunc(spec, func(r rune) bool { return r == ',' || r == '/' }) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if lo, hi, ok := strings.Cut(part, "-"); ok {
+			low, errLow := strconv.Atoi(strings.TrimSpace(lo))
+			high, errHigh := strconv.Atoi(strings.TrimSpace(hi))
+			// A range is expanded only when it is small: re-probing 200 codes is not
+			// a speed test, it is a denial of service against the node.
+			if errLow == nil && errHigh == nil && low <= high && high-low < 16 {
+				for code := low; code <= high; code++ {
+					codes = append(codes, code)
+				}
+			}
+			continue
+		}
+		if code, err := strconv.Atoi(part); err == nil {
+			codes = append(codes, code)
+		}
+	}
+	return codes
 }
 
 // expectedStatusNumber reports the code an expectation describes, for the UI's badge.

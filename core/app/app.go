@@ -750,7 +750,7 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 
 	view := api.RouteView{
 		ID: g.ID, Name: g.Name, Action: g.Action, Policy: g.Policy,
-		TargetURL: g.TargetURL, ExpectedStatus: g.ExpectedStatus,
+		TargetURL: g.TargetURL, ExpectedStatus: g.ExpectedStatus, RefusedStatus: g.RefusedStatus,
 		Outbound:  routes.OutboundSelector(g.ID),
 		Locked:    g.Locked,
 		Builtin:   g.Builtin,

@@ -41,7 +41,10 @@ func TestProbeClassifiesAnswers(t *testing.T) {
 		{"a 204 is ok by default", http.StatusNoContent, "", StatusOK, false},
 		{"a 200 is ok by default", http.StatusOK, "", StatusOK, false},
 		{"an expected 401 is ok", http.StatusUnauthorized, "401", StatusOK, false},
-		{"a 401 is a refusal when 2xx was expected", http.StatusUnauthorized, "", StatusRefused, true},
+		// An API answers 401 to any request without a key. A node that gets one is
+		// working, so 401 is not a refusal unless the route says it is: only 403 is
+		// the default, and it is what a site sends to a place it does not serve.
+		{"a 401 is an error when 2xx was expected", http.StatusUnauthorized, "", StatusError, true},
 		{"a 403 is a refusal", http.StatusForbidden, "", StatusRefused, true},
 		{"a 403 stays a refusal even when 200 was named", http.StatusForbidden, "200", StatusRefused, true},
 		{"a 404 is an error", http.StatusNotFound, "", StatusError, true},
@@ -240,12 +243,79 @@ func TestParseExpectedHandlesTheDescriptionsTheConfigUses(t *testing.T) {
 		{"200,204", 201, false},
 		{"200-299", 250, true},
 		{"200-299", 300, false},
+		// mihomo writes a list with slashes, and a route copied from a mihomo config
+		// must not silently fall back to 2xx: that would report a 401-only API as
+		// broken on every node.
+		{"401/405", 401, true},
+		{"401/405", 405, true},
+		{"401/405", 403, false},
 		{"nonsense", 200, true}, // an unparseable spec falls back to 2xx, not to "never"
 	}
 	for _, tc := range cases {
 		if got := parseExpected(tc.spec).match(tc.code); got != tc.expect {
 			t.Errorf("parseExpected(%q).match(%d) = %v, want %v", tc.spec, tc.code, got, tc.expect)
 		}
+	}
+}
+
+// TestExpectedStatusWinsOverRefusal pins the precedence the whole fix is about.
+//
+// A probe URL that answers 401 to an unauthenticated request is healthy, but 401 used to
+// be classified as a refusal before the expectation was consulted. The result was a list
+// where every working node was marked "refused" and a user replaced them all.
+func TestExpectedStatusWinsOverRefusal(t *testing.T) {
+	cases := []struct {
+		name     string
+		expected string
+		refused  string
+		code     int
+		want     Status
+	}{
+		{"an expected 401 is ok, not refused", "401", "", http.StatusUnauthorized, StatusOK},
+		{"an expected 401/405 accepts 405", "401/405", "", http.StatusMethodNotAllowed, StatusOK},
+		{"a 403 is still a refusal", "", "", http.StatusForbidden, StatusRefused},
+		{"a 401 is an error by default", "", "", http.StatusUnauthorized, StatusError},
+		{"an explicit refusal code is honoured", "200", "401,403", http.StatusUnauthorized, StatusRefused},
+		// A route that expects 401 and also names it as a refusal must not be
+		// contradictory: the expectation is decided first, so 401 is ok.
+		{"the expectation is decided first", "401", "401", http.StatusUnauthorized, StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := ClassifyStatus(tc.code, tc.expected, tc.refused)
+			if got != tc.want {
+				t.Fatalf("ClassifyStatus(%d, %q, %q) = %q, want %q", tc.code, tc.expected, tc.refused, got, tc.want)
+			}
+			if tc.want != StatusOK && reason == "" {
+				t.Errorf("a %q result should explain itself", got)
+			}
+			if tc.want == StatusOK && reason != "" {
+				t.Errorf("an ok result should carry no reason, got %q", reason)
+			}
+		})
+	}
+}
+
+// TestProbeRefusedStatusField checks the field is actually plumbed through Probe, not only
+// through the pure classifier.
+func TestProbeRefusedStatusField(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	prober := directProber("", 5*time.Second)
+	prober.Refused = "401"
+
+	result, err := prober.Probe(context.Background(), "node-1", server.URL)
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if result.Status != StatusRefused {
+		t.Fatalf("status = %q, want refused (%+v)", result.Status, result)
+	}
+	if result.HTTPStatus != http.StatusUnauthorized {
+		t.Errorf("HTTPStatus = %d, want 401", result.HTTPStatus)
 	}
 }
 

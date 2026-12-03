@@ -188,9 +188,14 @@ type RouteView struct {
 	Name   string        `json:"name"`
 	Action config.Action `json:"action"`
 	Policy config.Policy `json:"policy"`
-	// TargetURL and ExpectedStatus are the group's probe.
+	// TargetURL, ExpectedStatus and RefusedStatus are the group's probe.
+	//
+	// RefusedStatus is separate from ExpectedStatus because the two are not opposites:
+	// an API answers 401 to a request with no key, so 401 is expected and a healthy
+	// answer. An empty RefusedStatus means 403 only.
 	TargetURL      string `json:"targetUrl"`
 	ExpectedStatus string `json:"expectedStatus,omitempty"`
+	RefusedStatus  string `json:"refusedStatus,omitempty"`
 
 	// Outbound is the compiled target name, for the controller's proxy table.
 	Outbound string `json:"outbound"`

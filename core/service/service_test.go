@@ -634,18 +634,20 @@ func TestPingReportsTheServiceState(t *testing.T) {
 type mockSCM struct {
 	mu        sync.Mutex
 	installed []string
+	userSIDs  []string
 	removed   int
 	status    SCMStatus
 	failWith  error
 }
 
-func (m *mockSCM) Install(exePath, _ string) error {
+func (m *mockSCM) Install(opts InstallOptions) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failWith != nil {
 		return m.failWith
 	}
-	m.installed = append(m.installed, exePath)
+	m.installed = append(m.installed, opts.ExePath)
+	m.userSIDs = append(m.userSIDs, opts.UserSID)
 	return nil
 }
 
@@ -671,7 +673,7 @@ func TestMockSCMCanBeDrivenWithoutTouchingTheMachine(t *testing.T) {
 	backend := &mockSCM{status: SCMStatus{Installed: true, Running: true}}
 	exe := filepath.Join(string(filepath.Separator), "Vane", "vane-service.exe")
 
-	if err := backend.Install(exe, "test"); err != nil {
+	if err := backend.Install(InstallOptions{ExePath: exe, Version: "test", UserSID: "S-1-5-21-1-2-3-1001"}); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 	status, _ := backend.Status()
