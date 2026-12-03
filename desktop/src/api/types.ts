@@ -98,6 +98,14 @@ export interface NodeView {
   delay: number
   failed: boolean
   selected: boolean
+  /** True when the site answered 401/403: the node works, the site refuses it. */
+  refused?: boolean
+  /** The answer the last probe got, 0 when there was none. */
+  httpStatus?: number
+  exitCountry?: string
+  exitColo?: string
+  /** "probe", "name" or "unknown": measured or guessed. */
+  exitSource?: string
 }
 
 /** One built-in rule set a group uses. */
@@ -177,9 +185,68 @@ export interface SyncConflictView {
   remoteHash: string
 }
 
+/** The machine's own network: the LAN and any overlay, kept direct. */
+export interface DevNetView {
+  enabled: boolean
+  tailscaleRunning: boolean
+  /** The MagicDNS suffix, "" when MagicDNS is off or absent. */
+  tailscaleSuffix?: string
+  peerCount: number
+  /** How many LAN entries are kept out of the tunnel. */
+  lanBypassCount: number
+  /** How many DIRECT rules the overlay contributes. */
+  ruleCount: number
+}
+
+/** The UWP loopback exemption state. */
+export interface UWPLoopbackView {
+  supported: boolean
+  total: number
+  exempted: number
+  error?: string
+}
+
+/** vane-service's registration and pipe state. */
+export interface ServiceStatusView {
+  installed: boolean
+  running: boolean
+  /** True when the pipe answered: the service is reachable now. */
+  pipeReady: boolean
+  version?: string
+  error?: string
+}
+
+/** Where a node appears from. */
+export interface ExitProbeResult {
+  node: string
+  country?: string
+  colo?: string
+  ip?: string
+  warp?: boolean
+  /** "probe", "name" or "unknown". */
+  source: string
+  at: number
+}
+
+/** Asks for a speed test. */
+export interface SpeedProbeRequest {
+  /** One group's nodes; "" means every proxy group. */
+  groupId?: string
+}
+
+/** Asks where one node exits. */
+export interface ExitProbeRequest {
+  node: string
+}
+
+/** Sends one program's traffic to one route group. */
+export interface AppRuleRequest {
+  groupId: string
+  process: string
+}
+
 /** The WebDAV state. */
-export interface SyncView {
-  configured: boolean
+export interface SyncView {  configured: boolean
   status: string
   lastSyncAt: number
   remoteHash: string
@@ -206,6 +273,12 @@ export interface Snapshot {
   counters: Counters
   speed: SpeedSample[]
   sync: SyncView
+  /** The machine's own network, kept direct. */
+  devnet: DevNetView
+  /** The UWP loopback exemption state. */
+  uwpLoopback: UWPLoopbackView
+  /** vane-service's state, which is what makes TUN possible. */
+  service: ServiceStatusView
   lockEffective: boolean
   lockWarning: string
   importedRouting: string
@@ -414,6 +487,8 @@ export interface ErrorResponse {
 /** Acknowledges a change with nothing else to say. */
 export interface OKResponse {
   ok: boolean
+  /** How many items a bulk action changed, for the one that reports it. */
+  added?: number
 }
 
 /** Acknowledges a change that worked but has something to say. */

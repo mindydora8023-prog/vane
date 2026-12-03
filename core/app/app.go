@@ -22,12 +22,15 @@ import (
 
 	"github.com/vane-proxy/vane/core/api"
 	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/devnet"
 	"github.com/vane-proxy/vane/core/engine"
 	"github.com/vane-proxy/vane/core/monitor"
 	"github.com/vane-proxy/vane/core/platform"
+	"github.com/vane-proxy/vane/core/probe"
 	"github.com/vane-proxy/vane/core/provider"
 	"github.com/vane-proxy/vane/core/routes"
 	"github.com/vane-proxy/vane/core/runtimeinfo"
+	"github.com/vane-proxy/vane/core/service"
 )
 
 // Options configure one run.
@@ -83,6 +86,21 @@ type App struct {
 	instanceID string
 	// revision increases with every mutation.
 	revision int64
+
+	// --- Phase 2A state, all of it cached so Snapshot never blocks -------------
+	// locator caches exit probes per node, in a file under the data directory.
+	locator *probe.Locator
+	// speedResults is the last speed test per node, keyed by group and name.
+	speedResults map[string]probe.Result
+	// devnetOverlay and devnetEnv are the machine's own network, rebuilt on request.
+	devnetOverlay devnet.Overlay
+	devnetEnv     devnet.Env
+	// uwp reads the loopback exemption state; uwpStatus is the cached answer.
+	uwp       *platform.LoopbackManager
+	uwpStatus platform.LoopbackStatus
+	// serviceCaller and serviceStatus are the elevated service's state, cached.
+	serviceCaller service.Caller
+	serviceStatus api.ServiceStatusView
 	// runtimePath is where runtime.json lives.
 	runtimePath string
 
@@ -149,7 +167,7 @@ func New(opts Options) (*App, error) {
 		return nil, fmt.Errorf("app: create engine dir: %w", err)
 	}
 
-	return &App{
+	a := &App{
 		opts:          opts,
 		store:         store,
 		driver:        engine.NewProcessDriver(),
@@ -162,7 +180,9 @@ func New(opts Options) (*App, error) {
 		subscribers:   map[int]chan api.Event{},
 		revision:      0,
 		todayAnchor:   time.Now(),
-	}, nil
+	}
+	a.initPhase2()
+	return a, nil
 }
 
 // Start brings up the engine, publishes runtime.json and starts the loops.
@@ -189,6 +209,10 @@ func (a *App) Start(ctx context.Context) error {
 	//
 	// The loops start now so the UI sees traffic as soon as it connects.
 	go a.tickLoop()
+
+	// The machine's own network and the service's state are needed from the first
+	// snapshot, so they are applied and cached here rather than on the first request.
+	a.startPhase2()
 
 	if !a.opts.NoSystemProxy {
 		go a.watchdogLoop()
@@ -276,12 +300,24 @@ func (a *App) startEngine(ctx context.Context) error {
 		ControllerSecret: secret,
 		PinnedNode:       local.FixedNodes,
 		ProviderNodes:    a.providerNodes,
+		DevNet:           a.devnetOverlay,
 	})
 	if err != nil {
 		return err
 	}
 
-	info, err := a.driver.Start(ctx, engine.RunConfig{
+	// Which driver runs the engine depends on what the config asks for. TUN needs the
+	// elevated service, because a TUN device needs rights this process does not have;
+	// everything else runs the engine directly.
+	//
+	// Under --no-system-proxy the service is never used: a development run must not be
+	// able to take the machine's traffic by installing a TUN device.
+	driver := a.driver
+	if local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN && !a.opts.NoSystemProxy {
+		driver = service.NewServiceDriver(a.opts.Version)
+	}
+
+	info, err := driver.Start(ctx, engine.RunConfig{
 		ConfigBytes:      res.ConfigYAML,
 		WorkDir:          a.workDir,
 		ControllerAddr:   controllerAddr,
@@ -560,6 +596,13 @@ func (a *App) Snapshot() *api.Snapshot {
 	engineErr := a.engineErr
 	res := a.compileResult
 	revision := a.revision
+	// The Phase 2A blocks are copied under the same lock that guards them: they are
+	// written by the background loop, and reading the fields directly below would be a
+	// race the snapshot path cannot afford.
+	devnetOverlay := a.devnetOverlay
+	devnetEnv := a.devnetEnv
+	uwpStatus := a.uwpStatus
+	serviceStatus := a.serviceStatus
 	a.mu.RUnlock()
 
 	shared := a.store.Shared()
@@ -585,6 +628,17 @@ func (a *App) Snapshot() *api.Snapshot {
 	if snap.Speed == nil {
 		snap.Speed = []monitor.Sample{}
 	}
+	// The Phase 2A blocks come from the copies taken under the lock above: this function
+	// runs once a second, so a pipe round-trip or a firewall enumeration here would be a
+	// stall in the overview.
+	snap.DevNet = devnetView(devnetOverlay, devnetEnv)
+	snap.UWPLoopback = api.UWPLoopbackView{
+		Supported: uwpStatus.Supported,
+		Total:     uwpStatus.Total,
+		Exempted:  uwpStatus.Exempted,
+		Error:     uwpStatus.Error,
+	}
+	snap.Service = serviceStatus
 	if res != nil {
 		snap.ImportedRouting = res.ImportedRouting
 	}
@@ -778,6 +832,14 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 						node.Delay = p.History[len(p.History)-1].Delay
 						node.Failed = node.Delay <= 0
 					}
+					// The probe's opinion, from the cache: a refusal is not a failure, and
+					// where the node exits is worth showing beside its delay.
+					refused, httpStatus, country, colo, source := a.nodeProbeView(g.ID, name)
+					node.Refused = refused
+					node.HTTPStatus = httpStatus
+					node.ExitCountry = country
+					node.ExitColo = colo
+					node.ExitSource = source
 					if node.Failed {
 						view.FailedNodes++
 					}
@@ -839,7 +901,7 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 	}
 
 	// TUN changes the compiled config, so the engine is reloaded either way.
-	if err := a.reload(ctxBackground()); err != nil {
+	if err := a.reloadBackground(); err != nil {
 		a.opts.Log.Printf("reload after takeover change: %v", err)
 	}
 	a.broadcastSnapshot()
@@ -987,7 +1049,7 @@ func (a *App) SetLock(groupID string, locked bool) (warning string, err error) {
 	}); err != nil {
 		return "", err
 	}
-	if err := a.reload(ctxBackground()); err != nil {
+	if err := a.reloadBackground(); err != nil {
 		return "", err
 	}
 	a.broadcastSnapshot()
@@ -1028,7 +1090,7 @@ func (a *App) Reorder(ids []string) error {
 	}); err != nil {
 		return err
 	}
-	return a.reload(ctxBackground())
+	return a.reloadBackground()
 }
 
 // AddRule adds a rule to a group.
@@ -1054,7 +1116,7 @@ func (a *App) AddRule(groupID, text string) (api.RuleView, error) {
 	}); err != nil {
 		return api.RuleView{}, err
 	}
-	if err := a.reload(ctxBackground()); err != nil {
+	if err := a.reloadBackground(); err != nil {
 		return api.RuleView{}, err
 	}
 	a.broadcastSnapshot()
@@ -1084,7 +1146,7 @@ func (a *App) RemoveRule(groupID, ruleID string) error {
 	}); err != nil {
 		return err
 	}
-	return a.reload(ctxBackground())
+	return a.reloadBackground()
 }
 
 // TestAddress answers where a host would go, using the same rule order the
@@ -1182,7 +1244,7 @@ func (a *App) Controller() *engine.Controller {
 
 // Reload recompiles and applies the config, for a change the API made through the
 // store rather than through an app operation.
-func (a *App) Reload() error { return a.reload(ctxBackground()) }
+func (a *App) Reload() error { return a.reloadBackground() }
 
 // Store exposes the settings, for the API's settings handlers.
 func (a *App) Store() *config.Store { return a.store }
@@ -1251,11 +1313,4 @@ func randomToken() string {
 func shortHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:4])
-}
-
-// ctxBackground is a convenience for mutations that do not have a request context,
-// with a bound so a wedged engine cannot hang a handler forever.
-func ctxBackground() context.Context {
-	ctx, _ := context.WithTimeout(context.Background(), 20*time.Second)
-	return ctx
 }

@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/devnet"
 )
 
 // Outbound names Vane writes for a route group. A proxied group gets a selector
@@ -63,6 +64,10 @@ type CompileInput struct {
 	// ProviderNodes maps a provider id to the node names it currently holds, so
 	// a fallback group can order them. It may be empty before the engine runs.
 	ProviderNodes map[string][]string
+	// DevNet is the machine's own network: the LAN and any overlay, as direct
+	// rules and TUN exclusions. It is empty when the machine has none, which is a
+	// normal state rather than an error.
+	DevNet devnet.Overlay
 }
 
 // GroupPlan is what the compiler did for one route group, for the UI to show.
@@ -120,6 +125,17 @@ type dnsConfig struct {
 	DefaultServer []string `yaml:"default-nameserver,omitempty"`
 	Nameserver    []string `yaml:"nameserver,omitempty"`
 	Fallback      []string `yaml:"fallback,omitempty"`
+	// FakeIPFilter keeps local names out of the fake-IP pool. A printer's name that
+	// resolved to 198.18.x.x would be unreachable, and it is the most common way a
+	// proxy breaks a home network.
+	FakeIPFilter []string `yaml:"fake-ip-filter,omitempty"`
+	// RespectRules makes a query follow the rules, so a name that a rule sends DIRECT
+	// is resolved by the system's own resolver rather than through a remote one.
+	RespectRules bool `yaml:"respect-rules,omitempty"`
+	// ProxyServerNameserver resolves the proxy servers' own names. mihomo refuses
+	// respect-rules without it: a rule-based query must not need the tunnel that is
+	// not up yet to find the node that would bring it up.
+	ProxyServerNameserver []string `yaml:"proxy-server-nameserver,omitempty"`
 }
 
 type tunConfig struct {
@@ -129,6 +145,10 @@ type tunConfig struct {
 	AutoDetectInterface bool     `yaml:"auto-detect-interface"`
 	StrictRoute         bool     `yaml:"strict-route,omitempty"`
 	DNSHijack           []string `yaml:"dns-hijack,omitempty"`
+	// RouteExcludeAddress keeps the TUN device away from the machine's own network.
+	// Without it, the LAN and a tailnet are routed into the tunnel: the printer stops
+	// answering and the SSH session through the tailnet drops.
+	RouteExcludeAddress []string `yaml:"route-exclude-address,omitempty"`
 }
 
 type profile struct {
@@ -218,16 +238,34 @@ func Compile(in CompileInput) (*CompileResult, error) {
 	// A TUN block on a machine that cannot provide a device makes the whole
 	// config fail to load, so it is written only when TUN is actually in use.
 	if local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN {
+		// A locked group under TUN is the one case where the lock can actually be kept,
+		// so strict-route is forced on: it is what makes the promise true rather than
+		// nominal, and a lock without it leaks exactly as a system proxy does.
+		strict := local.TUNStrictDNS || anyGroupLocked(shared)
+
 		cfg.TUN = &tunConfig{
 			Enable:              true,
 			Stack:               "mixed",
 			AutoRoute:           true,
 			AutoDetectInterface: true,
-			// strict-route is what stops a query to another adapter's resolver from
-			// slipping around the tunnel. It needs elevation, which TUN has.
-			StrictRoute: local.TUNStrictDNS,
-			DNSHijack:   []string{"any:53"},
+			StrictRoute:         strict,
+			// Both transports are hijacked: a resolver that is reached over TCP would
+			// otherwise answer from the machine's own network, which is the leak
+			// strict-route is meant to close.
+			DNSHijack:           []string{"any:53", "tcp://any:53"},
+			RouteExcludeAddress: in.DevNet.TunExclude,
 		}
+		// A query for a name a rule sends DIRECT should be answered by the system's
+		// resolver, not a remote one: the LAN's own DNS is the only one that knows its
+		// names.
+		cfg.DNS.RespectRules = true
+		// mihomo rejects respect-rules without this, and the reason is sound: a proxy
+		// server's own name has to be resolved before any rule can send traffic to it,
+		// so it must be resolved directly.
+		cfg.DNS.ProxyServerNameserver = []string{"223.5.5.5", "119.29.29.29"}
+	}
+	if len(in.DevNet.FakeIPFilter) > 0 {
+		cfg.DNS.FakeIPFilter = in.DevNet.FakeIPFilter
 	}
 
 	// A provider's own routing replaces Vane's, and only one can be in use. If it
@@ -275,10 +313,12 @@ func Compile(in CompileInput) (*CompileResult, error) {
 	return res, nil
 }
 
-// ruleLinesFor builds the rule lines in group order, with the per-app rules first.
-// The compiler and the address test both go through it, so what "test an address"
-// walks is exactly the order the engine was given.
-func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig) (lines []ruleLine, counts map[string]int, warnings []string) {
+// ruleLinesFor builds the rule lines in group order, with the machine's own network and
+// the per-app rules first.
+//
+// The compiler and the address test both go through it, so what "test an address" walks
+// is exactly the order the engine was given.
+func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRules []devnet.Rule) (lines []ruleLine, counts map[string]int, warnings []string) {
 	counts = map[string]int{}
 	for _, g := range shared.RouteGroups {
 		counts[g.ID] = 0
@@ -350,14 +390,50 @@ func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig) (lines [
 			Source: "app",
 		})
 	}
+
+	// The machine's own network goes after the per-app rules and before every scene
+	// group: a user who singled out a program meant it, and a printer that is sent to a
+	// node is a printer that is gone. These rules are already written as
+	// "TYPE,value,DIRECT" or "...DIRECT,no-resolve", so they are parsed back into the
+	// same shape the rest of this function builds.
+	for _, devnetRule := range devnetRules {
+		line, ok := parseDevNetRule(devnetRule.Text)
+		if !ok {
+			warnings = append(warnings,
+				fmt.Sprintf("本机网络：规则「%s」无法识别，已跳过。", devnetRule.Text))
+			continue
+		}
+		head = append(head, line)
+	}
 	return append(head, lines...), counts, warnings
+}
+
+// parseDevNetRule splits a devnet rule line into the shape the compiler writes.
+//
+// The devnet package produces complete lines because it also hands them to the UI; this
+// is the one place that has to understand both representations.
+func parseDevNetRule(text string) (ruleLine, bool) {
+	parts := strings.Split(text, ",")
+	if len(parts) < 2 {
+		return ruleLine{}, false
+	}
+	line := ruleLine{Type: strings.TrimSpace(parts[0]), Value: strings.TrimSpace(parts[1]), Target: "DIRECT", Source: "devnet"}
+	for _, option := range parts[2:] {
+		if strings.EqualFold(strings.TrimSpace(option), "no-resolve") {
+			line.NoResolve = true
+		}
+	}
+	if line.Type == "" || line.Value == "" {
+		return ruleLine{}, false
+	}
+	return line, true
 }
 
 // ExplainHost answers where a host would go, using the same rule order the
 // compiler produces. The UI's "test an address" calls this, so it cannot drift
 // from what the engine actually does.
 func ExplainHost(shared config.SharedConfig, local config.LocalConfig, host string) TestResult {
-	lines, _, _ := ruleLinesFor(shared, local)
+	lines, _, _ := ruleLinesFor(shared, local, nil)
 	groups := map[string]config.RouteGroupSpec{}
 	for _, g := range shared.RouteGroups {
 		groups[OutboundSelector(g.ID)] = g
@@ -378,7 +454,7 @@ func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult) e
 		cfg.ProxyProviders = providers
 	}
 
-	lines, counts, warnings := ruleLinesFor(shared, in.Local)
+	lines, counts, warnings := ruleLinesFor(shared, in.Local, in.DevNet.Rules)
 	res.Warnings = append(res.Warnings, warnings...)
 
 	cfg.ProxyGroups = nil
@@ -408,6 +484,19 @@ func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult) e
 	cfg.Rules = append(rules, "MATCH,"+outboundFor(def))
 	res.RuleCount = len(cfg.Rules)
 	return nil
+}
+
+// anyGroupLocked reports whether any group asked for an exit lock.
+//
+// It is the condition that forces strict-route on: a lock that cannot be kept is worse
+// than no lock, because it is a promise the UI would show as kept.
+func anyGroupLocked(shared config.SharedConfig) bool {
+	for _, group := range shared.RouteGroups {
+		if group.Locked {
+			return true
+		}
+	}
+	return false
 }
 
 // outboundFor is the target name a group's traffic goes to.

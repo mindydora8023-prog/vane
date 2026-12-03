@@ -229,6 +229,20 @@ type ProxyManager struct {
 	// status is the last measured state.
 	status EntryStatus
 	lastErr string
+	// extraBypass is the machine's own network: the LAN and any overlay, kept out of
+	// the proxy so a printer or a tailnet machine is reached directly.
+	extraBypass []string
+}
+
+// SetExtraBypass records the entries the machine's own network needs.
+//
+// It does not write the system proxy: the list is applied the next time the setting is
+// written, so a refresh does not re-point a setting the user may have changed by hand.
+func (m *ProxyManager) SetExtraBypass(entries []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.extraBypass = append([]string{}, entries...)
+	return nil
 }
 
 // NewProxyManager returns a manager for one machine.
@@ -260,13 +274,42 @@ func (m *ProxyManager) Status() (EntryStatus, string) {
 }
 
 // Target is the state Vane wants the machine to have: the local proxy, with the
-// standard bypass list.
+// recorded bypass list plus anything the caller adds for this write.
 func (m *ProxyManager) Target(extraBypass []string) SysProxyState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.targetLocked(extraBypass)
+}
+
+// targetLocked is Target for a caller that already holds the lock.
+func (m *ProxyManager) targetLocked(extraBypass []string) SysProxyState {
 	return SysProxyState{
 		Enabled: true,
 		Server:  fmt.Sprintf("127.0.0.1:%d", m.port),
-		Bypass:  FormatWindowsBypass(extraBypass),
+		Bypass:  FormatWindowsBypass(mergeBypass(m.extraBypass, extraBypass)),
 	}
+}
+
+// mergeBypass concatenates two lists, keeping the first occurrence of each entry.
+//
+// Order is preserved rather than sorted: the list is read by a human debugging a
+// machine's settings, and a LAN entry before an overlay entry is easier to follow than
+// alphabetical soup. Duplicates are dropped because WinINet's limit is characters, and a
+// repeated 12-character CIDR is a character budget spent on nothing.
+func mergeBypass(first, second []string) []string {
+	out := make([]string, 0, len(first)+len(second))
+	seen := map[string]bool{}
+	for _, list := range [][]string{first, second} {
+		for _, entry := range list {
+			entry = strings.TrimSpace(entry)
+			if entry == "" || seen[entry] {
+				continue
+			}
+			seen[entry] = true
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 // Enable saves the machine's current setting and points it at Vane.
@@ -286,11 +329,7 @@ func (m *ProxyManager) Enable(extraBypass []string) error {
 		return err
 	}
 
-	target := SysProxyState{
-		Enabled: true,
-		Server:  fmt.Sprintf("127.0.0.1:%d", m.port),
-		Bypass:  FormatWindowsBypass(extraBypass),
-	}
+	target := m.targetLocked(extraBypass)
 	if err := m.backend.Write(target); err != nil {
 		m.status, m.lastErr = EntryError, err.Error()
 		return fmt.Errorf("platform: set system proxy: %w", err)
@@ -370,11 +409,7 @@ func (m *ProxyManager) Repair(extraBypass []string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	target := SysProxyState{
-		Enabled: true,
-		Server:  fmt.Sprintf("127.0.0.1:%d", m.port),
-		Bypass:  FormatWindowsBypass(extraBypass),
-	}
+	target := m.targetLocked(extraBypass)
 	if err := m.backend.Write(target); err != nil {
 		m.status, m.lastErr = EntryError, err.Error()
 		return fmt.Errorf("platform: repair system proxy: %w", err)

@@ -1,0 +1,566 @@
+package app
+
+// The Phase 2A surface: probing, the machine's own network, per-app routing, UWP loopback
+// and the elevated service's state.
+//
+// One rule shapes this file: Snapshot() is called once a second and on every request, so
+// nothing in it may block. Everything expensive - a pipe round-trip, a FirewallAPI
+// enumeration, a `tailscale status` subprocess, a network probe - happens here on an
+// explicit call or a background timer, and Snapshot only reads the cached answer under
+// the app's own lock.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/vane-proxy/vane/core/api"
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/devnet"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/platform"
+	"github.com/vane-proxy/vane/core/probe"
+	"github.com/vane-proxy/vane/core/service"
+)
+
+// initPhase2 wires the Phase 2A pieces. It is called from New.
+func (a *App) initPhase2() {
+	// The overlay starts with the LAN only: reading a tailnet means running a program,
+	// which is not something a constructor does.
+	a.devnetOverlay = devnet.Build(devnet.Env{}, devnet.Options{})
+	a.locator = probe.NewLocator(a.opts.DataDir + "/exit-cache.json")
+	a.speedResults = map[string]probe.Result{}
+	a.uwp = platform.NewLoopbackManager(nil)
+	a.serviceCaller = service.PipeCaller{Timeout: 400 * time.Millisecond}
+	a.serviceStatus = api.ServiceStatusView{}
+}
+
+// startPhase2 applies the overlay and starts the background refreshes.
+func (a *App) startPhase2() {
+	// The system proxy's bypass list is the overlay's, minus what WinINet cannot take:
+	// an IPv6 literal in that list is either ignored or truncated mid-entry.
+	if !a.opts.NoSystemProxy {
+		if err := a.proxy.SetExtraBypass(a.devnetOverlay.WindowBypass()); err != nil {
+			a.opts.Log.Printf("apply the system proxy bypass list: %v", err)
+		}
+	}
+	go a.phase2Loop()
+}
+
+// phase2Loop refreshes the cached state that Snapshot reads.
+//
+// Ten seconds is the interval: service presence and UWP exemption counts change when the
+// user changes them, and a status card that lags ten seconds is not something anyone can
+// notice, while a pipe round-trip twice a second would be.
+func (a *App) phase2Loop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	a.refreshServiceStatus()
+	a.refreshUWPStatus()
+
+	for {
+		select {
+		case <-a.shutdownCh:
+			return
+		case <-ticker.C:
+			a.refreshServiceStatus()
+			a.refreshUWPStatus()
+		}
+	}
+}
+
+// refreshServiceStatus asks the pipe whether the service is there.
+//
+// It is a pipe ping with a short timeout, never a call to the Service Control Manager:
+// reading the SCM needs rights this process may not have, and a status card must not be
+// able to fail for that reason.
+func (a *App) refreshServiceStatus() {
+	next := api.ServiceStatusView{}
+	err := service.Ping(a.serviceCaller)
+	switch {
+	case err == nil:
+		next.PipeReady = true
+		next.Running = true
+		// A reachable pipe is proof of an installation: the pipe only exists because the
+		// service created it.
+		next.Installed = true
+	case errors.Is(err, service.ErrNoService):
+		// Not installed, or installed and stopped. Either way there is no pipe.
+	default:
+		next.Error = err.Error()
+	}
+
+	a.mu.Lock()
+	a.serviceStatus = next
+	a.mu.Unlock()
+}
+
+// refreshUWPStatus reads the loopback exemption state.
+//
+// Read-only: the enumeration needs no elevation, and nothing here changes the machine.
+// The call is made off the snapshot path precisely because it does touch the firewall
+// API.
+func (a *App) refreshUWPStatus() {
+	status := a.uwp.Status()
+	a.mu.Lock()
+	a.uwpStatus = status
+	a.mu.Unlock()
+}
+
+// ServiceStatus reports the service's state, refreshing it first.
+func (a *App) ServiceStatus() api.ServiceStatusView {
+	a.refreshServiceStatus()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.serviceStatus
+}
+
+// DevNetView describes the overlay for the UI.
+func (a *App) DevNetView() api.DevNetView {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return devnetView(a.devnetOverlay, a.devnetEnv)
+}
+
+// devnetView summarises an overlay for the UI.
+//
+// It counts rather than lists: the settings page shows "12 rules, 8 exclusions", and the
+// full lists would be hundreds of lines nobody reads.
+func devnetView(overlay devnet.Overlay, env devnet.Env) api.DevNetView {
+	view := api.DevNetView{
+		Enabled:          !overlay.Empty(),
+		TailscaleRunning: env.Tailscale.Running,
+		TailscaleSuffix:  env.Tailscale.Suffix,
+		PeerCount:        len(env.Tailscale.Peers),
+		RuleCount:        len(overlay.Rules),
+	}
+	// Counted from the bypass list, which is where the LAN and tailnet entries both land.
+	view.LanBypassCount = len(overlay.Bypass)
+	return view
+}
+
+// RefreshDevNet re-reads the machine's network and rebuilds the overlay.
+//
+// The engine is reloaded only when the overlay's fingerprint changed: a tailnet's status
+// is polled, and reloading on every read would drop connections for nothing.
+func (a *App) RefreshDevNet(ctx context.Context) (api.DevNetView, error) {
+	local := a.store.Local()
+	options := devnet.Options{
+		// The scenarios a user turned off, and the entries they added. Both live in
+		// local.json: what a machine's network is, is a fact about the machine.
+		Disabled: local.DevNetDisabled,
+		Extra:    local.DevNetExtra,
+	}
+
+	env, err := readDevNetEnv(ctx)
+	if err != nil {
+		// A failed read is not a reason to lose the LAN rules that already work.
+		a.opts.Log.Printf("devnet: %v", err)
+	}
+
+	overlay := devnet.Build(env, options)
+
+	a.mu.Lock()
+	previous := a.devnetOverlay.Fingerprint()
+	a.devnetOverlay = overlay
+	a.devnetEnv = env
+	a.mu.Unlock()
+
+	if !a.opts.NoSystemProxy {
+		if err := a.proxy.SetExtraBypass(overlay.WindowBypass()); err != nil {
+			a.opts.Log.Printf("apply the bypass list: %v", err)
+		}
+	}
+
+	if overlay.Fingerprint() != previous {
+		if err := a.reload(ctx); err != nil {
+			return devnetView(overlay, env), err
+		}
+	}
+
+	a.broadcastSnapshot()
+	return devnetView(overlay, env), nil
+}
+
+// readDevNetEnv reads the machine's network, treating a missing tailscale as no tailnet.
+func readDevNetEnv(ctx context.Context) (devnet.Env, error) {
+	runner := &execRunner{timeout: 2500 * time.Millisecond, ctx: ctx}
+	info, err := devnet.Detector{Runner: runner}.Tailscale()
+	if err != nil {
+		// tailscale not installed is the normal case on a machine without it: not an
+		// error, just an empty tailnet.
+		return devnet.Env{}, nil
+	}
+	return devnet.Env{Tailscale: info}, nil
+}
+
+// execRunner runs a command with a timeout.
+//
+// A timeout is not a detail: `tailscale status` on a tailnet that is reconnecting can
+// block, and a settings page must not hang because of it.
+type execRunner struct {
+	timeout time.Duration
+	ctx     context.Context
+}
+
+// Run executes the command and returns its stdout.
+func (r *execRunner) Run(name string, args ...string) ([]byte, error) {
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, name, args...)
+	return cmd.Output()
+}
+
+// AddAppRule sends one program's traffic to one route group.
+func (a *App) AddAppRule(groupID, process string) error {
+	process = strings.TrimSpace(process)
+	if process == "" {
+		return errors.New("app: no process name")
+	}
+	if _, ok := a.store.Shared().GroupByID(groupID); !ok {
+		return fmt.Errorf("app: no route group %q", groupID)
+	}
+
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		for i := range c.AppRules {
+			if strings.EqualFold(c.AppRules[i].Process, process) {
+				// Replacing rather than duplicating: a process can only go one way, and
+				// two rules for it would make which one wins a question about order.
+				// The index is used rather than the loop's copy, which would be written
+				// to a temporary and thrown away.
+				c.AppRules[i].GroupID = groupID
+				return nil
+			}
+		}
+		c.AppRules = append(c.AppRules, config.AppRule{GroupID: groupID, Process: process})
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if err := a.reloadBackground(); err != nil {
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// DeleteAppRule removes a program's rule.
+func (a *App) DeleteAppRule(process string) error {
+	removed := false
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		kept := c.AppRules[:0]
+		for _, rule := range c.AppRules {
+			if strings.EqualFold(rule.Process, process) {
+				removed = true
+				continue
+			}
+			kept = append(kept, rule)
+		}
+		c.AppRules = kept
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !removed {
+		return fmt.Errorf("app: no app rule for %q", process)
+	}
+
+	if err := a.reloadBackground(); err != nil {
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// ExemptUWPLoopback exempts every app container that is not exempted yet.
+//
+// It refuses under --no-system-proxy: the exemption is a machine-wide security setting,
+// and a development run must not be able to change it by pressing a button.
+func (a *App) ExemptUWPLoopback() (int, error) {
+	if a.opts.NoSystemProxy {
+		return 0, errors.New("app: 安全调试模式（--no-system-proxy）下禁止修改 UWP 回环豁免；" +
+			"这是整机级安全设置，开发运行不应改动它。")
+	}
+	added, err := a.uwp.ExemptAll()
+	if err != nil {
+		return 0, err
+	}
+	a.refreshUWPStatus()
+	a.broadcastSnapshot()
+	return added, nil
+}
+
+// ProbeSpeed measures the nodes of one group, or of every proxy group.
+//
+// Each target carries its own route's probe URL and expected status, which is the whole
+// point: a node is not "working", it is working for a particular site. A group whose
+// expected answer is 401 (an API that answers 401 to any unauthenticated request) treats
+// 401 as success, and a group whose expected answer is 204 treats it as a refusal.
+func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
+	a.mu.RLock()
+	controller := a.controller
+	engineErr := a.engineErr
+	a.mu.RUnlock()
+	if controller == nil || engineErr != "" {
+		return errors.New("app: the engine is not running, so there is nothing to test")
+	}
+
+	shared := a.store.Shared()
+	groups := shared.RouteGroups
+	if groupID != "" {
+		group, ok := shared.GroupByID(groupID)
+		if !ok {
+			return fmt.Errorf("app: no route group %q", groupID)
+		}
+		groups = []config.RouteGroupSpec{group}
+	}
+
+	// Each target remembers which group asked for it, because the same node can be
+	// measured differently for two groups: one expects 204, another expects 401.
+	type pending struct {
+		groupID string
+		target  probe.Target
+	}
+	var queue []pending
+	for _, group := range groups {
+		if group.Action != config.ActionProxy {
+			continue
+		}
+		testURL := group.TargetURL
+		if testURL == "" {
+			testURL = "https://www.gstatic.com/generate_204"
+		}
+		for _, node := range a.routeNodeNames(group) {
+			queue = append(queue, pending{
+				groupID: group.ID,
+				target: probe.Target{
+					Node:     node,
+					URL:      testURL,
+					Expected: group.ExpectedStatus,
+				},
+			})
+		}
+	}
+	if len(queue) == 0 {
+		return nil
+	}
+
+	targets := make([]probe.Target, len(queue))
+	for i, item := range queue {
+		targets[i] = item.target
+	}
+
+	concurrency := shared.General.SpeedTestConcurrency
+	if concurrency <= 0 {
+		concurrency = 8
+	}
+
+	prober := &controllerProber{controller: controller, timeout: 8 * time.Second}
+	results := probe.RunTargets(ctx, targets, concurrency, prober.probe)
+
+	for i, result := range results {
+		if i >= len(queue) {
+			break
+		}
+		group := queue[i].groupID
+		a.mu.Lock()
+		// Keyed by group and node, so each group sees its own verdict; the bare name is
+		// also kept for anything that looks a node up without a group.
+		a.speedResults[group+"\x00"+result.Node] = result
+		if _, taken := a.speedResults[result.Node]; !taken {
+			a.speedResults[result.Node] = result
+		}
+		a.mu.Unlock()
+	}
+
+	a.broadcastSnapshot()
+	return nil
+}
+
+// routeNodeNames lists a group's nodes as the engine reported them.
+func (a *App) routeNodeNames(group config.RouteGroupSpec) []string {
+	a.mu.RLock()
+	providerNodes := a.providerNodes
+	a.mu.RUnlock()
+
+	var names []string
+	for _, id := range group.ProviderFilter {
+		names = append(names, providerNodes[id]...)
+	}
+	if len(group.ProviderFilter) == 0 {
+		for _, nodes := range providerNodes {
+			names = append(names, nodes...)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// controllerProber measures a target through the engine's own controller.
+//
+// The controller is used rather than an HTTP client through the mixed port because it
+// reports which node answered: a request through the port would be routed by the
+// selector, which is a different question.
+type controllerProber struct {
+	controller *engine.Controller
+	timeout    time.Duration
+}
+
+// probe measures one target through the controller.
+//
+// mihomo's delay endpoint takes an `expected` status and answers with a delay only when
+// the site's answer matched it. That is what makes refusal detection possible: a request
+// that gets 403 where 204 was expected is reported as a failed delay, and re-probing with
+// expected=403 turns the same node into a success. A node is not broken; the site is
+// refusing its location, and saying so is the difference between a useful list and a
+// misleading one.
+func (p *controllerProber) probe(ctx context.Context, target probe.Target) probe.Result {
+	out := probe.Result{Node: target.Node, TestedAt: time.Now().UnixMilli()}
+	if target.URL == "" {
+		target.URL = "https://www.gstatic.com/generate_204"
+	}
+
+	// 1. The route's own expectation.
+	delay, err := p.controller.TestDelay(ctx, target.Node, target.URL, p.timeout, target.Expected)
+	if err == nil && delay.Delay > 0 {
+		out.Status = probe.StatusOK
+		out.DelayMs = delay.Delay
+		out.HTTPStatus = expectedStatusNumber(target.Expected)
+		return out
+	}
+
+	// The caller gave up: no point spending two more requests on its behalf.
+	if ctx.Err() != nil {
+		out.Status = probe.StatusTimeout
+		out.Error = "已取消"
+		return out
+	}
+
+	// 2. Was it a refusal rather than a failure? A 403 and a 401 mean different things
+	// about where the node is, so each is tried unless the route already expected it.
+	for _, code := range []string{"403", "401"} {
+		if strings.Contains(target.Expected, code) {
+			continue
+		}
+		refused, refusedErr := p.controller.TestDelay(ctx, target.Node, target.URL, p.timeout, code)
+		if refusedErr == nil && refused.Delay > 0 {
+			out.Status = probe.StatusRefused
+			out.DelayMs = refused.Delay
+			out.HTTPStatus = expectedStatusNumber(code)
+			out.Error = fmt.Sprintf("站点拒绝该节点位置（HTTP %s）", code)
+			return out
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+
+	// 3. Neither worked: it is a timeout or an outright failure.
+	if err != nil {
+		out.Status = classifyDelayError(err)
+		out.Error = err.Error()
+		return out
+	}
+	out.Status = probe.StatusError
+	out.Error = "节点没有响应"
+	return out
+}
+
+// expectedStatusNumber reports the code an expectation describes, for the UI's badge.
+//
+// An expectation like "200-299" reports its lower bound; an empty one reports 204, which
+// is what a generate_204 probe expects.
+func expectedStatusNumber(expected string) int {
+	expected = strings.TrimSpace(expected)
+	if expected == "" {
+		return 204
+	}
+	if code, err := strconv.Atoi(expected); err == nil {
+		return code
+	}
+	if lo, _, ok := strings.Cut(expected, "-"); ok {
+		if code, err := strconv.Atoi(strings.TrimSpace(lo)); err == nil {
+			return code
+		}
+	}
+	return 0
+}
+
+// classifyDelayError turns a controller error into a probe status.
+func classifyDelayError(err error) probe.Status {
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "timeout") || strings.Contains(message, "deadline"):
+		return probe.StatusTimeout
+	default:
+		return probe.StatusError
+	}
+}
+
+// ProbeExit asks where a node appears from.
+func (a *App) ProbeExit(ctx context.Context, node string) (api.ExitProbeResult, error) {
+	node = strings.TrimSpace(node)
+	if node == "" {
+		return api.ExitProbeResult{}, errors.New("app: no node named")
+	}
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", a.mixedPort())
+	info, err := a.locator.Probe(ctx, node, proxyAddr)
+	if err != nil {
+		// A failed probe still has an answer worth returning: the guess from the name,
+		// labelled as a guess.
+		guess := a.locator.Guess(node, node)
+		return exitProbeResult(node, guess), err
+	}
+	a.broadcastSnapshot()
+	return exitProbeResult(node, info), nil
+}
+
+// exitProbeResult converts a probe result to the API's shape.
+func exitProbeResult(node string, info probe.ExitInfo) api.ExitProbeResult {
+	return api.ExitProbeResult{
+		Node:    node,
+		Country: info.Country,
+		Colo:    info.Colo,
+		IP:      info.IP,
+		WARP:    info.WARP,
+		Source:  info.Source,
+		At:      info.At,
+	}
+}
+
+// nodeProbeView fills a node's probe fields from the cache for one route group.
+//
+// It is called from Snapshot, so it must not touch the network: every value here comes
+// from a map or the locator's in-memory cache. The group is part of the key because the
+// same node can be usable for one route and refused by another.
+func (a *App) nodeProbeView(groupID, name string) (refused bool, httpStatus int, country, colo, source string) {
+	a.mu.RLock()
+	result, ok := a.speedResults[groupID+"\x00"+name]
+	if !ok {
+		result, ok = a.speedResults[name]
+	}
+	a.mu.RUnlock()
+
+	if ok {
+		refused = result.Status == probe.StatusRefused
+		httpStatus = result.HTTPStatus
+	}
+
+	// A country from a probe is a measurement; from the name it is a guess, and the UI
+	// shows the difference.
+	info := a.locator.Guess(name, name)
+	return refused, httpStatus, info.Country, info.Colo, info.Source
+}

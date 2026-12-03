@@ -32,6 +32,16 @@ type fakeApp struct {
 	calls []string
 	// lockWarning is what SetLock returns, for the boundary test.
 	lockWarning string
+
+	// Phase 2A answers and failures, one field per endpoint.
+	probeSpeedErr    error
+	probeExitErr     error
+	refreshDevNetErr error
+	appRuleErr       error
+	loopbackErr      error
+	loopbackAdded    int
+	devnet           DevNetView
+	service          ServiceStatusView
 }
 
 // record appends one call.
@@ -39,6 +49,54 @@ func (f *fakeApp) record(call string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, call)
+}
+
+// --- Phase 2A methods --------------------------------------------------------
+//
+// The fake records each one and answers with in-memory state, so the server's tests can
+// check the HTTP surface without an engine, a pipe or a firewall.
+
+func (f *fakeApp) ProbeSpeed(_ context.Context, groupID string) error {
+	f.record("ProbeSpeed:" + groupID)
+	return f.probeSpeedErr
+}
+
+func (f *fakeApp) ProbeExit(_ context.Context, node string) (ExitProbeResult, error) {
+	f.record("ProbeExit:" + node)
+	if f.probeExitErr != nil {
+		return ExitProbeResult{Node: node, Country: "HK", Source: "name"}, f.probeExitErr
+	}
+	return ExitProbeResult{Node: node, Country: "DE", Colo: "FRA", IP: "198.51.100.7", Source: "probe", At: 1}, nil
+}
+
+func (f *fakeApp) DevNetView() DevNetView {
+	f.record("DevNetView")
+	return f.devnet
+}
+
+func (f *fakeApp) RefreshDevNet(_ context.Context) (DevNetView, error) {
+	f.record("RefreshDevNet")
+	return f.devnet, f.refreshDevNetErr
+}
+
+func (f *fakeApp) AddAppRule(groupID, process string) error {
+	f.record("AddAppRule:" + groupID + ":" + process)
+	return f.appRuleErr
+}
+
+func (f *fakeApp) DeleteAppRule(process string) error {
+	f.record("DeleteAppRule:" + process)
+	return f.appRuleErr
+}
+
+func (f *fakeApp) ExemptUWPLoopback() (int, error) {
+	f.record("ExemptUWPLoopback")
+	return f.loopbackAdded, f.loopbackErr
+}
+
+func (f *fakeApp) ServiceStatus() ServiceStatusView {
+	f.record("ServiceStatus")
+	return f.service
 }
 
 // callsSnapshot returns a copy of the recorded calls.

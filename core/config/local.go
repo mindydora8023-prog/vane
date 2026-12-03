@@ -78,6 +78,12 @@ type LocalConfig struct {
 	// stops queries to other adapters' resolvers from leaking around the
 	// tunnel.
 	TUNStrictDNS bool `json:"tunStrictDns"`
+	// DevNetDisabled turns off one of the built-in "keep the machine's own network
+	// direct" scenarios by id: "lan" or "tailscale". It is local because a machine's
+	// network is a fact about that machine.
+	DevNetDisabled []string `json:"devnetDisabled,omitempty"`
+	// DevNetExtra are suffixes and CIDRs the user added by hand.
+	DevNetExtra []string `json:"devnetExtra,omitempty"`
 	// ThemeOverride is "light", "dark" or "system".
 	ThemeOverride string `json:"themeOverride,omitempty"`
 	// DefaultMixedPort is what a fresh install uses.

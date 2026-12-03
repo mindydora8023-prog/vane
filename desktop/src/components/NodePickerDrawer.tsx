@@ -10,7 +10,7 @@
  * line that shows the delay does.
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { TargetAuto, TargetFallback, type Policy, type RouteView } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useTickStore, useUIStore } from '../store/stores'
@@ -46,6 +46,44 @@ export function NodePickerDrawer({ route, onClose }: { route: RouteView; onClose
   const showToast = useUIStore((state) => state.showToast)
   const [filter, setFilter] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
+  const [testing, setTesting] = useState(false)
+
+  /**
+   * runSpeedTest measures this group's nodes.
+   *
+   * The results come back through the snapshot, not as a return value: a node's verdict
+   * belongs to the group, and the list has to repaint with badges rather than with a
+   * one-off message.
+   */
+  const runSpeedTest = useCallback(async () => {
+    setTesting(true)
+    try {
+      await api.probeSpeed(current.id)
+      showToast('ok', '测速完成')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '测速失败')
+    } finally {
+      setTesting(false)
+    }
+  }, [current.id, showToast])
+
+  /** probeExit asks where one node appears from, through Cloudflare's trace. */
+  const probeExit = async (node: string) => {
+    setBusy(`exit:${node}`)
+    try {
+      const result = await api.probeExit(node)
+      // The answer can be a guess from the name, and saying which is the difference
+      // between information and a plausible-looking error.
+      const where = result.country
+        ? `${result.country}${result.colo ? ` · ${result.colo}` : ''}${result.ip ? ` · ${result.ip}` : ''}`
+        : '未知'
+      showToast('ok', result.source === 'probe' ? `出口 ${where}` : `出口推测 ${where}（未实测）`)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '出口探测失败')
+    } finally {
+      setBusy(null)
+    }
+  }
 
   // Escape closes, which is the reflex for a drawer.
   useEffect(() => {
@@ -145,11 +183,20 @@ export function NodePickerDrawer({ route, onClose }: { route: RouteView; onClose
               <LiveNode routeId={current.id} fallbackNode={current.currentNode} />
             </span>
           </div>
-          <Button small variant="ghost" onClick={onClose} title="关闭">
-            关闭
-          </Button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Button
+              small
+              disabled={testing}
+              title="对这个路由组的节点测速。站点返回 401/403 会标记为「拒绝」，而不是失败。"
+              onClick={runSpeedTest}
+            >
+              {testing ? '测速中…' : '测速'}
+            </Button>
+            <Button small variant="ghost" onClick={onClose} title="关闭">
+              关闭
+            </Button>
+          </div>
         </header>
-
         <div style={{ padding: '9px 12px', borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 9 }}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>策略</span>
@@ -305,10 +352,50 @@ export function NodePickerDrawer({ route, onClose }: { route: RouteView; onClose
                     {node.name}
                   </span>
                   {node.provider ? <Pill>{node.provider}</Pill> : null}
-                  {node.failed ? <Pill colour="var(--danger)">失败</Pill> : null}
+                  {/* A refusal is not a failure: the node reached the site and the site
+                      said no. Showing it as 失败 would send a user replacing a node that
+                      works for everything else. */}
+                  {node.refused ? (
+                    <Pill colour="var(--warn)" title="站点拒绝该节点位置；节点本身可用">
+                      {node.httpStatus || 403} 拒绝
+                    </Pill>
+                  ) : node.failed ? (
+                    <Pill colour="var(--danger)">失败</Pill>
+                  ) : null}
+                  {node.exitCountry ? (
+                    <Pill
+                      title={node.exitSource === 'probe' ? 'Cloudflare 实测出口' : '按节点名称推测，未实测'}
+                    >
+                      {node.exitCountry}
+                      {node.exitColo ? `·${node.exitColo}` : ''}
+                    </Pill>
+                  ) : null}
                 </span>
-                <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)', flex: 'none' }}>
-                  {formatDelay(node.delay)}
+                <span style={{ display: 'flex', alignItems: 'center', gap: 5, flex: 'none' }}>
+                  <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
+                    {formatDelay(node.delay)}
+                  </span>
+                  <button
+                    type="button"
+                    title="通过 Cloudflare 实测该节点的出口"
+                    disabled={busy === `exit:${node.name}`}
+                    onClick={(event) => {
+                      // The row itself selects the node; this button must not.
+                      event.stopPropagation()
+                      void probeExit(node.name)
+                    }}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--text-faint)',
+                      cursor: 'pointer',
+                      fontSize: 10,
+                      padding: 0,
+                      lineHeight: 1,
+                    }}
+                  >
+                    出口
+                  </button>
                 </span>
               </button>
             )

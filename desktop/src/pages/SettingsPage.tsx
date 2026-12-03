@@ -15,6 +15,7 @@ import type { SettingsView, TakeoverMethod } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import { Button, Empty, Pill, Section, inputStyle } from '../components/primitives'
+import { Phase2Cards } from './SettingsPhase2'
 
 type ThemeChoice = 'system' | 'light' | 'dark'
 
@@ -239,8 +240,7 @@ export function SettingsPage() {
       <Section
         title="WebDAV 同步"
         right={<Pill colour="var(--text-faint)">Phase 2</Pill>}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
+      >        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <span style={{ color: 'var(--text-muted)' }}>状态</span>
             <span>{sync?.configured ? sync.status || '已配置' : '未配置'}</span>
@@ -264,6 +264,7 @@ export function SettingsPage() {
           </span>
         </div>
       </Section>
+      <Phase2Cards />
     </div>
   )
 

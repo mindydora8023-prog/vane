@@ -11,8 +11,11 @@
 
 import { invoke } from '@tauri-apps/api/core'
 import type {
+  AppRule,
   ConnectionsView,
+  DevNetView,
   Event,
+  ExitProbeResult,
   LocalSettingsPatch,
   LogsView,
   ModeRequest,
@@ -28,6 +31,7 @@ import type {
   RuleTestResult,
   RuleView,
   SelectNodeRequest,
+  ServiceStatusView,
   SettingsView,
   SharedSettingsPatch,
   Snapshot,
@@ -196,6 +200,30 @@ export const api = {
   /** Connections and logs. */
   closeConnection: (id: string) => del<OKResponse>(`/v1/connections/${id}`),
   closeAllConnections: () => del<OKResponse>('/v1/connections'),
+
+  /**
+   * Probing.
+   *
+   * The speed test is a POST because it is slow: it makes one request per node with a
+   * bounded number in flight, and a GET that takes ten seconds is a GET some cache or
+   * proxy will retry.
+   */
+  probeSpeed: (groupId?: string) =>
+    post<OKResponse>('/v1/probe/speed', groupId ? { groupId } : {}),
+  probeExit: (node: string) => post<ExitProbeResult>('/v1/probe/exit', { node }),
+
+  /** The machine's own network. */
+  devnet: () => get<DevNetView>('/v1/devnet'),
+  refreshDevNet: () => post<DevNetView>('/v1/devnet/refresh'),
+
+  /** Per-app routing, which lives in this device's local.json. */
+  appRules: () => get<AppRule[]>('/v1/app-rules'),
+  addAppRule: (groupId: string, process: string) => post<OKResponse>('/v1/app-rules', { groupId, process }),
+  deleteAppRule: (process: string) => del<OKResponse>(`/v1/app-rules/${encodeURIComponent(process)}`),
+
+  /** UWP loopback, and the elevated service. */
+  exemptUWPLoopback: () => post<OKResponse>('/v1/uwp/loopback/exempt'),
+  serviceStatus: () => get<ServiceStatusView>('/v1/service/status'),
 
   /** Settings. */
   patchLocal: (body: LocalSettingsPatch) => patch<SettingsView>('/v1/settings/local', body),

@@ -70,6 +70,24 @@ type App interface {
 	Reload() error
 	// BroadcastSnapshot pushes the new state to every connected UI.
 	BroadcastSnapshot()
+
+	// --- Phase 2A ------------------------------------------------------------
+	// ProbeSpeed measures the nodes of one group, or of every proxy group.
+	ProbeSpeed(ctx context.Context, groupID string) error
+	// ProbeExit asks where one node appears from.
+	ProbeExit(ctx context.Context, node string) (ExitProbeResult, error)
+	// DevNetView summarises the machine's own network overlay.
+	DevNetView() DevNetView
+	// RefreshDevNet re-reads the machine's network and rebuilds the overlay.
+	RefreshDevNet(ctx context.Context) (DevNetView, error)
+	// AddAppRule sends one program's traffic to one route group.
+	AddAppRule(groupID, process string) error
+	// DeleteAppRule removes a program's rule.
+	DeleteAppRule(process string) error
+	// ExemptUWPLoopback exempts the app containers that cannot reach loopback.
+	ExemptUWPLoopback() (int, error)
+	// ServiceStatus reports the elevated service's state.
+	ServiceStatus() ServiceStatusView
 }
 
 // NewServer returns a server for app. The token is required: an API with no token
@@ -148,6 +166,17 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/v1/settings/", s.auth(s.handleSettingsByScope))
 	mux.HandleFunc("/v1/shutdown", s.auth(s.handleShutdown))
+
+	// Phase 2A: probing, the machine's own network, per-app routing, UWP loopback and
+	// the elevated service's state.
+	mux.HandleFunc("/v1/probe/speed", s.auth(s.handleProbeSpeed))
+	mux.HandleFunc("/v1/probe/exit", s.auth(s.handleProbeExit))
+	mux.HandleFunc("/v1/devnet", s.auth(s.handleDevNet))
+	mux.HandleFunc("/v1/devnet/refresh", s.auth(s.handleDevNetRefresh))
+	mux.HandleFunc("/v1/app-rules", s.auth(s.handleAppRules))
+	mux.HandleFunc("/v1/app-rules/", s.auth(s.handleAppRuleByProcess))
+	mux.HandleFunc("/v1/uwp/loopback/exempt", s.auth(s.handleExemptLoopback))
+	mux.HandleFunc("/v1/service/status", s.auth(s.handleServiceStatus))
 
 	// CORS wraps the whole router: a preflight must be answered before auth, and
 	// every response to a local page needs the origin header.

@@ -100,6 +100,13 @@ type Snapshot struct {
 	// the UI's shape does not change when sync arrives.
 	Sync SyncView `json:"sync"`
 
+	// DevNet is the machine's own network: the LAN and any overlay, kept direct.
+	DevNet DevNetView `json:"devnet"`
+	// UWPLoopback is the UWP loopback exemption state.
+	UWPLoopback UWPLoopbackView `json:"uwpLoopback"`
+	// Service is vane-service's state, which is what makes TUN possible.
+	Service ServiceStatusView `json:"service"`
+
 	// LockEffective reports whether exit locks are actually enforceable, which
 	// depends on the takeover method. The UI must not claim otherwise.
 	LockEffective bool   `json:"lockEffective"`
@@ -227,6 +234,20 @@ type NodeView struct {
 	Failed bool `json:"failed"`
 	// Selected is true for the node the group is using.
 	Selected bool `json:"selected"`
+
+	// Refused is true when the site answered 401 or 403 through this node. That is not
+	// a failure - the node works and this site will not serve it from here - and
+	// showing it as one would send a user replacing a node that is fine.
+	Refused bool `json:"refused,omitempty"`
+	// HTTPStatus is the answer the last probe got, 0 when there was none. It is what
+	// distinguishes "403" from "401" and both from a timeout.
+	HTTPStatus int `json:"httpStatus,omitempty"`
+
+	// ExitCountry and ExitColo are where the node appears from, as the exit probe saw
+	// it. ExitSource says whether that was measured or guessed from the name.
+	ExitCountry string `json:"exitCountry,omitempty"`
+	ExitColo    string `json:"exitColo,omitempty"`
+	ExitSource  string `json:"exitSource,omitempty"`
 }
 
 // ServiceView is one built-in rule set a group uses.
@@ -278,6 +299,68 @@ type SyncView struct {
 	Conflict *SyncConflictView `json:"conflict,omitempty"`
 	CanUndo  bool              `json:"canUndo"`
 	Message  string            `json:"lastMessage,omitempty"`
+}
+
+// DevNetView is the machine's own network as the overlay compiler sees it.
+type DevNetView struct {
+	// Enabled is false when every scenario is switched off.
+	Enabled bool `json:"enabled"`
+	// TailscaleRunning is true when a tailnet is up and its peers are in the overlay.
+	TailscaleRunning bool `json:"tailscaleRunning"`
+	// TailscaleSuffix is the MagicDNS suffix, "" when MagicDNS is off or absent.
+	TailscaleSuffix string `json:"tailscaleSuffix,omitempty"`
+	PeerCount       int    `json:"peerCount"`
+	// LanBypassCount is how many LAN entries are kept out of the tunnel.
+	LanBypassCount int `json:"lanBypassCount"`
+	// RuleCount is how many DIRECT rules the overlay contributes.
+	RuleCount int `json:"ruleCount"`
+}
+
+// UWPLoopbackView is the UWP loopback exemption state.
+type UWPLoopbackView struct {
+	Supported bool `json:"supported"`
+	Total     int  `json:"total"`
+	Exempted  int  `json:"exempted"`
+	// Error is why the state could not be read, when it could not.
+	Error string `json:"error,omitempty"`
+}
+
+// ServiceStatusView is vane-service's registration and pipe state.
+type ServiceStatusView struct {
+	Installed bool   `json:"installed"`
+	Running   bool   `json:"running"`
+	PipeReady bool   `json:"pipeReady"`
+	Version   string `json:"version,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// ExitProbeResult is where a node appears from.
+type ExitProbeResult struct {
+	Node    string `json:"node"`
+	Country string `json:"country,omitempty"`
+	Colo    string `json:"colo,omitempty"`
+	IP      string `json:"ip,omitempty"`
+	WARP    bool   `json:"warp,omitempty"`
+	// Source is "probe", "name" or "unknown".
+	Source string `json:"source"`
+	At     int64  `json:"at"`
+}
+
+// SpeedProbeRequest asks for a speed test.
+type SpeedProbeRequest struct {
+	// GroupID limits the test to one group's nodes; "" means every proxy group.
+	GroupID string `json:"groupId,omitempty"`
+}
+
+// ExitProbeRequest asks where one node exits.
+type ExitProbeRequest struct {
+	Node string `json:"node"`
+}
+
+// AppRuleRequest sends one program's traffic to one route group.
+type AppRuleRequest struct {
+	GroupID string `json:"groupId"`
+	Process string `json:"process"`
 }
 
 // SyncConflictView is the choice a conflict asks for.
@@ -503,6 +586,10 @@ type ErrorResponse struct {
 // OKResponse acknowledges a change that has nothing else to say.
 type OKResponse struct {
 	OK bool `json:"ok"`
+	// Added is how many items a bulk action changed, for the one that reports it
+	// (the UWP loopback exemption). Zero is a normal answer: it means the machine was
+	// already in the state the caller wanted.
+	Added int `json:"added,omitempty"`
 }
 
 // WarningResponse acknowledges a change that worked but has something to say,

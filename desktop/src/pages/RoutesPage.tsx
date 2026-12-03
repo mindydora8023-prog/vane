@@ -9,8 +9,8 @@
  * leaves - so the switch records the intent and the notice says the rest.
  */
 
-import { useMemo, useState, type CSSProperties } from 'react'
-import type { Action, Policy, RuleTestResult, RouteView } from '../api/types'
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import type { Action, AppRule, Policy, RuleTestResult, RouteView } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import { Button, Empty, Pill, Section, inputStyle } from '../components/primitives'
@@ -48,6 +48,25 @@ export function RoutesPage() {
   const [setName, setSetName] = useState('')
   const [setUrl, setSetUrl] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
+
+  // Per-app rules are local.json's, so they are read from the settings rather than from
+  // the compiled snapshot: they are a fact about this machine, not about the config.
+  const [appRules, setAppRules] = useState<AppRule[]>([])
+  const [appProcess, setAppProcess] = useState('')
+  const [appGroup, setAppGroup] = useState('')
+
+  const reloadAppRules = useCallback(async () => {
+    try {
+      setAppRules(await api.appRules())
+    } catch {
+      // A read failure leaves the list as it was; the add and delete paths report their
+      // own errors, and an empty table would suggest the rules were lost.
+    }
+  }, [])
+
+  useEffect(() => {
+    void reloadAppRules()
+  }, [reloadAppRules])
 
   const selected = useMemo(() => {
     if (routes.length === 0) return null
@@ -116,6 +135,42 @@ export function RoutesPage() {
       else showToast('ok', locked ? '已锁定出口' : '已解除锁定')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '修改锁定失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  /** addAppRule sends one program's traffic to one route group, on this device only. */
+  const addAppRule = async () => {
+    const process = appProcess.trim()
+    if (!process) return
+    const groupId = appGroup || routes[0]?.id
+    if (!groupId) {
+      showToast('error', '还没有路由组')
+      return
+    }
+    setBusy('app:add')
+    try {
+      await api.addAppRule(groupId, process)
+      setAppProcess('')
+      await reloadAppRules()
+      showToast('ok', `已让 ${process} 走该路由组`)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '添加失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  /** removeAppRule deletes one program's rule. */
+  const removeAppRule = async (process: string) => {
+    setBusy(`app:${process}`)
+    try {
+      await api.deleteAppRule(process)
+      await reloadAppRules()
+      showToast('ok', `已删除 ${process} 的规则`)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '删除失败')
     } finally {
       setBusy(null)
     }
@@ -451,6 +506,82 @@ export function RoutesPage() {
                   >
                     添加
                   </Button>
+                </div>
+              </div>
+            </Section>
+
+            <Section
+              title="按进程分流（本机）"
+              right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>local.json · 不参与同步</span>}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {appRules.length === 0 ? (
+                  <Empty>还没有按进程的规则；所有程序都按域名规则走。</Empty>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column' }}>
+                    {appRules.map((rule) => (
+                      <div
+                        key={rule.process}
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '1fr 110px 26px',
+                          gap: 6,
+                          alignItems: 'center',
+                          padding: '3px 0',
+                          borderBottom: '1px solid var(--border)',
+                        }}
+                      >
+                        <span
+                          className="mono selectable"
+                          style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        >
+                          {rule.process}
+                        </span>
+                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          {routes.find((route) => route.id === rule.groupId)?.name ?? rule.groupId}
+                        </span>
+                        <button
+                          type="button"
+                          title="删除这条按进程的规则"
+                          onClick={() => void removeAppRule(rule.process)}
+                          style={iconButtonStyle}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <input
+                    style={{ ...inputStyle, flex: '0 1 160px', fontFamily: 'var(--font-mono)' }}
+                    placeholder="cursor.exe"
+                    value={appProcess}
+                    spellCheck={false}
+                    onChange={(event) => setAppProcess(event.target.value)}
+                  />
+                  <select
+                    value={appGroup || routes[0]?.id || ''}
+                    onChange={(event) => setAppGroup(event.target.value)}
+                    style={{ ...inputStyle, padding: '3px 6px', flex: '0 1 140px' }}
+                  >
+                    {routes.map((route) => (
+                      <option key={route.id} value={route.id}>
+                        {route.name}
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    small
+                    disabled={!appProcess.trim() || busy === 'app:add'}
+                    onClick={() => void addAppRule()}
+                  >
+                    添加
+                  </Button>
+                  <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>
+                    进程名匹配的是可执行文件名，Windows 上不区分大小写。
+                  </span>
                 </div>
               </div>
             </Section>
