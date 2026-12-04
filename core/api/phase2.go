@@ -109,7 +109,10 @@ func (s *Server) handleDevNetRefresh(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAppRules(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, s.app.Store().Local().AppRules)
+		// The same contract as the settings view: an empty list is [], never null.
+		// A nil slice here became "null", and the routes page threw on
+		// appRules.length the moment it mounted - a white window with no message.
+		writeJSON(w, nonNil(s.app.Store().Local().AppRules))
 
 	case http.MethodPost:
 		var req AppRuleRequest

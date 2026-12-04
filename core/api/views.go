@@ -28,9 +28,12 @@ func settingsView(a App) SettingsView {
 			Mode:           ProxyMode(local.Mode),
 			TUNStrictDNS:   local.TUNStrictDNS,
 			ThemeOverride:  local.ThemeOverride,
-			AppRules:       local.AppRules,
-			// Always lists, never nil: the settings page reads them as arrays on
-			// every paint, and nil would serialise as absent rather than empty.
+			// Every list on this view goes through nonNil: the settings page reads
+			// them as arrays on every paint, and a nil slice serialises as null,
+			// which is not an array at all. appRules was the one that was missed,
+			// and it took the whole window down when the routes page read its
+			// length.
+			AppRules:        nonNil(local.AppRules),
 			SplitTunnelMode: mode,
 			ExcludedApps:    nonNil(local.ExcludedApps),
 			IncludedApps:    nonNil(local.IncludedApps),
@@ -39,9 +42,13 @@ func settingsView(a App) SettingsView {
 }
 
 // nonNil returns a list that serialises as [] rather than null.
-func nonNil(list []string) []string {
+//
+// A nil Go slice marshals to null, and null is not an array: a client that reads
+// .length on it throws. The distinction costs one allocation and removes a whole
+// class of frontend crash, on both the desktop UI and the phone.
+func nonNil[T any](list []T) []T {
 	if list == nil {
-		return []string{}
+		return []T{}
 	}
 	return list
 }

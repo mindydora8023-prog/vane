@@ -9,7 +9,9 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -200,6 +202,47 @@ func TestAppRulesRefuseAnEmptyProcess(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("want 400, got %d", resp.StatusCode)
+	}
+}
+
+// readBody returns a response's body and closes it, for the tests that assert on the
+// bytes rather than on a decoded shape. A null and an empty array decode to the same
+// thing in some clients; the raw text is where they differ.
+func readBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return string(body)
+}
+
+// TestEmptyListsSerializeAsArrays is the regression test for a white window.
+//
+// A nil Go slice marshals to JSON null, and null is not an array: the routes page read
+// .length on the app-rules response the moment it mounted and threw, taking the whole
+// UI down with an empty window and no message. The contract these endpoints owe a
+// client is "an array, always" - so it is asserted on the raw body, where null and []
+// are actually different bytes.
+func TestEmptyListsSerializeAsArrays(t *testing.T) {
+	_, _, url := newTestServer(t)
+
+	resp := do(t, "GET", url+"/v1/app-rules", "test-token", "")
+	body := readBody(t, resp)
+	if strings.Contains(body, "null") {
+		t.Fatalf("an empty app-rules list serialised as null: %q", body)
+	}
+	if !strings.Contains(body, "[") {
+		t.Fatalf("app-rules did not serialise as an array: %q", body)
+	}
+
+	resp = do(t, "GET", url+"/v1/settings", "test-token", "")
+	body = readBody(t, resp)
+	for _, field := range []string{"appRules", "excludedApps", "includedApps"} {
+		if strings.Contains(body, `"`+field+`":null`) {
+			t.Errorf("%s serialised as null in the settings view: %q", field, body)
+		}
 	}
 }
 
