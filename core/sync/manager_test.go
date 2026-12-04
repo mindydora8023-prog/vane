@@ -7,8 +7,10 @@ package sync
 // DPAPI in a file of their own rather than in shared.json.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -18,6 +20,52 @@ import (
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/platform"
 )
+
+// fakeSecretBox stands in for DPAPI on a platform that has none.
+//
+// The sync state machine is the thing these tests are about - push, pull, conflict,
+// credential lifetime - and none of that is Windows-specific. The one Windows-only piece is
+// the secret box, so on Linux CI the tests would otherwise all fail on the first Configure
+// with "DPAPI is only available on Windows" and verify nothing.
+//
+// This is a test double, not a second production backend: platform/dpapi_other.go stays
+// fail-closed, so a real non-Windows build still refuses to store a secret it cannot
+// protect. The transform is reversible by design (a test needs to read its own output) and
+// is deliberately not encryption; the test that checks the real thing
+// (TestCredentialsAreStoredUnderDPAPI) still skips here.
+type fakeSecretBox struct{}
+
+const fakeBoxPrefix = "vane-test-box:"
+
+func (fakeSecretBox) Protect(plain []byte) ([]byte, error) {
+	out := append([]byte(fakeBoxPrefix), plain...)
+	for i := len(fakeBoxPrefix); i < len(out); i++ {
+		out[i] ^= 0x5a
+	}
+	return out, nil
+}
+
+func (fakeSecretBox) Unprotect(cipher []byte) ([]byte, error) {
+	if !bytes.HasPrefix(cipher, []byte(fakeBoxPrefix)) {
+		return nil, errors.New("fakeSecretBox: not sealed by this box")
+	}
+	out := append([]byte(nil), cipher[len(fakeBoxPrefix):]...)
+	for i := range out {
+		out[i] ^= 0x5a
+	}
+	return out, nil
+}
+
+func (fakeSecretBox) Describe() string { return "test-fake" }
+
+// testSecretBox is the box a manager under test should use: the real one where the platform
+// has it, and the double where it does not.
+func testSecretBox() platform.SecretBox {
+	if box := platform.DefaultSecretBox(); box.Describe() == "dpapi" {
+		return box
+	}
+	return fakeSecretBox{}
+}
 
 // managerFor builds a store and manager under one temporary directory.
 func managerFor(t *testing.T) (*Manager, *config.Store, *fakeDAV, *httptest.Server) {
@@ -31,7 +79,7 @@ func managerFor(t *testing.T) (*Manager, *config.Store, *fakeDAV, *httptest.Serv
 	server := httptest.NewServer(dav)
 	t.Cleanup(server.Close)
 
-	manager := NewManager(dataDir, store, platform.DefaultSecretBox())
+	manager := NewManager(dataDir, store, testSecretBox())
 	return manager, store, dav, server
 }
 

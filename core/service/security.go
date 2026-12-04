@@ -25,7 +25,12 @@ import (
 // It is a constant, not a parameter: a caller supplies a config, and the program that
 // reads it is chosen here. That is the whole point - if a path could come from the
 // request, the SHA-256 check would be protecting a file the attacker also chooses.
-const EngineRelativePath = `resources\bin\mihomo.exe`
+//
+// Forward slashes because this is a path fragment, not a platform path: on Linux a
+// backslash is a legal filename character, so `resources\bin\mihomo.exe` would join into
+// one component with that literal name and then fail the containment check. Callers
+// convert with filepath.FromSlash to get the separator of the platform they are on.
+const EngineRelativePath = "resources/bin/mihomo.exe"
 
 // BuildInstallDirSDDL produces the security descriptor for the protected install folder.
 //
@@ -56,7 +61,7 @@ func ResolveServiceAssets(serviceDir string) (enginePath, manifestPath string) {
 	if fileExists(flatEngine) && fileExists(flatManifest) {
 		return flatEngine, flatManifest
 	}
-	return filepath.Join(serviceDir, EngineRelativePath), filepath.Join(serviceDir, "resources", "manifest.json")
+	return filepath.Join(serviceDir, filepath.FromSlash(EngineRelativePath)), filepath.Join(serviceDir, "resources", "manifest.json")
 }
 
 // fileExists reports whether path names an existing file.
