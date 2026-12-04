@@ -197,6 +197,35 @@ func TestCompileWithoutDevNetStaysClean(t *testing.T) {
 	runMihomoTest(t, in, res)
 }
 
+func TestCompileAlwaysSetsProxyServerNameserver(t *testing.T) {
+	// The proxy server's own name has to resolve before any traffic can go through
+	// it, and that lookup cannot use the fallback: 1.1.1.1 and 8.8.8.8 are exactly
+	// what is unreachable on a network that needs a proxy. With the key missing,
+	// mihomo resolved node hostnames through nameserver-then-fallback, threw away
+	// the domestic answer as "not foreign", and dialed the blocked resolver - a
+	// five-second timeout logged only as "dns resolve failed".
+	//
+	// So it belongs in every mode, not just TUN. This is the system-proxy build,
+	// which is the one that used to be missing it.
+	in := baseInput(t)
+	in.Local.TakeoverEnabled = false
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	yaml := string(res.ConfigYAML)
+	if !strings.Contains(yaml, "proxy-server-nameserver:") {
+		t.Fatalf("a system-proxy compile has no proxy-server-nameserver:\n%s", yaml)
+	}
+	for _, resolver := range []string{"223.5.5.5", "119.29.29.29"} {
+		if !strings.Contains(yaml, resolver) {
+			t.Errorf("the proxy-server-nameserver list is missing %s:\n%s", resolver, yaml)
+		}
+	}
+	runMihomoTest(t, in, res)
+}
+
 func TestExplainHostSeesAPerAppRule(t *testing.T) {
 	// ExplainHost walks the same rule order as the compiler, so it is the one place that
 	// proves "test an address" agrees with what the engine was given.

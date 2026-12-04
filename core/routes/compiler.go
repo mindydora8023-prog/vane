@@ -251,6 +251,18 @@ func Compile(in CompileInput) (*CompileResult, error) {
 			DefaultServer: []string{"223.5.5.5", "119.29.29.29"},
 			Nameserver:    []string{"https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"},
 			Fallback:      []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+			// A proxy server's own name has to resolve before anything can be
+			// proxied through it, and that lookup cannot use the rules or the
+			// fallback: the rules would send it to the tunnel that is not up yet,
+			// and the fallback (1.1.1.1, 8.8.8.8) is exactly what is unreachable on
+			// a network where a proxy is needed at all. Left unset, mihomo resolves
+			// node hostnames through nameserver-then-fallback, discards the domestic
+			// answer as "not foreign" and dials 1.1.1.1 direct, which times out at
+			// five seconds with nothing in the log but "dns resolve failed".
+			//
+			// So the domestic resolvers are set here, in the base config, for every
+			// mode - not only under TUN, which is where this used to live.
+			ProxyServerNameserver: []string{"223.5.5.5", "119.29.29.29"},
 		},
 		ProxyGroups: []outbound{},
 		Rules:       []string{},
