@@ -289,7 +289,29 @@ func WrapLinks(links []string) ([]byte, int, error) {
 
 // Fetch downloads a subscription with a deadline and a size cap, returning the
 // body and the server's usage header.
+//
+// It connects directly. On a phone that is not always enough, so the caller that
+// wants the engine's own route uses FetchWithFallback instead; a direct fetch is
+// still the right answer for a desktop that has no engine running.
 func Fetch(rawURL string) ([]byte, Usage, error) {
+	return FetchWithProxy(rawURL, "")
+}
+
+// FetchWithProxy downloads a subscription, optionally through a local proxy.
+//
+// proxyAddr is Vane's own mixed port when the engine is running, empty for a
+// direct connection. The distinction is load-bearing on Android: Vane is
+// excluded from its own TUN device (a VPN that carried its own outbound traffic
+// would loop), so a subscription host that is only reachable through the tunnel
+// must be fetched through 127.0.0.1:<mixedPort> explicitly. Making that choice
+// here, rather than patching the process proxy environment, keeps it explicit:
+// setting HTTP_PROXY would silently change every other request the process makes,
+// including the ones that must stay direct.
+//
+// An empty proxyAddr sets Transport.Proxy to nil rather than leaving the
+// default, which would honour HTTP_PROXY/HTTPS_PROXY from the environment and
+// reintroduce exactly the ambiguity this function exists to remove.
+func FetchWithProxy(rawURL, proxyAddr string) ([]byte, Usage, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("provider: bad URL: %w", err)
@@ -298,7 +320,27 @@ func Fetch(rawURL string) ([]byte, Usage, error) {
 		return nil, Usage{}, fmt.Errorf("provider: %q is not an http(s) URL", parsed.Scheme)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	// The environment's proxy settings are never what Vane means: the caller
+	// states its route, and "no proxy address" means a direct connection.
+	transport.Proxy = nil
+	defer transport.CloseIdleConnections()
+
+	trimmed := strings.TrimSpace(proxyAddr)
+	if trimmed != "" {
+		proxyURL, err := parseProxyAddress(trimmed)
+		if err != nil {
+			return nil, Usage{}, err
+		}
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
 	req, err := http.NewRequest(http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("provider: build request: %w", err)
@@ -329,6 +371,54 @@ func Fetch(rawURL string) ([]byte, Usage, error) {
 
 	usage := ParseUserinfo(resp.Header.Get("Subscription-Userinfo"))
 	return body, usage, nil
+}
+
+// FetchWithFallback tries the proxy first, then a direct connection.
+//
+// The order matters. On a phone behind a network that blocks the subscription
+// host, the proxy is the only route that works; but the proxy is also the thing
+// being configured, so at the moment a user adds their first subscription there
+// may be no working node to route through. Trying the proxy first and falling
+// back keeps both cases working, and the error names both failures so a user can
+// tell "the proxy is not up yet" from "the host is unreachable".
+func FetchWithFallback(rawURL, proxyAddr string) ([]byte, Usage, error) {
+	if strings.TrimSpace(proxyAddr) == "" {
+		return FetchWithProxy(rawURL, "")
+	}
+
+	body, usage, proxyErr := FetchWithProxy(rawURL, proxyAddr)
+	if proxyErr == nil {
+		return body, usage, nil
+	}
+
+	body, usage, directErr := FetchWithProxy(rawURL, "")
+	if directErr == nil {
+		return body, usage, nil
+	}
+	return nil, Usage{}, fmt.Errorf("%w (direct fallback: %v)", proxyErr, directErr)
+}
+
+// parseProxyAddress turns a proxy address into a URL, defaulting the scheme.
+//
+// A bare "127.0.0.1:17890" is what a port is called in the rest of Vane, so it is
+// accepted as an HTTP proxy rather than rejected for lacking a scheme.
+func parseProxyAddress(addr string) (*url.URL, error) {
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	parsed, err := url.Parse(addr)
+	if err != nil {
+		return nil, fmt.Errorf("provider: bad proxy %q: %w", addr, err)
+	}
+	switch parsed.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("provider: %q is not an http or socks proxy", parsed.Scheme)
+	}
+	if parsed.Host == "" {
+		return nil, fmt.Errorf("provider: proxy %q has no host", addr)
+	}
+	return parsed, nil
 }
 
 // Save writes a provider's local copy under dir, replacing any previous one in

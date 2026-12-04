@@ -7,9 +7,9 @@
 # the first page-crossing access - which reads as a crash inside the Go runtime, far from
 # the linker flag that caused it.
 #
-# The check is the linker's own promise: every PT_LOAD program header must have an
-# alignment of 0x4000. There is no partial pass. One segment at 0x1000 means the binary
-# was linked against 4 KB and the phone will not run it.
+# The check is the linker's own promise: every PT_LOAD segment must be aligned to a 16 KB
+# multiple, and at least 16 KB. There is no partial pass. One segment at 0x1000 means the
+# binary was linked against 4 KB and the phone will not run it.
 #
 # --parse-readelf-output exists so the parser can be tested on a workstation: the machine
 # that reviews this script may not have an arm64 NDK, and a gate that has never been
@@ -169,13 +169,16 @@ while IFS= read -r align; do
     index=$((index + 1))
     checked=$((checked + 1))
 
-    # Both spellings of the same number have to pass: 0x4000 and 0x004000 are the same
-    # alignment, and a checker that rejected one of them would fail a good library.
+    # The requirement is a 16 KB multiple at least as large as a page: the loader maps the
+    # segment at its own alignment, so a larger power of two (0x10000, for instance) is
+    # strictly better than 0x4000, while 0x1000 is the 4 KB assumption that fails on a 16 KB
+    # device. Testing `% 0x4000 == 0` rather than `== 0x4000` is what keeps a good library
+    # from being refused for being aligned more generously than the minimum.
     value=$((align))
-    if [ "$value" -eq "$target_bytes" ]; then
+    if [ "$value" -ge "$target_bytes" ] && [ $((value % target_bytes)) -eq 0 ]; then
         echo "  LOAD #$index alignment $align: ok"
     else
-        echo "  LOAD #$index alignment $align: FAIL (want $target_alignment)" >&2
+        echo "  LOAD #$index alignment $align: FAIL (want a multiple of $target_alignment)" >&2
         failed=$((failed + 1))
     fi
 done <<< "$parsed"
@@ -186,9 +189,9 @@ if [ "$checked" -eq 0 ]; then
 fi
 
 if [ "$failed" -ne 0 ]; then
-    echo "FAIL: $label has $failed of $checked LOAD segment(s) not aligned to $target_alignment" >&2
+    echo "FAIL: $label has $failed of $checked LOAD segment(s) not aligned to a $target_alignment multiple" >&2
     echo "  relink with -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" >&2
     exit 1
 fi
 
-echo "PASS: $label, all $checked LOAD segment(s) aligned to $target_alignment"
+echo "PASS: $label, all $checked LOAD segment(s) aligned to a $target_alignment multiple"

@@ -175,6 +175,7 @@ jobs:
           test -f "$APK"
           APK="$APK" python3 - <<'PY'
           import os
+          import struct
           import sys
           import zipfile
 
@@ -208,7 +209,49 @@ jobs:
               print("error: unexpected native libraries: %s" % libraries, file=sys.stderr)
               sys.exit(1)
 
-          print("APK ok: %d entries, %d under lib/" % (len(names), len(libraries)))
+          # The ELF gate above proved the segments inside the file are aligned. This is the
+          # other half of the promise: the file must be stored uncompressed and the bytes
+          # must start at a 16 KB boundary *inside the APK*, because the loader maps the
+          # entry straight out of the archive. An AGP that compressed it, or that wrote it
+          # at an unaligned offset, produces a library that is correct on disk and
+          # unloadable on the phone. useLegacyPackaging = false is what makes AGP store it
+          # uncompressed; this check is what proves the setting took effect.
+          library = "lib/arm64-v8a/libvane_bridge.so"
+          with zipfile.ZipFile(apk) as archive:
+              info = archive.getinfo(library)
+
+          if info.compress_type != zipfile.ZIP_STORED:
+              print(
+                  "error: %s is compressed (method %d); the loader needs it stored"
+                  % (library, info.compress_type),
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          with open(apk, "rb") as raw:
+              raw.seek(info.header_offset)
+              header = raw.read(30)
+          if len(header) != 30:
+              print("error: truncated local header for %s" % library, file=sys.stderr)
+              sys.exit(1)
+          signature, name_len, extra_len = struct.unpack("<4s22xHH", header)
+          if signature != b"PK\x03\x04":
+              print("error: bad local header signature for %s" % library, file=sys.stderr)
+              sys.exit(1)
+
+          data_offset = info.header_offset + 30 + name_len + extra_len
+          if data_offset % 16384 != 0:
+              print(
+                  "error: %s starts at %d (0x%x) in the APK, not a 16 KB multiple"
+                  % (library, data_offset, data_offset),
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(
+              "APK ok: %d entries, library stored at 0x%x, 16 KB aligned"
+              % (len(names), data_offset)
+          )
           PY
 
       - name: Upload the APK

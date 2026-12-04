@@ -6,6 +6,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,31 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "use GET or POST")
 	}
+}
+
+// fetchSubscription downloads a subscription by the route this device needs.
+//
+// When the engine is running, the fetch goes through Vane's own mixed port with a direct
+// fallback. That ordering is what makes the same code work in both places it runs:
+//
+//   - On Android, Vane is excluded from its own TUN device (a VPN that carried its own
+//     outbound traffic would loop), so its sockets leave the phone directly. A
+//     subscription host that is blocked on the phone's own network is reachable only
+//     through the tunnel, and the tunnel's front door is the mixed port. Fetching
+//     directly there fails with a network error the user cannot act on.
+//
+//   - On a desktop that is not taking over, or before the first node exists, the proxy is
+//     not usable yet. The fallback keeps a first subscription - the one that has to
+//     succeed before there is anything to route through - working.
+//
+// The engine's mixed port is read from the snapshot rather than assumed, because it is a
+// user setting and the default is not the only value.
+func (s *Server) fetchSubscription(rawURL string) ([]byte, provider.Usage, error) {
+	if snap := s.app.Snapshot(); snap != nil && snap.Takeover.EngineRunning && snap.Takeover.MixedPort > 0 {
+		proxy := fmt.Sprintf("127.0.0.1:%d", snap.Takeover.MixedPort)
+		return provider.FetchWithFallback(rawURL, proxy)
+	}
+	return provider.Fetch(rawURL)
 }
 
 // addProvider validates and stores one provider, fetching its nodes once so the
@@ -71,7 +97,7 @@ func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
 		if spec.URL == "" {
 			return ProviderView{}, errors.New("a subscription needs a URL")
 		}
-		body, usage, err := provider.Fetch(spec.URL)
+		body, usage, err := s.fetchSubscription(spec.URL)
 		if err != nil {
 			return ProviderView{}, err
 		}
@@ -266,7 +292,7 @@ func (s *Server) refreshProvider(id string) (ProviderView, error) {
 	meta.ID = id
 
 	if spec.Kind == config.ProviderSubscription && spec.URL != "" {
-		body, usage, err := provider.Fetch(spec.URL)
+		body, usage, err := s.fetchSubscription(spec.URL)
 		if err != nil {
 			// A failed refresh keeps the last good copy and says so on the row.
 			meta.LastError = err.Error()
