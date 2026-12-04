@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -267,19 +268,48 @@ func TestSecondEnableDoesNotOverwriteTheBackup(t *testing.T) {
 func TestFormatWindowsBypass(t *testing.T) {
 	got := FormatWindowsBypass([]string{
 		"10.0.0.0/8",
-		"172.16.0.0/12", // not expressible honestly; dropped
+		"172.16.0.0/12",
 		"192.168.1.0/24",
+		"100.64.0.0/10",
+		"169.254.0.0/16",
 		"203.0.113.7",
 		"example.com",
-		"2001:db8::/32", // IPv6; dropped
+		"2001:db8::/32",   // IPv6; dropped
+		"198.51.100.0/20", // inside the third octet; dropped
 		"*.internal",
+		".ts.net",
+		".lan",
+		".localhost",
 	})
-	for _, want := range []string{"10.*", "192.168.1.*", "203.0.113.7", "example.com", "*.example.com", "*.internal"} {
+	for _, want := range []string{
+		"10.*", "192.168.1.*", "169.254.*", "203.0.113.7",
+		"example.com", "*.example.com", "*.internal",
+		"*.ts.net", "*.lan", "localhost",
+	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("bypass %q missing %q", got, want)
 		}
 	}
-	for _, unwanted := range []string{"172.16.", "2001:db8", "172.20."} {
+
+	// The two blocks that used to be dropped. /12 covers exactly 172.16-172.31 and
+	// /10 covers exactly 100.64-100.127: a proxy that captured either would break
+	// the LAN or the tailnet.
+	for octet := 16; octet <= 31; octet++ {
+		if !strings.Contains(got, fmt.Sprintf("172.%d.*", octet)) {
+			t.Fatalf("bypass %q missing 172.%d.*", got, octet)
+		}
+	}
+	for octet := 64; octet <= 127; octet++ {
+		if !strings.Contains(got, fmt.Sprintf("100.%d.*", octet)) {
+			t.Fatalf("bypass %q missing 100.%d.*", got, octet)
+		}
+	}
+
+	for _, unwanted := range []string{
+		"172.15.", "172.32.", "100.63.", "100.128.",
+		"2001:db8", "198.51.100",
+		"*..",
+	} {
 		if strings.Contains(got, unwanted) {
 			t.Fatalf("bypass %q should not contain %q", got, unwanted)
 		}
@@ -288,6 +318,69 @@ func TestFormatWindowsBypass(t *testing.T) {
 	for _, required := range []string{"localhost", "127.*", "<local>"} {
 		if !strings.Contains(got, required) {
 			t.Fatalf("bypass %q missing %q", got, required)
+		}
+	}
+}
+
+func TestFormatWindowsBypassWithThisMachinesNetworksFitsUnderLimit(t *testing.T) {
+	// The real list this machine produces: the LAN prefixes, a tailnet suffix and
+	// peer addresses. The 2000-character cap is a WinINet constant, and going over
+	// it silently replaces everything with the fallback - so the size has to be
+	// measured against the networks that actually exist, not a toy list.
+	entries := []string{
+		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+		"169.254.0.0/16", "100.64.0.0/10", "127.0.0.0/8",
+		".localhost", ".local", ".lan", ".home.arpa", ".mshome.net",
+		".tail000000.ts.net",
+		"100.101.2.3/32", "100.88.4.5/32", "100.120.9.9/32",
+		"192.168.1.55/32",
+	}
+	got := FormatWindowsBypass(entries)
+	t.Logf("realistic ProxyOverride: %d characters of %d", len(got), maxWindowsBypass)
+
+	if len(got) >= maxWindowsBypass {
+		t.Fatalf("the list is %d characters, over the %d cap", len(got), maxWindowsBypass)
+	}
+	// The headroom is the finding worth keeping in the test: the fallback takes over
+	// the moment this margin disappears, and it replaces a precise list with a coarse
+	// one.
+	if len(got) > maxWindowsBypass*3/4 {
+		t.Fatalf("only %d characters of headroom left", maxWindowsBypass-len(got))
+	}
+	for _, want := range []string{
+		"10.*", "169.254.*", "127.*", "192.168.*",
+		"100.64.*", "100.127.*",
+		"172.16.*", "172.31.*",
+		"*.tail000000.ts.net", "*.lan", "*.local", "localhost", "<local>",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("the realistic list is missing %q", want)
+		}
+	}
+}
+
+func TestBypassFallbackIsShortEnoughAndComplete(t *testing.T) {
+	// The fallback is what a machine gets when the precise list does not fit, so it
+	// has to be both small enough to fit and broad enough to keep the LAN and the
+	// tailnet direct.
+	if len(windowsBypassFallback) >= maxWindowsBypass {
+		t.Fatalf("the fallback is %d characters, over the %d cap", len(windowsBypassFallback), maxWindowsBypass)
+	}
+	t.Logf("fallback: %d characters", len(windowsBypassFallback))
+	for _, want := range []string{
+		"localhost", "127.*", "10.*", "192.168.*", "169.254.*",
+		"172.16.*", "172.31.*", "100.64.*", "100.127.*", "*.ts.net", "<local>",
+	} {
+		if !strings.Contains(windowsBypassFallback, want) {
+			t.Fatalf("the fallback is missing %q", want)
+		}
+	}
+	// Over-matching is the failure mode of a short list: "172.2*" would also
+	// capture 172.200-172.255, which is public. Compare whole entries, because a
+	// substring check cannot tell "100.*" from "100.64.*".
+	for _, entry := range strings.Split(windowsBypassFallback, ";") {
+		if entry == "100.*" || entry == "172.*" || strings.HasSuffix(entry, ".2*") {
+			t.Fatalf("the fallback over-matches with %q", entry)
 		}
 	}
 }

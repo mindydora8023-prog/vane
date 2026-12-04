@@ -85,10 +85,18 @@ func TestExtraBypassSurvivesAReSet(t *testing.T) {
 	if strings.Contains(target.Bypass, "10.*") {
 		t.Errorf("the old list was kept: %q", target.Bypass)
 	}
-	// A /12 has no exact wildcard form, so it is dropped rather than approximated: the
-	// formatter only writes sizes WinINet can express without over-matching.
-	if strings.Contains(target.Bypass, "172.16.*") {
-		t.Errorf("a /12 was written as a wildcard it cannot express: %q", target.Bypass)
+	// A /12 is exactly 172.16.* through 172.31.*, and dropping it would send the whole
+	// LAN to the proxy. Both ends are checked, because a range that is one octet short
+	// at either edge is the same class of mistake as not writing it at all.
+	for _, want := range []string{"172.16.*", "172.31.*"} {
+		if !strings.Contains(target.Bypass, want) {
+			t.Errorf("the /12 is missing %q: %q", want, target.Bypass)
+		}
+	}
+	for _, unwanted := range []string{"172.15.*", "172.32.*"} {
+		if strings.Contains(target.Bypass, unwanted) {
+			t.Errorf("the /12 captured %q, which is outside it: %q", unwanted, target.Bypass)
+		}
 	}
 	// What must survive is the base list, which is always written.
 	if !strings.Contains(target.Bypass, "localhost") {

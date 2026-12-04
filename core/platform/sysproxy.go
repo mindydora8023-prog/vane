@@ -106,10 +106,30 @@ func (NoopSysProxyBackend) Describe() string { return "noop" }
 // ErrNotSupported is returned by a backend that cannot do the operation.
 var ErrNotSupported = errors.New("platform: operation not supported")
 
-// windowsBypassFallback is the safe list used when the full one would be too
-// long. Every entry is local or private, so nothing that matters is proxied and
+// windowsBypassFallback is the safe list used when the full one would be too long.
+// Every entry is local, private, or an overlay, so nothing that matters is proxied and
 // nothing private is sent to the proxy.
-const windowsBypassFallback = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*;<local>"
+//
+// The two multi-octet blocks are spelled out as the /16 wildcards WinINet can actually
+// match, because the short forms are wrong: "172.2*" also captures 172.200-172.255,
+// which is public address space, and there is no short form at all for 100.64.0.0/10
+// (tailnet CGNAT) - omitting it would send every tailnet connection to the proxy.
+var windowsBypassFallback = buildFallbackBypass()
+
+// buildFallbackBypass assembles that list from the ranges themselves, so the entries
+// and the comment cannot drift apart.
+func buildFallbackBypass() string {
+	entries := []string{"localhost", "127.*", "10.*", "169.254.*"}
+	for octet := 16; octet <= 31; octet++ {
+		entries = append(entries, fmt.Sprintf("172.%d.*", octet))
+	}
+	entries = append(entries, "192.168.*")
+	for octet := 64; octet <= 127; octet++ {
+		entries = append(entries, fmt.Sprintf("100.%d.*", octet))
+	}
+	entries = append(entries, "*.local", "*.ts.net", "<local>")
+	return strings.Join(entries, ";")
+}
 
 // maxWindowsBypass is WinINet's practical limit. Measured reports put the hard
 // limit near 2064 characters; Vane stays well under it.
@@ -123,8 +143,11 @@ const maxWindowsBypass = 2000
 //
 //   - It matches by wildcard on the text, not by network, so a CIDR has to be
 //     written as the patterns that would match its hosts. Only /8, /16 and /24
-//     can be expressed honestly; anything else is dropped rather than turned
-//     into a pattern that would match more than asked.
+//     end on an octet boundary; a prefix that lands inside one (/17, /20) is
+//     dropped rather than turned into a pattern that would match more than asked.
+//     A prefix wider than /16 but still octet-aligned in the second octet (/9
+//     through /15, which is 172.16.0.0/12 and 100.64.0.0/10 among them) is
+//     expanded into the run of /16 wildcards it covers.
 //   - It does not understand IPv6 at all. An IPv6 entry is dropped instead of
 //     being written as a literal, which Windows would treat as a hostname.
 //   - It has a length limit, and a truncated list is worse than a short one:
@@ -152,25 +175,33 @@ func FormatWindowsBypass(entries []string) string {
 		if strings.Contains(entry, ":") {
 			continue
 		}
-		if ip, network, err := net.ParseCIDR(entry); err == nil {
+		if _, network, err := net.ParseCIDR(entry); err == nil {
 			ones, bits := network.Mask.Size()
 			if bits != 32 {
 				continue
 			}
-			ip = ip.To4()
-			if ip == nil {
+			// The masked address, not the one that was written: 100.64.5.1/10 is
+			// the block 100.64.0.0, and using the host address would start the run
+			// at the wrong octet.
+			masked := network.IP.To4()
+			if masked == nil {
 				continue
 			}
 			// Only sizes the wildcard form can express exactly.
-			switch ones {
-			case 8:
-				add(fmt.Sprintf("%d.*", ip[0]))
-			case 16:
-				add(fmt.Sprintf("%d.%d.*", ip[0], ip[1]))
-			case 24:
-				add(fmt.Sprintf("%d.%d.%d.*", ip[0], ip[1], ip[2]))
-			case 32:
-				add(ip.String())
+			switch {
+			case ones == 8:
+				add(fmt.Sprintf("%d.*", masked[0]))
+			case ones > 8 && ones <= 16:
+				// Whole second-octet blocks: 172.16.0.0/12 is 172.16.* through
+				// 172.31.*, 100.64.0.0/10 is 100.64.* through 100.127.*.
+				count := 1 << (16 - ones)
+				for i := 0; i < count; i++ {
+					add(fmt.Sprintf("%d.%d.*", masked[0], int(masked[1])+i))
+				}
+			case ones == 24:
+				add(fmt.Sprintf("%d.%d.%d.*", masked[0], masked[1], masked[2]))
+			case ones == 32:
+				add(masked.String())
 			}
 			continue
 		}
@@ -181,16 +212,31 @@ func FormatWindowsBypass(entries []string) string {
 			}
 			continue
 		}
-		// A hostname or an existing wildcard pattern. A bare domain should also
-		// cover its subdomains, which ProxyOverride expresses with a leading
-		// wildcard.
-		if strings.Contains(entry, "*") {
-			add(strings.ToLower(entry))
-			continue
-		}
-		add(strings.ToLower(entry))
-		if strings.Contains(entry, ".") && !strings.HasSuffix(entry, ".local") {
-			add("*." + strings.ToLower(entry))
+		lower := strings.ToLower(entry)
+		switch {
+		case strings.Contains(lower, "*"):
+			// An existing wildcard pattern, already in the form WinINet wants.
+			add(lower)
+		case strings.HasPrefix(lower, "."):
+			// A suffix, which is how devnet writes "this and every subdomain". The
+			// leading dot is the whole marker, so the wildcard replaces it rather
+			// than being prepended to it: "*..lan" would match nothing.
+			suffix := strings.TrimPrefix(lower, ".")
+			if suffix == "" {
+				continue
+			}
+			// "localhost" is one name; the wildcard form matches nothing extra,
+			// and the exact name is added unconditionally below.
+			if suffix != "localhost" {
+				add("*." + suffix)
+			}
+		default:
+			// A hostname. A bare domain should also cover its subdomains, which
+			// ProxyOverride expresses with a leading wildcard.
+			add(lower)
+			if strings.Contains(lower, ".") {
+				add("*." + lower)
+			}
 		}
 	}
 
