@@ -95,7 +95,9 @@ android {
     val signingStorePassword = System.getenv("VANE_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
     val signingKeyAlias = System.getenv("VANE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
     val signingKeyPassword = System.getenv("VANE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
-    val signingKeystoreFile = signingKeystorePath?.let { java.io.File(it) }
+    // `file(...)` is the Project's, not `java.io.File`: inside this block `java` is the Gradle
+    // java extension, so the fully-qualified name resolves to nothing.
+    val signingKeystoreFile = signingKeystorePath?.let { file(it) }
     val hasFixedSigning = signingKeystoreFile?.isFile == true &&
         signingStorePassword != null &&
         signingKeyAlias != null &&
