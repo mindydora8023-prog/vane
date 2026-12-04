@@ -123,6 +123,12 @@ type App struct {
 	// devnetOverlay and devnetEnv are the machine's own network, rebuilt on request.
 	devnetOverlay devnet.Overlay
 	devnetEnv     devnet.Env
+	// devnetExec runs the command a DevNet read needs. Nil means the real one, which
+	// is what production wants; a test supplies its own so a slow or late-starting
+	// Tailscale can be reproduced without one being installed.
+	devnetExec func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// devnetTimeout bounds that read. Zero means defaultDevNetTimeout.
+	devnetTimeout time.Duration
 	// uwp reads the loopback exemption state; uwpStatus is the cached answer.
 	uwp       *platform.LoopbackManager
 	uwpStatus platform.LoopbackStatus
@@ -262,6 +268,13 @@ func (a *App) Start(ctx context.Context) error {
 		}
 	}
 
+	// The machine's own network is read before the first compile, so the engine starts
+	// with the tailnet's DIRECT rules, fake-IP filter and TUN exclusions already in it.
+	// Reading it here is bounded by a hard timeout: a `tailscale status` on a tailnet
+	// that is reconnecting must not delay the engine, so a timeout falls back to the
+	// LAN-only overlay and says so.
+	a.startPhase2(ctx)
+
 	if err := a.startEngine(ctx); err != nil {
 		// A failed engine start is not fatal: the API still serves, so the UI can
 		// show why and let the user fix it.
@@ -275,10 +288,6 @@ func (a *App) Start(ctx context.Context) error {
 	//
 	// The loops start now so the UI sees traffic as soon as it connects.
 	go a.tickLoop()
-
-	// The machine's own network and the service's state are needed from the first
-	// snapshot, so they are applied and cached here rather than on the first request.
-	a.startPhase2()
 
 	if !a.opts.NoSystemProxy {
 		go a.watchdogLoop()
@@ -355,6 +364,13 @@ func (a *App) startEngine(ctx context.Context) error {
 		local.MixedPort = a.opts.MixedPort
 	}
 
+	// Both are read under the lock: the DevNet refresh and the node map are written
+	// from other goroutines, and a bare read here would race with them.
+	a.mu.RLock()
+	providerNodes := a.providerNodes
+	devnetOverlay := a.devnetOverlay
+	a.mu.RUnlock()
+
 	res, err := routes.Compile(routes.CompileInput{
 		Shared:            shared,
 		Local:             local,
@@ -365,8 +381,8 @@ func (a *App) startEngine(ctx context.Context) error {
 		ControllerAddr:    controllerAddr,
 		ControllerSecret:  secret,
 		PinnedNode:        local.FixedNodes,
-		ProviderNodes:     a.providerNodes,
-		DevNet:            a.devnetOverlay,
+		ProviderNodes:     providerNodes,
+		DevNet:            devnetOverlay,
 		TUNFileDescriptor: a.tunFileDescriptor(),
 	})
 	if err != nil {
@@ -1045,6 +1061,13 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 		return err
 	}
 
+	if enabled {
+		// A tailnet can come up after Vane did. It is read here, before anything is
+		// written or compiled, so the first takeover already carries its bypass entries
+		// and its DIRECT rules instead of learning them on the next refresh.
+		a.syncDevNet(context.Background())
+	}
+
 	if enabled && local.TakeoverMethod == config.TakeoverSystemProxy && !a.opts.NoSystemProxy {
 		if err := a.proxy.Enable(nil); err != nil {
 			return err
@@ -1341,6 +1364,7 @@ func (a *App) reload(ctx context.Context) error {
 	// Read under the same lock as the addresses: a reload rebuilds the config from
 	// these, and a bare read races with refreshProviderNodes writing them.
 	providerNodes := a.providerNodes
+	devnetOverlay := a.devnetOverlay
 	a.mu.RUnlock()
 	if controllerAddr == "" {
 		// Nothing running to reload; the next start compiles fresh.
@@ -1359,7 +1383,7 @@ func (a *App) reload(ctx context.Context) error {
 		ControllerSecret:  secret,
 		PinnedNode:        local.FixedNodes,
 		ProviderNodes:     providerNodes,
-		DevNet:            a.devnetOverlay,
+		DevNet:            devnetOverlay,
 		TUNFileDescriptor: a.tunFileDescriptor(),
 	})
 	if err != nil {

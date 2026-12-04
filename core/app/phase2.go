@@ -31,8 +31,14 @@ import (
 // initPhase2 wires the Phase 2A pieces. It is called from New.
 func (a *App) initPhase2() {
 	// The overlay starts with the LAN only: reading a tailnet means running a program,
-	// which is not something a constructor does.
-	a.devnetOverlay = devnet.Build(devnet.Env{}, devnet.Options{})
+	// which is not something a constructor does. The user's own choices do apply here,
+	// so a settings page opened before the first read is not told their exclusions were
+	// ignored.
+	local := a.store.Local()
+	a.devnetOverlay = devnet.Build(devnet.Env{}, devnet.Options{
+		Disabled: local.DevNetDisabled,
+		Extra:    local.DevNetExtra,
+	})
 	a.locator = probe.NewLocator(a.opts.DataDir + "/exit-cache.json")
 	a.speedResults = map[string]probe.Result{}
 	a.uwp = platform.NewLoopbackManager(nil)
@@ -40,15 +46,29 @@ func (a *App) initPhase2() {
 	a.serviceStatus = api.ServiceStatusView{}
 }
 
-// startPhase2 applies the overlay and starts the background refreshes.
-func (a *App) startPhase2() {
-	// The system proxy's bypass list is the overlay's, minus what WinINet cannot take:
-	// an IPv6 literal in that list is either ignored or truncated mid-entry.
-	if !a.opts.NoSystemProxy {
-		if err := a.proxy.SetExtraBypass(a.devnetOverlay.WindowBypass()); err != nil {
-			a.opts.Log.Printf("apply the system proxy bypass list: %v", err)
-		}
+// defaultDevNetTimeout bounds one read of the machine's network.
+//
+// `tailscale status` on a tailnet that is reconnecting can block for as long as the CLI
+// decides to wait. That is a settings-page problem at worst and a startup problem at
+// first launch, so the read is capped just under two seconds: long enough for a healthy
+// tailscale to answer, short enough that a sick one is a logged detail rather than a
+// startup nobody can explain.
+const defaultDevNetTimeout = 1800 * time.Millisecond
+
+// devnetReadTimeout is the cap for one read.
+func (a *App) devnetReadTimeout() time.Duration {
+	if a.devnetTimeout > 0 {
+		return a.devnetTimeout
 	}
+	return defaultDevNetTimeout
+}
+
+// startPhase2 applies the overlay and starts the background refreshes.
+func (a *App) startPhase2(ctx context.Context) {
+	// Synchronous and bounded: the engine's first compile has to see the same overlay
+	// the system proxy's bypass list does, and a tailnet that is up right now belongs in
+	// both.
+	a.syncDevNet(ctx)
 	go a.phase2Loop()
 }
 
@@ -147,9 +167,41 @@ func devnetView(overlay devnet.Overlay, env devnet.Env) api.DevNetView {
 
 // RefreshDevNet re-reads the machine's network and rebuilds the overlay.
 //
-// The engine is reloaded only when the overlay's fingerprint changed: a tailnet's status
-// is polled, and reloading on every read would drop connections for nothing.
+// Everything the overlay feeds is updated together when it actually changed: the engine's
+// config and, when Vane holds the system proxy, the registry list behind it. Reloading on
+// every read would drop connections for nothing, so a poll that finds the same network
+// does neither.
 func (a *App) RefreshDevNet(ctx context.Context) (api.DevNetView, error) {
+	changed, overlay, env := a.syncDevNet(ctx)
+
+	var repairErr, reloadErr error
+	if changed {
+		// A bypass list that says the tailnet goes direct while the registry still sends
+		// it to the proxy is the bug this covers: the overlay changed, so the list WinINet
+		// reads has to be rewritten now rather than on the next takeover.
+		if a.shouldRepairSystemProxy() {
+			repairErr = a.proxy.Repair(nil)
+		}
+		reloadErr = a.reload(ctx)
+	}
+
+	a.broadcastSnapshot()
+	view := devnetView(overlay, env)
+	if reloadErr != nil {
+		return view, reloadErr
+	}
+	if repairErr != nil {
+		return view, repairErr
+	}
+	return view, nil
+}
+
+// syncDevNet rebuilds the overlay from a bounded read and applies it everywhere but the
+// registry, and reports whether it changed.
+//
+// A failed or slow read is not a reason to lose the LAN rules that already work: the
+// machine's own ranges are facts, and only the tailnet half depends on the read.
+func (a *App) syncDevNet(ctx context.Context) (bool, devnet.Overlay, devnet.Env) {
 	local := a.store.Local()
 	options := devnet.Options{
 		// The scenarios a user turned off, and the entries they added. Both live in
@@ -158,10 +210,10 @@ func (a *App) RefreshDevNet(ctx context.Context) (api.DevNetView, error) {
 		Extra:    local.DevNetExtra,
 	}
 
-	env, err := readDevNetEnv(ctx)
+	env, err := a.readDevNetEnv(ctx)
 	if err != nil {
-		// A failed read is not a reason to lose the LAN rules that already work.
-		a.opts.Log.Printf("devnet: %v", err)
+		a.opts.Log.Printf("devnet: %v; the LAN ranges are still applied", err)
+		env = devnet.Env{}
 	}
 
 	overlay := devnet.Build(env, options)
@@ -172,54 +224,104 @@ func (a *App) RefreshDevNet(ctx context.Context) (api.DevNetView, error) {
 	a.devnetEnv = env
 	a.mu.Unlock()
 
+	// The system proxy's bypass list is the overlay's, minus what WinINet cannot take:
+	// an IPv6 literal in that list is either ignored or truncated mid-entry. Recording
+	// it here does not write the registry; the next write picks it up.
 	if !a.opts.NoSystemProxy {
 		if err := a.proxy.SetExtraBypass(overlay.WindowBypass()); err != nil {
 			a.opts.Log.Printf("apply the bypass list: %v", err)
 		}
 	}
 
-	if overlay.Fingerprint() != previous {
-		if err := a.reload(ctx); err != nil {
-			return devnetView(overlay, env), err
-		}
-	}
-
-	a.broadcastSnapshot()
-	return devnetView(overlay, env), nil
+	return overlay.Fingerprint() != previous, overlay, env
 }
 
-// readDevNetEnv reads the machine's network, treating a missing tailscale as no tailnet.
-func readDevNetEnv(ctx context.Context) (devnet.Env, error) {
-	runner := &execRunner{timeout: 2500 * time.Millisecond, ctx: ctx}
-	info, err := devnet.Detector{Runner: runner}.Tailscale()
-	if err != nil {
-		// tailscale not installed is the normal case on a machine without it: not an
-		// error, just an empty tailnet.
+// shouldRepairSystemProxy says whether the registry may be rewritten right now.
+//
+// Three conditions, each of which has caused a bug in a proxy client before:
+//
+//   - --no-system-proxy forbids every write, by contract.
+//   - Vane must actually hold the setting: writing it while takeover is off would point
+//     a machine at a proxy the user did not ask for.
+//   - It must be the system-proxy method. Under TUN the registry is not how traffic
+//     arrives, and writing it would add a second, unasked-for interception path.
+//
+// The status is the fourth: Repair rewrites Vane's own list, so it is only correct when
+// that list is still the one in place. A reading of tampered means someone else set the
+// proxy, and their setting is theirs.
+func (a *App) shouldRepairSystemProxy() bool {
+	if a.opts.NoSystemProxy || a.isAndroid() {
+		return false
+	}
+	local := a.store.Local()
+	if !local.TakeoverEnabled || local.TakeoverMethod != config.TakeoverSystemProxy {
+		return false
+	}
+	status, _ := a.proxy.Status()
+	return status == platform.EntryActive
+}
+
+// devnetProbe is one read's outcome, sent from the goroutine that ran it.
+type devnetProbe struct {
+	env devnet.Env
+	err error
+}
+
+// funcRunner adapts a function to the detector's runner interface.
+type funcRunner func(name string, args ...string) ([]byte, error)
+
+// Run executes the command.
+func (f funcRunner) Run(name string, args ...string) ([]byte, error) { return f(name, args...) }
+
+// readDevNetEnv reads the machine's network with a hard timeout.
+//
+// The timeout is enforced here rather than by the runner alone: a command that ignores
+// its context - and a stub in a test certainly can - would otherwise hold up a startup
+// or a settings request for as long as it liked. The work therefore runs on its own
+// goroutine and the caller stops waiting at the deadline. The channel is buffered so
+// that goroutine can always finish and exit instead of blocking forever.
+func (a *App) readDevNetEnv(ctx context.Context) (devnet.Env, error) {
+	// Android has no desktop `tailscale` CLI to ask; the VPN is the interception, and a
+	// failed spawn per refresh would only fill the log.
+	if a.isAndroid() && a.devnetExec == nil {
 		return devnet.Env{}, nil
 	}
-	return devnet.Env{Tailscale: info}, nil
-}
-
-// execRunner runs a command with a timeout.
-//
-// A timeout is not a detail: `tailscale status` on a tailnet that is reconnecting can
-// block, and a settings page must not hang because of it.
-type execRunner struct {
-	timeout time.Duration
-	ctx     context.Context
-}
-
-// Run executes the command and returns its stdout.
-func (r *execRunner) Run(name string, args ...string) ([]byte, error) {
-	ctx := r.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	timeout := a.devnetReadTimeout()
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, name, args...)
-	return cmd.Output()
+	run := a.devnetExec
+	if run == nil {
+		run = func(c context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(c, name, args...).Output()
+		}
+	}
+
+	results := make(chan devnetProbe, 1)
+	go func() {
+		info, err := devnet.Detector{Runner: funcRunner(func(name string, args ...string) ([]byte, error) {
+			return run(probeCtx, name, args...)
+		})}.Tailscale()
+		results <- devnetProbe{env: devnet.Env{Tailscale: info}, err: err}
+	}()
+
+	select {
+	case result := <-results:
+		if result.err == nil {
+			return result.env, nil
+		}
+		// Not installed is the normal case on a machine without Tailscale: not an
+		// error, just no tailnet.
+		if errors.Is(result.err, exec.ErrNotFound) || errors.Is(result.err, devnet.ErrNoTailscale) {
+			return devnet.Env{}, nil
+		}
+		return devnet.Env{}, result.err
+	case <-probeCtx.Done():
+		return devnet.Env{}, fmt.Errorf("tailscale status did not answer within %v: %w", timeout, probeCtx.Err())
+	}
 }
 
 // AddAppRule sends one program's traffic to one route group.
