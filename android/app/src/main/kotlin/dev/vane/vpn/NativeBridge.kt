@@ -36,6 +36,12 @@ object NativeBridge {
     @Volatile
     private var packageResolverCallback: ((Int, String, Int, String, Int) -> String)? = null
 
+    @Volatile
+    private var protectSecretCallback: ((ByteArray) -> ByteArray?)? = null
+
+    @Volatile
+    private var unprotectSecretCallback: ((ByteArray) -> ByteArray?)? = null
+
     /**
      * Installs the platform callbacks.
      *
@@ -49,6 +55,61 @@ object NativeBridge {
     ) {
         protectCallback = protect
         packageResolverCallback = resolvePackage
+    }
+
+    /**
+     * Installs the secret storage callbacks.
+     *
+     * Separate from [setCallbacks] because they answer a different question and fail
+     * differently: a socket hook that is missing breaks the tunnel loudly, while a secret
+     * box that is missing only means sync cannot store a password. Keeping them apart lets
+     * the service report which one is absent.
+     *
+     * The core calls these while the VPN is running and while it is not: a sync can be
+     * configured before the user ever grants VPN permission.
+     */
+    fun setSecretCallbacks(
+        protect: ((ByteArray) -> ByteArray?)?,
+        unprotect: ((ByteArray) -> ByteArray?)?,
+    ) {
+        protectSecretCallback = protect
+        unprotectSecretCallback = unprotect
+    }
+
+    /**
+     * Seals a secret with the device key.
+     *
+     * Called from the core's goroutine through JNI, so an exception here would become a
+     * pending JNI exception nothing clears. A failure is reported as null, which the Go
+     * side turns into "sync cannot store this" - a visible refusal rather than an
+     * undefined state.
+     */
+    @JvmStatic
+    fun protectSecret(plain: ByteArray): ByteArray? {
+        val callback = protectSecretCallback ?: return null
+        return try {
+            callback(plain)
+        } catch (error: Throwable) {
+            Log.w(Tag, "protectSecret(${plain.size} bytes) failed", error)
+            null
+        }
+    }
+
+    /**
+     * Opens a sealed secret.
+     *
+     * Null means "nothing readable", which covers a wrong key, a truncated file and a
+     * re-installed app. The core reports the same thing for all three: no stored password.
+     */
+    @JvmStatic
+    fun unprotectSecret(cipher: ByteArray): ByteArray? {
+        val callback = unprotectSecretCallback ?: return null
+        return try {
+            callback(cipher)
+        } catch (error: Throwable) {
+            Log.w(Tag, "unprotectSecret(${cipher.size} bytes) failed", error)
+            null
+        }
     }
 
     /**

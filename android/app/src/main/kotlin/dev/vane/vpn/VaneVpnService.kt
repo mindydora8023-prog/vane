@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,6 +18,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.service.quicksettings.TileService
 import android.util.Log
 import dev.vane.R
 import dev.vane.ui.MainActivity
@@ -65,6 +67,17 @@ class VaneVpnService : VpnService() {
         /** Stops the tunnel and the core. */
         const val ACTION_STOP_VPN = "dev.vane.action.STOP_VPN"
 
+        /**
+         * Rebuilds the tunnel without stopping the core.
+         *
+         * A saved split-tunnel list has to be applied through a new interface: the
+         * builder's allow and disallow lists are read once, while the tunnel is being
+         * established. Stopping and starting would also stop and start the core, which
+         * drops the bearer token and the event stream - so the settings page would blink
+         * back to a disconnected screen just for changing an exclusion.
+         */
+        const val ACTION_REBUILD_VPN = "dev.vane.action.REBUILD_VPN"
+
         private const val NotificationChannelId = "vane-vpn"
         private const val NotificationId = 0x56414E45
 
@@ -82,6 +95,38 @@ class VaneVpnService : VpnService() {
 
         /** How long a Binder getter waits for the core to come up. */
         private const val CoreReadyTimeoutMs = 15_000L
+
+        /**
+         * Whether a descriptor is in use, readable from anywhere in the process.
+         *
+         * The tile lives in this process too, so the answer is local: it needs no binder
+         * round-trip, and it cannot be wrong for a moment while a call is in flight.
+         */
+        @Volatile
+        private var tunnelActive = false
+
+        /** What the tile reports, without waking the service. */
+        fun isTunnelActive(): Boolean = tunnelActive
+
+        /**
+         * Asks the system to redraw the tile.
+         *
+         * requestListeningState is what makes an active tile update while the panel is
+         * closed. Without it the tile only redraws when the panel is opened, so a VPN
+         * started from the app would still look off in the shade - which is the one place
+         * a user looks to see whether it is on.
+         */
+        fun syncTile(context: Context) {
+            try {
+                TileService.requestListeningState(
+                    context, ComponentName(context, VaneTileService::class.java),
+                )
+            } catch (error: Throwable) {
+                // Some ROMs refuse this for a tile that is not in the shade. The tile is
+                // still correct the next time the panel is opened, so this is not fatal.
+                Log.w(Tag, "cannot ask the tile to refresh", error)
+            }
+        }
     }
 
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -134,6 +179,10 @@ class VaneVpnService : VpnService() {
             // and the engine teardown is on the worker.
             stopVpnInternal()
         }
+
+        override fun rebuildTunnel() {
+            worker.execute { rebuildTunnelInternal() }
+        }
     }
 
     override fun onCreate() {
@@ -148,6 +197,14 @@ class VaneVpnService : VpnService() {
             resolvePackage = { protocol, srcIp, srcPort, dstIp, dstPort ->
                 resolveOwnerPackage(protocol, srcIp, srcPort, dstIp, dstPort)
             },
+        )
+
+        // The Keystore callbacks, also before the core: the store is opened during
+        // nativeInit and a stored sync password is unsealed then. Registering them later
+        // would make the first launch after an upgrade believe no password was saved.
+        NativeBridge.setSecretCallbacks(
+            protect = { plain -> KeystoreSecretBox.protect(plain) },
+            unprotect = { cipher -> KeystoreSecretBox.unprotect(cipher) },
         )
 
         createNotificationChannel()
@@ -182,6 +239,8 @@ class VaneVpnService : VpnService() {
 
             ACTION_STOP_VPN -> stopVpnInternal()
 
+            ACTION_REBUILD_VPN -> worker.execute { rebuildTunnelInternal() }
+
             else -> {
                 // A restart after the process was killed: the tunnel may still exist from
                 // the platform's point of view, so the state is rebuilt from the store
@@ -198,6 +257,8 @@ class VaneVpnService : VpnService() {
         // The user turned the VPN off in system settings, or another VPN app took over.
         // There is no case in which continuing is right.
         Log.i(Tag, "the VPN was revoked")
+        tunnelActive = false
+        syncTile(this)
         stopVpnInternal()
     }
 
@@ -206,6 +267,9 @@ class VaneVpnService : VpnService() {
         // The callbacks go first: a socket opened during teardown must not call into a
         // service that is being destroyed.
         NativeBridge.setCallbacks(null, null)
+        NativeBridge.setSecretCallbacks(null, null)
+        tunnelActive = false
+        syncTile(this)
         worker.execute { NativeBridge.nativeShutdown() }
         worker.shutdown()
         try {
@@ -319,6 +383,8 @@ class VaneVpnService : VpnService() {
                 return
             }
             Log.i(Tag, "the tunnel is up")
+            tunnelActive = true
+            syncTile(this)
         } finally {
             starting.set(false)
         }
@@ -327,13 +393,15 @@ class VaneVpnService : VpnService() {
     /**
      * Builds the tunnel.
      *
-     * `addDisallowedApplication` is what keeps Vane's own traffic out of its own tunnel.
-     * Without it the engine's outbound connections to the proxy server would be routed back
-     * into the interface they came from, and the protect hook would be the only thing
-     * standing between the phone and a loop.
+     * The builder's lists are read exactly once, here, which is why a split-tunnel edit
+     * needs [rebuildTunnelInternal] afterwards: nothing on this side re-reads them while an
+     * interface is up.
      *
-     * The user's own exclusions are applied the same way, from the local config, because a
-     * package the user kept outside the VPN must not be routed into it by the builder.
+     * Two mechanisms, one rule. `addDisallowedApplication` keeps an app's traffic outside
+     * the tunnel; `addAllowedApplication` makes it the only traffic inside. Whichever list
+     * the mode selects, Vane's own package is kept out: its engine has to reach the proxy
+     * server through the platform's network, and a tunnel that swallows its own reader is
+     * a loop the engine cannot see.
      */
     private fun establishTunnel(): ParcelFileDescriptor? {
         val builder = Builder()
@@ -346,21 +414,19 @@ class VaneVpnService : VpnService() {
             // makes every app on the device throttle its own background work.
             .setMetered(false)
 
-        try {
-            builder.addDisallowedApplication(packageName)
-        } catch (error: PackageManager.NameNotFoundException) {
-            // Cannot happen for our own package, and refusing to start over it would be
-            // worse than continuing without the exclusion.
-            Log.w(Tag, "cannot exclude $packageName from the tunnel", error)
-        }
-
-        for (excluded in readExcludedApps()) {
-            try {
-                builder.addDisallowedApplication(excluded)
-            } catch (error: PackageManager.NameNotFoundException) {
-                // An app the user excluded has been uninstalled since. Dropping the entry
-                // is right: there is no traffic to keep out.
-                Log.i(Tag, "excluded package $excluded is not installed")
+        val split = readSplitTunnel()
+        if (split.include) {
+            applyIncludeList(builder, split.apps)
+        } else {
+            excludeSelf(builder)
+            for (excluded in split.apps) {
+                try {
+                    builder.addDisallowedApplication(excluded)
+                } catch (error: PackageManager.NameNotFoundException) {
+                    // An app the user excluded has been uninstalled since. Dropping the
+                    // entry is right: there is no traffic to keep out.
+                    Log.i(Tag, "excluded package $excluded is not installed")
+                }
             }
         }
 
@@ -368,36 +434,126 @@ class VaneVpnService : VpnService() {
     }
 
     /**
-     * The packages the user kept outside the VPN, from `<dataDir>/data/local.json`.
+     * Adds the allow list, with two guards.
+     *
+     * The self-exclusion is unconditional: even a config file that names Vane must not put
+     * Vane inside its own tunnel. And an empty allow list after that filter falls back to
+     * excluding only Vane, because `addAllowedApplication` with nothing added would mean
+     * "everything goes through the tunnel" - the opposite of what an allow list asks for,
+     * and a surprise nobody would find until they checked a routing table.
+     */
+    private fun applyIncludeList(builder: Builder, apps: List<String>) {
+        val allowed = apps.filter { !it.equals(packageName, ignoreCase = true) }
+        if (allowed.isEmpty()) {
+            Log.w(Tag, "the allow list is empty, so every app except Vane goes through the tunnel")
+            excludeSelf(builder)
+            return
+        }
+        for (name in allowed) {
+            try {
+                builder.addAllowedApplication(name)
+            } catch (error: PackageManager.NameNotFoundException) {
+                // Uninstalled since the list was saved. Nothing to route.
+                Log.i(Tag, "allowed package $name is not installed")
+            }
+        }
+    }
+
+    /** Keeps Vane's own traffic out of the tunnel. Non-negotiable, hence one place. */
+    private fun excludeSelf(builder: Builder) {
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (error: PackageManager.NameNotFoundException) {
+            // Cannot happen for our own package, and refusing to start over it would be
+            // worse than continuing without the exclusion.
+            Log.w(Tag, "cannot exclude $packageName from the tunnel", error)
+        }
+    }
+
+    /** Rebuilds the tunnel in place so a saved split-tunnel list takes effect. */
+    private fun rebuildTunnelInternal() {
+        if (!NativeBridge.nativeIsVpnRunning()) {
+            // Nothing to rebuild. The next start reads the new list anyway.
+            Log.i(Tag, "no tunnel to rebuild")
+            return
+        }
+        Log.i(Tag, "rebuilding the tunnel for a split-tunnel change")
+
+        // Stop only the TUN side. The core keeps running, so the bearer token, the event
+        // stream and every WebSocket subscriber survive - which is what keeps the page
+        // from blinking back to a disconnected screen for an edit to an app list.
+        try {
+            NativeBridge.nativeStopVpn()
+        } catch (error: Throwable) {
+            failStart("the engine refused to release the tunnel: ${error.message}")
+            return
+        }
+
+        val descriptor = try {
+            establishTunnel()
+        } catch (error: Throwable) {
+            failStart("cannot rebuild the tunnel: ${error.message}")
+            return
+        } ?: run {
+            failStart("the platform refused to rebuild the tunnel")
+            return
+        }
+
+        val fd = descriptor.detachFd()
+        try {
+            NativeBridge.nativeStartVpn(fd)
+        } catch (error: Throwable) {
+            failStart("the engine refused the rebuilt tunnel: ${error.message}")
+            return
+        }
+        tunnelActive = true
+        syncTile(this)
+        Log.i(Tag, "the tunnel is up again")
+    }
+
+    /**
+     * The split-tunnel settings, from `<dataDir>/data/local.json`.
      *
      * Read here rather than shared through the Go core because the builder needs the list
-     * before the tunnel exists. A missing or malformed file means no exclusions, which is
-     * the safe default: everything goes through the tunnel.
+     * before the tunnel exists. A missing or malformed file means exclude-everything-off,
+     * which is the safe default: every app goes through the tunnel and Vane stays outside.
      */
-    private fun readExcludedApps(): List<String> {
+    private fun readSplitTunnel(): SplitTunnel {
         val file = File(File(filesDir, "data"), "local.json")
         if (!file.isFile) {
-            return emptyList()
+            return SplitTunnel(include = false, apps = emptyList())
         }
         return try {
             val json = JSONObject(file.readText())
-            val array = json.optJSONArray("excludedApps") ?: return emptyList()
-            buildList {
+            val include = json.optString("splitTunnelMode") == "include"
+            val key = if (include) "includedApps" else "excludedApps"
+            val array = json.optJSONArray(key) ?: return SplitTunnel(include, emptyList())
+            val apps = buildList {
                 for (index in 0 until array.length()) {
-                    val name = array.optString(index)
-                    if (name.isNotEmpty() && name != packageName) {
+                    val name = array.optString(index).trim()
+                    // Vane is filtered here as well as in the builder: two independent
+                    // guards, because this one is what a reader of the config sees.
+                    if (name.isNotEmpty() && !name.equals(packageName, ignoreCase = true)) {
                         add(name)
                     }
                 }
             }
+            SplitTunnel(include, apps)
         } catch (error: Throwable) {
-            Log.w(Tag, "cannot read the exclusion list", error)
-            emptyList()
+            Log.w(Tag, "cannot read the split-tunnel list", error)
+            SplitTunnel(include = false, apps = emptyList())
         }
     }
 
+    /** One reading of the split-tunnel config. */
+    private data class SplitTunnel(val include: Boolean, val apps: List<String>)
+
     /** Tears the tunnel and the core down, and stops the service. */
     private fun stopVpnInternal() {
+        // The tile flips immediately rather than waiting for the worker: the user just
+        // turned the VPN off, and a tile that stays lit for a second reads as a missed tap.
+        tunnelActive = false
+        syncTile(this)
         worker.execute {
             try {
                 if (NativeBridge.nativeIsVpnRunning()) {
@@ -417,6 +573,8 @@ class VaneVpnService : VpnService() {
 
     private fun failStart(reason: String) {
         Log.e(Tag, reason)
+        tunnelActive = false
+        syncTile(this)
         stopForegroundCompat()
         stopSelf()
     }

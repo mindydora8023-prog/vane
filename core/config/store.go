@@ -234,6 +234,7 @@ func (c LocalConfig) clone() LocalConfig {
 	out := c
 	out.AppRules = append([]AppRule(nil), c.AppRules...)
 	out.ExcludedApps = append([]string(nil), c.ExcludedApps...)
+	out.IncludedApps = append([]string(nil), c.IncludedApps...)
 	out.DevNetDisabled = append([]string(nil), c.DevNetDisabled...)
 	out.DevNetExtra = append([]string(nil), c.DevNetExtra...)
 	if c.FixedNodes != nil {

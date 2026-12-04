@@ -1,0 +1,371 @@
+package dev.vane.data
+
+// The local API, from the phone.
+//
+// Everything the UI does goes through this: the pages never touch the Go layer directly and
+// never read a config file. That is what makes the phone and the desktop the same client of
+// one contract rather than two applications that happen to share a backend.
+//
+// The endpoint and the token arrive over the binder, not from a file: they are chosen per
+// run, so a hard-coded port would be wrong on the second launch. Requests carry the token in
+// an Authorization header, which is the same check the desktop makes.
+
+import android.util.Log
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/** A failure the UI can put on screen. */
+class VaneApiException(message: String) : IOException(message)
+
+/**
+ * One HTTP client per core endpoint.
+ *
+ * Built once and kept: an OkHttpClient owns a connection pool and a dispatcher, and making
+ * one per request would mean a TLS-less handshake and a new socket pool every second. The
+ * timeouts are short because the server is on loopback - a request that takes five seconds
+ * is a hung core, not a slow network.
+ */
+class VaneApiClient(endpoint: String, private val token: String) {
+    private val base = "http://$endpoint"
+    private val wsBase = "ws://$endpoint"
+    private val jsonType = "application/json".toMediaType()
+
+    private val http: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        // The client is talking to a socket on this device; a proxy would be someone
+        // else's server in the middle of a loopback call.
+        .proxy(java.net.Proxy.NO_PROXY)
+        .build()
+
+    private var socket: WebSocket? = null
+
+    // --- reads -----------------------------------------------------------------
+
+    fun snapshot(): VaneSnapshot = VaneSnapshot.from(get("/v1/snapshot"))
+
+    fun settings(): Settings = Settings.from(get("/v1/settings"))
+
+    fun syncConfig(): SyncConfig = SyncConfig.from(get("/v1/sync/config"))
+
+    fun connections(): Connections = Connections.from(get("/v1/connections"))
+
+    fun logs(level: String, limit: Int = 200): List<LogLine> {
+        val query = if (level.isEmpty()) "" else "?level=$level"
+        return get("/v1/logs$query").optJSONArray("items").objects { LogLine.from(it) }
+    }
+
+    fun testAddress(host: String): RuleTest? =
+        RuleTest.from(post("/v1/rules/test", JSONObject().put("host", host)))
+
+    // --- takeover and mode -----------------------------------------------------
+
+    /**
+     * Switches the engine's mode.
+     *
+     * The takeover method is deliberately not sent: on Android there is one, the core
+     * coerces it, and a client that sent "system-proxy" would be describing a mechanism the
+     * phone does not have.
+     */
+    fun setMode(mode: String) {
+        post("/v1/mode", JSONObject().put("mode", mode))
+    }
+
+    // --- providers -------------------------------------------------------------
+
+    fun refreshProvider(id: String) {
+        post("/v1/providers/$id/refresh", JSONObject())
+    }
+
+    /**
+     * Re-reads the machine's own network.
+     *
+     * A POST because it can run `tailscale status` and reload the engine when the overlay
+     * changed: it is a button, not something that happens on a read.
+     */
+    fun refreshDevNet() {
+        post("/v1/devnet/refresh", "")
+    }
+
+    fun addProvider(name: String, url: String, links: List<String>, updateHours: Int) {
+        val body = JSONObject()
+            .put("name", name)
+            .put("kind", if (links.isEmpty()) "subscription" else "inline")
+            .put("url", url)
+            .put("enabled", true)
+            .put("updateHours", updateHours)
+        if (links.isNotEmpty()) {
+            body.put("links", org.json.JSONArray(links))
+        }
+        post("/v1/providers", body)
+    }
+
+    fun setProviderEnabled(id: String, enabled: Boolean) {
+        patch("/v1/providers/$id", JSONObject().put("enabled", enabled))
+    }
+
+    fun deleteProvider(id: String) {
+        delete("/v1/providers/$id")
+    }
+
+    // --- routes ----------------------------------------------------------------
+
+    fun selectNode(groupId: String, node: String) {
+        post("/v1/routes/$groupId/select", JSONObject().put("node", node))
+    }
+
+    fun setPolicy(groupId: String, policy: String) {
+        post("/v1/routes/$groupId/policy", JSONObject().put("policy", policy))
+    }
+
+    fun setLock(groupId: String, locked: Boolean) {
+        post("/v1/routes/$groupId/lock", JSONObject().put("locked", locked))
+    }
+
+    fun addRule(groupId: String, text: String) {
+        post("/v1/rules", JSONObject().put("groupId", groupId).put("text", text))
+    }
+
+    fun deleteRule(groupId: String, ruleId: String) {
+        delete("/v1/rules/$groupId/$ruleId")
+    }
+
+    fun probeSpeed(groupId: String?) {
+        val body = if (groupId == null) "" else JSONObject().put("groupId", groupId).toString()
+        post("/v1/probe/speed", body)
+    }
+
+    fun probeExit(node: String) {
+        post("/v1/probe/exit", JSONObject().put("node", node))
+    }
+
+    // --- connections -----------------------------------------------------------
+
+    fun closeConnection(id: String) {
+        delete("/v1/connections/$id")
+    }
+
+    fun closeAllConnections() {
+        delete("/v1/connections")
+    }
+
+    // --- settings --------------------------------------------------------------
+
+    /** Saves the split-tunnel lists. An empty list is a real edit, hence the explicit body. */
+    fun saveSplitTunnel(mode: String, apps: List<String>) {
+        val list = org.json.JSONArray(apps)
+        val body = JSONObject().put("splitTunnelMode", mode)
+        if (mode == "include") {
+            body.put("includedApps", list)
+        } else {
+            body.put("excludedApps", list)
+        }
+        patch("/v1/settings/local", body)
+    }
+
+    fun patchLocal(body: JSONObject) {
+        patch("/v1/settings/local", body)
+    }
+
+    fun patchShared(body: JSONObject) {
+        patch("/v1/settings/shared", body)
+    }
+
+    fun setDevNetDisabled(ids: List<String>) {
+        patch("/v1/settings/local", JSONObject().put("devnetDisabled", org.json.JSONArray(ids)))
+    }
+
+    // --- sync ------------------------------------------------------------------
+
+    fun updateSyncConfig(body: JSONObject): SyncConfig =
+        SyncConfig.from(post("/v1/sync/config", body))
+
+    fun testSync() {
+        // An empty body tests what is already saved. A "{}" body would be a request to
+        // test unsaved fields, which is not what a saved-settings page means by "test".
+        post("/v1/sync/test", "")
+    }
+
+    fun syncNow() {
+        post("/v1/sync/now", JSONObject())
+    }
+
+    fun resolveConflict(choice: String) {
+        post("/v1/sync/resolve", JSONObject().put("choice", choice))
+    }
+
+    fun undoSync() {
+        post("/v1/sync/undo", JSONObject())
+    }
+
+    // --- the event stream ------------------------------------------------------
+
+    /**
+     * Opens the snapshot/tick stream.
+     *
+     * The token goes in the query string rather than in a header because a browser's native
+     * WebSocket cannot set one; the Go server accepts both, and the phone is the client that
+     * needs the query form.
+     *
+     * [onClosed] is called for every way the stream can end - a clean close, a failed
+     * handshake, a dropped socket - so the view model has one place to decide whether to
+     * retry. It is not called when [closeEvents] was the cause.
+     */
+    fun openEvents(
+        onSnapshot: (VaneSnapshot) -> Unit,
+        onTick: (downBps: Long, upBps: Long, counters: Counters) -> Unit,
+        onClosed: () -> Unit,
+    ) {
+        closeEvents()
+        val request = Request.Builder()
+            .url("$wsBase/v1/events?token=$token")
+            .build()
+
+        val listener = object : WebSocketListener() {
+            override fun onMessage(socket: WebSocket, text: String) {
+                try {
+                    val event = JSONObject(text)
+                    // Two kinds of message on one stream. A snapshot replaces the whole
+                    // document; a tick carries one second of counters and rates.
+                    event.optJSONObject("snapshot")?.let { onSnapshot(VaneSnapshot.from(it)) }
+                    if (event.optJSONObject("tick") != null) {
+                        val tick = JSONObject(event.optString("tick", "{}"))
+                        val counters = Counters.from(tick.optJSONObject("counters"))
+                        onTick(
+                            tick.optLong("downBps", 0),
+                            tick.optLong("upBps", 0),
+                            counters,
+                        )
+                    }
+                } catch (error: Throwable) {
+                    Log.w(Tag, "unreadable event", error)
+                }
+            }
+
+            override fun onFailure(socket: WebSocket, error: Throwable, response: Response?) {
+                Log.w(Tag, "the event stream failed", error)
+                onClosed()
+            }
+
+            override fun onClosed(socket: WebSocket, code: Int, reason: String) {
+                onClosed()
+            }
+        }
+        socket = http.newWebSocket(request, listener)
+    }
+
+    /** Closes the stream without invoking the closed callback. */
+    fun closeEvents() {
+        socket?.let { current ->
+            socket = null
+            try {
+                current.close(1000, "background")
+            } catch (error: Throwable) {
+                Log.w(Tag, "cannot close the event stream", error)
+            }
+        }
+    }
+
+    fun shutdown() {
+        closeEvents()
+        http.dispatcher.executorService.shutdown()
+        http.connectionPool.evictAll()
+    }
+
+    // --- transport -------------------------------------------------------------
+
+    private fun get(path: String): JSONObject {
+        val request = Request.Builder()
+            .url(base + path)
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        return execute(request)
+    }
+
+    private fun post(path: String, body: JSONObject): JSONObject = post(path, body.toString())
+
+    private fun post(path: String, body: String): JSONObject {
+        val request = Request.Builder()
+            .url(base + path)
+            .header("Authorization", "Bearer $token")
+            .post(body.toRequestBody(jsonType))
+            .build()
+        return execute(request)
+    }
+
+    private fun patch(path: String, body: JSONObject): JSONObject {
+        val request = Request.Builder()
+            .url(base + path)
+            .header("Authorization", "Bearer $token")
+            .patch(body.toString().toRequestBody(jsonType))
+            .build()
+        return execute(request)
+    }
+
+    private fun delete(path: String): JSONObject {
+        val request = Request.Builder()
+            .url(base + path)
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        return execute(request)
+    }
+
+    /**
+     * Runs one request and reads its answer.
+     *
+     * A non-2xx answer is turned into the core's own message, because "400" is not something
+     * a settings page can show next to a field. An empty body is a success: PATCH and DELETE
+     * answer with nothing.
+     */
+    private fun execute(request: Request): JSONObject {
+        http.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val message = try {
+                    JSONObject(body).optString("error", "HTTP ${response.code}")
+                } catch (error: Throwable) {
+                    if (body.isBlank()) "HTTP ${response.code}" else body.take(200)
+                }
+                throw VaneApiException(message)
+            }
+            if (body.isBlank()) return JSONObject()
+            return try {
+                JSONObject(body)
+            } catch (error: Throwable) {
+                // A 200 whose body is not JSON is a broken core, and saying so is better
+                // than pretending the request worked.
+                throw VaneApiException("the core answered with something that is not JSON")
+            }
+        }
+    }
+
+    /** Fire-and-forget form of a call, for a page that only wants the side effect. */
+    fun enqueue(request: Request, onDone: (Throwable?) -> Unit) {
+        http.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, error: IOException) = onDone(error)
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use {
+                    onDone(if (it.isSuccessful) null else VaneApiException("HTTP ${it.code}"))
+                }
+            }
+        })
+    }
+
+    private companion object {
+        const val Tag = "VaneApi"
+    }
+}

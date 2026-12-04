@@ -66,6 +66,19 @@ type Options struct {
 	// recompile has to see the current descriptor. Nil means "this platform has no
 	// descriptor", which is the Windows case.
 	TUNFileDescriptor func() int
+	// Platform names the platform this run is on: "windows" or "android". An empty
+	// value means Windows, which is what every caller but the Android bridge wants.
+	//
+	// It is an explicit string rather than a build tag because the same source has to
+	// answer the snapshot's capability block, and a build tag would make that answer
+	// unavailable to a test running on this machine.
+	Platform string
+	// SecretBox protects the sync credentials. Nil means the platform default, which is
+	// DPAPI on Windows and a refusing stub elsewhere.
+	//
+	// Android supplies its own, because DPAPI does not exist there and the key has to
+	// live in the Android Keystore - inside the :vpn process, never in the UI process.
+	SecretBox platform.SecretBox
 }
 
 // App is one running core.
@@ -132,6 +145,8 @@ type App struct {
 	shutdownOnce sync.Once
 	// shutdownCh closes on shutdown.
 	shutdownCh chan struct{}
+	// secretBox protects the sync credentials; never nil after New.
+	secretBox platform.SecretBox
 
 	// subscribers receive events. Each has its own buffered channel; a slow
 	// reader drops events rather than blocking the tick loop.
@@ -209,9 +224,31 @@ func New(opts Options) (*App, error) {
 		revision:      0,
 		todayAnchor:   time.Now(),
 	}
+	a.normalisePlatformTakeover()
 	a.initPhase2()
 	a.initPhase2B()
 	return a, nil
+}
+
+// isAndroid reports whether this run is the Android build.
+func (a *App) isAndroid() bool { return a.opts.Platform == "android" }
+
+// normalisePlatformTakeover repairs a takeover method the platform cannot perform.
+//
+// A local.json written by a Windows run says "system-proxy" because that is what Windows
+// has; carried onto a phone it would describe a mechanism Android does not implement, and
+// the snapshot would then claim the device intercepts traffic through WinINet. The stored
+// method is corrected, not just the view, so the next write cannot revive it.
+func (a *App) normalisePlatformTakeover() {
+	if !a.isAndroid() || a.store.Local().TakeoverMethod == config.TakeoverTUN {
+		return
+	}
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverMethod = config.TakeoverTUN
+		return nil
+	}); err != nil {
+		a.opts.Log.Printf("normalise the takeover method: %v", err)
+	}
 }
 
 // Start brings up the engine, publishes runtime.json and starts the loops.
@@ -690,20 +727,48 @@ func (a *App) Snapshot() *api.Snapshot {
 		NoSystemProxy: a.opts.NoSystemProxy,
 	}
 
-	// Entries: the system proxy's measured state, and the local port.
-	sysStatus, sysErr := a.proxy.Status()
-	snap.Entries = append(snap.Entries, api.EntryView{
-		Kind:   "system-proxy",
-		Label:  "系统代理",
-		Status: sysStatus,
-		Detail: entryDetail(sysStatus, a.mixedPort(), sysErr),
-		Server: fmt.Sprintf("127.0.0.1:%d", a.mixedPort()),
-	})
-	if local.TakeoverMethod == config.TakeoverTUN && local.TakeoverEnabled {
+	// The platform block is what lets one document serve two UIs. Android reports no
+	// system proxy, no elevated service, no UWP and no MCP, because none of those exist
+	// there - and a page that draws them anyway would be offering switches that do
+	// nothing.
+	snap.Capabilities = platformCapabilities(a.isAndroid())
+	if a.isAndroid() {
+		// Android has exactly one takeover mechanism. The stored method is normalised at
+		// startup, but the view is forced here too: a snapshot is a statement about this
+		// device, and "system-proxy" on a phone is never true.
+		snap.Takeover.Method = config.TakeoverTUN
+		snap.Takeover.ProxyBackend = "vpn"
+	}
+
+	if a.isAndroid() {
+		// No WinINet entry, and no "system proxy" row at all: there is nothing on this
+		// platform for the row to measure. The tunnel row is the only interception path.
+		tunStatus := api.EntryUnused
+		if local.TakeoverEnabled {
+			tunStatus = api.EntryActive
+		}
 		snap.Entries = append(snap.Entries, api.EntryView{
-			Kind: "tun", Label: "TUN",
-			Status: api.EntryActive, Detail: "TUN 已接管流量。",
+			Kind:   "tun",
+			Label:  "VPN 隧道",
+			Status: tunStatus,
+			Detail: androidTunnelDetail(local.TakeoverEnabled),
 		})
+	} else {
+		// Entries: the system proxy's measured state, and the local port.
+		sysStatus, sysErr := a.proxy.Status()
+		snap.Entries = append(snap.Entries, api.EntryView{
+			Kind:   "system-proxy",
+			Label:  "系统代理",
+			Status: sysStatus,
+			Detail: entryDetail(sysStatus, a.mixedPort(), sysErr),
+			Server: fmt.Sprintf("127.0.0.1:%d", a.mixedPort()),
+		})
+		if local.TakeoverMethod == config.TakeoverTUN && local.TakeoverEnabled {
+			snap.Entries = append(snap.Entries, api.EntryView{
+				Kind: "tun", Label: "TUN",
+				Status: api.EntryActive, Detail: "TUN 已接管流量。",
+			})
+		}
 	}
 	snap.Entries = append(snap.Entries, api.EntryView{
 		Kind:   "port",
@@ -763,6 +828,16 @@ func (a *App) Snapshot() *api.Snapshot {
 		if p.Usage.ExpireAt > 0 && time.Until(time.UnixMilli(p.Usage.ExpireAt)) < 72*time.Hour {
 			expiring = append(expiring, p.ID)
 		}
+	}
+
+	// The health decision asks about the system proxy, which Android does not have. A
+	// no-op reading is fed in rather than skipping the decision: the engine and provider
+	// parts of it still apply, and "unused" is exactly what an absent mechanism looks
+	// like.
+	sysStatus := api.EntryStatus(platform.EntryUnused)
+	if !a.isAndroid() {
+		status, _ := a.proxy.Status()
+		sysStatus = status
 	}
 
 	decision := monitor.Decide(monitor.Input{
@@ -888,6 +963,43 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	return view
 }
 
+// platformCapabilities answers what the reporting platform can do.
+//
+// Written as a plain function of one boolean rather than as a table keyed by name: there
+// are exactly two platforms, and a table would invite a third entry that nobody tests.
+func platformCapabilities(android bool) api.PlatformCapabilities {
+	if android {
+		return api.PlatformCapabilities{
+			Platform:       "android",
+			SystemProxy:    false,
+			WindowsService: false,
+			UWPLoopback:    false,
+			// No MCP endpoint on the phone: there is no local agent host to serve and no
+			// console to approve a tool call from.
+			MCP:            false,
+			AppSplitTunnel: true,
+			VpnConsent:     true,
+		}
+	}
+	return api.PlatformCapabilities{
+		Platform:       "windows",
+		SystemProxy:    true,
+		WindowsService: true,
+		UWPLoopback:    true,
+		MCP:            true,
+		AppSplitTunnel: false,
+		VpnConsent:     false,
+	}
+}
+
+// androidTunnelDetail words the VPN row, which is the only interception path there.
+func androidTunnelDetail(enabled bool) string {
+	if enabled {
+		return "VPN 已接管全部流量。"
+	}
+	return "未开启 VPN，流量未经 Vane。"
+}
+
 // entryDetail words an entry's status.
 func entryDetail(status api.EntryStatus, port int, errText string) string {
 	switch status {
@@ -914,6 +1026,13 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 	}
 	if local.TakeoverMethod == "" {
 		local.TakeoverMethod = config.TakeoverSystemProxy
+	}
+	if a.isAndroid() {
+		// An Android client cannot choose a method: there is one, and it is the VPN.
+		// Coercing here rather than refusing keeps a settings page written against the
+		// shared contract usable on the phone.
+		method = config.TakeoverTUN
+		local.TakeoverMethod = config.TakeoverTUN
 	}
 
 	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
@@ -947,6 +1066,9 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 
 // Repair re-points the system proxy at Vane.
 func (a *App) Repair() error {
+	if a.isAndroid() {
+		return fmt.Errorf("app: this platform has no system proxy to repair; interception is the VPN")
+	}
 	if a.opts.NoSystemProxy {
 		return fmt.Errorf("app: this run was started with --no-system-proxy, so it will not touch the system proxy")
 	}

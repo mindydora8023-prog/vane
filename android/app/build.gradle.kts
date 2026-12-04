@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
@@ -15,8 +16,8 @@ android {
         applicationId = "dev.vane.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-alpha"
+        versionCode = 2
+        versionName = "0.2.0-beta"
 
         // Phase 3A ships one architecture on purpose. arm64-v8a covers every phone this is
         // for, and an armeabi-v7a build would need its own ELF alignment check, its own
@@ -32,6 +33,7 @@ android {
         // default in AGP 8.
         aidl = true
         buildConfig = true
+        compose = true
     }
 
     compileOptions {
@@ -72,7 +74,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            // No signing config yet: Phase 3A produces a debug APK for CI. Shipping needs
+            // No signing config yet: Phase 3 produces a debug APK for CI. Shipping needs
             // a key that is not in this repository.
         }
     }
@@ -82,4 +84,25 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
+    implementation("androidx.activity:activity-compose:1.9.3")
+
+    // One BOM decides every Compose version, so a mismatch between the compiler plugin and
+    // a library cannot happen silently.
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    // Icons only, not the extended bundle: the extended one is thousands of vectors and
+    // adds megabytes to an APK that already carries 18 MB of rule data.
+    implementation("androidx.compose.material:material-icons-core")
+
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+
+    // OkHttp rather than HttpURLConnection: the event stream is a WebSocket, and the
+    // platform's HTTP stack has no WebSocket client at all.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }

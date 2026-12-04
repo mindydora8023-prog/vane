@@ -418,6 +418,37 @@ func TestBridgeInitServesLocalAPIWithoutVPN(t *testing.T) {
 		t.Error("the Android bridge must always run with no system proxy")
 	}
 
+	// The method is the VPN's, and stays the VPN's while stopped. This is the bug that
+	// shipped in 3A: the stop path wrote "system-proxy", so a stopped phone reported a
+	// Windows mechanism it does not have.
+	if method, _ := takeover["method"].(string); method != string(config.TakeoverTUN) {
+		t.Errorf("takeover.method = %q, want %q", method, config.TakeoverTUN)
+	}
+	if backend, _ := takeover["proxyBackend"].(string); backend != "vpn" {
+		t.Errorf("proxyBackend = %q, want vpn", backend)
+	}
+
+	// The capability block is what the Android page keys its navigation on.
+	caps := snapshot.Capabilities
+	if caps["platform"] != "android" {
+		t.Errorf("capabilities.platform = %v", caps["platform"])
+	}
+	for _, name := range []string{"systemProxy", "windowsService", "uwpLoopback", "mcp"} {
+		if on, _ := caps[name].(bool); on {
+			t.Errorf("capabilities.%s is true on Android", name)
+		}
+	}
+	if on, _ := caps["appSplitTunnel"].(bool); !on {
+		t.Error("capabilities.appSplitTunnel is false on Android")
+	}
+
+	// And no system-proxy row exists to render.
+	for _, entry := range snapshot.Entries {
+		if entry["kind"] == "system-proxy" {
+			t.Errorf("the Android snapshot carries a system-proxy entry: %v", entry)
+		}
+	}
+
 	// The resolver list the platform reports is accepted and remembered. The addresses
 	// are made up, which is fine: nothing resolves through them in this test, and the
 	// point is that the call does not fail.
@@ -440,14 +471,16 @@ func TestBridgeInitServesLocalAPIWithoutVPN(t *testing.T) {
 
 // snapshotShape is the part of the snapshot this test reads.
 type snapshotShape struct {
-	InstanceID string         `json:"instanceId"`
-	Version    string         `json:"version"`
-	Health     string         `json:"health"`
-	Mode       string         `json:"mode"`
-	Takeover   any            `json:"takeover"`
-	Routes     []any          `json:"routes"`
-	Alerts     []any          `json:"alerts"`
-	Sync       map[string]any `json:"sync"`
+	InstanceID   string         `json:"instanceId"`
+	Version      string         `json:"version"`
+	Health       string         `json:"health"`
+	Mode         string         `json:"mode"`
+	Capabilities map[string]any `json:"capabilities"`
+	Takeover     any            `json:"takeover"`
+	Entries      []map[string]any `json:"entries"`
+	Routes       []any          `json:"routes"`
+	Alerts       []any          `json:"alerts"`
+	Sync         map[string]any `json:"sync"`
 }
 
 // getSnapshot reads the snapshot over loopback with the token.

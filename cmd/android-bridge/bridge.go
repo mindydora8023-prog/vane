@@ -31,6 +31,7 @@ import (
 	"github.com/vane-proxy/vane/core/api"
 	"github.com/vane-proxy/vane/core/app"
 	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/platform"
 )
 
 // Version is reported by the API and by the Android shell.
@@ -77,6 +78,27 @@ var defaultBridge = NewBridge()
 // engine runs without them and the VPN cannot be started - which is the honest state for
 // a test or a desktop build.
 func (b *Bridge) Init(dataDir, assetsDir string, protect ProtectFunc, resolvePkg PackageResolverFunc) error {
+	return b.init(dataDir, assetsDir, protect, resolvePkg, nil)
+}
+
+// InitWithKeystore is Init with the platform's secret storage supplied.
+//
+// protectSecret and unprotectSecret are answered by the Android Keystore, and only by the
+// :vpn process: the UI process never holds the key and never decrypts a credential. They
+// are separate from Init rather than an extra parameter so a workstation test can still
+// start a bridge without inventing a Keystore, and so a missing callback is a visible
+// compile-time omission at the one call site that has one.
+func (b *Bridge) InitWithKeystore(dataDir, assetsDir string, protect ProtectFunc,
+	resolvePkg PackageResolverFunc, protectSecret, unprotectSecret SecretTransformFunc) error {
+	return b.init(dataDir, assetsDir, protect, resolvePkg, keystoreSecretBox{
+		protect:   protectSecret,
+		unprotect: unprotectSecret,
+	})
+}
+
+// init is the one implementation; both entry points differ only in the secret box.
+func (b *Bridge) init(dataDir, assetsDir string, protect ProtectFunc,
+	resolvePkg PackageResolverFunc, box platform.SecretBox) error {
 	b.mu.Lock()
 	if b.app != nil {
 		b.mu.Unlock()
@@ -105,6 +127,10 @@ func (b *Bridge) Init(dataDir, assetsDir string, protect ProtectFunc, resolvePkg
 		Version:       Version,
 		Log:           logger,
 		Driver:        driver,
+		// The platform is named because the snapshot reports what it can do, and
+		// because the takeover method is normalised to the VPN at construction.
+		Platform: "android",
+		SecretBox: box,
 		TUNFileDescriptor: func() int {
 			b.mu.Lock()
 			defer b.mu.Unlock()
@@ -197,6 +223,10 @@ func (b *Bridge) StartVPN(tunFd int) error {
 	// The store is the source of truth for what the next compile should do, so the
 	// takeover flags are written before the engine is restarted. Writing them after would
 	// compile a config that still says "no TUN" and hand it a descriptor it ignores.
+	//
+	// The method is the VPN's own, never "system-proxy": Android has no system proxy,
+	// and a local.json left behind by a desktop run must not make the phone's snapshot
+	// claim otherwise.
 	if err := a.Store().UpdateLocal(func(c *config.LocalConfig) error {
 		c.TakeoverEnabled = true
 		c.TakeoverMethod = config.TakeoverTUN
@@ -219,10 +249,11 @@ func (b *Bridge) StartVPN(tunFd int) error {
 		// The engine never took the descriptor, so it is still ours to close.
 		closeDescriptor(tunFd)
 		// And the takeover flag goes back, so the next compile does not claim a TUN that
-		// is not there.
+		// is not there. The method stays the VPN: this platform has no other mechanism,
+		// and writing "system-proxy" here is what made the stopped snapshot lie.
 		_ = a.Store().UpdateLocal(func(c *config.LocalConfig) error {
 			c.TakeoverEnabled = false
-			c.TakeoverMethod = config.TakeoverSystemProxy
+			c.TakeoverMethod = config.TakeoverTUN
 			return nil
 		})
 		return b.record(fmt.Errorf("vane: start the VPN: %w", err))
@@ -257,7 +288,7 @@ func (b *Bridge) StopVPN() error {
 
 	if err := a.Store().UpdateLocal(func(c *config.LocalConfig) error {
 		c.TakeoverEnabled = false
-		c.TakeoverMethod = config.TakeoverSystemProxy
+		c.TakeoverMethod = config.TakeoverTUN
 		return nil
 	}); err != nil {
 		return b.record(fmt.Errorf("vane: record the takeover for the VPN: %w", err))

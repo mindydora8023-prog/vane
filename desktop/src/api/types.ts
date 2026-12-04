@@ -27,6 +27,23 @@ export type EntryStatus = 'unused' | 'active' | 'tampered' | 'error'
 /** How traffic reaches Vane. */
 export type TakeoverMethod = 'system-proxy' | 'tun'
 
+/**
+ * What the platform that reported this snapshot can do.
+ *
+ * The Android and Windows UIs render one document, so each hides the mechanisms the
+ * other does not have. These flags are the only thing a client may key that on; guessing
+ * from the platform name would go stale the moment a third platform appears.
+ */
+export interface PlatformCapabilities {
+  platform: string
+  systemProxy: boolean
+  windowsService: boolean
+  uwpLoopback: boolean
+  mcp: boolean
+  appSplitTunnel: boolean
+  vpnConsent: boolean
+}
+
 /** The engine's own mode. */
 export type ProxyMode = 'rule' | 'global' | 'direct'
 
@@ -361,6 +378,8 @@ export interface Snapshot {
   revision: number
   generatedAt: number
   version: string
+  /** What this platform can do, so a client hides what it cannot. */
+  capabilities: PlatformCapabilities
   health: HealthState
   alerts: AlertView[]
   takeover: TakeoverView
@@ -475,7 +494,10 @@ export interface LocalSettingsView {
   tunStrictDns: boolean
   themeOverride: string
   appRules: AppRule[]
+  /** 'exclude' or 'include'; the two lists below mean different things depending on it. */
+  splitTunnelMode: string
   excludedApps: string[]
+  includedApps: string[]
 }
 
 /** Sends one program's traffic to one route group. Local only. */
@@ -575,6 +597,10 @@ export interface LocalSettingsPatch {
   allowLan?: boolean
   tunStrictDns?: boolean
   themeOverride?: string
+  splitTunnelMode?: string
+  /** Pointers on the Go side: an empty array is a real edit, not "leave it". */
+  excludedApps?: string[]
+  includedApps?: string[]
 }
 
 /** Changes the synced preferences, one field at a time. */

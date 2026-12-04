@@ -28,6 +28,7 @@ import (
 // miss those or require renaming the Go types to match the UI, which is backwards.
 var contractTypes = map[string]reflect.Type{
 	"AlertView":            reflect.TypeOf(monitor.Alert{}),
+	"PlatformCapabilities": reflect.TypeOf(PlatformCapabilities{}),
 	"TakeoverView":         reflect.TypeOf(TakeoverView{}),
 	"EntryView":            reflect.TypeOf(EntryView{}),
 	"UsageView":            reflect.TypeOf(UsageView{}),

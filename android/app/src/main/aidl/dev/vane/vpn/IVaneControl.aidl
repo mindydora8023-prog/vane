@@ -35,4 +35,19 @@ interface IVaneControl {
      * Binder call that outlived its process is meaningless.
      */
     oneway void stopVpn();
+
+    /**
+     * Rebuilds the tunnel in place, keeping the core and its API alive.
+     *
+     * This is what a saved split-tunnel list needs: addDisallowedApplication is only
+     * consulted while the interface is being established, so a list edited during a
+     * running VPN does nothing until the tunnel is torn down and built again. Rebuilding
+     * here - rather than stopping the VPN and starting it from the UI - keeps the bearer
+     * token, the event stream and the snapshot alive, so the page does not blink and the
+     * user is not thrown back to a disconnected screen.
+     *
+     * One-way for the same reason as stopVpn: the work happens on the service's worker,
+     * and a caller must not block the Binder thread waiting for the engine.
+     */
+    oneway void rebuildTunnel();
 }

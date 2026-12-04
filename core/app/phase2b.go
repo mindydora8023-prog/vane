@@ -39,7 +39,12 @@ type mcpBroker interface {
 // changes: the window can be closed while a request waits, and a flag would need someone
 // to keep it current.
 func (a *App) initPhase2B() {
-	a.syncMgr = vanesync.NewManager(a.opts.DataDir, a.store, nil)
+	box := a.opts.SecretBox
+	if box == nil {
+		box = platform.DefaultSecretBox()
+	}
+	a.secretBox = box
+	a.syncMgr = vanesync.NewManager(a.opts.DataDir, a.store, box)
 	broker := mcp.NewApprovalBroker(a.HasActiveUI)
 	broker.OnChange = a.broadcastSnapshot
 	a.mcpBroker = broker
@@ -110,7 +115,7 @@ func (a *App) SyncConfigView() api.SyncConfigView {
 		AutoSync:      view.AutoSync,
 		HasPassword:   view.HasPassword,
 		HasPassphrase: view.HasPassphrase,
-		Backend:       platform.DefaultSecretBox().Describe(),
+		Backend:       a.secretBox.Describe(),
 	}
 }
 

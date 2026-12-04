@@ -63,6 +63,30 @@ const (
 	ProxyModeDirect = engine.ProxyModeDirect
 )
 
+// PlatformCapabilities says which of Vane's mechanisms exist on the platform that
+// reported this snapshot.
+//
+// It exists because the two front ends render one document: without it the Android UI
+// would have to hard-code "no WinINet here" and the desktop UI would have to hard-code
+// the reverse, and either would be wrong the moment a third platform appeared. The UI
+// reads these flags and hides what it cannot do; it must never guess.
+type PlatformCapabilities struct {
+	// Platform is "windows" or "android".
+	Platform string `json:"platform"`
+	// SystemProxy says a machine-wide proxy setting can be written (WinINet).
+	SystemProxy bool `json:"systemProxy"`
+	// WindowsService says the elevated TUN service is available.
+	WindowsService bool `json:"windowsService"`
+	// UWPLoopback says UWP loopback exemption can be managed.
+	UWPLoopback bool `json:"uwpLoopback"`
+	// MCP says an agent-facing MCP endpoint may be served.
+	MCP bool `json:"mcp"`
+	// AppSplitTunnel says per-app routing is enforced by the platform.
+	AppSplitTunnel bool `json:"appSplitTunnel"`
+	// VpnConsent says starting interception needs a one-time platform consent.
+	VpnConsent bool `json:"vpnConsent"`
+}
+
 // Snapshot is everything the first screen needs. It is rebuilt whenever
 // something changes and sent whole; the UI never assembles it from parts.
 type Snapshot struct {
@@ -79,6 +103,9 @@ type Snapshot struct {
 
 	// Version is the core's version.
 	Version string `json:"version"`
+
+	// Capabilities is what this platform can do, so a client hides what it cannot.
+	Capabilities PlatformCapabilities `json:"capabilities"`
 
 	Health  HealthState `json:"health"`
 	Alerts  []AlertView `json:"alerts"`
@@ -490,7 +517,11 @@ type LocalSettingsView struct {
 	TUNStrictDNS   bool           `json:"tunStrictDns"`
 	ThemeOverride  string         `json:"themeOverride"`
 	AppRules       []config.AppRule `json:"appRules"`
-	ExcludedApps   []string       `json:"excludedApps"`
+	// SplitTunnelMode is "exclude" or "include"; the two lists below mean
+	// different things depending on it.
+	SplitTunnelMode string   `json:"splitTunnelMode"`
+	ExcludedApps    []string `json:"excludedApps"`
+	IncludedApps    []string `json:"includedApps"`
 }
 
 // --- requests ---------------------------------------------------------------
@@ -580,6 +611,11 @@ type LocalSettingsPatch struct {
 	AllowLan      *bool   `json:"allowLan,omitempty"`
 	TUNStrictDNS  *bool   `json:"tunStrictDns,omitempty"`
 	ThemeOverride *string `json:"themeOverride,omitempty"`
+	// The split-tunnel fields are pointers to distinguish "leave it" from
+	// "set it to empty": clearing the list is a real edit a settings page makes.
+	SplitTunnelMode *string   `json:"splitTunnelMode,omitempty"`
+	ExcludedApps    *[]string `json:"excludedApps,omitempty"`
+	IncludedApps    *[]string `json:"includedApps,omitempty"`
 }
 
 // SharedSettingsPatch changes the synced preferences.

@@ -4,6 +4,8 @@ package api
 // not the API's. They live here so server.go stays about HTTP.
 
 import (
+	"strings"
+
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/monitor"
 )
@@ -13,6 +15,10 @@ func settingsView(a App) SettingsView {
 	store := a.Store()
 	shared := store.Shared()
 	local := store.Local()
+	mode := local.SplitTunnelMode
+	if mode == "" {
+		mode = config.SplitTunnelExclude
+	}
 	return SettingsView{
 		General: shared.General,
 		Local: LocalSettingsView{
@@ -23,9 +29,38 @@ func settingsView(a App) SettingsView {
 			TUNStrictDNS:   local.TUNStrictDNS,
 			ThemeOverride:  local.ThemeOverride,
 			AppRules:       local.AppRules,
-			ExcludedApps:   local.ExcludedApps,
+			// Always lists, never nil: the settings page reads them as arrays on
+			// every paint, and nil would serialise as absent rather than empty.
+			SplitTunnelMode: mode,
+			ExcludedApps:    nonNil(local.ExcludedApps),
+			IncludedApps:    nonNil(local.IncludedApps),
 		},
 	}
+}
+
+// nonNil returns a list that serialises as [] rather than null.
+func nonNil(list []string) []string {
+	if list == nil {
+		return []string{}
+	}
+	return list
+}
+
+// normalisePackages trims, drops blanks and duplicates, and keeps the order the user
+// gave. Order matters to nobody in the tunnel, but it matters to the settings page:
+// reordering a list that was just saved and shown back would look like a bug.
+func normalisePackages(list []string) []string {
+	out := make([]string, 0, len(list))
+	seen := map[string]bool{}
+	for _, name := range list {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 // patchLocal applies the fields present in the patch, so a settings page can save
@@ -43,6 +78,19 @@ func patchLocal(a App, patch LocalSettingsPatch) error {
 		}
 		if patch.ThemeOverride != nil {
 			c.ThemeOverride = *patch.ThemeOverride
+		}
+		if patch.SplitTunnelMode != nil {
+			if *patch.SplitTunnelMode == config.SplitTunnelInclude {
+				c.SplitTunnelMode = config.SplitTunnelInclude
+			} else {
+				c.SplitTunnelMode = config.SplitTunnelExclude
+			}
+		}
+		if patch.ExcludedApps != nil {
+			c.ExcludedApps = normalisePackages(*patch.ExcludedApps)
+		}
+		if patch.IncludedApps != nil {
+			c.IncludedApps = normalisePackages(*patch.IncludedApps)
 		}
 		return nil
 	})

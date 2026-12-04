@@ -1,394 +1,476 @@
 package dev.vane.ui
 
-import android.app.Activity
-import android.content.ComponentName
-import android.content.Context
+// The one activity, and the three postures it has to look right in.
+//
+// **Edge to edge, always.** Android 15 draws every app behind the system bars whether it asks
+// to or not, so the honest arrangement is to opt in deliberately and then consume
+// `WindowInsets.safeDrawing` once, at the root. That single consumption covers the status bar,
+// the gesture bar and the hinge/cutout area; every child then lays out in real space. The
+// alternative - scattering padding through the tree - is how a bar ends up under the clock on
+// one device and floating above it on another. Phase 3A's debug screen is the cautionary tale:
+// its top row sat under the status bar and looked broken to anyone tapping the upper half.
+//
+// **One activity across the fold.** The manifest handles the configuration change, so unfolding
+// does not recreate this activity. Nothing here re-reads state on resume for that reason: the
+// view model, its socket and its selection all survive, which is what makes the transition feel
+// like a layout change rather than an app restart.
+//
+// **Lifecycle drives the socket.** ON_START opens the event stream and ON_STOP closes it. That
+// is the power requirement: a backgrounded VPN status is not worth a woken radio.
+
 import android.content.Intent
-import android.content.ServiceConnection
+import android.content.res.Configuration
 import android.net.VpnService
 import android.os.Bundle
-import android.os.IBinder
-import android.os.RemoteException
-import android.util.Log
-import android.view.ViewGroup
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
-import dev.vane.vpn.IVaneControl
-import dev.vane.vpn.VaneVpnService
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.concurrent.Executors
+import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import dev.vane.state.VaneTab
+import dev.vane.state.VaneUiState
+import dev.vane.state.VaneViewModel
+import dev.vane.ui.screens.ActivityScreen
+import dev.vane.ui.screens.OverviewScreen
+import dev.vane.ui.screens.ProvidersScreen
+import dev.vane.ui.screens.RoutesScreen
+import dev.vane.ui.screens.SettingsScreen
+import dev.vane.ui.theme.FoldLayoutMode
+import dev.vane.ui.theme.LocalVaneColors
+import dev.vane.ui.theme.StatusDot
+import dev.vane.ui.theme.VaneBadge
+import dev.vane.ui.theme.VaneBody
+import dev.vane.ui.theme.VaneLabel
+import dev.vane.ui.theme.VaneMono
+import dev.vane.ui.theme.VaneTheme
+import dev.vane.ui.theme.foldLayoutMode
+import dev.vane.ui.theme.formatRate
+import dev.vane.ui.theme.healthLabel
+import kotlinx.coroutines.delay
 
-/**
- * The Phase 3A debug shell.
- *
- * This is not the product's UI - the five-page shell comes in 3B. What it is: the smallest
- * screen that can prove the pieces of Phase 3A fit on a real device. It binds the service,
- * shows the endpoint the core published, starts and stops the tunnel, and prints the
- * snapshot the whole future UI is built from. If this screen works, the bridge, the API,
- * the token and the tunnel are all real.
- *
- * The layout is built in code rather than XML because it is throwaway. An XML file would
- * have to be deleted in 3B, and debugging a layout you are about to discard is time spent
- * on the wrong thing.
- */
-class MainActivity : AppCompatActivity() {
+class MainActivity : ComponentActivity() {
 
     companion object {
-        private const val Tag = "VaneMain"
+        /**
+         * Set by the quick-settings tile when it needs the user to approve the VPN.
+         *
+         * The tile cannot show the consent dialog itself, so it asks for this activity to
+         * finish the job: without the extra the user would approve the VPN and then have to
+         * find the switch, which is the half-finished flow a tile exists to avoid.
+         */
+        const val EXTRA_REQUEST_VPN_START = "dev.vane.extra.REQUEST_VPN_START"
     }
 
-    private val io = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "vane-ui-io").apply { isDaemon = true }
-    }
+    private val viewModel: VaneViewModel by viewModels()
 
-    private lateinit var statusView: TextView
-    private lateinit var snapshotView: TextView
-    private lateinit var startButton: Button
-    private lateinit var stopButton: Button
-    private lateinit var refreshButton: Button
-
-    /** The service's control interface, or null when it is not bound. */
-    @Volatile
-    private var control: IVaneControl? = null
-
-    /** The last endpoint and token, kept so a refresh reads one consistent pair. */
-    @Volatile
-    private var endpoint: String = ""
-
-    @Volatile
-    private var token: String = ""
-
-    private var bound = false
-
-    private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            control = IVaneControl.Stub.asInterface(service)
-            bound = true
-            Log.i(Tag, "bound to the core")
-            refresh()
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            control = null
-            bound = false
-            Log.i(Tag, "the core is gone")
-            render(connected = false)
-        }
-    }
-
-    /**
-     * The VPN permission prompt.
-     *
-     * `VpnService.prepare` returns an Intent when permission has not been granted, and null
-     * when it already has. If the user declined, the screen says so; the service would
-     * refuse the tunnel anyway and its last error is the honest report.
-     */
+    /** The system's consent flow. A result of RESULT_OK means the tunnel may be raised. */
     private val permissionPrompt = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            sendToService(VaneVpnService.ACTION_START_VPN)
-            delayedRefresh()
+        if (result.resultCode == RESULT_OK) {
+            viewModel.startTunnel()
         } else {
-            runOnUiThread { snapshotView.text = "VPN permission was declined" }
+            viewModel.toast("VPN 授权被拒绝", error = true)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContentView(buildLayout())
-    }
-
-    override fun onStart() {
-        super.onStart()
-        // BIND_AUTO_CREATE is what makes this call start :vpn and boot the core. Without it
-        // the bind succeeds only if something else already started the service, and the
-        // Phase 3A requirement - a core that answers before the VPN is on - would depend on
-        // the user having pressed a button first.
-        bindService(
-            Intent(this, VaneVpnService::class.java).setAction(VaneVpnService.ACTION_BIND_CONTROL),
-            connection,
-            Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+        // Before setContent: the very first frame has to be behind the bars, or the app
+        // flickers from an inset layout into an edge-to-edge one.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
         )
-    }
+        super.onCreate(savedInstanceState)
 
-    override fun onStop() {
-        if (bound) {
-            unbindService(connection)
-            bound = false
-        }
-        control = null
-        super.onStop()
-    }
+        setContent {
+            val state by viewModel.state.collectAsState()
+            val isDark = when (state.settings.local.themeOverride) {
+                "dark" -> true
+                "light" -> false
+                else -> (resources.configuration.uiMode and
+                    Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+            }
 
-    override fun onDestroy() {
-        io.shutdown()
-        super.onDestroy()
-    }
+            // The bar icons have to flip with the theme. Without this a light theme draws
+            // light-grey icons on white, which reads as a broken status bar.
+            val view = LocalView.current
+            SideEffect {
+                val window = (view.context as? ComponentActivity)?.window ?: return@SideEffect
+                WindowCompat.getInsetsController(window, view).apply {
+                    isAppearanceLightStatusBars = !isDark
+                    isAppearanceLightNavigationBars = !isDark
+                }
+            }
 
-    // --- Layout ----------------------------------------------------------------
-
-    private fun buildLayout(): ViewGroup {
-        val padding = (16 * resources.displayMetrics.density).toInt()
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
-        }
-
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-
-        startButton = Button(this).apply {
-            text = "Start VPN"
-            setOnClickListener { requestStart() }
-        }
-        stopButton = Button(this).apply {
-            text = "Stop VPN"
-            setOnClickListener { requestStop() }
-        }
-        refreshButton = Button(this).apply {
-            text = "Refresh"
-            setOnClickListener { refresh() }
-        }
-
-        buttons.addView(startButton, weighted())
-        buttons.addView(stopButton, weighted())
-        buttons.addView(refreshButton, weighted())
-        root.addView(buttons)
-
-        statusView = TextView(this).apply {
-            setPadding(0, padding, 0, padding)
-            textSize = 13f
-            typeface = android.graphics.Typeface.MONOSPACE
-        }
-        root.addView(statusView)
-
-        snapshotView = TextView(this).apply {
-            textSize = 11f
-            typeface = android.graphics.Typeface.MONOSPACE
-        }
-        root.addView(
-            ScrollView(this).apply {
-                addView(snapshotView)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f,
+            VaneTheme(dark = isDark) {
+                VaneRoot(
+                    state = state,
+                    viewModel = viewModel,
+                    onRequestStart = { requestStartVpn() },
                 )
+            }
+        }
+
+        // The socket lives and dies with visibility rather than with the activity's
+        // existence: a rotation or a fold must not close it, and a background must.
+        lifecycle.addObserver(
+            LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> viewModel.onForeground()
+                    Lifecycle.Event.ON_STOP -> viewModel.onBackground()
+                    else -> Unit
+                }
             },
         )
-        return root
+
+        handleIntent(intent)
     }
 
-    private fun weighted(): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = (4 * resources.displayMetrics.density).toInt()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    /** A tap on the tile while consent was missing arrives here. */
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_VPN_START, false) == true) {
+            intent.removeExtra(EXTRA_REQUEST_VPN_START)
+            requestStartVpn()
         }
     }
 
-    // --- Actions ---------------------------------------------------------------
-
-    /** Asks for VPN permission if needed, then starts the tunnel. */
-    private fun requestStart() {
-        val prepare = VpnService.prepare(this)
-        if (prepare != null) {
-            permissionPrompt.launch(prepare)
+    /**
+     * Asks the platform for consent, then starts the tunnel.
+     *
+     * `VpnService.prepare` returns null when consent was already granted and an Intent when it
+     * was not. That Intent is a system surface: it is launched, never bypassed, and a refusal is
+     * reported rather than retried.
+     */
+    private fun requestStartVpn() {
+        val consent = try {
+            VpnService.prepare(this)
+        } catch (error: Throwable) {
+            viewModel.toast(error.message ?: "无法读取 VPN 授权状态", error = true)
             return
         }
-        sendToService(VaneVpnService.ACTION_START_VPN)
-        delayedRefresh()
-    }
-
-    /**
-     * Stops the tunnel.
-     *
-     * Through the Binder, not through `startForegroundService`: a stop needs no foreground
-     * state, and asking the system for one on a service that is about to remove its
-     * notification is how Android 12 throws ForegroundServiceDidNotStartInTimeException.
-     */
-    private fun requestStop() {
-        io.execute {
-            try {
-                control?.stopVpn()
-            } catch (error: RemoteException) {
-                Log.w(Tag, "cannot ask the core to stop", error)
-            }
-            Thread.sleep(500)
-            refresh()
+        if (consent != null) {
+            permissionPrompt.launch(consent)
+            return
         }
+        viewModel.startTunnel()
     }
+}
 
-    /**
-     * Sends a start action to the service.
-     *
-     * `startForegroundService` is required from Android 8 for a start that has to run while
-     * the activity is not visible, and the service enters the foreground immediately so the
-     * system's window is not missed.
-     */
-    private fun sendToService(action: String) {
-        val intent = Intent(this, VaneVpnService::class.java).setAction(action)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            startForegroundService(intent)
+/** The shell: one top bar, one page, and the navigation the posture allows. */
+@Composable
+private fun VaneRoot(state: VaneUiState, viewModel: VaneViewModel, onRequestStart: () -> Unit) {
+    val colors = LocalVaneColors.current
+
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .background(colors.bg)
+            // One consumption of the system insets for the whole tree. Everything below
+            // this point lays out in real, unobstructed space, so no child has to know
+            // whether it is near a status bar, a gesture pill or a hinge.
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        val mode = foldLayoutMode(maxWidth, maxHeight)
+        val compact = mode == FoldLayoutMode.CompactPortrait
+
+        if (compact) {
+            Column(Modifier.fillMaxSize()) {
+                TopBar(state, compact = true)
+                Box(Modifier.weight(1f)) {
+                    Page(state, viewModel, compact = true, expanded = false, onRequestStart = onRequestStart)
+                }
+                TabBar(state = state, onSelect = viewModel::selectTab)
+            }
         } else {
-            startService(intent)
-        }
-    }
-
-    /** Refreshes once the engine has had time to apply the change. */
-    private fun delayedRefresh() {
-        io.execute {
-            Thread.sleep(1_500)
-            refresh()
-        }
-    }
-
-    /** Reads the service's state and the snapshot, off the main thread. */
-    private fun refresh() {
-        io.execute {
-            val service = control
-            if (service == null) {
-                render(connected = false)
-                return@execute
-            }
-
-            val ep = try {
-                service.getApiEndpoint().orEmpty()
-            } catch (error: RemoteException) {
-                ""
-            }
-            val tok = try {
-                service.getApiToken().orEmpty()
-            } catch (error: RemoteException) {
-                ""
-            }
-            endpoint = ep
-            token = tok
-
-            val snapshot = if (ep.isNotEmpty() && tok.isNotEmpty()) {
-                fetchSnapshot(ep, tok)
-            } else {
-                "the core has not published an endpoint yet"
-            }
-            render(connected = true, snapshot = snapshot)
-        }
-    }
-
-    /**
-     * Draws the state.
-     *
-     * The snapshot is passed in rather than read back from the view: reading a view's text
-     * from this worker thread is a thread-safety bug that shows up as a rare crash. Pass
-     * null to leave the previous snapshot in place.
-     */
-    private fun render(connected: Boolean, snapshot: String? = null) {
-        val vpnState = read("isVpnRunning") { it.isVpnRunning() }
-        val dns = read("getUnderlyingDns") { it.getUnderlyingDns() }.orEmpty()
-        val error = read("getLastError") { it.getLastError() }.orEmpty()
-
-        val status = if (!connected) {
-            "service: not bound\nThe core is started by binding to :vpn."
-        } else {
-            buildString {
-                appendLine("service: bound")
-                appendLine("endpoint: ${endpoint.ifEmpty { "(not published)" }}")
-                appendLine("token: ${if (token.isEmpty()) "(none)" else "****" + token.takeLast(4)}")
-                appendLine("vpn: $vpnState")
-                appendLine("dns: ${dns.ifEmpty { "(none reported)" }}")
-                appendLine("error: ${error.ifEmpty { "(none)" }}")
-            }.trimEnd()
-        }
-        runOnUiThread {
-            statusView.text = status
-            if (snapshot != null) {
-                snapshotView.text = snapshot
-            }
-            startButton.isEnabled = connected
-            stopButton.isEnabled = connected
-            refreshButton.isEnabled = connected
-        }
-    }
-
-    /** Reads one value from the binder, treating a dead process as absent. */
-    private fun <T> read(what: String, block: (IVaneControl) -> T): T? {
-        val service = control ?: return null
-        return try {
-            block(service)
-        } catch (error: RemoteException) {
-            Log.w(Tag, "cannot read $what", error)
-            null
-        }
-    }
-
-    // --- Snapshot --------------------------------------------------------------
-
-    /**
-     * Fetches `GET /v1/snapshot` from the local API.
-     *
-     * Loopback over plain HTTP, with the token as a bearer credential: the port is chosen
-     * per run and the token is only readable through the Binder, so the API is not
-     * reachable by another app. This is the same call every page of the real UI makes.
-     */
-    private fun fetchSnapshot(endpoint: String, token: String): String {
-        var connection: HttpURLConnection? = null
-        return try {
-            val url = URL("http://$endpoint/v1/snapshot")
-            connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 5_000
-                readTimeout = 10_000
-                setRequestProperty("Authorization", "Bearer $token")
-            }
-            val code = connection.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
-                val body = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                "GET /v1/snapshot = $code\n$body"
-            } else {
-                val body = connection.inputStream.bufferedReader().use { it.readText() }
-                summarize(body)
-            }
-        } catch (error: Throwable) {
-            "GET /v1/snapshot failed: ${error.message}"
-        } finally {
-            connection?.disconnect()
-        }
-    }
-
-    /**
-     * Prints the fields a person debugging Phase 3A needs, then the document itself.
-     *
-     * The summary is what makes the screen readable on a phone; the full body is there
-     * because a field the UI does not use yet is exactly what a reader is looking for when
-     * something is wrong.
-     */
-    private fun summarize(body: String): String {
-        return try {
-            val json = JSONObject(body)
-            buildString {
-                appendLine("snapshot ok")
-                appendLine("instanceId: ${json.optString("instanceId")}")
-                appendLine("version: ${json.optString("version")}")
-                appendLine("health: ${json.optString("health")}")
-                appendLine("mode: ${json.optString("mode")}")
-                val takeover = json.optJSONObject("takeover")
-                appendLine(
-                    "takeover: enabled=${takeover?.optBoolean("enabled")} " +
-                        "method=${takeover?.optString("method")}",
+            Row(Modifier.fillMaxSize()) {
+                TabRail(
+                    state = state,
+                    onSelect = viewModel::selectTab,
+                    tight = mode == FoldLayoutMode.ExpandedLandscape,
                 )
-                appendLine("routes: ${json.optJSONArray("routes")?.length() ?: 0}")
-                appendLine("alerts: ${json.optJSONArray("alerts")?.length() ?: 0}")
-                appendLine()
-                appendLine(body)
+                Box(Modifier.width(1.dp).fillMaxHeight().background(colors.border))
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    TopBar(state, compact = true)
+                    Box(Modifier.weight(1f)) {
+                        Page(state, viewModel, compact = true, expanded = true, onRequestStart = onRequestStart)
+                    }
+                }
             }
-        } catch (error: Throwable) {
-            "the snapshot is not JSON: ${error.message}\n$body"
+        }
+
+        Toast(state, viewModel)
+    }
+}
+
+/** The page for the selected tab. One place, so a tab cannot forget a parameter. */
+@Composable
+private fun Page(
+    state: VaneUiState,
+    viewModel: VaneViewModel,
+    compact: Boolean,
+    expanded: Boolean,
+    onRequestStart: () -> Unit,
+) {
+    when (state.tab) {
+        VaneTab.Overview -> OverviewScreen(
+            state = state,
+            compact = compact,
+            onToggleTunnel = {
+                if (state.tunnelActive) viewModel.stopTunnel() else onRequestStart()
+            },
+            onSetMode = viewModel::setMode,
+            onOpenRoute = {
+                viewModel.selectRoute(it)
+                viewModel.selectTab(VaneTab.Routes)
+            },
+            onSelectTab = viewModel::selectTab,
+        )
+        VaneTab.Activity -> ActivityScreen(
+            state = state,
+            onCloseConnection = viewModel::closeConnection,
+            onCloseAll = viewModel::closeAllConnections,
+        )
+        VaneTab.Providers -> ProvidersScreen(
+            state = state,
+            onRefreshAll = viewModel::refreshProviders,
+            onRefresh = viewModel::refreshProvider,
+            onToggle = viewModel::setProviderEnabled,
+            onDelete = viewModel::deleteProvider,
+            onAdd = viewModel::addProvider,
+        )
+        VaneTab.Routes -> RoutesScreen(
+            state = state,
+            expanded = expanded,
+            onOpen = viewModel::selectRoute,
+            onSelectNode = viewModel::selectNode,
+            onSetPolicy = viewModel::setPolicy,
+            onSetLock = viewModel::setLock,
+            onProbeSpeed = viewModel::probeSpeed,
+            onProbeExit = viewModel::probeExit,
+            onAddRule = viewModel::addRule,
+            onDeleteRule = viewModel::deleteRule,
+            onTestAddress = viewModel::testAddress,
+        )
+        VaneTab.Settings -> SettingsScreen(
+            state = state,
+            expanded = expanded,
+            onSelectSection = viewModel::selectSettingsSection,
+            onSaveSplitTunnel = viewModel::saveSplitTunnel,
+            onRebuildTunnel = viewModel::rebuildTunnel,
+            onSaveSync = viewModel::saveSyncConfig,
+            onSyncNow = viewModel::syncNow,
+            onTestSync = viewModel::testSync,
+            onResolveConflict = viewModel::resolveConflict,
+            onUndoSync = viewModel::undoSync,
+            onRefreshDevNet = viewModel::refreshDevNet,
+            onPatchLocal = viewModel::patchLocal,
+            onPatchShared = viewModel::patchShared,
+        )
+    }
+}
+
+/** Status, the live rate and what the core is busy with. Compact by necessity. */
+@Composable
+private fun TopBar(state: VaneUiState, compact: Boolean) {
+    val colors = LocalVaneColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(if (compact) 38.dp else 40.dp)
+            .background(colors.surface)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "Vane",
+            style = VaneBody.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.4.sp),
+            color = colors.text,
+        )
+        Spacer(Modifier.width(10.dp))
+        StatusDot(state.snapshot.health, size = 6.dp)
+        Spacer(Modifier.width(5.dp))
+        Text(healthLabel(state.snapshot.health), style = VaneLabel, color = colors.textMuted)
+
+        Spacer(Modifier.weight(1f))
+
+        if (state.tunnelActive) {
+            val last = state.snapshot.speed.lastOrNull()
+            Text(
+                "↓${formatRate(last?.downBps ?: 0)} ↑${formatRate(last?.upBps ?: 0)}",
+                style = VaneMono.copy(fontSize = 10.sp),
+                color = colors.textFaint,
+            )
+            Spacer(Modifier.width(8.dp))
+        }
+        if (!state.coreReady) {
+            VaneBadge("核心未就绪", colors.warn, colors.warnSoft)
+        } else if (state.busy != null) {
+            VaneBadge(state.busy.orEmpty(), colors.accent, colors.accentSoft)
+        }
+    }
+}
+
+/**
+ * The rail: words, for a screen with height to spare.
+ *
+ * `tight` is the unfolded-landscape case, where 608dp of height has to hold a full page: the
+ * rail gives back a few dp per row rather than stealing them from the content.
+ */
+@Composable
+private fun TabRail(state: VaneUiState, onSelect: (VaneTab) -> Unit, tight: Boolean) {
+    val colors = LocalVaneColors.current
+    Column(
+        Modifier
+            .width(if (tight) 72.dp else 78.dp)
+            .fillMaxHeight()
+            .background(colors.surface)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(if (tight) 1.dp else 2.dp),
+    ) {
+        VaneTab.entries.forEach { tab ->
+            val active = state.tab == tab
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { onSelect(tab) }
+                    .background(
+                        if (active) colors.accentSoft else Color.Transparent,
+                        RoundedCornerShape(4.dp),
+                    )
+                    .padding(vertical = if (tight) 7.dp else 9.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    tab.label,
+                    style = VaneLabel,
+                    color = if (active) colors.accent else colors.textMuted,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** The bottom bar, for the outer screen: five labels across 425dp. */
+@Composable
+private fun TabBar(state: VaneUiState, onSelect: (VaneTab) -> Unit) {
+    val colors = LocalVaneColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .background(colors.surface)
+            .padding(vertical = 4.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        VaneTab.entries.forEach { tab ->
+            val active = state.tab == tab
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clickable { onSelect(tab) }
+                    .background(
+                        if (active) colors.accentSoft else Color.Transparent,
+                        RoundedCornerShape(4.dp),
+                    ),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Box(
+                    Modifier
+                        .size(if (active) 4.dp else 3.dp)
+                        .background(if (active) colors.accent else Color.Transparent, CircleShape),
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    tab.label,
+                    style = VaneLabel.copy(fontSize = 10.sp),
+                    color = if (active) colors.accent else colors.textMuted,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/** A toast that dismisses itself, because a tool should not require a tap to clear. */
+@Composable
+private fun Toast(state: VaneUiState, viewModel: VaneViewModel) {
+    val message = state.toast ?: return
+    val colors = LocalVaneColors.current
+
+    LaunchedEffect(message) {
+        delay(3200)
+        viewModel.clearToast()
+    }
+
+    Box(Modifier.fillMaxSize().padding(14.dp), contentAlignment = Alignment.BottomCenter) {
+        Row(
+            Modifier
+                .background(colors.raised, RoundedCornerShape(5.dp))
+                .clickable { viewModel.clearToast() }
+                .padding(horizontal = 11.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(5.dp)
+                    .background(if (state.toastIsError) colors.danger else colors.ok, CircleShape),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(message, style = VaneLabel, color = colors.text)
         }
     }
 }

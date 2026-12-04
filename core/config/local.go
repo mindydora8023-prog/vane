@@ -1,5 +1,9 @@
 package config
 
+import (
+	"strings"
+)
+
 // LocalConfig is local.json: the settings that belong to one device. Nothing in
 // this file may ever be synced, and the sync layer (Phase 2) does not know this
 // type exists.
@@ -13,7 +17,7 @@ package config
 //   Mode           a temporary global/direct switch is a local experiment
 //   FixedNodes     node names differ between devices and providers change
 //   AppRules       Windows names processes, Android names packages
-//   ExcludedApps   only the phone has an excluded-app list
+//   SplitTunnel*   only the phone has an app split-tunnel list, and only on Android
 //   TUNStrictDNS   a Windows-specific leak guard
 //   ThemeOverride  a phone and a 27-inch monitor rarely want the same theme
 
@@ -71,9 +75,21 @@ type LocalConfig struct {
 	FixedNodes map[string]string `json:"fixedNodes,omitempty"`
 	// AppRules send a program's traffic to a group. Never synced.
 	AppRules []AppRule `json:"appRules,omitempty"`
+	// SplitTunnelMode decides which direction AppSplit picks a set in:
+	// "exclude" (the listed packages stay outside the tunnel) or "include"
+	// (only the listed packages go through it, and everything else is direct).
+	//
+	// It is local because it describes how this device routes, and a mode chosen
+	// on a desktop is meaningless on a phone.
+	SplitTunnelMode string `json:"splitTunnelMode,omitempty"`
 	// ExcludedApps are packages kept outside the VPN entirely, on Android. A
 	// rule can never match them, which is different from an AppRule.
 	ExcludedApps []string `json:"excludedApps,omitempty"`
+	// IncludedApps are the only packages routed through the VPN when
+	// SplitTunnelMode is "include". The app's own package is never legal here:
+	// sending Vane's traffic into Vane's own tunnel is a loop, so the tunnel
+	// builder drops it even if a config file names it.
+	IncludedApps []string `json:"includedApps,omitempty"`
 	// TUNStrictDNS makes mihomo run TUN with strict-route, which on Windows
 	// stops queries to other adapters' resolvers from leaking around the
 	// tunnel.
@@ -100,6 +116,13 @@ type LocalConfig struct {
 // and taking one would fail to bind or, worse, hijack their traffic.
 const DefaultMixedPort = 17890
 
+// Split tunnel modes. Exclude is the default because "everything through the
+// tunnel except these" is the direction a user can reason about from an empty list.
+const (
+	SplitTunnelExclude = "exclude"
+	SplitTunnelInclude = "include"
+)
+
 // NewLocal returns the local configuration a fresh install starts from.
 func NewLocal() LocalConfig {
 	return LocalConfig{
@@ -107,6 +130,7 @@ func NewLocal() LocalConfig {
 		AllowLan:        false,
 		TakeoverEnabled: false,
 		TakeoverMethod:  TakeoverSystemProxy,
+		SplitTunnelMode: SplitTunnelExclude,
 		Mode:            EngineModeRule,
 		TUNStrictDNS:    true,
 		ThemeOverride:   "system",
@@ -122,6 +146,9 @@ func (c *LocalConfig) Validate() error {
 	}
 	if c.TakeoverMethod != TakeoverSystemProxy && c.TakeoverMethod != TakeoverTUN {
 		c.TakeoverMethod = TakeoverSystemProxy
+	}
+	if c.SplitTunnelMode != SplitTunnelInclude {
+		c.SplitTunnelMode = SplitTunnelExclude
 	}
 	switch c.Mode {
 	case EngineModeRule, EngineModeGlobal, EngineModeDirect:
@@ -140,6 +167,33 @@ func (c *LocalConfig) Validate() error {
 	}
 	return nil
 }
+
+// AppSplitPackages returns the package list the tunnel builder should apply for
+// the current split-tunnel mode.
+//
+// The app's own package is removed here rather than in the tunnel builder, so every
+// caller - including the Android service that reads local.json directly, before any
+// core is up - gets the same answer. Routing Vane's own traffic back into Vane's
+// tunnel is a loop the engine cannot detect: the tunnel's sockets would be created
+// inside the interface they need to escape.
+func (c LocalConfig) AppSplitPackages(selfPackage string) []string {
+	source := c.ExcludedApps
+	if c.SplitTunnelMode == SplitTunnelInclude {
+		source = c.IncludedApps
+	}
+	out := make([]string, 0, len(source))
+	for _, name := range source {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" || (selfPackage != "" && strings.EqualFold(trimmed, selfPackage)) {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// AppSplitInclude reports whether the list is an allow list.
+func (c LocalConfig) AppSplitInclude() bool { return c.SplitTunnelMode == SplitTunnelInclude }
 
 // LockEffective reports whether an exit lock can actually be honoured here.
 //

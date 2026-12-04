@@ -36,6 +36,8 @@ static JavaVM *g_vm = NULL;
 static jclass g_bridge_class = NULL;
 static jmethodID g_protect_fd = NULL;
 static jmethodID g_resolve_package = NULL;
+static jmethodID g_protect_secret = NULL;
+static jmethodID g_unprotect_secret = NULL;
 
 // vane_env returns a JNIEnv for the current thread, attaching it when necessary.
 //
@@ -103,6 +105,13 @@ static int vane_jni_on_load(JavaVM *vm) {
     g_protect_fd = (*env)->GetStaticMethodID(env, g_bridge_class, "protectFd", "(I)Z");
     g_resolve_package = (*env)->GetStaticMethodID(env, g_bridge_class, "resolvePackageName",
         "(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;");
+
+    // The Keystore callbacks. Both are always declared on NativeBridge, so a miss here is
+    // a renamed or re-signed method and must fail OnLoad loudly: a silently absent
+    // Keystore would surface much later, as a sync that cannot store a password.
+    g_protect_secret = (*env)->GetStaticMethodID(env, g_bridge_class, "protectSecret", "([B)[B");
+    g_unprotect_secret = (*env)->GetStaticMethodID(env, g_bridge_class, "unprotectSecret", "([B)[B");
+
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
         return 0;
@@ -202,6 +211,68 @@ static int vane_resolve_package(int protocol, const char *src_ip, int src_port,
     return written;
 }
 
+// vane_call_secret_method runs a static byte[]->byte[] method and copies the answer out.
+//
+// The copy happens in C for the same reason the package name does: the JVM owns the array
+// and a JNIEnv is only valid on the thread that produced it, so the release has to happen
+// here rather than in a goroutine that may resume elsewhere. Returns 1 on success; the
+// caller frees *out with free().
+static int vane_call_secret_method(jmethodID method, const unsigned char *in, int in_len,
+                                   unsigned char **out, int *out_len) {
+    if (out == NULL || out_len == NULL) {
+        return 0;
+    }
+    *out = NULL;
+    *out_len = 0;
+    if (method == NULL || in == NULL || in_len <= 0) {
+        return 0;
+    }
+
+    int attached = 0;
+    JNIEnv *env = vane_env(&attached);
+    if (env == NULL) {
+        return 0;
+    }
+
+    int ok = 0;
+    jbyteArray input = (*env)->NewByteArray(env, (jsize)in_len);
+    if (input != NULL && !(*env)->ExceptionCheck(env)) {
+        (*env)->SetByteArrayRegion(env, input, 0, (jsize)in_len, (const jbyte *)in);
+        if (!(*env)->ExceptionCheck(env)) {
+            jbyteArray result = (jbyteArray)(*env)->CallStaticObjectMethod(
+                env, g_bridge_class, method, input);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            } else if (result != NULL) {
+                jsize result_len = (*env)->GetArrayLength(env, result);
+                if (result_len > 0 && !(*env)->ExceptionCheck(env)) {
+                    unsigned char *copy = (unsigned char *)malloc((size_t)result_len);
+                    if (copy != NULL) {
+                        (*env)->GetByteArrayRegion(env, result, 0, result_len, (jbyte *)copy);
+                        if ((*env)->ExceptionCheck(env)) {
+                            (*env)->ExceptionClear(env);
+                            free(copy);
+                        } else {
+                            *out = copy;
+                            *out_len = (int)result_len;
+                            ok = 1;
+                        }
+                    }
+                }
+                (*env)->DeleteLocalRef(env, result);
+            }
+        }
+        (*env)->DeleteLocalRef(env, input);
+    } else {
+        (*env)->ExceptionClear(env);
+    }
+
+    if (attached) {
+        (*g_vm)->DetachCurrentThread(g_vm);
+    }
+    return ok;
+}
+
 // vane_throw raises a Java exception, which is how a JNI call reports a failure: it
 // cannot return a Go error. The Kotlin side already handles exceptions from the SDK.
 static void vane_throw(JNIEnv *env, const char *class_name, const char *message) {
@@ -237,6 +308,7 @@ static jstring vane_new_string(JNIEnv *env, char *value) {
 import "C"
 
 import (
+	"errors"
 	"log"
 	"os"
 	"unsafe"
@@ -305,11 +377,46 @@ func Java_dev_vane_vpn_NativeBridge_nativeInit(
 	// assets are staged and the controller has to bind. Running it on the caller's thread
 	// keeps the Binder answer ordered with the requests that follow it, which is worth
 	// more than the synchronous wait costs.
-	err := bridge.Init(jstringToGo(env, dataDir), jstringToGo(env, assetsDir), jniProtect, jniResolve)
+	err := bridge.InitWithKeystore(
+		jstringToGo(env, dataDir), jstringToGo(env, assetsDir),
+		jniProtect, jniResolve, jniProtectSecret, jniUnprotectSecret,
+	)
 	if err != nil {
 		logger.Printf("nativeInit: %v", err)
 		throwIllegalState(env, err.Error())
 	}
+}
+
+// jniProtectSecret seals one blob with the Android Keystore, on the :vpn process.
+//
+// A failure is returned rather than swallowed: sync refuses to store a credential it
+// cannot protect, and an empty answer here would look like success.
+func jniProtectSecret(plain []byte) ([]byte, error) {
+	return callSecret(C.g_protect_secret, plain)
+}
+
+// jniUnprotectSecret reverses jniProtectSecret.
+func jniUnprotectSecret(cipher []byte) ([]byte, error) {
+	return callSecret(C.g_unprotect_secret, cipher)
+}
+
+// callSecret runs one Keystore method and copies its answer into Go memory.
+func callSecret(method C.jmethodID, input []byte) ([]byte, error) {
+	if len(input) == 0 {
+		return nil, errors.New("vane: refusing to transform an empty secret")
+	}
+
+	var out *C.uchar
+	var outLen C.int
+	ok := C.vane_call_secret_method(method, (*C.uchar)(unsafe.Pointer(&input[0])), C.int(len(input)), &out, &outLen)
+	if ok == 0 || out == nil || outLen <= 0 {
+		return nil, errors.New("vane: the Keystore refused the operation")
+	}
+	// GoBytes copies before the C buffer is released; freeing first would be a
+	// use-after-free and freeing never would leak on every sync save.
+	copyOut := C.GoBytes(unsafe.Pointer(out), outLen)
+	C.free(unsafe.Pointer(out))
+	return copyOut, nil
 }
 
 // jniProtect bridges the engine's socket hook to the Java callback.

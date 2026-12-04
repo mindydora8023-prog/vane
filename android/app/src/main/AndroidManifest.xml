@@ -7,6 +7,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!--
+        The split-tunnel page lists every installed app, including the ones the user has
+        never opened. Without this, Android 11+ hides most of the list and the picker would
+        look half-empty for no reason the user could see. It is used for nothing else: the
+        package names stay in this process, and no list is uploaded anywhere.
+    -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
     <application
         android:allowBackup="false"
         android:label="@string/app_name"
@@ -14,10 +22,23 @@
         android:supportsRtl="false"
         android:theme="@style/Theme.Vane">
 
+        <!--
+            configChanges is the foldable requirement, not a micro-optimisation. Unfolding
+            重-creates an Activity by default, and a re-created Activity re-binds the service,
+            re-opens the event stream and re-fetches the snapshot - which reads on the phone
+            as a flicker and a re-connect every time the hinge moves. Handling the
+            configuration change keeps one Activity, one binder and one socket across all
+            three postures.
+
+            launchMode=singleTop is for the tile: its PendingIntent must reach the running
+            instance rather than stacking a second copy of the app over the first.
+        -->
         <activity
             android:name="dev.vane.ui.MainActivity"
             android:exported="true"
-            android:label="@string/app_name">
+            android:launchMode="singleTop"
+            android:label="@string/app_name"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -42,6 +63,29 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn" />
+        </service>
+
+        <!--
+            The quick-settings tile. It lives in :vpn because the state it reports is the
+            tunnel's, and the tunnel only exists there: a tile in the main process would
+            have to ask the binder for an answer it can already know locally, and would be
+            wrong for the window between the two.
+        -->
+        <service
+            android:name="dev.vane.vpn.VaneTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_vpn_notification"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:process=":vpn">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <!-- Tells the system the tile's state changes on its own, so it redraws it
+                 between polls instead of only when the panel is opened. -->
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
         </service>
     </application>
 </manifest>
