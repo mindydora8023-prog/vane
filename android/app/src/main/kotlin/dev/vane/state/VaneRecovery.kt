@@ -109,6 +109,7 @@ class CoreBindingCoordinator(
         private set
     private var closed = false
     private var rebindJob: Job? = null
+    private var connectJob: Job? = null
 
     /** Binds for the first time. Idempotent. */
     fun start() {
@@ -128,7 +129,7 @@ class CoreBindingCoordinator(
                 // Bound, but the core has no endpoint yet. Retry without unbinding: the
                 // service is alive, so unbinding would only tear down a working binding.
                 connected = false
-                scheduleRebind(unbindFirst = false)
+                scheduleConnectRetry()
             }
         }
     }
@@ -151,10 +152,12 @@ class CoreBindingCoordinator(
 
     private fun loseBinding() {
         if (closed) return
-        val wasConnected = connected
+        // Report the loss once per episode: the platform may deliver a disconnect and then
+        // a death for the same process, and a UI that reset itself twice would clear the
+        // second attempt's state.
+        val notify = connected || rebindJob == null
         connected = false
-        bound = false
-        if (wasConnected || rebindJob == null) onLost()
+        if (notify) onLost()
         scheduleRebind(unbindFirst = true)
     }
 
@@ -162,7 +165,14 @@ class CoreBindingCoordinator(
     fun onForeground() {
         if (closed || connected) return
         backoff.reset()
-        if (rebindJob?.isActive != true) scheduleRebind(unbindFirst = bound)
+        if (rebindJob?.isActive == true || connectJob?.isActive == true) return
+        if (bound) {
+            // Bound but not answering: the service is alive and only the core needs time,
+            // so retrying the action is enough - re-binding would throw away a good binder.
+            scheduleConnectRetry()
+        } else {
+            scheduleRebind(unbindFirst = false)
+        }
     }
 
     /** Stops everything, for `onCleared`. */
@@ -170,6 +180,8 @@ class CoreBindingCoordinator(
         closed = true
         rebindJob?.cancel()
         rebindJob = null
+        connectJob?.cancel()
+        connectJob = null
         if (bound) {
             bound = false
             unbind()
@@ -185,29 +197,47 @@ class CoreBindingCoordinator(
      */
     private fun scheduleRebind(unbindFirst: Boolean) {
         if (closed) return
-        if (rebindJob?.isActive == true) {
-            if (unbindFirst && bound) {
-                bound = false
-                unbind()
-            }
-            return
-        }
+        // The dead connection is released before a new one is asked for. Doing this in
+        // either entry order leaks the old connection or keeps delivering its callbacks.
         if (unbindFirst && bound) {
             bound = false
             unbind()
         }
+        if (rebindJob?.isActive == true) return
         rebindJob = scope.launch {
-            while (!connected && !closed) {
+            while (!bound && !connected && !closed) {
                 val wait = backoff.nextDelayMs() ?: break
                 delayFn(wait)
-                if (closed) break
-                if (bound) {
-                    bound = false
-                    unbind()
-                }
+                if (closed || bound || connected) break
+                // bindService is asynchronous. A true here only means the request was
+                // accepted; the binder arrives on onServiceConnected, so the loop stops
+                // and waits instead of unbinding the connection it just requested.
                 bound = bind()
             }
             rebindJob = null
+        }
+    }
+
+    /**
+     * Repeats [onConnectedAction] over a live binding.
+     *
+     * The binder can arrive before the core has an endpoint - a cold boot - and there is
+     * nothing to re-bind in that case: the service is up and merely still working. This is
+     * the retry for that window, and it never calls bind or unbind.
+     */
+    private fun scheduleConnectRetry() {
+        if (closed || connectJob?.isActive == true) return
+        connectJob = scope.launch {
+            while (!connected && !closed && bound) {
+                val wait = backoff.nextDelayMs() ?: break
+                delayFn(wait)
+                if (closed || !bound) break
+                if (onConnectedAction()) {
+                    connected = true
+                    break
+                }
+            }
+            connectJob = null
         }
     }
 }

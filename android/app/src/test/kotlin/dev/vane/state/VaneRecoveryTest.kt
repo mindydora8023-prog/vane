@@ -8,8 +8,10 @@ package dev.vane.state
 
 import dev.vane.data.InstalledApp
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -105,14 +107,18 @@ class VaneRecoveryTest {
     private class Harness(
         scope: CoroutineScope,
         maxAttempts: Int = 4,
-        private var bindsSucceed: Int = 1,
+        private var bindsSucceed: Int = 10,
         var connectedResult: Boolean = true,
+        delayFn: suspend (Long) -> Unit = { },
     ) {
         val log = mutableListOf<String>()
         var bindCount = 0
         var unbindCount = 0
         var lostCount = 0
         var connectedActions = 0
+
+        /** How many times the connect action has run, and what it should answer each time. */
+        var connectResults: MutableList<Boolean> = mutableListOf()
 
         val coordinator = CoreBindingCoordinator(
             scope = scope,
@@ -138,9 +144,9 @@ class VaneRecoveryTest {
             onConnectedAction = {
                 connectedActions += 1
                 log += "connected"
-                connectedResult
+                connectResults.removeFirstOrNull() ?: connectedResult
             },
-            delayFn = { log += "wait" },
+            delayFn = delayFn,
         )
     }
 
@@ -157,10 +163,16 @@ class VaneRecoveryTest {
         harness.coordinator.onServiceDisconnected()
         advanceUntilIdle()
 
-        assertTrue("losing the core is reported", harness.lostCount >= 1)
+        assertEquals("losing the core is reported once", 1, harness.lostCount)
         assertEquals("the dead binding is released", 1, harness.unbindCount)
-        assertTrue("and a new one is requested", harness.bindCount >= 2)
-        assertTrue(harness.coordinator.bound)
+        assertEquals("and exactly one new one is requested", 2, harness.bindCount)
+        assertTrue("the new request is outstanding", harness.coordinator.bound)
+        assertFalse("but the core is not reachable until it answers", harness.coordinator.connected)
+
+        harness.coordinator.onServiceConnected()
+        advanceUntilIdle()
+        assertTrue(harness.coordinator.connected)
+        assertEquals("the client was rebuilt on the new binder", 2, harness.connectedActions)
     }
 
     @Test
@@ -173,9 +185,9 @@ class VaneRecoveryTest {
         harness.coordinator.onBindingDied()
         advanceUntilIdle()
 
-        assertTrue("losing the binder must be reported", harness.lostCount >= 1)
+        assertEquals("losing the binder is reported once", 1, harness.lostCount)
         assertEquals("a dead binding is unbound", 1, harness.unbindCount)
-        assertTrue(harness.bindCount >= 2)
+        assertEquals("and re-bound once", 2, harness.bindCount)
     }
 
     @Test
@@ -191,6 +203,7 @@ class VaneRecoveryTest {
         harness.coordinator.onBindingDied()
         advanceUntilIdle()
 
+        assertEquals("the loss is reported once", 1, harness.lostCount)
         assertEquals("one dead binding is unbound once", 1, harness.unbindCount)
         assertEquals("and re-bound once", bindsBefore + 1, harness.bindCount)
     }
@@ -204,48 +217,56 @@ class VaneRecoveryTest {
 
         harness.coordinator.onServiceDisconnected()
         advanceUntilIdle()
-        val bindsAfterExhaustion = harness.bindCount
+        assertEquals("start plus two attempts", 3, harness.bindCount)
 
         harness.coordinator.onForeground()
         advanceUntilIdle()
 
-        assertTrue(
+        assertEquals(
             "coming back to the foreground is the user asking again",
-            harness.bindCount > bindsAfterExhaustion,
+            5,
+            harness.bindCount,
         )
     }
 
     @Test
     fun `close stops a pending retry`() = runTest {
-        val harness = Harness(this, maxAttempts = 100, bindsSucceed = 0)
+        val harness = Harness(
+            this,
+            maxAttempts = 100,
+            bindsSucceed = 0,
+            delayFn = { delay(it) },
+        )
         harness.coordinator.start()
         harness.coordinator.onServiceDisconnected()
-        advanceUntilIdle()
-        val bindsAtClose = harness.bindCount
+        // The loop is now parked inside its first wait.
+        runCurrent()
+        assertEquals("no rebind has happened yet", 1, harness.bindCount)
 
         harness.coordinator.close()
         advanceUntilIdle()
 
-        assertEquals("no bind happens after close", bindsAtClose, harness.bindCount)
+        assertEquals("no bind happens after close", 1, harness.bindCount)
         assertFalse(harness.coordinator.bound)
     }
 
     @Test
     fun `a bound binder whose core is not ready retries without unbinding`() = runTest {
         val harness = Harness(this, maxAttempts = 3)
-        harness.connectedResult = false
+        // The first connect runs before the core has an endpoint; the second succeeds.
+        harness.connectResults = mutableListOf(false, true)
 
         harness.coordinator.start()
         harness.coordinator.onServiceConnected()
         advanceUntilIdle()
 
-        assertEquals("the action ran", 1, harness.connectedActions)
-        assertFalse("a core with no endpoint is not connected", harness.coordinator.connected)
+        assertEquals("the action ran twice", 2, harness.connectedActions)
+        assertTrue("and the core was reached on the second try", harness.coordinator.connected)
         assertEquals(
-            "a live binding is not torn down because the core is still booting",
+            "the live binding is never torn down because the core was still booting",
             0,
             harness.unbindCount,
         )
-        assertTrue("but it does try again", harness.bindCount >= 2)
+        assertEquals("nor is a second bind requested", 1, harness.bindCount)
     }
 }
