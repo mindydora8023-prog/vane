@@ -20,7 +20,6 @@ import androidx.appcompat.app.AppCompatActivity
 import dev.vane.vpn.IVaneControl
 import dev.vane.vpn.VaneVpnService
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -349,10 +348,10 @@ class MainActivity : AppCompatActivity() {
             }
             val code = connection.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
-                val body = connection.errorStream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+                val body = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
                 "GET /v1/snapshot = $code\n$body"
             } else {
-                val body = connection.inputStream.bufferedReader().use(BufferedReader::readText)
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
                 summarize(body)
             }
         } catch (error: Throwable) {

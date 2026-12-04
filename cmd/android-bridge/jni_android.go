@@ -374,8 +374,14 @@ func Java_dev_vane_vpn_NativeBridge_nativeApiToken(env *C.JNIEnv, _ C.jclass) C.
 	return C.vane_new_string(env, goCString(bridge.APIToken()))
 }
 
+// The receiver and class arguments are unnamed in C, so they carry placeholder names
+// here. Two `_` parameters in one signature is not usable: cgo copies the Go names into
+// the generated export header, and a C function cannot declare the same parameter twice.
+//
 //export Java_dev_vane_vpn_NativeBridge_nativeIsVpnRunning
-func Java_dev_vane_vpn_NativeBridge_nativeIsVpnRunning(_ *C.JNIEnv, _ C.jclass) C.jboolean {
+func Java_dev_vane_vpn_NativeBridge_nativeIsVpnRunning(env *C.JNIEnv, cls C.jclass) C.jboolean {
+	_ = env
+	_ = cls
 	if bridge.IsVPNRunning() {
 		return C.JNI_TRUE
 	}
@@ -393,7 +399,9 @@ func Java_dev_vane_vpn_NativeBridge_nativeUnderlyingDns(env *C.JNIEnv, _ C.jclas
 }
 
 //export Java_dev_vane_vpn_NativeBridge_nativeShutdown
-func Java_dev_vane_vpn_NativeBridge_nativeShutdown(_ *C.JNIEnv, _ C.jclass) {
+func Java_dev_vane_vpn_NativeBridge_nativeShutdown(env *C.JNIEnv, cls C.jclass) {
+	_ = env
+	_ = cls
 	if err := bridge.Shutdown(); err != nil {
 		logger.Printf("nativeShutdown: %v", err)
 	}
