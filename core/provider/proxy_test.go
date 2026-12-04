@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // validClash is a body Inspect and mihomo both accept.
@@ -184,5 +185,71 @@ func TestFetchWithProxyRejectsABadProxyScheme(t *testing.T) {
 	// being handed to net/http as something it would try to dial.
 	if _, _, err := FetchWithProxy("http://example.com/feed.yaml", "file:///etc/passwd"); err == nil {
 		t.Fatal("a file:// proxy was accepted")
+	}
+}
+
+// TestFetchWithFallbackCapsTheProxyStage proves the timeout that keeps a stalled proxy
+// from costing the user the full download budget.
+//
+// The proxy here accepts the connection and then never answers, which is what a mixed port
+// whose nodes are all dead looks like from the outside. With the short budget the proxy
+// stage gives up in milliseconds and the direct server - which is the route that actually
+// works - is reached. Without the cap this test would take the full 30-second client
+// timeout, and so would the user.
+func TestFetchWithFallbackCapsTheProxyStage(t *testing.T) {
+	original := fallbackProxyTimeout
+	fallbackProxyTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { fallbackProxyTimeout = original })
+
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Hold the request until the client gives up. Waiting on the request context is
+		// what keeps the handler from outliving the test.
+		<-r.Context().Done()
+	}))
+	defer stalled.Close()
+
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(validClash))
+	}))
+	defer direct.Close()
+
+	start := time.Now()
+	body, _, err := FetchWithFallback(direct.URL+"/feed.yaml", strings.TrimPrefix(stalled.URL, "http://"))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("FetchWithFallback: %v", err)
+	}
+	if string(body) != validClash {
+		t.Errorf("the direct server's body was not used")
+	}
+	// A generous ceiling: the point is that the proxy stage did not run to its own
+	// 30-second deadline, not that the machine is fast.
+	if elapsed > 5*time.Second {
+		t.Errorf("the proxy stage took %s; the fallback budget is %s", elapsed, fallbackProxyTimeout)
+	}
+}
+
+// TestDirectFetchUsesTheFullBudget is the other side of the same coin: a direct fetch is
+// the route that has to answer, so its deadline is the normal one. This test only asserts
+// that the cap is not applied globally - a direct fetch against a stalled server must not
+// give up after 150 ms.
+func TestDirectFetchUsesTheFullBudget(t *testing.T) {
+	original := fallbackProxyTimeout
+	fallbackProxyTimeout = 1 * time.Millisecond
+	t.Cleanup(func() { fallbackProxyTimeout = original })
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Answer after a delay that the 1 ms proxy budget would never allow, but that the
+		// 30-second direct budget has room for.
+		select {
+		case <-time.After(100 * time.Millisecond):
+			_, _ = w.Write([]byte(validClash))
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+
+	if _, _, err := Fetch(slow.URL + "/feed.yaml"); err != nil {
+		t.Fatalf("Fetch used the proxy budget: %v", err)
 	}
 }

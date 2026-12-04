@@ -287,6 +287,21 @@ func WrapLinks(links []string) ([]byte, int, error) {
 	return []byte(base64.StdEncoding.EncodeToString([]byte(joined))), len(kept), nil
 }
 
+// defaultFetchTimeout bounds a subscription download.
+const defaultFetchTimeout = 30 * time.Second
+
+// fallbackProxyTimeout bounds the proxy stage of FetchWithFallback.
+//
+// It is shorter than a normal fetch on purpose. The proxy stage is an attempt at a route
+// that may not work yet - the engine is up but its nodes are not doing anything useful -
+// and the direct stage behind it is the one that has to answer. A user adding a
+// subscription should not wait the full 30 seconds to discover that the proxy is useless
+// and the direct route was fine all along.
+//
+// It is a variable rather than a constant so a test can shorten it and prove the timeout
+// path without sleeping for nine seconds.
+var fallbackProxyTimeout = 9 * time.Second
+
 // Fetch downloads a subscription with a deadline and a size cap, returning the
 // body and the server's usage header.
 //
@@ -294,7 +309,7 @@ func WrapLinks(links []string) ([]byte, int, error) {
 // wants the engine's own route uses FetchWithFallback instead; a direct fetch is
 // still the right answer for a desktop that has no engine running.
 func Fetch(rawURL string) ([]byte, Usage, error) {
-	return FetchWithProxy(rawURL, "")
+	return fetchWithTimeout(rawURL, "", defaultFetchTimeout)
 }
 
 // FetchWithProxy downloads a subscription, optionally through a local proxy.
@@ -312,6 +327,15 @@ func Fetch(rawURL string) ([]byte, Usage, error) {
 // default, which would honour HTTP_PROXY/HTTPS_PROXY from the environment and
 // reintroduce exactly the ambiguity this function exists to remove.
 func FetchWithProxy(rawURL, proxyAddr string) ([]byte, Usage, error) {
+	return fetchWithTimeout(rawURL, proxyAddr, defaultFetchTimeout)
+}
+
+// fetchWithTimeout is the one implementation the three exported fetches share.
+//
+// The timeout is a parameter rather than a field of something the caller builds so that
+// "how long may the proxy attempt take" is a decision made in one place, next to the reason
+// for it.
+func fetchWithTimeout(rawURL, proxyAddr string, timeout time.Duration) ([]byte, Usage, error) {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("provider: bad URL: %w", err)
@@ -340,7 +364,7 @@ func FetchWithProxy(rawURL, proxyAddr string) ([]byte, Usage, error) {
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: timeout, Transport: transport}
 	req, err := http.NewRequest(http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("provider: build request: %w", err)
@@ -379,19 +403,24 @@ func FetchWithProxy(rawURL, proxyAddr string) ([]byte, Usage, error) {
 // host, the proxy is the only route that works; but the proxy is also the thing
 // being configured, so at the moment a user adds their first subscription there
 // may be no working node to route through. Trying the proxy first and falling
-// back keeps both cases working, and the error names both failures so a user can
-// tell "the proxy is not up yet" from "the host is unreachable".
+// back keeps both cases working.
+//
+// The two stages have different deadlines on purpose: the proxy stage is capped at
+// fallbackProxyTimeout, so a stalled proxy costs nine seconds rather than thirty, while
+// the direct stage gets the full budget because it is the one that has to answer. The
+// combined error names both failures, because "the proxy is not up yet" and "the host is
+// unreachable" call for different actions from the user.
 func FetchWithFallback(rawURL, proxyAddr string) ([]byte, Usage, error) {
 	if strings.TrimSpace(proxyAddr) == "" {
 		return FetchWithProxy(rawURL, "")
 	}
 
-	body, usage, proxyErr := FetchWithProxy(rawURL, proxyAddr)
+	body, usage, proxyErr := fetchWithTimeout(rawURL, proxyAddr, fallbackProxyTimeout)
 	if proxyErr == nil {
 		return body, usage, nil
 	}
 
-	body, usage, directErr := FetchWithProxy(rawURL, "")
+	body, usage, directErr := fetchWithTimeout(rawURL, "", defaultFetchTimeout)
 	if directErr == nil {
 		return body, usage, nil
 	}

@@ -40,27 +40,45 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 
 // fetchSubscription downloads a subscription by the route this device needs.
 //
-// When the engine is running, the fetch goes through Vane's own mixed port with a direct
-// fallback. That ordering is what makes the same code work in both places it runs:
+// There are two routes and the choice between them is not cosmetic:
 //
-//   - On Android, Vane is excluded from its own TUN device (a VPN that carried its own
-//     outbound traffic would loop), so its sockets leave the phone directly. A
-//     subscription host that is blocked on the phone's own network is reachable only
-//     through the tunnel, and the tunnel's front door is the mixed port. Fetching
-//     directly there fails with a network error the user cannot act on.
+//   - Through Vane's own mixed port, with a direct fallback. That is for a device that is
+//     already carrying traffic: on Android Vane is excluded from its own TUN device (a VPN
+//     that carried its own outbound traffic would loop), so its sockets leave the phone
+//     directly, and a subscription host blocked on that network is reachable only through
+//     the tunnel. The tunnel's front door is the mixed port.
 //
-//   - On a desktop that is not taking over, or before the first node exists, the proxy is
-//     not usable yet. The fallback keeps a first subscription - the one that has to
-//     succeed before there is anything to route through - working.
+//   - Direct only. That is for a device that has nothing to route through yet: the engine
+//     is stopped, or it is running but no provider is enabled. In that state the proxy
+//     cannot work, and trying it means the user waits nine seconds for a connection the
+//     engine was never going to make. Skipping it is not an optimisation; it is the honest
+//     description of what the device can do.
 //
-// The engine's mixed port is read from the snapshot rather than assumed, because it is a
-// user setting and the default is not the only value.
+// "At least one provider enabled" is the condition rather than the engine alone because an
+// engine with no subscription has no nodes, and a mixed port with no nodes is a port that
+// answers every request with an error. The engine is running in that state for reasons of
+// its own - the UI is reading a snapshot - and that is not the same as being able to reach
+// anything.
+//
+// The mixed port is read from the snapshot rather than assumed, because it is a user
+// setting and the default is not the only value.
 func (s *Server) fetchSubscription(rawURL string) ([]byte, provider.Usage, error) {
-	if snap := s.app.Snapshot(); snap != nil && snap.Takeover.EngineRunning && snap.Takeover.MixedPort > 0 {
+	snap := s.app.Snapshot()
+	if snap != nil && snap.Takeover.EngineRunning && snap.Takeover.MixedPort > 0 && hasEnabledProvider(snap.Providers) {
 		proxy := fmt.Sprintf("127.0.0.1:%d", snap.Takeover.MixedPort)
 		return provider.FetchWithFallback(rawURL, proxy)
 	}
 	return provider.Fetch(rawURL)
+}
+
+// hasEnabledProvider reports whether any provider could give the engine a node.
+func hasEnabledProvider(providers []ProviderView) bool {
+	for _, p := range providers {
+		if p.Enabled {
+			return true
+		}
+	}
+	return false
 }
 
 // addProvider validates and stores one provider, fetching its nodes once so the
