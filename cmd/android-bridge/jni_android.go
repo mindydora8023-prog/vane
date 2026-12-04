@@ -273,6 +273,24 @@ static int vane_call_secret_method(jmethodID method, const unsigned char *in, in
     return ok;
 }
 
+// vane_protect_secret and vane_unprotect_secret are the two entry points Go calls.
+//
+// They exist because a cgo preamble's `static` variables are invisible to cgo itself:
+// writing C.g_protect_secret in Go makes cgo emit an external declaration for a symbol
+// that only exists inside this translation unit, and the linker leaves it undefined - so
+// dlopen fails on the phone with "cannot locate symbol", at library load, before any of
+// this code can run. Going through a function in the preamble is what keeps the reference
+// internal.
+static int vane_protect_secret(const unsigned char *in, int in_len,
+                               unsigned char **out, int *out_len) {
+    return vane_call_secret_method(g_protect_secret, in, in_len, out, out_len);
+}
+
+static int vane_unprotect_secret(const unsigned char *in, int in_len,
+                                 unsigned char **out, int *out_len) {
+    return vane_call_secret_method(g_unprotect_secret, in, in_len, out, out_len);
+}
+
 // vane_throw raises a Java exception, which is how a JNI call reports a failure: it
 // cannot return a Go error. The Kotlin side already handles exceptions from the SDK.
 static void vane_throw(JNIEnv *env, const char *class_name, const char *message) {
@@ -392,23 +410,33 @@ func Java_dev_vane_vpn_NativeBridge_nativeInit(
 // A failure is returned rather than swallowed: sync refuses to store a credential it
 // cannot protect, and an empty answer here would look like success.
 func jniProtectSecret(plain []byte) ([]byte, error) {
-	return callSecret(C.g_protect_secret, plain)
+	return callSecret(plain, true)
 }
 
 // jniUnprotectSecret reverses jniProtectSecret.
 func jniUnprotectSecret(cipher []byte) ([]byte, error) {
-	return callSecret(C.g_unprotect_secret, cipher)
+	return callSecret(cipher, false)
 }
 
 // callSecret runs one Keystore method and copies its answer into Go memory.
-func callSecret(method C.jmethodID, input []byte) ([]byte, error) {
+//
+// seal picks the direction. The method id is resolved inside C rather than passed from
+// here: see vane_protect_secret for why a C.g_* reference is not an option.
+func callSecret(input []byte, seal bool) ([]byte, error) {
 	if len(input) == 0 {
 		return nil, errors.New("vane: refusing to transform an empty secret")
 	}
 
 	var out *C.uchar
 	var outLen C.int
-	ok := C.vane_call_secret_method(method, (*C.uchar)(unsafe.Pointer(&input[0])), C.int(len(input)), &out, &outLen)
+	var ok C.int
+	if seal {
+		ok = C.vane_protect_secret(
+			(*C.uchar)(unsafe.Pointer(&input[0])), C.int(len(input)), &out, &outLen)
+	} else {
+		ok = C.vane_unprotect_secret(
+			(*C.uchar)(unsafe.Pointer(&input[0])), C.int(len(input)), &out, &outLen)
+	}
 	if ok == 0 || out == nil || outLen <= 0 {
 		return nil, errors.New("vane: the Keystore refused the operation")
 	}
