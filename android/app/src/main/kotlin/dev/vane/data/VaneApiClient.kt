@@ -224,7 +224,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
      */
     fun openEvents(
         onSnapshot: (VaneSnapshot) -> Unit,
-        onTick: (downBps: Long, upBps: Long, counters: Counters) -> Unit,
+        onTick: (downBps: Long, upBps: Long, ts: Long, counters: Counters) -> Unit,
         onClosed: () -> Unit,
     ) {
         closeEvents()
@@ -236,16 +236,18 @@ class VaneApiClient(endpoint: String, private val token: String) {
             override fun onMessage(socket: WebSocket, text: String) {
                 try {
                     val event = JSONObject(text)
-                    // Two kinds of message on one stream. A snapshot replaces the whole
-                    // document; a tick carries one second of counters and rates.
                     event.optJSONObject("snapshot")?.let { onSnapshot(VaneSnapshot.from(it)) }
-                    if (event.optJSONObject("tick") != null) {
-                        val tick = JSONObject(event.optString("tick", "{}"))
-                        val counters = Counters.from(tick.optJSONObject("counters"))
+
+                    // A tick nests the rate inside `sample` (monitor.Sample) and the totals
+                    // beside it. Reading the rate off the tick itself returns zero, which
+                    // draws a flat sparkline under a working tunnel.
+                    event.optJSONObject("tick")?.let { tick ->
+                        val sample = tick.optJSONObject("sample")
                         onTick(
-                            tick.optLong("downBps", 0),
-                            tick.optLong("upBps", 0),
-                            counters,
+                            sample?.optLong("downBps", 0) ?: 0L,
+                            sample?.optLong("upBps", 0) ?: 0L,
+                            sample?.optLong("ts", 0) ?: tick.optLong("ts", 0),
+                            Counters.from(tick.optJSONObject("counters")),
                         )
                     }
                 } catch (error: Throwable) {

@@ -444,7 +444,7 @@ fun ActivityScreen(
                 }
             }
         } else {
-            val rows = state.logs.filter { query.isBlank() || it.message.contains(query, ignoreCase = true) }
+            val rows = state.logs.filter { query.isBlank() || it.payload.contains(query, ignoreCase = true) }
             if (rows.isEmpty()) {
                 EmptyHint("日志为空")
             } else {

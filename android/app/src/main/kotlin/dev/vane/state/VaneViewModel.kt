@@ -32,6 +32,7 @@ import dev.vane.data.InstalledApp
 import dev.vane.data.LogLine
 import dev.vane.data.RuleTest
 import dev.vane.data.Settings
+import dev.vane.data.SpeedSample
 import dev.vane.data.SyncConfig
 import dev.vane.data.VaneApiClient
 import dev.vane.data.VaneSnapshot
@@ -110,7 +111,18 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             control = IVaneControl.Stub.asInterface(binder)
             Log.i(Tag, "bound to the core")
-            connect()
+            // A cold launch races this callback: LIFE.circle ON_START can fire before the
+            // binder arrives, in which case onForeground had no client to build and this is
+            // the first chance to read anything. Repeating the work here is what makes the
+            // first screen show real state instead of waiting for a later resume.
+            viewModelScope.launch {
+                connect()
+                if (foreground) {
+                    refreshAll()
+                    openEvents()
+                    restartActivityPolling()
+                }
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -220,14 +232,15 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             },
-            onTick = { downBps, _, counters ->
-                // A tick is one second: the rate and the totals, which is what keeps the
-                // sparkline moving between snapshots. Closing the socket on ON_STOP is what
-                // stops this entirely when nobody is looking.
+            onTick = { downBps, upBps, ts, counters ->
+                // A tick is one second: the sample, the totals and the connection count. It
+                // is what keeps the sparkline and the header rate moving between snapshots,
+                // and closing the socket on ON_STOP is what stops it entirely.
                 _state.update {
+                    val samples = (it.snapshot.speed + SpeedSample(ts, downBps, upBps)).takeLast(RingSize)
                     it.copy(
                         speedRing = (it.speedRing + downBps).takeLast(RingSize),
-                        snapshot = it.snapshot.copy(counters = counters),
+                        snapshot = it.snapshot.copy(speed = samples, counters = counters),
                     )
                 }
             },
