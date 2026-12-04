@@ -1338,6 +1338,9 @@ func (a *App) reload(ctx context.Context) error {
 	a.mu.RLock()
 	controllerAddr := a.controllerAddr
 	secret := a.controllerSecret
+	// Read under the same lock as the addresses: a reload rebuilds the config from
+	// these, and a bare read races with refreshProviderNodes writing them.
+	providerNodes := a.providerNodes
 	a.mu.RUnlock()
 	if controllerAddr == "" {
 		// Nothing running to reload; the next start compiles fresh.
@@ -1355,7 +1358,7 @@ func (a *App) reload(ctx context.Context) error {
 		ControllerAddr:    controllerAddr,
 		ControllerSecret:  secret,
 		PinnedNode:        local.FixedNodes,
-		ProviderNodes:     a.providerNodes,
+		ProviderNodes:     providerNodes,
 		DevNet:            a.devnetOverlay,
 		TUNFileDescriptor: a.tunFileDescriptor(),
 	})
@@ -1368,6 +1371,11 @@ func (a *App) reload(ctx context.Context) error {
 	a.mu.Lock()
 	a.compileResult = res
 	a.mu.Unlock()
+	// The reload may have introduced a provider the engine has never reported nodes
+	// for, so the map is rebuilt from the engine rather than left describing the
+	// providers that existed at startup. Without this a newly added subscription
+	// compiles into a config with no candidate nodes for its own group.
+	a.refreshProviderNodes(ctx)
 	return nil
 }
 

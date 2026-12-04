@@ -256,7 +256,35 @@ func (f *fakeApp) TestAddress(host string) (RuleTestResult, error) {
 func (f *fakeApp) Store() *config.Store      { return f.store }
 func (f *fakeApp) Controller() *engine.Controller { return nil }
 func (f *fakeApp) Reload() error             { f.calls = append(f.calls, "reload"); return nil }
-func (f *fakeApp) BroadcastSnapshot()        {}
+func (f *fakeApp) BroadcastSnapshot() {
+	f.calls = append(f.calls, "broadcast")
+}
+
+// reloadedAndBroadcast asserts the pair of calls a change that alters the compiled
+// config owes every open window.
+//
+// They are checked together because either one missing is invisible from the outside:
+// no reload means the engine keeps running the old config, and no broadcast means the
+// window keeps showing the old one. A provider that appears in storage but in neither
+// of those places is the bug this guards.
+func reloadedAndBroadcast(t *testing.T, app *fakeApp) {
+	t.Helper()
+	sawReload, sawBroadcast := false, false
+	for _, call := range app.calls {
+		switch call {
+		case "reload":
+			sawReload = true
+		case "broadcast":
+			sawBroadcast = true
+		}
+	}
+	if !sawReload {
+		t.Errorf("the engine was not asked to reload after a provider change: %v", app.calls)
+	}
+	if !sawBroadcast {
+		t.Errorf("no snapshot was broadcast after a provider change: %v", app.calls)
+	}
+}
 
 // newTestServer returns a server and its URL.
 func newTestServer(t *testing.T) (*Server, *fakeApp, string) {

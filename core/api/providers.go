@@ -173,6 +173,16 @@ func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
 		return ProviderView{}, err
 	}
 
+	// The store now has a provider the engine does not. Without the reload its nodes
+	// never reach the proxy, and without the broadcast every open window keeps showing
+	// the list it had before the user pressed Add. Both failures look identical from
+	// the outside - "I added it and nothing happened" - which is why they happen
+	// together here rather than at the next poll that happens to carry a snapshot.
+	if err := s.reloadAfterChange(); err != nil {
+		return ProviderView{}, err
+	}
+	s.app.BroadcastSnapshot()
+
 	return ProviderView{
 		ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
 		URL: spec.URL, NodeCount: meta.NodeCount, FetchedAt: meta.Fetched.UnixMilli(),
@@ -265,6 +275,13 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// Enabling, disabling or renaming a provider changes what the engine compiles,
+		// and the window that sent the request is the one showing the stale row.
+		if err := s.reloadAfterChange(); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.app.BroadcastSnapshot()
 		writeJSON(w, OKResponse{OK: true})
 
 	case http.MethodDelete:
@@ -284,6 +301,12 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// Removing a provider removes its nodes from the compiled config.
+		if err := s.reloadAfterChange(); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.app.BroadcastSnapshot()
 		writeJSON(w, OKResponse{OK: true})
 
 	default:
@@ -316,6 +339,9 @@ func (s *Server) refreshProvider(id string) (ProviderView, error) {
 			meta.LastError = err.Error()
 			metas[id] = meta
 			_ = provider.SaveMeta(s.app.Store().Dir(), metas)
+			// The row is the only place this error is shown, so the window has to hear
+			// about it now rather than at the next tick that happens to carry a snapshot.
+			s.app.BroadcastSnapshot()
 			return ProviderView{
 				ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
 				URL: spec.URL, LastError: meta.LastError, NodeCount: meta.NodeCount,
@@ -343,6 +369,12 @@ func (s *Server) refreshProvider(id string) (ProviderView, error) {
 	if err := provider.SaveMeta(s.app.Store().Dir(), metas); err != nil {
 		return ProviderView{}, err
 	}
+	// A refresh replaces the provider's nodes, so the engine recompiles and the
+	// windows redraw with the new count.
+	if err := s.reloadAfterChange(); err != nil {
+		return ProviderView{}, err
+	}
+	s.app.BroadcastSnapshot()
 	return ProviderView{
 		ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
 		URL: spec.URL, NodeCount: meta.NodeCount, FetchedAt: meta.Fetched.UnixMilli(),
@@ -380,8 +412,13 @@ func (s *Server) setImportedRouting(id string) error {
 	}); err != nil {
 		return err
 	}
-	// The routing change is a whole new config, so the engine reloads.
-	return s.reloadAfterChange()
+	// The routing change is a whole new config, so the engine reloads and every
+	// window is told, or the routes page keeps showing the groups it had before.
+	if err := s.reloadAfterChange(); err != nil {
+		return err
+	}
+	s.app.BroadcastSnapshot()
+	return nil
 }
 
 // defaultProviderName names a provider the user did not name.
