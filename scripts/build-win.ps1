@@ -83,7 +83,7 @@ Write-Host 'building the Tauri shell' -ForegroundColor Cyan
 Push-Location (Join-Path $root 'desktop\src-tauri')
 try {
     if ($Release) {
-        & cargo build --release --bin vane-desktop
+        & cargo build --release --features custom-protocol --bin vane-desktop
         if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }
         $exe = Join-Path $PWD 'target\release\vane-desktop.exe'
     }

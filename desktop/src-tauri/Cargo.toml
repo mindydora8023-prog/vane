@@ -22,6 +22,14 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# The feature that makes a release build a self-contained app instead of a browser
+# pointing at a dev server. Without it `tauri::generate_context!` embeds the devUrl
+# (http://localhost:1420) rather than frontendDist, so a release binary launched with no
+# Vite running shows "localhost refused to connect" - which is exactly what it did.
+# `scripts/build-win.ps1 -Release` and `tauri build` both pass it.
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 # tray-icon draws the notification area icon; image-png decodes the icon files.
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
