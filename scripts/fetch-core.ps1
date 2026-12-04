@@ -52,7 +52,18 @@ $geositeNames = @(
 )
 $geoipNames = @('cn', 'private')
 
-$metaBranch = 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta'
+# Rule data is pinned to a commit, never to a branch or a release tag.
+#
+# `releases/download/latest/geoip.metadb` and the `meta` branch both move: upstream
+# rebuilds the databases, the bytes change, and resources/manifest.json - the lockfile
+# the CI digest gate compares against - ends up recording data that can no longer be
+# fetched. That is exactly how the first CI run failed, on a manifest one day old.
+# A commit URL returns the same bytes forever, so re-pinning becomes a deliberate edit
+# (bump the SHA, re-run, commit the new digests) instead of a red build nobody asked for.
+$metaCommit = '153578760b18c9f01ad2e60ec98c59534c88c98e'
+$releaseCommit = '1c24a5c3e5fe263cf34cb6c0b57fa1fdd69d47e6'
+$metaBranch = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$metaCommit"
+$metaDbUrl = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$releaseCommit/geoip.metadb"
 
 function Get-Hash([string]$Path) {
     (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -134,11 +145,11 @@ Write-Host "  $versionLine"
 
 Write-Host "geoip.metadb"
 $metadb = Join-Path $geoDir 'geoip.metadb'
-$rec = Fetch -Url 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb' -Path $metadb -Label 'geoip.metadb'
+$rec = Fetch -Url $metaDbUrl -Path $metadb -Label 'geoip.metadb'
 $script:Existing['geoip.metadb'] = [ordered]@{
     name   = 'geoip.metadb'
     kind   = 'geoip'
-    source = 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb'
+    source = $metaDbUrl
     size   = $rec.size
     sha256 = $rec.sha256
 }
