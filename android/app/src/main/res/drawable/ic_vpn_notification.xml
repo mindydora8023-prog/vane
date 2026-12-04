@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The status bar icon. White on transparent because the system tints it; a coloured icon
+    is ignored on most launchers and looks wrong on all of them.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,2L4,5.5v6c0,5 3.4,9.3 8,10.5c4.6,-1.2 8,-5.5 8,-10.5v-6L12,2zM12,4.2l6,2.6v4.7c0,3.9 -2.5,7.4 -6,8.5c-3.5,-1.1 -6,-4.6 -6,-8.5V6.8L12,4.2z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.1,15.4l-2.8,-2.8l1.3,-1.3l1.5,1.5l4.1,-4.1l1.3,1.3z" />
+</vector>

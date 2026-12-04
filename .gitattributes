@@ -1,0 +1,16 @@
+# Line endings are a build input, not a preference.
+#
+# The Android build runs on Linux and the development machine is Windows, so a file
+# checked out with CRLF is a file whose first line is `#!/usr/bin/env bash\r`: the
+# interpreter is `/usr/bin/env` and the program is `bash\r`, which does not exist. The
+# failure reads "bad interpreter: No such file or directory" and points at nothing.
+#
+# These rules are the files that cross the boundary - shell scripts the CI runs, the source
+# the Android toolchain reads, and the workflow file GitHub parses.
+*.sh   text eol=lf
+*.kt   text eol=lf
+*.kts  text eol=lf
+*.aidl text eol=lf
+*.xml  text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf

@@ -1,0 +1,220 @@
+name: android-ci
+
+# What this workflow is for: producing an installable arm64-v8a APK from a clean checkout,
+# unattended, and refusing to produce one that a 16 KB page device cannot load.
+#
+# The order of the steps is not arbitrary. The rule data is fetched before the Go tests,
+# because the android-bridge tests compile and run the real engine against the real rule
+# sets - running them against placeholder files would test a config nobody ships. The ELF
+# alignment gate runs before Gradle, so a misaligned library fails in seconds instead of
+# after a full Android build.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    name: build arm64-v8a APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Latest stable rather than the floor in go.mod: mihomo v1.19.33's own
+          # dependencies are newer than core's declared minimum, and pinning to it would
+          # make the bridge fail to compile on a toolchain the Windows modules do not use.
+          go-version: 'stable'
+          cache-dependency-path: |
+            core/go.sum
+            cmd/android-bridge/go.sum
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The Windows binaries must build without mihomo. This is the only place the rule is
+      # enforced on a machine that is not the developer's, which is what makes it a rule.
+      - name: Gate - core/ and cmd/ must not depend on mihomo
+        run: |
+          set -euo pipefail
+          # Each module is checked from inside its own directory: `go list -m all` reads the
+          # module in the working directory, and these are separate modules with separate
+          # dependency graphs.
+          for module in core cmd; do
+            echo "checking $module"
+            if (cd "$module" && go list -m all) | grep -qi 'metacubex/mihomo'; then
+              echo "error: $module depends on github.com/metacubex/mihomo" >&2
+              exit 1
+            fi
+          done
+
+      - name: Fetch and verify the offline rule data
+        run: |
+          set -euo pipefail
+          bash scripts/fetch-android-assets.sh
+          test -f android/app/src/main/assets/vane/geo/geoip.metadb
+          test -f android/app/src/main/assets/vane/manifest.json
+          # The engine is pinned for the desktop build and must never be packaged.
+          if find android/app/src/main/assets/vane -iname '*.exe' -o -iname '*.zip' | grep -q .; then
+            echo "error: the asset bundle contains an executable" >&2
+            exit 1
+          fi
+
+      - name: Test core
+        run: |
+          set -euo pipefail
+          cd core
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Test the Android bridge
+        run: |
+          set -euo pipefail
+          cd cmd/android-bridge
+          go vet -tags "with_gvisor,cmfa" ./...
+          go test -tags "with_gvisor,cmfa" -ldflags="-checklinkname=0" -count=1 ./...
+
+      - name: Install the Android SDK, build tools and NDK
+        run: |
+          set -euo pipefail
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Build the native bridge (arm64-v8a, 16 KB pages)
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_HOME}/ndk/27.2.12479018"
+          CC="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          test -x "$CC"
+
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+
+          cd cmd/android-bridge
+          CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$CC" \
+            CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
+            go build -buildmode=c-shared -trimpath \
+              -tags "with_gvisor,cmfa" \
+              -ldflags="-checklinkname=0 -s -w -extldflags=-Wl,-z,max-page-size=16384" \
+              -o ../../android/app/src/main/jniLibs/arm64-v8a/libvane_bridge.so .
+
+          # c-shared emits a header beside the library. It is a build artifact, and one that
+          # Gradle would otherwise package into lib/.
+          rm -f ../../android/app/src/main/jniLibs/arm64-v8a/libvane_bridge.h
+
+      - name: Gate - every LOAD segment must be aligned to 16 KB
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_HOME}/ndk/27.2.12479018"
+          READELF="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            bash scripts/check-16kb-alignment.sh \
+              android/app/src/main/jniLibs/arm64-v8a/libvane_bridge.so
+
+      - name: Gate - the JNI surface matches between Go and Kotlin
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          import sys
+
+          go_source = open("cmd/android-bridge/jni_android.go", encoding="utf-8").read()
+          kotlin = open(
+              "android/app/src/main/kotlin/dev/vane/vpn/NativeBridge.kt", encoding="utf-8"
+          ).read()
+
+          # Go exports the mangled name of each declared function; Kotlin declares the
+          # external name it expects to find. The two lists have to be the same list.
+          exported = set(re.findall(r"//export Java_dev_vane_vpn_NativeBridge_(\w+)", go_source))
+          declared = set(re.findall(r"external fun (\w+)\(", kotlin))
+
+          if exported != declared:
+              print("error: the JNI surface does not match", file=sys.stderr)
+              print("  only in Go:     %s" % sorted(exported - declared), file=sys.stderr)
+              print("  only in Kotlin: %s" % sorted(declared - exported), file=sys.stderr)
+              sys.exit(1)
+
+          # The two callbacks are cached by signature, so a changed signature is a crash at
+          # runtime rather than a compile error on either side.
+          if '"(I)Z"' not in go_source:
+              print("error: protectFd's signature is not (I)Z", file=sys.stderr)
+              sys.exit(1)
+          if '"(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;"' not in go_source:
+              print("error: resolvePackageName's signature changed", file=sys.stderr)
+              sys.exit(1)
+
+          print("JNI surface: %d functions, signatures match" % len(exported))
+          PY
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build the debug APK
+        run: gradle -p android :app:assembleDebug --no-daemon
+
+      - name: Gate - the APK contains what it must and nothing it must not
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          APK="$APK" python3 - <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          apk = os.environ["APK"]
+          with zipfile.ZipFile(apk) as archive:
+              names = archive.namelist()
+
+          required = [
+              "lib/arm64-v8a/libvane_bridge.so",
+              "assets/vane/manifest.json",
+              "assets/vane/geo/geoip.metadb",
+              "assets/vane/rules/geosite-cn.mrs",
+          ]
+          missing = [name for name in required if name not in names]
+          if missing:
+              print("error: the APK is missing %s" % missing, file=sys.stderr)
+              sys.exit(1)
+
+          # A header beside the library, or the Windows engine, would mean an earlier step
+          # packaged something it should not have.
+          forbidden = [
+              name for name in names
+              if name.lower().endswith((".h", ".exe", ".zip")) or "mihomo" in name.lower()
+          ]
+          if forbidden:
+              print("error: the APK carries files it must not: %s" % forbidden, file=sys.stderr)
+              sys.exit(1)
+
+          libraries = [name for name in names if name.startswith("lib/")]
+          if libraries != ["lib/arm64-v8a/libvane_bridge.so"]:
+              print("error: unexpected native libraries: %s" % libraries, file=sys.stderr)
+              sys.exit(1)
+
+          print("APK ok: %d entries, %d under lib/" % (len(names), len(libraries)))
+          PY
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: vane-android-debug-arm64
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14

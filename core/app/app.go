@@ -52,6 +52,20 @@ type Options struct {
 	Version string
 	// Log receives the core's own diagnostics, not the engine's.
 	Log *log.Logger
+	// Driver overrides how the engine is run. Nil means the Windows process driver,
+	// which is what every other caller wants.
+	//
+	// It exists because Android links mihomo into the app: there is no executable to
+	// spawn, and the TUN device arrives as a descriptor rather than a name. Rather than
+	// teach this package about Android, the caller supplies a driver that already knows.
+	Driver engine.Driver
+	// TUNFileDescriptor reports an already-open TUN device, or 0.
+	//
+	// It is a function rather than a value because the answer changes while the core
+	// runs: the VPN can be switched on and off without restarting the API, and each
+	// recompile has to see the current descriptor. Nil means "this platform has no
+	// descriptor", which is the Windows case.
+	TUNFileDescriptor func() int
 }
 
 // App is one running core.
@@ -176,10 +190,15 @@ func New(opts Options) (*App, error) {
 		return nil, fmt.Errorf("app: create engine dir: %w", err)
 	}
 
+	driver := opts.Driver
+	if driver == nil {
+		driver = engine.NewProcessDriver()
+	}
+
 	a := &App{
 		opts:          opts,
 		store:         store,
-		driver:        engine.NewProcessDriver(),
+		driver:        driver,
 		proxy:         platform.NewProxyManager(backend, opts.DataDir, port),
 		mon:           monitor.New(),
 		workDir:       workDir,
@@ -300,17 +319,18 @@ func (a *App) startEngine(ctx context.Context) error {
 	}
 
 	res, err := routes.Compile(routes.CompileInput{
-		Shared:           shared,
-		Local:            local,
-		AssetsDir:        a.opts.AssetsDir,
-		RuleSetsDir:      filepath.Join(a.opts.DataDir, "rulesets"),
-		ProvidersDir:     filepath.Join(a.opts.DataDir, "providers"),
-		WorkDir:          a.workDir,
-		ControllerAddr:   controllerAddr,
-		ControllerSecret: secret,
-		PinnedNode:       local.FixedNodes,
-		ProviderNodes:    a.providerNodes,
-		DevNet:           a.devnetOverlay,
+		Shared:            shared,
+		Local:             local,
+		AssetsDir:         a.opts.AssetsDir,
+		RuleSetsDir:       filepath.Join(a.opts.DataDir, "rulesets"),
+		ProvidersDir:      filepath.Join(a.opts.DataDir, "providers"),
+		WorkDir:           a.workDir,
+		ControllerAddr:    controllerAddr,
+		ControllerSecret:  secret,
+		PinnedNode:        local.FixedNodes,
+		ProviderNodes:     a.providerNodes,
+		DevNet:            a.devnetOverlay,
+		TUNFileDescriptor: a.tunFileDescriptor(),
 	})
 	if err != nil {
 		return err
@@ -322,8 +342,12 @@ func (a *App) startEngine(ctx context.Context) error {
 	//
 	// Under --no-system-proxy the service is never used: a development run must not be
 	// able to take the machine's traffic by installing a TUN device.
+	//
+	// A driver supplied by the caller is used as it is, for every mode. Android has no
+	// service and no executable: its driver links mihomo into the process, so there is
+	// nothing to choose between.
 	driver := a.driver
-	if local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN && !a.opts.NoSystemProxy {
+	if a.opts.Driver == nil && local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN && !a.opts.NoSystemProxy {
 		driver = service.NewServiceDriver(a.opts.Version)
 	}
 
@@ -619,11 +643,11 @@ func (a *App) Snapshot() *api.Snapshot {
 	local := a.store.Local()
 
 	snap := &api.Snapshot{
-		InstanceID:  a.instanceID,
-		Revision:    revision,
-		GeneratedAt: time.Now().UnixMilli(),
-		Version:     a.opts.Version,
-		Mode:        api.ProxyMode(local.Mode),
+		InstanceID:    a.instanceID,
+		Revision:      revision,
+		GeneratedAt:   time.Now().UnixMilli(),
+		Version:       a.opts.Version,
+		Mode:          api.ProxyMode(local.Mode),
 		LockEffective: local.LockEffective(),
 		LockWarning:   local.LockWarning(),
 		Health:        api.HealthUntaken,
@@ -764,13 +788,13 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	view := api.RouteView{
 		ID: g.ID, Name: g.Name, Action: g.Action, Policy: g.Policy,
 		TargetURL: g.TargetURL, ExpectedStatus: g.ExpectedStatus, RefusedStatus: g.RefusedStatus,
-		Outbound:  routes.OutboundSelector(g.ID),
-		Locked:    g.Locked,
-		Builtin:   g.Builtin,
-		Nodes:     []api.NodeView{},
-		Services:  []api.ServiceView{},
-		Rules:     []api.RuleView{},
-		RuleSets:  []api.RuleSetView{},
+		Outbound: routes.OutboundSelector(g.ID),
+		Locked:   g.Locked,
+		Builtin:  g.Builtin,
+		Nodes:    []api.NodeView{},
+		Services: []api.ServiceView{},
+		Rules:    []api.RuleView{},
+		RuleSets: []api.RuleSetView{},
 	}
 	if g.Action != config.ActionProxy {
 		view.Outbound = string(g.Action)
@@ -1200,16 +1224,18 @@ func (a *App) reload(ctx context.Context) error {
 
 	// Recompile with the same address, so a reload does not need a new handshake.
 	res, err := routes.Compile(routes.CompileInput{
-		Shared:           shared,
-		Local:            local,
-		AssetsDir:        a.opts.AssetsDir,
-		RuleSetsDir:      filepath.Join(a.opts.DataDir, "rulesets"),
-		ProvidersDir:     filepath.Join(a.opts.DataDir, "providers"),
-		WorkDir:          a.workDir,
-		ControllerAddr:   controllerAddr,
-		ControllerSecret: secret,
-		PinnedNode:       local.FixedNodes,
-		ProviderNodes:    a.providerNodes,
+		Shared:            shared,
+		Local:             local,
+		AssetsDir:         a.opts.AssetsDir,
+		RuleSetsDir:       filepath.Join(a.opts.DataDir, "rulesets"),
+		ProvidersDir:      filepath.Join(a.opts.DataDir, "providers"),
+		WorkDir:           a.workDir,
+		ControllerAddr:    controllerAddr,
+		ControllerSecret:  secret,
+		PinnedNode:        local.FixedNodes,
+		ProviderNodes:     a.providerNodes,
+		DevNet:            a.devnetOverlay,
+		TUNFileDescriptor: a.tunFileDescriptor(),
 	})
 	if err != nil {
 		return err
@@ -1224,6 +1250,54 @@ func (a *App) reload(ctx context.Context) error {
 }
 
 // --- helpers ----------------------------------------------------------------
+
+// tunFileDescriptor reports an already-open TUN device, or 0.
+//
+// A negative answer is normalised to 0 rather than passed through: a descriptor is a
+// small non-negative integer, and a driver that reported -1 would otherwise become a
+// TUN block asking for device -1, which fails at engine start rather than here.
+func (a *App) tunFileDescriptor() int {
+	if a.opts.TUNFileDescriptor == nil {
+		return 0
+	}
+	if fd := a.opts.TUNFileDescriptor(); fd > 0 {
+		return fd
+	}
+	return 0
+}
+
+// RestartEngine stops the engine and starts it again, without touching the API server.
+//
+// It exists for one transition: the VPN being switched on or off. Both change the
+// compiled config in a way a reload cannot express - a TUN device appears or goes away -
+// and both must leave runtime.json, the WebSocket subscribers and the token alone, so a
+// connected UI does not see the core as having restarted.
+//
+// A failure is not rolled back: the caller's descriptor may already be owned by the
+// engine, and pretending the old state survived would be worse than reporting it.
+func (a *App) RestartEngine(ctx context.Context) error {
+	a.mu.RLock()
+	controller := a.controller
+	a.mu.RUnlock()
+
+	if controller != nil {
+		if err := a.driver.Stop(ctx); err != nil && !errors.Is(err, engine.ErrNotRunning) {
+			return fmt.Errorf("app: stop the engine for a restart: %w", err)
+		}
+		a.mu.Lock()
+		a.controller = nil
+		a.controllerAddr = ""
+		a.controllerSecret = ""
+		a.mu.Unlock()
+	}
+
+	if err := a.startEngine(ctx); err != nil {
+		a.setEngineErr(err)
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
 
 // mixedPort is the port in use, honouring a command-line override.
 func (a *App) mixedPort() int {

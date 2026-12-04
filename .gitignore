@@ -23,6 +23,13 @@ android/local.properties
 android/app/libs/*.aar
 android/app/libs/*.jar
 
+# The native bridge comes from `go build -buildmode=c-shared`, and the rule data from
+# scripts/fetch-android-assets.sh. Both are build outputs: committing them would put a
+# 20-megabyte .so and 9 megabytes of rule data in the history, and a stale copy would
+# silently be packaged instead of a fresh one.
+android/app/src/main/jniLibs/
+android/app/src/main/assets/vane/
+
 # Go
 *.exe
 !resources/bin/

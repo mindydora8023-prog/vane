@@ -35,6 +35,14 @@ func ProviderNameFor(file string) string { return strings.TrimSuffix(file, filep
 // RuleSetProviderName is the name a Vane rule set is known by.
 func RuleSetProviderName(id string) string { return "rs-" + id }
 
+// androidNameservers is the resolver list for an Android TUN.
+//
+// "system" is not a host: it is mihomo's name for the resolvers the platform reported,
+// pushed in through UpdateSystemDNS each time the phone changes network. The two literals
+// beside it are the fallback for the window before the first network callback, and for a
+// network that reports no resolvers at all - which is common on a captive-portal wifi.
+var androidNameservers = []string{"system", "223.5.5.5", "119.29.29.29"}
+
 // CompileInput is everything needed to build a runtime config.
 type CompileInput struct {
 	// Shared is the synced configuration: providers, groups, rules, rule sets.
@@ -68,6 +76,14 @@ type CompileInput struct {
 	// rules and TUN exclusions. It is empty when the machine has none, which is a
 	// normal state rather than an error.
 	DevNet devnet.Overlay
+	// TUNFileDescriptor is an already-open TUN descriptor owned by the caller, as on
+	// Android where the VpnService does not give the engine a device name.
+	//
+	// It is not a preference and it is not a fallback: when it is set, the compiler
+	// writes a TUN block the engine can only run on a device whose descriptor it was
+	// handed, with auto-route and strict-route off because Android owns the routing
+	// table and would reject both. Zero keeps the Windows path unchanged.
+	TUNFileDescriptor int
 }
 
 // GroupPlan is what the compiler did for one route group, for the UI to show.
@@ -145,6 +161,11 @@ type tunConfig struct {
 	AutoDetectInterface bool     `yaml:"auto-detect-interface"`
 	StrictRoute         bool     `yaml:"strict-route,omitempty"`
 	DNSHijack           []string `yaml:"dns-hijack,omitempty"`
+	// FileDescriptor is an already-open TUN device, used on Android where the
+	// VpnService owns the interface and the engine only reads and writes it.
+	FileDescriptor int      `yaml:"file-descriptor,omitempty"`
+	MTU            uint32   `yaml:"mtu,omitempty"`
+	Inet4Address   []string `yaml:"inet4-address,omitempty"`
 	// RouteExcludeAddress keeps the TUN device away from the machine's own network.
 	// Without it, the LAN and a tailnet are routed into the tunnel: the printer stops
 	// answering and the SSH session through the tailnet drops.
@@ -157,20 +178,20 @@ type profile struct {
 }
 
 type runtimeConfig struct {
-	MixedPort  int    `yaml:"mixed-port"`
-	AllowLan   bool   `yaml:"allow-lan"`
-	Mode       string `yaml:"mode"`
-	LogLevel   string `yaml:"log-level"`
-	IPv6       bool   `yaml:"ipv6"`
+	MixedPort int    `yaml:"mixed-port"`
+	AllowLan  bool   `yaml:"allow-lan"`
+	Mode      string `yaml:"mode"`
+	LogLevel  string `yaml:"log-level"`
+	IPv6      bool   `yaml:"ipv6"`
 	// Offline by construction: rule providers are files and the country database
 	// beside the app is the one used, so nothing fetches at startup.
-	GeodataMode     bool   `yaml:"geodata-mode"`
-	GeoAutoUpdate   bool   `yaml:"geo-auto-update"`
-	FindProcessMode string `yaml:"find-process-mode"`
-	UnifiedDelay    bool   `yaml:"unified-delay"`
-	TCPConcurrent   bool   `yaml:"tcp-concurrent"`
-	ExternalControl string `yaml:"external-controller"`
-	Secret          string `yaml:"secret"`
+	GeodataMode     bool       `yaml:"geodata-mode"`
+	GeoAutoUpdate   bool       `yaml:"geo-auto-update"`
+	FindProcessMode string     `yaml:"find-process-mode"`
+	UnifiedDelay    bool       `yaml:"unified-delay"`
+	TCPConcurrent   bool       `yaml:"tcp-concurrent"`
+	ExternalControl string     `yaml:"external-controller"`
+	Secret          string     `yaml:"secret"`
 	Profile         profile    `yaml:"profile"`
 	DNS             dnsConfig  `yaml:"dns"`
 	TUN             *tunConfig `yaml:"tun,omitempty"`
@@ -182,8 +203,8 @@ type runtimeConfig struct {
 	// entries and an imported config's entries share them: an imported config may
 	// use fields Vane does not model, and rewriting it into Vane's types would
 	// silently drop them.
-	RuleProviders  map[string]any `yaml:"rule-providers,omitempty"`
-	ProxyProviders map[string]any `yaml:"proxy-providers,omitempty"`
+	RuleProviders  map[string]any   `yaml:"rule-providers,omitempty"`
+	ProxyProviders map[string]any   `yaml:"proxy-providers,omitempty"`
 	SubRules       []map[string]any `yaml:"sub-rules,omitempty"`
 }
 
@@ -237,7 +258,41 @@ func Compile(in CompileInput) (*CompileResult, error) {
 
 	// A TUN block on a machine that cannot provide a device makes the whole
 	// config fail to load, so it is written only when TUN is actually in use.
-	if local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN {
+	//
+	// Two shapes, and they are not interchangeable. A descriptor is a device the
+	// caller already opened: Android's VpnService owns the interface, its routing table
+	// and its DNS, so the engine must not try to do any of that. A name is the Windows
+	// case, where the engine creates the device itself.
+	switch {
+	case in.TUNFileDescriptor > 0:
+		// Android. auto-route and strict-route are both off because the phone's
+		// routing table belongs to the system, not to mihomo: asking for either makes
+		// sing-tun attempt privileged netlink work that fails, and the whole config is
+		// refused. auto-detect-interface is off for the same reason - the outbound
+		// sockets are bound to the underlying network by the service, through the
+		// socket hook, not by the engine guessing an interface name.
+		//
+		// "system" in the nameservers is the phone's own resolvers, which the service
+		// pushes in through the engine's UpdateSystemDNS hook as the network changes.
+		// Without it, a phone on a carrier-only DNS would have no resolver at all.
+		cfg.TUN = &tunConfig{
+			Enable:              true,
+			Stack:               "gvisor",
+			AutoRoute:           false,
+			AutoDetectInterface: false,
+			StrictRoute:         false,
+			FileDescriptor:      in.TUNFileDescriptor,
+			MTU:                 9000,
+			Inet4Address:        []string{"172.19.0.1/30"},
+			// Both transports, for the same reason as on Windows: a resolver reached
+			// over TCP would otherwise answer from the phone's own network.
+			DNSHijack: []string{"any:53", "tcp://any:53"},
+		}
+		cfg.DNS.RespectRules = true
+		cfg.DNS.DefaultServer = androidNameservers
+		cfg.DNS.ProxyServerNameserver = androidNameservers
+
+	case local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN:
 		// A locked group under TUN is the one case where the lock can actually be kept,
 		// so strict-route is forced on: it is what makes the promise true rather than
 		// nominal, and a lock without it leaks exactly as a system proxy does.
