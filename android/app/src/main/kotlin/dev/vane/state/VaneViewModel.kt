@@ -77,6 +77,15 @@ data class VaneUiState(
     val installedApps: List<InstalledApp> = emptyList(),
     val appsLoaded: Boolean = false,
 
+    /**
+     * A scan is in flight.
+     *
+     * Separate from [appsLoaded] because the two answer different questions: this one is
+     * "is the list being read right now" (so the page can say so and a second scan does not
+     * start), while that one is "has a non-empty list ever been read".
+     */
+    val appsLoading: Boolean = false,
+
     val tab: VaneTab = VaneTab.Overview,
     val settingsSection: SettingsSection = SettingsSection.SplitTunnel,
     val selectedRouteId: String? = null,
@@ -103,39 +112,68 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     private var client: VaneApiClient? = null
     private var control: IVaneControl? = null
-    private var appBound = false
     private var activityPollJob: Job? = null
     private var foreground = false
+
+    /**
+     * Owns the bind/rebind cycle.
+     *
+     * The two callbacks that mean "the core is gone" are not the same callback, and on
+     * newer Android versions a killed `:vpn` reports through `onBindingDied` instead of
+     * `onServiceDisconnected`. Both are routed here so recovery does not depend on which
+     * one the platform chose to send.
+     */
+    private val coordinator = CoreBindingCoordinator(
+        scope = viewModelScope,
+        bind = { bindControl() },
+        unbind = { unbindControl() },
+        onLost = {
+            control = null
+            client?.shutdown()
+            client = null
+            _state.update { it.copy(connected = false, coreReady = false, tunnelActive = false) }
+        },
+        onConnectedAction = {
+            // The Binder getters block until the core is up, so they must not run on Main.
+            connect()
+            val ready = client != null
+            if (ready) {
+                refreshAll()
+                if (foreground) {
+                    openEvents()
+                    restartActivityPolling()
+                }
+            }
+            ready
+        },
+    )
 
     private val binding = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             control = IVaneControl.Stub.asInterface(binder)
             Log.i(Tag, "bound to the core")
-            // A cold launch races this callback: LIFE.circle ON_START can fire before the
-            // binder arrives, in which case onForeground had no client to build and this is
-            // the first chance to read anything. Repeating the work here is what makes the
-            // first screen show real state instead of waiting for a later resume.
-            viewModelScope.launch {
-                connect()
-                if (foreground) {
-                    refreshAll()
-                    openEvents()
-                    restartActivityPolling()
-                }
-            }
+            // A cold launch races this callback: ON_START can fire before the binder
+            // arrives, in which case onForeground had no client to build and this is the
+            // first chance to read anything. Repeating the work in the coordinator is what
+            // makes the first screen show real state instead of waiting for a resume.
+            coordinator.onServiceConnected()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            control = null
-            appBound = false
-            client?.shutdown()
-            client = null
-            _state.update { it.copy(connected = false, coreReady = false) }
+            Log.w(Tag, "the core disconnected; rebinding")
+            coordinator.onServiceDisconnected()
+        }
+
+        // Called when the remote process is gone for good rather than merely unbinding.
+        // Without this, a killed :vpn leaves the UI bound to a dead binder forever.
+        override fun onBindingDied(name: ComponentName) {
+            Log.w(Tag, "the core's binding died; rebinding")
+            coordinator.onBindingDied()
         }
     }
 
     init {
-        bindService()
+        coordinator.start()
     }
 
     // --- lifecycle -------------------------------------------------------------
@@ -147,22 +185,29 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
      * app can show settings before the user has ever granted VPN permission.
      */
     fun bindService() {
-        if (appBound) return
+        coordinator.start()
+    }
+
+    private fun bindControl(): Boolean {
         val intent = Intent(getApplication(), VaneVpnService::class.java)
             .setAction(VaneVpnService.ACTION_BIND_CONTROL)
-        appBound = getApplication<Application>().bindService(
+        return getApplication<Application>().bindService(
             intent, binding, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
         )
     }
 
-    fun unbindService() {
-        if (!appBound) return
-        appBound = false
+    private fun unbindControl() {
         try {
             getApplication<Application>().unbindService(binding)
         } catch (error: Throwable) {
+            // Already unbound: the platform throws when the connection is gone, which is
+            // exactly the state a recovery path is usually in.
             Log.w(Tag, "cannot unbind the core", error)
         }
+    }
+
+    fun unbindService() {
+        coordinator.close()
     }
 
     /**
@@ -173,11 +218,29 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun onForeground() {
         foreground = true
+        // A backgrounded app whose core died has an outstanding retry that the system may
+        // have throttled; coming back is when the user expects it to work again.
+        coordinator.onForeground()
         viewModelScope.launch {
             connect()
             refreshAll()
             openEvents()
             restartActivityPolling()
+        }
+    }
+
+    /**
+     * The activity is resumed: fill in the app list if it is still empty.
+     *
+     * This is the second half of the HyperOS fix. The first scan runs before the system's
+     * package-visibility prompt has been answered and legitimately returns nothing; the
+     * prompt is dismissed while the app is paused, so resuming is the moment the list can
+     * finally be read - and it must not require the user to restart the app.
+     */
+    fun onResume() {
+        val current = _state.value
+        if (shouldRescanAppsOnResume(current.tab, current.installedApps.isEmpty(), current.appsLoading)) {
+            loadInstalledApps(force = true)
         }
     }
 
@@ -200,16 +263,21 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun connect() {
         if (client != null) return
         val service = control ?: return
-        val endpoint = try {
-            service.apiEndpoint
-        } catch (error: Throwable) {
-            Log.w(Tag, "cannot read the endpoint", error)
-            null
-        }
-        val token = try {
-            service.apiToken
-        } catch (error: Throwable) {
-            null
+        // Both getters block until the core is up (the service waits on its own latch), so
+        // they run off Main: a cold boot would otherwise stall the first frame.
+        val (endpoint, token) = withContext(Dispatchers.IO) {
+            val endpoint = try {
+                service.apiEndpoint
+            } catch (error: Throwable) {
+                Log.w(Tag, "cannot read the endpoint", error)
+                null
+            }
+            val token = try {
+                service.apiToken
+            } catch (error: Throwable) {
+                null
+            }
+            endpoint to token
         }
         if (endpoint.isNullOrEmpty() || token.isNullOrEmpty()) {
             _state.update { it.copy(coreReady = false, coreError = "核心尚未就绪") }
@@ -278,12 +346,28 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Loads the installed-app list, once per process. */
+    /**
+     * Loads the installed-app list.
+     *
+     * Two guards, and they are not the same guard: [appsLoaded] skips a scan that has
+     * already produced a usable list, while [appsLoading] skips a scan that is running.
+     * The reduction is what keeps an empty answer from being remembered as an answer.
+     */
     fun loadInstalledApps(force: Boolean = false) {
-        if (_state.value.appsLoaded && !force) return
+        val current = _state.value
+        if (current.appsLoading) return
+        if (current.appsLoaded && !force) return
+        _state.update { it.copy(appsLoading = true) }
         viewModelScope.launch {
             val apps = withContext(Dispatchers.IO) { scanInstalledApps() }
-            _state.update { it.copy(installedApps = apps, appsLoaded = true) }
+            val outcome = reduceAppScan(apps)
+            _state.update {
+                it.copy(
+                    installedApps = outcome.apps,
+                    appsLoaded = outcome.loaded,
+                    appsLoading = outcome.loading,
+                )
+            }
         }
     }
 
@@ -574,9 +658,9 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         activityPollJob?.cancel()
+        coordinator.close()
         client?.shutdown()
         client = null
-        unbindService()
         super.onCleared()
     }
 

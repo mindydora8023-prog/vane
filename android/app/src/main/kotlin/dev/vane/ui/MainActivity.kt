@@ -162,6 +162,9 @@ class MainActivity : ComponentActivity() {
                 when (event) {
                     Lifecycle.Event.ON_START -> viewModel.onForeground()
                     Lifecycle.Event.ON_STOP -> viewModel.onBackground()
+                    // The package-visibility prompt is answered while the app is paused, so
+                    // this is the moment the installed-app list can finally be read.
+                    Lifecycle.Event.ON_RESUME -> viewModel.onResume()
                     else -> Unit
                 }
             },
@@ -307,6 +310,7 @@ private fun Page(
             onSelectSection = viewModel::selectSettingsSection,
             onSaveSplitTunnel = viewModel::saveSplitTunnel,
             onRebuildTunnel = viewModel::rebuildTunnel,
+            onRefreshApps = { viewModel.loadInstalledApps(force = true) },
             onSaveSync = viewModel::saveSyncConfig,
             onSyncNow = viewModel::syncNow,
             onTestSync = viewModel::testSync,

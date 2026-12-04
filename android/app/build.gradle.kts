@@ -69,6 +69,11 @@ android {
             jniLibs.srcDirs("src/main/jniLibs")
             assets.srcDirs("src/main/assets")
         }
+        getByName("test") {
+            // JVM tests for the state rules: they must run without an emulator, because CI
+            // has none and the two bugs they cover were invisible on a green build.
+            kotlin.srcDirs("src/test/kotlin")
+        }
     }
 
     buildTypes {
@@ -105,4 +110,9 @@ dependencies {
     // platform's HTTP stack has no WebSocket client at all.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    testImplementation("junit:junit:4.13.2")
+    // The recovery rules are coroutines, so their schedule has to be driven deterministically
+    // rather than by sleeping.
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

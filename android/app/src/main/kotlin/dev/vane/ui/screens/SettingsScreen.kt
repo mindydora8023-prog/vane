@@ -89,6 +89,7 @@ fun SettingsScreen(
     onSelectSection: (SettingsSection) -> Unit,
     onSaveSplitTunnel: (String, List<String>, Boolean) -> Unit,
     onRebuildTunnel: () -> Unit,
+    onRefreshApps: () -> Unit,
     onSaveSync: (JSONObject, String) -> Unit,
     onSyncNow: () -> Unit,
     onTestSync: () -> Unit,
@@ -132,6 +133,7 @@ fun SettingsScreen(
                 scrollable = true,
                 onSaveSplitTunnel = onSaveSplitTunnel,
                 onRebuildTunnel = onRebuildTunnel,
+                onRefreshApps = onRefreshApps,
                 onSaveSync = onSaveSync,
                 onSyncNow = onSyncNow,
                 onTestSync = onTestSync,
@@ -156,6 +158,7 @@ fun SettingsScreen(
                     scrollable = false,
                     onSaveSplitTunnel = onSaveSplitTunnel,
                     onRebuildTunnel = onRebuildTunnel,
+                    onRefreshApps = onRefreshApps,
                     onSaveSync = onSaveSync,
                     onSyncNow = onSyncNow,
                     onTestSync = onTestSync,
@@ -186,6 +189,7 @@ private fun SectionBody(
     scrollable: Boolean,
     onSaveSplitTunnel: (String, List<String>, Boolean) -> Unit,
     onRebuildTunnel: () -> Unit,
+    onRefreshApps: () -> Unit,
     onSaveSync: (JSONObject, String) -> Unit,
     onSyncNow: () -> Unit,
     onTestSync: () -> Unit,
@@ -210,6 +214,7 @@ private fun SectionBody(
                 state = state,
                 onSave = onSaveSplitTunnel,
                 onRebuild = onRebuildTunnel,
+                onRefreshApps = onRefreshApps,
             )
             SettingsSection.Sync -> SyncSection(
                 state = state,
@@ -237,6 +242,7 @@ private fun SplitTunnelSection(
     state: VaneUiState,
     onSave: (String, List<String>, Boolean) -> Unit,
     onRebuild: () -> Unit,
+    onRefreshApps: () -> Unit,
 ) {
     val colors = LocalVaneColors.current
     var mode by remember(state.settings.local.splitTunnelMode) {
@@ -300,6 +306,16 @@ private fun SplitTunnelSection(
 
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("显示系统应用", style = VaneLabel, color = colors.textMuted, modifier = Modifier.weight(1f))
+        // The scan can legitimately come back empty when the platform gates package
+        // visibility behind a prompt. A button here is what lets the user ask again after
+        // answering it, instead of restarting the app to get a first scan.
+        TextButton(onClick = onRefreshApps, enabled = !state.appsLoading) {
+            Text(
+                if (state.appsLoading) "读取中…" else "刷新列表",
+                color = if (state.appsLoading) colors.textFaint else colors.accent,
+                style = VaneLabel,
+            )
+        }
         Switch(
             checked = showSystem,
             onCheckedChange = { showSystem = it },
@@ -340,8 +356,13 @@ private fun SplitTunnelSection(
                 it.packageName.contains(query, ignoreCase = true)
         }
 
-    if (!state.appsLoaded) {
+    // Three distinct states, because they mean different things to the user: a scan in
+    // flight, a scan that produced nothing (permission not granted yet), and a filter that
+    // matched nothing. Collapsing them into one message is what hid the bug.
+    if (state.appsLoading) {
         Text("正在读取应用列表…", style = VaneMono, color = colors.textFaint)
+    } else if (state.installedApps.isEmpty()) {
+        Text("未获取到应用列表，请授权后点“刷新列表”", style = VaneMono, color = colors.textFaint)
     } else if (visible.isEmpty()) {
         Text("没有匹配的应用", style = VaneMono, color = colors.textFaint)
     }
