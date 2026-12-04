@@ -69,6 +69,13 @@ func (d *ProcessDriver) Start(ctx context.Context, cfg RunConfig) (RunningInfo, 
 	}
 	d.mu.Unlock()
 
+	// An already-cancelled startup must not spawn anything: exec.Command no longer
+	// watches the context (see below), so this is the only place the caller's
+	// intent to give up is honoured before a process exists.
+	if err := ctx.Err(); err != nil {
+		return RunningInfo{}, fmt.Errorf("engine: start cancelled: %w", err)
+	}
+
 	// The config file is what the engine reads, and reload reads it again, so
 	// writing it is the first real step.
 	configPath := filepath.Join(cfg.WorkDir, "config.yaml")
@@ -88,7 +95,14 @@ func (d *ProcessDriver) Start(ctx context.Context, cfg RunConfig) (RunningInfo, 
 		return RunningInfo{}, fmt.Errorf("engine: open log: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, cfg.BinaryPath,
+	// exec.Command, not exec.CommandContext: the context bounds the wait for
+	// readiness below, not the engine's lifetime. CommandContext installs a kill on
+	// cancellation, and the only context a caller has is its startup one - vane-core
+	// passes a 90-second WithTimeout - so the engine would be killed 90 seconds after
+	// a perfectly healthy start, with nothing logged and nothing to point at. An
+	// engine that outlives the call is the normal case here: it runs until Stop, and
+	// the job object above is what guarantees it cannot outlive the core.
+	cmd := exec.Command(cfg.BinaryPath,
 		"-d", cfg.WorkDir,
 		"-f", configPath,
 	)

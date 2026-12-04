@@ -278,6 +278,42 @@ func TestStartFailureLeavesNoEngine(t *testing.T) {
 	}
 }
 
+// TestProcessDriverSurvivesStartContextCancellation is the regression test for a
+// bug that would have been invisible in every other test here.
+//
+// Start used to build the child with exec.CommandContext, so the engine's lifetime
+// was tied to the caller's startup context. vane-core passes a 90-second
+// WithTimeout and keeps a reference to nothing else, so the engine ran for exactly
+// 90 seconds and then vanished - no exit log, no error, just a proxy port that was
+// no longer listening. Cancelling the context here reproduces that in 300
+// milliseconds instead of 90 seconds.
+func TestProcessDriverSurvivesStartContextCancellation(t *testing.T) {
+	cfg, _ := testRunConfig(t)
+
+	driver := NewProcessDriver()
+	startCtx, cancelStart := context.WithCancel(context.Background())
+	defer cancelStart()
+
+	info, err := driver.Start(startCtx, cfg)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = driver.Stop(context.Background()) })
+
+	// The caller is done with its startup context, as vane-core is once the API is
+	// listening. The engine must not notice.
+	cancelStart()
+	time.Sleep(300 * time.Millisecond)
+
+	if !pidIsRunning(info.PID) {
+		t.Fatalf("engine %d died when the start context was cancelled", info.PID)
+	}
+	controller := NewController(info.ControllerEndpoint, info.ControllerSecret)
+	if _, err := controller.Version(context.Background()); err != nil {
+		t.Fatalf("the engine stopped answering after the start context was cancelled: %v", err)
+	}
+}
+
 // waitGone fails unless the process is gone within the timeout.
 func waitGone(t *testing.T, pid int, timeout time.Duration) {
 	t.Helper()
