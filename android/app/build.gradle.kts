@@ -53,6 +53,14 @@ android {
             // alignment the linker was told to produce.
             useLegacyPackaging = false
         }
+        dex {
+            // The other half of the same reasoning, in the opposite direction: DEX is not
+            // memory-mapped out of the APK, so storing it uncompressed buys nothing and
+            // costs 24 MB. Compressing it here is a packaging decision, not a code
+            // transformation - no R8, no ProGuard, no renaming, so nothing the JNI bridge,
+            // the AIDL interface or the DTOs depend on by name can be removed.
+            useLegacyPackaging = true
+        }
         resources {
             // The rule data is read by the Go core, not by Android, so shrinking or
             // rewriting it would corrupt files whose SHA-256 the app verifies.
@@ -76,11 +84,51 @@ android {
         }
     }
 
+    // One key, two build types. A debug APK signed with the same certificate as the
+    // release APK can be installed over it and vice versa, so testing a build never costs
+    // the VPN authorization and the installed-apps permission that a signature change
+    // wipes. The key itself is never in this repository: CI decodes it from a GitHub
+    // Secret into the runner's temp directory, and a local build reads it from wherever
+    // VANE_KEYSTORE_PATH points. When those variables are absent - a plain `gradle test`
+    // on a machine without the key - the default debug key is used and nothing fails.
+    val signingKeystorePath = System.getenv("VANE_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val signingStorePassword = System.getenv("VANE_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val signingKeyAlias = System.getenv("VANE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val signingKeyPassword = System.getenv("VANE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    val signingKeystoreFile = signingKeystorePath?.let { java.io.File(it) }
+    val hasFixedSigning = signingKeystoreFile?.isFile == true &&
+        signingStorePassword != null &&
+        signingKeyAlias != null &&
+        signingKeyPassword != null
+
+    signingConfigs {
+        if (hasFixedSigning) {
+            create("vane") {
+                storeFile = signingKeystoreFile
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasFixedSigning) {
+                signingConfig = signingConfigs.getByName("vane")
+            }
+        }
         release {
+            // Deliberately off. R8 would have to be taught about the JNI exports, the AIDL
+            // stub and every DTO name the Go core marshals by field name; a rule set that is
+            // one entry short does not fail the build, it fails on the phone at the first
+            // call. The size this saves is already taken from the two places that are safe:
+            // the stripped native library and compressed DEX.
             isMinifyEnabled = false
-            // No signing config yet: Phase 3 produces a debug APK for CI. Shipping needs
-            // a key that is not in this repository.
+            isShrinkResources = false
+            if (hasFixedSigning) {
+                signingConfig = signingConfigs.getByName("vane")
+            }
         }
     }
 }

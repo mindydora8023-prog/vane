@@ -110,11 +110,20 @@ jobs:
           # a symbol the linker cannot resolve now fails here rather than at dlopen on the
           # phone. The gate below re-checks the artifact, because the flag describes intent
           # and the symbol table describes the file.
+          #
+          # -s -w drops the symbol table and DWARF: nothing on the phone reads them, and a
+          # stripped library is several megabytes smaller than the same code with a full
+          # pclntab-lite debug map.
+          #
+          # --pack-dyn-relocs=android+relr compresses the dynamic relocation table (the
+          # 6.7 MB .rela.dyn this library used to carry) into the RELR format the Android
+          # dynamic linker has decoded since API 28. minSdk is 29, so the loader can read it;
+          # the alignment gate below still proves the segments did not move.
           CGO_ENABLED=1 GOOS=android GOARCH=arm64 CC="$CC" \
             CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
             go build -buildmode=c-shared -trimpath \
               -tags "with_gvisor,cmfa" \
-              -ldflags="-checklinkname=0 -s -w -extldflags=-Wl,-z,max-page-size=16384,--no-undefined" \
+              -ldflags="-checklinkname=0 -s -w -extldflags=-Wl,-z,max-page-size=16384,--no-undefined,--pack-dyn-relocs=android+relr" \
               -o ../../android/app/src/main/jniLibs/arm64-v8a/libvane_bridge.so .
 
           # c-shared emits a header beside the library. It is a build artifact, and one that
@@ -245,13 +254,45 @@ jobs:
       - name: Test the Android UI logic
         run: gradle -p android :app:testDebugUnitTest --no-daemon
 
-      - name: Build the debug APK
-        run: gradle -p android :app:assembleDebug --no-daemon
+      - name: Build the signed release APK
+        env:
+          VANE_KEYSTORE_BASE64: ${{ secrets.VANE_KEYSTORE_BASE64 }}
+          VANE_STORE_PASSWORD: ${{ secrets.VANE_STORE_PASSWORD }}
+          VANE_KEY_ALIAS: ${{ secrets.VANE_KEY_ALIAS }}
+          VANE_KEY_PASSWORD: ${{ secrets.VANE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # The key is never in this repository and never in the Gradle cache: it arrives as a
+          # base64 secret, is written to the runner's temp directory for the length of this
+          # build, and is deleted by the next step even if the build fails.
+          for name in VANE_KEYSTORE_BASE64 VANE_STORE_PASSWORD VANE_KEY_ALIAS VANE_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "error: the secret $name is not set" >&2
+              exit 1
+            fi
+          done
+
+          umask 077
+          printf '%s' "$VANE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/vane-release.jks"
+          if [ ! -s "$RUNNER_TEMP/vane-release.jks" ]; then
+            echo "error: the decoded keystore is empty" >&2
+            exit 1
+          fi
+
+          # The key path is exported for this step only: the passwords reach Gradle as
+          # environment variables of this step alone, so they are never written to
+          # $GITHUB_ENV where a later step could read them.
+          export VANE_KEYSTORE_PATH="$RUNNER_TEMP/vane-release.jks"
+          gradle -p android :app:assembleRelease --no-daemon
+
+      - name: Clean up the decoded keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/vane-release.jks"
 
       - name: Gate - the APK contains what it must and nothing it must not
         run: |
           set -euo pipefail
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          APK="android/app/build/outputs/apk/release/app-release.apk"
           test -f "$APK"
           APK="$APK" python3 - <<'PY'
           import os
@@ -346,12 +387,42 @@ jobs:
               "APK ok: %d entries, library stored at 0x%x, 16 KB aligned"
               % (len(names), data_offset)
           )
+
+          # Sizes are printed, not asserted: the point of the release build is that this
+          # number goes down, and a gate that pinned it would have to be edited every time
+          # the engine changes.
+          with zipfile.ZipFile(apk) as archive:
+              infos = archive.infolist()
+          total = os.path.getsize(apk)
+          native = sum(i.file_size for i in infos if i.filename.startswith("lib/"))
+          dex = sum(i.file_size for i in infos if i.filename.endswith(".dex"))
+          assets = sum(i.file_size for i in infos if i.filename.startswith("assets/"))
+          print(
+              "size: total %.2f MB, native %.2f MB, dex %.2f MB, assets %.2f MB"
+              % (total / 1048576, native / 1048576, dex / 1048576, assets / 1048576)
+          )
           PY
+
+          # The APK must be signed by the personal release key, not by the debug key AGP
+          # generates per machine. A mismatch here is the difference between an update that
+          # keeps the VPN authorization and one that fails with
+          # INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | tee "$RUNNER_TEMP/apksigner.txt"
+          if grep -q 'CN=Android Debug' "$RUNNER_TEMP/apksigner.txt"; then
+            echo "error: the APK is signed with the debug key, not the personal key" >&2
+            exit 1
+          fi
+          grep -q 'CN=Vane Personal' "$RUNNER_TEMP/apksigner.txt" || {
+            echo "error: the APK's certificate is not CN=Vane Personal" >&2
+            exit 1
+          }
+          rm -f "$RUNNER_TEMP/apksigner.txt"
 
       - name: Upload the APK
         uses: actions/upload-artifact@v7
         with:
-          name: vane-android-debug-arm64
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: vane-android-release-arm64
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14

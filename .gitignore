@@ -23,6 +23,15 @@ android/local.properties
 android/app/libs/*.aar
 android/app/libs/*.jar
 
+# Signing material never enters this repository. The personal keystore lives outside
+# the checkout (.\local-secrets) and reaches CI only as a GitHub Secret, because a
+# committed key cannot be rotated away from the artifacts it already signed.
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+
 # The native bridge comes from `go build -buildmode=c-shared`, and the rule data from
 # scripts/fetch-android-assets.sh. Both are build outputs: committing them would put a
 # 20-megabyte .so and 9 megabytes of rule data in the history, and a stale copy would
