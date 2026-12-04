@@ -210,9 +210,23 @@ jobs:
               print("error: the APK carries files it must not: %s" % forbidden, file=sys.stderr)
               sys.exit(1)
 
+          # The APK must carry the bridge and nothing else that is native - except for the
+          # libraries Compose itself ships. androidx.graphics.path is a small C++ path
+          # implementation that Compose uses for vector drawing; it comes from the
+          # Compose BOM, is signed by Google, and cannot be removed without dropping
+          # Compose. Anything else is a mistake: a second mihomo copy, a stray .so from a
+          # stale build, or an armeabi slice this APK is not supposed to carry.
+          allowed_libraries = [
+              "lib/arm64-v8a/libvane_bridge.so",
+              "lib/arm64-v8a/libandroidx.graphics.path.so",
+          ]
           libraries = [name for name in names if name.startswith("lib/")]
-          if libraries != ["lib/arm64-v8a/libvane_bridge.so"]:
-              print("error: unexpected native libraries: %s" % libraries, file=sys.stderr)
+          unexpected = [name for name in libraries if name not in allowed_libraries]
+          if unexpected:
+              print("error: unexpected native libraries: %s" % unexpected, file=sys.stderr)
+              sys.exit(1)
+          if "lib/arm64-v8a/libvane_bridge.so" not in libraries:
+              print("error: the APK does not carry the bridge", file=sys.stderr)
               sys.exit(1)
 
           # The ELF gate above proved the segments inside the file are aligned. This is the
