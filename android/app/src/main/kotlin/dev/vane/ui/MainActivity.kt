@@ -1,25 +1,11 @@
 package dev.vane.ui
 
-// The one activity, and the three postures it has to look right in.
-//
-// **Edge to edge, always.** Android 15 draws every app behind the system bars whether it asks
-// to or not, so the honest arrangement is to opt in deliberately and then consume
-// `WindowInsets.safeDrawing` once, at the root. That single consumption covers the status bar,
-// the gesture bar and the hinge/cutout area; every child then lays out in real space. The
-// alternative - scattering padding through the tree - is how a bar ends up under the clock on
-// one device and floating above it on another. Phase 3A's debug screen is the cautionary tale:
-// its top row sat under the status bar and looked broken to anyone tapping the upper half.
-//
-// **One activity across the fold.** The manifest handles the configuration change, so unfolding
-// does not recreate this activity. Nothing here re-reads state on resume for that reason: the
-// view model, its socket and its selection all survive, which is what makes the transition feel
-// like a layout change rather than an app restart.
-//
-// **Lifecycle drives the socket.** ON_START opens the event stream and ON_STOP closes it. That
-// is the power requirement: a backgrounded VPN status is not worth a woken radio.
+// The single Activity across Xiaomi 18 Fold's three postures:
+//   - Outer portrait (~425 x 623 dp): TopBar + 5-tab bottom bar
+//   - Inner portrait (~608 x 860 dp): Left TabRail (72dp) + full-width single-pane content
+//   - Inner landscape (~860 x 608 dp): Left TabRail (74dp) + 2-pane flagship cockpit
 
 import android.content.Intent
-import android.content.res.Configuration
 import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -29,7 +15,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -48,6 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,7 +45,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -64,6 +55,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import dev.vane.data.Alert
+import dev.vane.data.VaneTickState
 import dev.vane.state.VaneTab
 import dev.vane.state.VaneUiState
 import dev.vane.state.VaneViewModel
@@ -77,30 +70,26 @@ import dev.vane.ui.theme.LocalVaneColors
 import dev.vane.ui.theme.StatusDot
 import dev.vane.ui.theme.VaneBadge
 import dev.vane.ui.theme.VaneBody
+import dev.vane.ui.theme.VaneCaption
+import dev.vane.ui.theme.VaneIcons
 import dev.vane.ui.theme.VaneLabel
+import dev.vane.ui.theme.VaneLogo
 import dev.vane.ui.theme.VaneMono
 import dev.vane.ui.theme.VaneTheme
 import dev.vane.ui.theme.foldLayoutMode
 import dev.vane.ui.theme.formatRate
 import dev.vane.ui.theme.healthLabel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 class MainActivity : ComponentActivity() {
 
     companion object {
-        /**
-         * Set by the quick-settings tile when it needs the user to approve the VPN.
-         *
-         * The tile cannot show the consent dialog itself, so it asks for this activity to
-         * finish the job: without the extra the user would approve the VPN and then have to
-         * find the switch, which is the half-finished flow a tile exists to avoid.
-         */
         const val EXTRA_REQUEST_VPN_START = "dev.vane.extra.REQUEST_VPN_START"
     }
 
     private val viewModel: VaneViewModel by viewModels()
 
-    /** The system's consent flow. A result of RESULT_OK means the tunnel may be raised. */
     private val permissionPrompt = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -112,8 +101,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Before setContent: the very first frame has to be behind the bars, or the app
-        // flickers from an inset layout into an edge-to-edge one.
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(
                 android.graphics.Color.TRANSPARENT,
@@ -128,15 +115,16 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by viewModel.state.collectAsState()
-            val isDark = when (state.settings.local.themeOverride) {
+            val effectiveTheme = state.settings.local.themeOverride.ifEmpty {
+                state.settings.general.theme
+            }
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (effectiveTheme) {
                 "dark" -> true
                 "light" -> false
-                else -> (resources.configuration.uiMode and
-                    Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                else -> systemDark
             }
 
-            // The bar icons have to flip with the theme. Without this a light theme draws
-            // light-grey icons on white, which reads as a broken status bar.
             val view = LocalView.current
             SideEffect {
                 val window = (view.context as? ComponentActivity)?.window ?: return@SideEffect
@@ -149,21 +137,18 @@ class MainActivity : ComponentActivity() {
             VaneTheme(dark = isDark) {
                 VaneRoot(
                     state = state,
+                    tickFlow = viewModel.tick,
                     viewModel = viewModel,
                     onRequestStart = { requestStartVpn() },
                 )
             }
         }
 
-        // The socket lives and dies with visibility rather than with the activity's
-        // existence: a rotation or a fold must not close it, and a background must.
         lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
                 when (event) {
                     Lifecycle.Event.ON_START -> viewModel.onForeground()
                     Lifecycle.Event.ON_STOP -> viewModel.onBackground()
-                    // The package-visibility prompt is answered while the app is paused, so
-                    // this is the moment the installed-app list can finally be read.
                     Lifecycle.Event.ON_RESUME -> viewModel.onResume()
                     else -> Unit
                 }
@@ -179,7 +164,6 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** A tap on the tile while consent was missing arrives here. */
     private fun handleIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_REQUEST_VPN_START, false) == true) {
             intent.removeExtra(EXTRA_REQUEST_VPN_START)
@@ -187,13 +171,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Asks the platform for consent, then starts the tunnel.
-     *
-     * `VpnService.prepare` returns null when consent was already granted and an Intent when it
-     * was not. That Intent is a system surface: it is launched, never bypassed, and a refusal is
-     * reported rather than retried.
-     */
     private fun requestStartVpn() {
         val consent = try {
             VpnService.prepare(this)
@@ -209,113 +186,183 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** The shell: one top bar, one page, and the navigation the posture allows. */
+private fun tabIcon(tab: VaneTab): ImageVector = when (tab) {
+    VaneTab.Overview -> VaneIcons.Overview
+    VaneTab.Routes -> VaneIcons.Routes
+    VaneTab.Providers -> VaneIcons.Providers
+    VaneTab.Activity -> VaneIcons.Activity
+    VaneTab.Settings -> VaneIcons.Settings
+}
+
 @Composable
-private fun VaneRoot(state: VaneUiState, viewModel: VaneViewModel, onRequestStart: () -> Unit) {
+private fun VaneRoot(
+    state: VaneUiState,
+    tickFlow: StateFlow<VaneTickState>,
+    viewModel: VaneViewModel,
+    onRequestStart: () -> Unit,
+) {
     val colors = LocalVaneColors.current
+
+    fun handleAlert(alert: Alert) {
+        when (alert.action) {
+            "open_providers" -> viewModel.selectTab(VaneTab.Providers)
+            "pick_node" -> {
+                if (alert.groupId.isNotEmpty()) viewModel.openRoute(alert.groupId)
+                else viewModel.selectTab(VaneTab.Routes)
+            }
+            "restart_engine" -> {
+                if (state.tunnelActive) viewModel.rebuildTunnel() else onRequestStart()
+            }
+            else -> viewModel.selectTab(VaneTab.Providers)
+        }
+    }
 
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(colors.bg)
-            // One consumption of the system insets for the whole tree. Everything below
-            // this point lays out in real, unobstructed space, so no child has to know
-            // whether it is near a status bar, a gesture pill or a hinge.
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
         val mode = foldLayoutMode(maxWidth, maxHeight)
         val compact = mode == FoldLayoutMode.CompactPortrait
+        val settingsAttention = state.snapshot.sync.conflict != null || state.snapshot.alerts.isNotEmpty()
 
         if (compact) {
             Column(Modifier.fillMaxSize()) {
-                TopBar(state, compact = true)
+                TopBar(state = state, tickFlow = tickFlow, compact = true)
                 Box(Modifier.weight(1f)) {
-                    Page(state, viewModel, compact = true, expanded = false, onRequestStart = onRequestStart)
+                    Page(
+                        state = state,
+                        tickFlow = tickFlow,
+                        viewModel = viewModel,
+                        layoutMode = mode,
+                        onRequestStart = onRequestStart,
+                        onHandleAlert = ::handleAlert,
+                    )
                 }
-                TabBar(state = state, onSelect = viewModel::selectTab)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
+                TabBar(
+                    state = state,
+                    tickFlow = tickFlow,
+                    settingsAttention = settingsAttention,
+                    onSelect = viewModel::selectTab,
+                )
             }
         } else {
             Row(Modifier.fillMaxSize()) {
                 TabRail(
                     state = state,
+                    tickFlow = tickFlow,
+                    settingsAttention = settingsAttention,
                     onSelect = viewModel::selectTab,
+                    onToggleTunnel = {
+                        if (state.tunnelActive) viewModel.stopTunnel() else onRequestStart()
+                    },
                     tight = mode == FoldLayoutMode.ExpandedLandscape,
                 )
                 Box(Modifier.width(1.dp).fillMaxHeight().background(colors.border))
                 Column(Modifier.weight(1f).fillMaxHeight()) {
-                    TopBar(state, compact = true)
+                    TopBar(state = state, tickFlow = tickFlow, compact = false)
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
                     Box(Modifier.weight(1f)) {
-                        Page(state, viewModel, compact = true, expanded = true, onRequestStart = onRequestStart)
+                        Page(
+                            state = state,
+                            tickFlow = tickFlow,
+                            viewModel = viewModel,
+                            layoutMode = mode,
+                            onRequestStart = onRequestStart,
+                            onHandleAlert = ::handleAlert,
+                        )
                     }
                 }
             }
         }
 
-        Toast(state, viewModel)
+        Toast(state, viewModel, compact = compact)
     }
 }
 
-/** The page for the selected tab. One place, so a tab cannot forget a parameter. */
 @Composable
 private fun Page(
     state: VaneUiState,
+    tickFlow: StateFlow<VaneTickState>,
     viewModel: VaneViewModel,
-    compact: Boolean,
-    expanded: Boolean,
+    layoutMode: FoldLayoutMode,
     onRequestStart: () -> Unit,
+    onHandleAlert: (Alert) -> Unit,
 ) {
     when (state.tab) {
         VaneTab.Overview -> OverviewScreen(
             state = state,
-            compact = compact,
+            tickFlow = tickFlow,
+            layoutMode = layoutMode,
             onToggleTunnel = {
                 if (state.tunnelActive) viewModel.stopTunnel() else onRequestStart()
             },
             onSetMode = viewModel::setMode,
-            onOpenRoute = {
-                viewModel.selectRoute(it)
-                viewModel.selectTab(VaneTab.Routes)
-            },
-            onSelectTab = viewModel::selectTab,
-        )
-        VaneTab.Activity -> ActivityScreen(
-            state = state,
-            onCloseConnection = viewModel::closeConnection,
-            onCloseAll = viewModel::closeAllConnections,
-        )
-        VaneTab.Providers -> ProvidersScreen(
-            state = state,
-            onRefreshAll = viewModel::refreshProviders,
-            onRefresh = viewModel::refreshProvider,
-            onToggle = viewModel::setProviderEnabled,
-            onDelete = viewModel::deleteProvider,
-            onAdd = viewModel::addProvider,
-            onImport = viewModel::importProvider,
-            onImportError = { viewModel.toast(it, error = true) },
-        )
-        VaneTab.Routes -> RoutesScreen(
-            state = state,
-            expanded = expanded,
-            onOpen = viewModel::selectRoute,
             onSelectNode = viewModel::selectNode,
             onSetPolicy = viewModel::setPolicy,
             onSetLock = viewModel::setLock,
             onProbeSpeed = viewModel::probeSpeed,
             onProbeExit = viewModel::probeExit,
+            onProbeExitBatch = viewModel::probeExitBatch,
+            onOpenRoute = viewModel::openRoute,
+            onSelectTab = viewModel::selectTab,
+            onHandleAlert = onHandleAlert,
+        )
+        VaneTab.Routes -> RoutesScreen(
+            state = state,
+            layoutMode = layoutMode,
+            onOpen = viewModel::selectRoute,
+            onReorder = viewModel::reorderRoutes,
+            onSelectNode = viewModel::selectNode,
+            onSetPolicy = viewModel::setPolicy,
+            onSetLock = viewModel::setLock,
+            onProbeSpeed = viewModel::probeSpeed,
+            onProbeExit = viewModel::probeExit,
+            onProbeExitBatch = viewModel::probeExitBatch,
             onAddRule = viewModel::addRule,
             onDeleteRule = viewModel::deleteRule,
+            onAddRuleSet = viewModel::addRuleSet,
+            onDeleteRuleSet = viewModel::deleteRuleSet,
+            onRefreshRuleSet = viewModel::refreshRuleSet,
+            onAddAppRule = viewModel::addAppRule,
+            onDeleteAppRule = viewModel::deleteAppRule,
             onTestAddress = viewModel::testAddress,
             onPreviewFilter = viewModel::previewRouteFilter,
             onSetFilters = viewModel::setRouteFilters,
         )
+        VaneTab.Providers -> ProvidersScreen(
+            state = state,
+            layoutMode = layoutMode,
+            onRefreshAll = viewModel::refreshProviders,
+            onRefresh = viewModel::refreshProvider,
+            onToggle = viewModel::setProviderEnabled,
+            onPatchDialer = viewModel::patchProviderDialer,
+            onUseImportedRouting = viewModel::useImportedRouting,
+            onDelete = viewModel::deleteProvider,
+            onAdd = viewModel::addProvider,
+            onImport = viewModel::importProvider,
+            onImportError = { viewModel.toast(it, error = true) },
+        )
+        VaneTab.Activity -> ActivityScreen(
+            state = state,
+            onCloseConnection = viewModel::closeConnection,
+            onCloseAll = viewModel::closeAllConnections,
+            onClearHistory = viewModel::clearConnectionHistory,
+            onAddRule = viewModel::addRule,
+            onAddAppRule = viewModel::addAppRule,
+            onCopied = { viewModel.toast("已复制：$it") },
+        )
         VaneTab.Settings -> SettingsScreen(
             state = state,
-            expanded = expanded,
+            layoutMode = layoutMode,
             onSelectSection = viewModel::selectSettingsSection,
             onSaveSplitTunnel = viewModel::saveSplitTunnel,
             onRebuildTunnel = viewModel::rebuildTunnel,
             onRefreshApps = { viewModel.loadInstalledApps(force = true) },
             onSaveSync = viewModel::saveSyncConfig,
+            onClearSync = viewModel::clearSyncConfig,
             onSyncNow = viewModel::syncNow,
             onTestSync = viewModel::testSync,
             onResolveConflict = viewModel::resolveConflict,
@@ -332,37 +379,55 @@ private fun Page(
     }
 }
 
-/** Status, the live rate and what the core is busy with. Compact by necessity. */
 @Composable
-private fun TopBar(state: VaneUiState, compact: Boolean) {
+private fun TopBar(
+    state: VaneUiState,
+    tickFlow: StateFlow<VaneTickState>,
+    compact: Boolean,
+) {
     val colors = LocalVaneColors.current
     Row(
         Modifier
             .fillMaxWidth()
-            .height(if (compact) 38.dp else 40.dp)
+            .height(if (compact) 44.dp else 46.dp)
             .background(colors.surface)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            "Vane",
-            style = VaneBody.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.4.sp),
-            color = colors.text,
-        )
-        Spacer(Modifier.width(10.dp))
-        StatusDot(state.snapshot.health, size = 6.dp)
-        Spacer(Modifier.width(5.dp))
-        Text(healthLabel(state.snapshot.health), style = VaneLabel, color = colors.textMuted)
+        if (compact) {
+            VaneLogo(size = 22.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "Vane",
+                style = VaneBody.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.3.sp),
+                color = colors.text,
+            )
+            Spacer(Modifier.width(8.dp))
+        } else {
+            Text(
+                state.tab.label,
+                style = VaneBody.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.text,
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+
+        Row(
+            Modifier
+                .background(colors.raised, RoundedCornerShape(999.dp))
+                .border(1.dp, colors.border, RoundedCornerShape(999.dp))
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusDot(state.snapshot.health, size = 6.dp)
+            Spacer(Modifier.width(5.dp))
+            Text(healthLabel(state.snapshot.health), style = VaneCaption, color = colors.textMuted)
+        }
 
         Spacer(Modifier.weight(1f))
 
         if (state.tunnelActive) {
-            val last = state.snapshot.speed.lastOrNull()
-            Text(
-                "↓${formatRate(last?.downBps ?: 0)} ↑${formatRate(last?.upBps ?: 0)}",
-                style = VaneMono.copy(fontSize = 10.sp),
-                color = colors.textFaint,
-            )
+            TopBarRateReadout(tickFlow)
             Spacer(Modifier.width(8.dp))
         }
         if (!state.coreReady) {
@@ -373,83 +438,178 @@ private fun TopBar(state: VaneUiState, compact: Boolean) {
     }
 }
 
-/**
- * The rail: words, for a screen with height to spare.
- *
- * `tight` is the unfolded-landscape case, where 608dp of height has to hold a full page: the
- * rail gives back a few dp per row rather than stealing them from the content.
- */
+/** Isolated leaf subscriber so 1Hz ticks never recompose parent chrome. */
 @Composable
-private fun TabRail(state: VaneUiState, onSelect: (VaneTab) -> Unit, tight: Boolean) {
+private fun TopBarRateReadout(tickFlow: StateFlow<VaneTickState>) {
+    val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
+    val last = tick.speed.lastOrNull()
+    Text(
+        "↓${formatRate(last?.downBps ?: 0)}  ↑${formatRate(last?.upBps ?: 0)}",
+        style = VaneMono.copy(fontSize = 10.5.sp),
+        color = colors.textMuted,
+    )
+}
+
+@Composable
+private fun TabRail(
+    state: VaneUiState,
+    tickFlow: StateFlow<VaneTickState>,
+    settingsAttention: Boolean,
+    onSelect: (VaneTab) -> Unit,
+    onToggleTunnel: () -> Unit,
+    tight: Boolean,
+) {
     val colors = LocalVaneColors.current
     Column(
         Modifier
-            .width(if (tight) 72.dp else 78.dp)
+            .width(if (tight) 74.dp else 72.dp)
             .fillMaxHeight()
-            .background(colors.surface)
-            .padding(vertical = 6.dp, horizontal = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(if (tight) 1.dp else 2.dp),
+            .background(colors.sidebar)
+            .padding(vertical = 10.dp, horizontal = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(if (tight) 3.dp else 5.dp),
     ) {
+        VaneLogo(size = 28.dp)
+        Spacer(Modifier.height(4.dp))
+
         VaneTab.entries.forEach { tab ->
             val active = state.tab == tab
-            Column(
+            val shape = RoundedCornerShape(9.dp)
+            Box(
                 Modifier
                     .fillMaxWidth()
+                    .clip(shape)
+                    .background(if (active) colors.accentSoft else Color.Transparent, shape)
                     .clickable { onSelect(tab) }
-                    .background(
-                        if (active) colors.accentSoft else Color.Transparent,
-                        RoundedCornerShape(4.dp),
-                    )
                     .padding(vertical = if (tight) 7.dp else 9.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(
-                    tab.label,
-                    style = VaneLabel,
-                    color = if (active) colors.accent else colors.textMuted,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                )
+                Column(
+                    Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box {
+                        Icon(
+                            tabIcon(tab),
+                            contentDescription = tab.label,
+                            tint = if (active) colors.accent else colors.textMuted,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        if (tab == VaneTab.Settings && settingsAttention) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(6.dp)
+                                    .background(colors.warn, CircleShape),
+                            )
+                        } else if (tab == VaneTab.Activity) {
+                            ActivityDotBadge(tickFlow, Modifier.align(Alignment.TopEnd))
+                        }
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        tab.label,
+                        style = VaneCaption.copy(
+                            fontSize = 10.5.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (active) colors.accent else colors.textMuted,
+                        maxLines = 1,
+                    )
+                }
             }
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        val up = state.tunnelActive
+        val powerShape = RoundedCornerShape(10.dp)
+        Box(
+            Modifier
+                .size(42.dp)
+                .clip(powerShape)
+                .background(if (up) colors.ok else colors.raised, powerShape)
+                .border(1.dp, if (up) colors.ok else colors.border, powerShape)
+                .clickable(enabled = state.busy != "切换接管", onClick = onToggleTunnel),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                VaneIcons.Power,
+                contentDescription = if (up) "停止接管" else "开始接管",
+                tint = if (up) Color.White else colors.textMuted,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }
 
-/** The bottom bar, for the outer screen: five labels across 425dp. */
 @Composable
-private fun TabBar(state: VaneUiState, onSelect: (VaneTab) -> Unit) {
+private fun ActivityDotBadge(tickFlow: StateFlow<VaneTickState>, modifier: Modifier = Modifier) {
+    val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
+    if (tick.counters.activeConns > 0) {
+        Box(
+            modifier
+                .size(6.dp)
+                .background(colors.accent, CircleShape),
+        )
+    }
+}
+
+@Composable
+private fun TabBar(
+    state: VaneUiState,
+    tickFlow: StateFlow<VaneTickState>,
+    settingsAttention: Boolean,
+    onSelect: (VaneTab) -> Unit,
+) {
     val colors = LocalVaneColors.current
     Row(
         Modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .height(58.dp)
             .background(colors.surface)
-            .padding(vertical = 4.dp, horizontal = 4.dp),
+            .padding(vertical = 5.dp, horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         VaneTab.entries.forEach { tab ->
             val active = state.tab == tab
+            val shape = RoundedCornerShape(9.dp)
             Column(
                 Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .clickable { onSelect(tab) }
-                    .background(
-                        if (active) colors.accentSoft else Color.Transparent,
-                        RoundedCornerShape(4.dp),
-                    ),
+                    .clip(shape)
+                    .background(if (active) colors.accentSoft else Color.Transparent, shape)
+                    .clickable { onSelect(tab) },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Box(
-                    Modifier
-                        .size(if (active) 4.dp else 3.dp)
-                        .background(if (active) colors.accent else Color.Transparent, CircleShape),
-                )
+                Box {
+                    Icon(
+                        tabIcon(tab),
+                        contentDescription = tab.label,
+                        tint = if (active) colors.accent else colors.textMuted,
+                        modifier = Modifier.size(17.dp),
+                    )
+                    if (tab == VaneTab.Settings && settingsAttention) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopEnd)
+                                .size(6.dp)
+                                .background(colors.warn, CircleShape),
+                        )
+                    } else if (tab == VaneTab.Activity) {
+                        ActivityDotBadge(tickFlow, Modifier.align(Alignment.TopEnd))
+                    }
+                }
                 Spacer(Modifier.height(3.dp))
                 Text(
                     tab.label,
-                    style = VaneLabel.copy(fontSize = 10.sp),
+                    style = VaneCaption.copy(
+                        fontSize = 10.5.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
                     color = if (active) colors.accent else colors.textMuted,
                     maxLines = 1,
                 )
@@ -458,9 +618,8 @@ private fun TabBar(state: VaneUiState, onSelect: (VaneTab) -> Unit) {
     }
 }
 
-/** A toast that dismisses itself, because a tool should not require a tap to clear. */
 @Composable
-private fun Toast(state: VaneUiState, viewModel: VaneViewModel) {
+private fun Toast(state: VaneUiState, viewModel: VaneViewModel, compact: Boolean) {
     val message = state.toast ?: return
     val colors = LocalVaneColors.current
 
@@ -469,20 +628,26 @@ private fun Toast(state: VaneUiState, viewModel: VaneViewModel) {
         viewModel.clearToast()
     }
 
-    Box(Modifier.fillMaxSize().padding(14.dp), contentAlignment = Alignment.BottomCenter) {
+    val shape = RoundedCornerShape(9.dp)
+    val accent = if (state.toastIsError) colors.danger else colors.ok
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .padding(start = 16.dp, end = 16.dp, bottom = if (compact) 68.dp else 16.dp),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
         Row(
             Modifier
-                .background(colors.raised, RoundedCornerShape(5.dp))
+                .clip(shape)
+                .background(colors.raised, shape)
+                .border(1.dp, accent.copy(alpha = 0.45f), shape)
                 .clickable { viewModel.clearToast() }
-                .padding(horizontal = 11.dp, vertical = 7.dp),
+                .padding(horizontal = 13.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                Modifier
-                    .size(5.dp)
-                    .background(if (state.toastIsError) colors.danger else colors.ok, CircleShape),
-            )
-            Spacer(Modifier.width(7.dp))
+            Box(Modifier.size(6.dp).background(accent, CircleShape))
+            Spacer(Modifier.width(8.dp))
             Text(message, style = VaneLabel, color = colors.text)
         }
     }

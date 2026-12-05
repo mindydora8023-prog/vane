@@ -1,15 +1,6 @@
 package dev.vane.data
 
-// The snapshot, as the Android UI reads it.
-//
-// One set of data classes for the whole app, parsed once per message. The shapes mirror
-// core/api, and the desktop's types.ts mirrors the same document - the three are meant to
-// say the same thing, and the Go contract test is what keeps two of them honest.
-//
-// Everything the UI must distinguish is non-nullable: a missing health or a missing list is
-// a bug in the core, not a state a page should have to render. The two places where absence
-// means something real - a conflict that is not happening, a subscription that never
-// reported a quota - carry their own explicit shapes.
+// The snapshot & local API models, aligned 1:1 with core/api/types.go & desktop/src/api/types.ts.
 
 import org.json.JSONArray
 import org.json.JSONObject
@@ -27,7 +18,6 @@ data class PlatformCapabilities(
     val isAndroid: Boolean get() = platform == "android"
 
     companion object {
-        /** The conservative default before the first snapshot arrives: nothing claimed. */
         val android = PlatformCapabilities(
             platform = "android",
             systemProxy = false,
@@ -69,9 +59,6 @@ data class Takeover(
             if (json == null) return stopped
             return Takeover(
                 enabled = json.optBoolean("enabled", false),
-                // Android has one mechanism. A missing method reads as tun rather than as
-                // the Windows default, because "system-proxy" on this device is never a
-                // fact.
                 method = json.optString("method", "tun").ifEmpty { "tun" },
                 engineRunning = json.optBoolean("engineRunning", false),
                 engineError = json.optString("engineError", ""),
@@ -115,9 +102,10 @@ data class Provider(
     val expireAt: Long,
     val fetchedAt: Long,
     val lastError: String,
-    val updateHours: Int,
+    val hasImportedRouting: Boolean = false,
+    val updateHours: Int = 0,
+    val dialerProxy: String = "",
 ) {
-    /** 0 when the server reported no quota, which the bar draws as empty rather than full. */
     val quotaFraction: Float
         get() = if (total <= 0) 0f else (used.toFloat() / total.toFloat()).coerceIn(0f, 1f)
 
@@ -137,7 +125,9 @@ data class Provider(
                 expireAt = usage?.optLong("expireAt", 0) ?: 0,
                 fetchedAt = json.optLong("fetchedAt", 0),
                 lastError = json.optString("lastError", ""),
+                hasImportedRouting = json.optBoolean("hasImportedRouting", false),
                 updateHours = json.optInt("updateHours", 0),
+                dialerProxy = json.optString("dialerProxy", ""),
             )
         }
     }
@@ -146,17 +136,22 @@ data class Provider(
 /** One node a route group can choose from. */
 data class Node(
     val name: String,
-    val selected: Boolean,
-    val delay: Int,
-    val failed: Boolean,
-    val refused: Boolean,
-    val httpStatus: Int,
-    val exitCountry: String,
-    val exitColo: String,
+    val provider: String = "",
+    val selected: Boolean = false,
+    val delay: Int = 0,
+    val failed: Boolean = false,
+    val refused: Boolean = false,
+    val httpStatus: Int = 0,
+    val exitCountry: String = "",
+    val exitColo: String = "",
+    val exitIp: String = "",
+    val exitWarp: Boolean = false,
+    val exitSource: String = "",
 ) {
     companion object {
         fun from(json: JSONObject): Node = Node(
             name = json.optString("name"),
+            provider = json.optString("provider", ""),
             selected = json.optBoolean("selected", false),
             delay = json.optInt("delay", 0),
             failed = json.optBoolean("failed", false),
@@ -164,6 +159,46 @@ data class Node(
             httpStatus = json.optInt("httpStatus", 0),
             exitCountry = json.optString("exitCountry", ""),
             exitColo = json.optString("exitColo", ""),
+            exitIp = json.optString("exitIp", ""),
+            exitWarp = json.optBoolean("exitWarp", false),
+            exitSource = json.optString("exitSource", ""),
+        )
+    }
+}
+
+/** One built-in rule set a route group subscribes to. */
+data class ServiceItem(val id: String, val name: String) {
+    companion object {
+        fun from(json: JSONObject): ServiceItem = ServiceItem(
+            id = json.optString("id", ""),
+            name = json.optString("name", ""),
+        )
+    }
+}
+
+/** One external rule list attached to a route group. */
+data class RuleSetItem(
+    val id: String,
+    val name: String,
+    val groupId: String,
+    val enabled: Boolean,
+    val url: String,
+    val ruleCount: Int,
+    val skipped: Int,
+    val updatedAt: Long,
+    val lastError: String,
+) {
+    companion object {
+        fun from(json: JSONObject): RuleSetItem = RuleSetItem(
+            id = json.optString("id", ""),
+            name = json.optString("name", ""),
+            groupId = json.optString("groupId", ""),
+            enabled = json.optBoolean("enabled", true),
+            url = json.optString("url", ""),
+            ruleCount = json.optInt("ruleCount", 0),
+            skipped = json.optInt("skipped", 0),
+            updatedAt = json.optLong("updatedAt", 0),
+            lastError = json.optString("lastError", ""),
         )
     }
 }
@@ -189,6 +224,21 @@ data class Rule(
     }
 }
 
+/** Per-app routing rule in local settings. */
+data class AppRule(
+    val groupId: String,
+    val process: String,
+    val disabled: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject): AppRule = AppRule(
+            groupId = json.optString("groupId", ""),
+            process = json.optString("process", ""),
+            disabled = json.optBoolean("disabled", false),
+        )
+    }
+}
+
 /** One route group: what it recognises and where it sends it. */
 data class Route(
     val id: String,
@@ -204,8 +254,11 @@ data class Route(
     val locked: Boolean,
     val lockEffective: Boolean,
     val lockWarning: String,
-    val rules: List<Rule>,
-    val targetUrl: String,
+    val services: List<ServiceItem> = emptyList(),
+    val rules: List<Rule> = emptyList(),
+    val ruleSets: List<RuleSetItem> = emptyList(),
+    val builtin: Boolean = false,
+    val targetUrl: String = "",
     val selectionMode: String = "all",
     val selectedNodes: List<String> = emptyList(),
     val poolNodes: List<Node> = emptyList(),
@@ -232,7 +285,10 @@ data class Route(
             locked = json.optBoolean("locked", false),
             lockEffective = json.optBoolean("lockEffective", false),
             lockWarning = json.optString("lockWarning", ""),
+            services = json.optJSONArray("services").objects { ServiceItem.from(it) },
             rules = json.optJSONArray("rules").objects { Rule.from(it) },
+            ruleSets = json.optJSONArray("ruleSets").objects { RuleSetItem.from(it) },
+            builtin = json.optBoolean("builtin", false),
             targetUrl = json.optString("targetUrl", ""),
             selectionMode = json.optString("selectionMode", "all").ifEmpty { "all" },
             selectedNodes = json.optJSONArray("selectedNodes").stringList(),
@@ -255,7 +311,6 @@ data class RouteFilterPreview(
     val missing: List<String>,
     val error: String,
 ) {
-    /** A known zero-hit result is the state the editor must refuse to save. */
     fun blocksSave(hasFilter: Boolean): Boolean =
         known && total > 0 && matched == 0 && hasFilter
 
@@ -274,28 +329,37 @@ data class RouteFilterPreview(
     }
 }
 
-/** One throughput sample. The core names the fields ts/upBps/downBps. */
+/** One throughput sample. */
 data class SpeedSample(val ts: Long, val downBps: Long, val upBps: Long)
 
-/** Today's totals and the live connection count. */
-data class Counters(val upToday: Long, val downToday: Long, val activeConns: Int) {
+/** Today's and this run's totals plus live connection count. */
+data class Counters(
+    val upToday: Long,
+    val downToday: Long,
+    val upRun: Long = 0,
+    val downRun: Long = 0,
+    val activeConns: Int = 0,
+) {
     companion object {
-        val zero = Counters(0, 0, 0)
+        val zero = Counters(0, 0, 0, 0, 0)
 
         fun from(json: JSONObject?): Counters = Counters(
             upToday = json?.optLong("upToday", 0) ?: 0,
             downToday = json?.optLong("downToday", 0) ?: 0,
+            upRun = json?.optLong("upRun", 0) ?: 0,
+            downRun = json?.optLong("downRun", 0) ?: 0,
             activeConns = json?.optInt("activeConns", 0) ?: 0,
         )
     }
 }
 
-/** An alert. The core sends a code, a severity and a sentence, plus an action code. */
+/** An alert. */
 data class Alert(
     val code: String,
     val severity: String,
     val message: String,
     val action: String,
+    val groupId: String = "",
 ) {
     companion object {
         fun from(json: JSONObject): Alert = Alert(
@@ -303,6 +367,7 @@ data class Alert(
             severity = json.optString("severity", "info"),
             message = json.optString("message"),
             action = json.optString("action", ""),
+            groupId = json.optString("groupId", ""),
         )
     }
 }
@@ -328,8 +393,6 @@ data class SyncState(
             return SyncState(
                 configured = json.optBoolean("configured", false),
                 status = json.optString("status", "not-configured"),
-                // The core emits "lastMessage"; the older spelling is kept as a fallback so
-                // a page talking to an older build still shows something rather than nothing.
                 message = json.optString("lastMessage", "").ifEmpty { json.optString("message", "") },
                 lastSyncAt = json.optLong("lastSyncAt", 0),
                 canUndo = json.optBoolean("canUndo", false),
@@ -376,33 +439,33 @@ data class SyncConfig(
     }
 }
 
-/** One built-in "keep this network direct" scenario. */
-data class DevNetScenario(val id: String, val name: String, val disabled: Boolean)
-
-/** The machine's own network, kept direct. */
-data class DevNet(val scenarios: List<DevNetScenario>) {    companion object {
-        val empty = DevNet(emptyList())
+/** The machine's own network (LAN & overlay), matching core/api/DevNetView. */
+data class DevNet(
+    val enabled: Boolean,
+    val tailscaleRunning: Boolean,
+    val tailscaleSuffix: String,
+    val peerCount: Int,
+    val lanBypassCount: Int,
+    val ruleCount: Int,
+) {
+    companion object {
+        val empty = DevNet(false, false, "", 0, 0, 0)
 
         fun from(json: JSONObject?): DevNet {
             if (json == null) return empty
-            val list = json.optJSONArray("scenarios").objects {
-                DevNetScenario(
-                    id = it.optString("id"),
-                    name = it.optString("name", ""),
-                    disabled = it.optBoolean("disabled", false),
-                )
-            }
-            return DevNet(list)
+            return DevNet(
+                enabled = json.optBoolean("enabled", false),
+                tailscaleRunning = json.optBoolean("tailscaleRunning", false),
+                tailscaleSuffix = json.optString("tailscaleSuffix", ""),
+                peerCount = json.optInt("peerCount", 0),
+                lanBypassCount = json.optInt("lanBypassCount", 0),
+                ruleCount = json.optInt("ruleCount", 0),
+            )
         }
     }
 }
 
-/**
- * The phone's own Tailscale client, as the snapshot carries it.
- *
- * No credential field, by construction: [credentialStored] is the whole answer, and the
- * key itself only ever travels into the core, through [VaneApiClient.setTailnetKey].
- */
+/** The phone's own Tailscale client, as the snapshot carries it. */
 data class Tailnet(
     val supported: Boolean,
     val enabled: Boolean,
@@ -438,14 +501,13 @@ data class Tailnet(
     }
 }
 
-/** The tailnet plus the answer to "where is this phone", which costs a DNS round trip. */
+/** The tailnet plus MagicDNS status. */
 data class TailnetStatus(
     val tailnet: Tailnet,
     val status: String,
     val selfIp: String,
     val needsTunnelRebuild: Boolean,
 ) {
-    /** Whether the last probe found a working node. */
     val running: Boolean get() = status == "running"
 
     companion object {
@@ -468,12 +530,13 @@ data class LocalSettings(
     val mixedPort: Int,
     val allowLan: Boolean,
     val mode: String,
+    val tunStrictDns: Boolean,
     val themeOverride: String,
+    val appRules: List<AppRule>,
     val splitTunnelMode: String,
     val excludedApps: List<String>,
     val includedApps: List<String>,
 ) {
-    /** The list the current mode acts on, which is what the picker edits. */
     val activeApps: List<String>
         get() = if (splitTunnelMode == "include") includedApps else excludedApps
 
@@ -482,7 +545,9 @@ data class LocalSettings(
             mixedPort = 17890,
             allowLan = false,
             mode = "rule",
-            themeOverride = "system",
+            tunStrictDns = false,
+            themeOverride = "",
+            appRules = emptyList(),
             splitTunnelMode = "exclude",
             excludedApps = emptyList(),
             includedApps = emptyList(),
@@ -494,7 +559,9 @@ data class LocalSettings(
                 mixedPort = json.optInt("mixedPort", 17890),
                 allowLan = json.optBoolean("allowLan", false),
                 mode = json.optString("mode", "rule"),
-                themeOverride = json.optString("themeOverride", "system"),
+                tunStrictDns = json.optBoolean("tunStrictDns", false),
+                themeOverride = json.optString("themeOverride", ""),
+                appRules = json.optJSONArray("appRules").objects { AppRule.from(it) },
                 splitTunnelMode = json.optString("splitTunnelMode", "exclude").ifEmpty { "exclude" },
                 excludedApps = json.optJSONArray("excludedApps").stringList(),
                 includedApps = json.optJSONArray("includedApps").stringList(),
@@ -504,22 +571,36 @@ data class LocalSettings(
 }
 
 /** The synced preferences. */
-data class GeneralPrefs(val speedTestConcurrency: Int, val logLevel: String, val theme: String) {
+data class GeneralPrefs(
+    val speedTestIntervalSec: Int,
+    val speedTestConcurrency: Int,
+    val logLevel: String,
+    val theme: String,
+    val language: String,
+) {
     companion object {
-        val defaults = GeneralPrefs(speedTestConcurrency = 4, logLevel = "info", theme = "system")
+        val defaults = GeneralPrefs(
+            speedTestIntervalSec = 300,
+            speedTestConcurrency = 4,
+            logLevel = "info",
+            theme = "system",
+            language = "zh-CN",
+        )
 
         fun from(json: JSONObject?): GeneralPrefs {
             if (json == null) return defaults
             return GeneralPrefs(
+                speedTestIntervalSec = json.optInt("speedTestIntervalSec", 300),
                 speedTestConcurrency = json.optInt("speedTestConcurrency", 4),
                 logLevel = json.optString("logLevel", "info"),
                 theme = json.optString("theme", "system"),
+                language = json.optString("language", "zh-CN"),
             )
         }
     }
 }
 
-/** Both settings documents, as the settings page sees them. */
+/** Both settings documents. */
 data class Settings(val general: GeneralPrefs, val local: LocalSettings) {
     companion object {
         val defaults = Settings(GeneralPrefs.defaults, LocalSettings.defaults)
@@ -534,31 +615,95 @@ data class Settings(val general: GeneralPrefs, val local: LocalSettings) {
     }
 }
 
-/** One live connection. Field names are the core's: upload/download, chains, rule. */
+/** One live connection. */
 data class Connection(
     val id: String,
     val host: String,
     val rule: String,
+    val rulePayload: String,
+    val chains: List<String>,
     val chain: String,
     val down: Long,
     val up: Long,
     val process: String,
     val network: String,
+    val destIp: String = "",
+    val destPort: String = "",
+    val routeGroup: String = "",
+    val sourceIp: String = "",
+    val started: Long = 0,
 ) {
     companion object {
         fun from(json: JSONObject): Connection {
-            // chains is a list of outbound names; the UI shows it as one line, outermost
-            // first, because that is the order traffic actually takes.
             val chains = json.optJSONArray("chains").stringList()
             return Connection(
                 id = json.optString("id"),
                 host = json.optString("host", ""),
                 rule = json.optString("rule", ""),
+                rulePayload = json.optString("rulePayload", ""),
+                chains = chains,
                 chain = chains.joinToString(" → "),
                 down = json.optLong("download", 0),
                 up = json.optLong("upload", 0),
                 process = json.optString("process", ""),
                 network = json.optString("network", ""),
+                destIp = json.optString("destIp", ""),
+                destPort = json.optString("destPort", ""),
+                routeGroup = json.optString("routeGroup", ""),
+                sourceIp = json.optString("sourceIp", ""),
+                started = json.optLong("started", 0),
+            )
+        }
+    }
+}
+
+/** One entry in the rolling connection history ledger (live, closed, short-lived, or failed). */
+data class ConnectionHistoryItem(
+    val id: String,
+    val upload: Long,
+    val download: Long,
+    val started: Long,
+    val closedAt: Long,
+    val durationMs: Long,
+    val active: Boolean,
+    val chains: List<String>,
+    val chain: String,
+    val rule: String,
+    val rulePayload: String,
+    val network: String,
+    val host: String,
+    val destIp: String,
+    val destPort: String,
+    val process: String,
+    val routeGroup: String,
+    val sourceIp: String,
+    val error: String,
+    val source: String,
+) {
+    companion object {
+        fun from(json: JSONObject): ConnectionHistoryItem {
+            val chains = json.optJSONArray("chains").stringList()
+            return ConnectionHistoryItem(
+                id = json.optString("id"),
+                upload = json.optLong("upload", 0),
+                download = json.optLong("download", 0),
+                started = json.optLong("started", 0),
+                closedAt = json.optLong("closedAt", 0),
+                durationMs = json.optLong("durationMs", 0),
+                active = json.optBoolean("active", false),
+                chains = chains,
+                chain = chains.joinToString(" → "),
+                rule = json.optString("rule", ""),
+                rulePayload = json.optString("rulePayload", ""),
+                network = json.optString("network", ""),
+                host = json.optString("host", ""),
+                destIp = json.optString("destIp", ""),
+                destPort = json.optString("destPort", ""),
+                process = json.optString("process", ""),
+                routeGroup = json.optString("routeGroup", ""),
+                sourceIp = json.optString("sourceIp", ""),
+                error = json.optString("error", ""),
+                source = json.optString("source", ""),
             )
         }
     }
@@ -580,18 +725,69 @@ data class Connections(val items: List<Connection>, val upTotal: Long, val downT
     }
 }
 
-/** One log line. The core names the text payload. */
-data class LogLine(val level: String, val payload: String) {
+/** One log line. */
+data class LogLine(val ts: Long = 0, val level: String, val payload: String) {
     companion object {
         fun from(json: JSONObject): LogLine = LogLine(
+            ts = json.optLong("ts", 0),
             level = json.optString("level", "info"),
             payload = json.optString("payload", ""),
         )
     }
 
-    /** The text the log view shows. */
     fun render(): String = if (level.isEmpty()) payload else "[$level] $payload"
 }
+
+/** Measured exit location and Cloudflare/WARP check result for one node. */
+data class ExitProbeResult(
+    val node: String,
+    val country: String,
+    val colo: String,
+    val ip: String,
+    val warp: Boolean,
+    val source: String,
+    val at: Long,
+) {
+    companion object {
+        fun from(json: JSONObject): ExitProbeResult = ExitProbeResult(
+            node = json.optString("node", ""),
+            country = json.optString("country", ""),
+            colo = json.optString("colo", ""),
+            ip = json.optString("ip", ""),
+            warp = json.optBoolean("warp", false),
+            source = json.optString("source", "unknown"),
+            at = json.optLong("at", 0),
+        )
+    }
+}
+
+/** Batch exit verification result. */
+data class ExitBatchResult(val results: List<ExitProbeResult>, val failed: Int) {
+    companion object {
+        fun from(json: JSONObject): ExitBatchResult = ExitBatchResult(
+            results = json.optJSONArray("results").objects { ExitProbeResult.from(it) },
+            failed = json.optInt("failed", 0),
+        )
+    }
+}
+
+/** Live per-route summary from a 1Hz WebSocket tick. */
+data class TickRoute(val node: String, val delay: Int, val failedNodes: Int) {
+    companion object {
+        fun from(json: JSONObject): TickRoute = TickRoute(
+            node = json.optString("node", ""),
+            delay = json.optInt("delay", 0),
+            failedNodes = json.optInt("failedNodes", 0),
+        )
+    }
+}
+
+/** High-frequency 1Hz telemetry isolated from heavy route/provider state. */
+data class VaneTickState(
+    val speed: List<SpeedSample> = emptyList(),
+    val counters: Counters = Counters.zero,
+    val routeNodes: Map<String, TickRoute> = emptyMap(),
+)
 
 /** Where a hostname would go. */
 data class RuleTest(
@@ -618,7 +814,7 @@ data class RuleTest(
     }
 }
 
-/** The whole first screen. */
+/** The whole first screen snapshot. */
 data class VaneSnapshot(
     val instanceId: String,
     val revision: Long,
@@ -638,9 +834,9 @@ data class VaneSnapshot(
     val tailnet: Tailnet,
     val lockEffective: Boolean,
     val lockWarning: String,
+    val importedRouting: String = "",
 ) {
     companion object {
-        /** What the UI shows before any snapshot arrives. */
         val empty = VaneSnapshot(
             instanceId = "",
             revision = 0,
@@ -660,6 +856,7 @@ data class VaneSnapshot(
             tailnet = Tailnet.empty,
             lockEffective = false,
             lockWarning = "",
+            importedRouting = "",
         )
 
         fun from(json: JSONObject): VaneSnapshot = VaneSnapshot(
@@ -683,18 +880,13 @@ data class VaneSnapshot(
             tailnet = Tailnet.from(json.optJSONObject("tailnet")),
             lockEffective = json.optBoolean("lockEffective", false),
             lockWarning = json.optString("lockWarning", ""),
+            importedRouting = json.optString("importedRouting", ""),
         )
     }
 }
 
 /** One installed app, as the split-tunnel picker lists it. */
 data class InstalledApp(val packageName: String, val label: String, val system: Boolean)
-
-// --- JSON helpers ------------------------------------------------------------
-//
-// The snapshot carries many short arrays of objects and of strings. These turn each into a
-// list without a hand-written loop at every call site, and they tolerate a null element or
-// a null array rather than throwing on a document that a future core might send.
 
 internal inline fun <T> JSONArray?.objects(read: (JSONObject) -> T): List<T> {
     if (this == null) return emptyList()

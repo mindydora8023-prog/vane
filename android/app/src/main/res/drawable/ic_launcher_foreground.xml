@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle compass orbital ring matching Desktop VaneLogo -->
+    <path
+        android:pathData="M54,34.1A19.9,19.9 0 1,1 53.99,34.1Z"
+        android:strokeAlpha="0.22"
+        android:strokeColor="#FF5294FF"
+        android:strokeWidth="1.2" />
+    <!-- Upper aerodynamic wing (#69A3FF -> #38BDF8) -->
+    <path android:pathData="M35.98,50.29L70.96,36.51L54.27,53.21Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="70.96"
+                android:endY="53.21"
+                android:startX="35.98"
+                android:startY="36.51"
+                android:type="linear">
+                <item android:color="#FF69A3FF" android:offset="0" />
+                <item android:color="#FF38BDF8" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Lower emerald wing (#34D399 -> #10B981) -->
+    <path android:pathData="M71.49,37.04L57.71,72.02L54.80,53.74Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="54.80"
+                android:endY="72.02"
+                android:startX="71.49"
+                android:startY="37.04"
+                android:type="linear">
+                <item android:color="#FF34D399" android:offset="0" />
+                <item android:color="#FF10B981" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

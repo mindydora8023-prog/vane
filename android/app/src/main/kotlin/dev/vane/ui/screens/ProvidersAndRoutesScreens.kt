@@ -1,11 +1,10 @@
 package dev.vane.ui.screens
 
-// Providers and Routes.
-//
-// These are the two pages where the list-detail split earns itself: a phone held unfolded has
-// 608 or 860dp across, and a node list next to the group that owns it is one glance instead of
-// three back-taps. On the outer screen they fall back to push-detail, which is the only thing
-// 425dp can honestly do.
+// Providers & Routes screens for Xiaomi 18 Fold's three postures:
+//   - Providers: 2-column grid on ExpandedLandscape (860x608), chained dialerProxy,
+//     clipboard paste, copy URL, and useImportedRouting confirmation
+//   - Routes: 2-pane ONLY on ExpandedLandscape (full-width push-detail on ExpandedPortrait 608x860),
+//     single LazyColumn in RouteDetail (zero nested scroll), RegionFlags, RuleSets & AppRules
 
 import android.content.Context
 import android.net.Uri
@@ -13,10 +12,12 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,14 +29,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -49,107 +54,209 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.vane.data.AppRule
+import dev.vane.data.ExitProbeResult
 import dev.vane.data.Node
 import dev.vane.data.Provider
 import dev.vane.data.Route
+import dev.vane.data.RouteFilterPreview
 import dev.vane.data.Rule
+import dev.vane.data.RuleSetItem
+import dev.vane.data.RuleTest
 import dev.vane.state.VaneUiState
+import dev.vane.ui.theme.DelayBadge
+import dev.vane.ui.theme.FoldLayoutMode
 import dev.vane.ui.theme.LocalVaneColors
+import dev.vane.ui.theme.RegionFlag
 import dev.vane.ui.theme.VaneBadge
 import dev.vane.ui.theme.VaneBody
+import dev.vane.ui.theme.VaneButton
+import dev.vane.ui.theme.VaneButtonVariant
+import dev.vane.ui.theme.VaneCaption
 import dev.vane.ui.theme.VaneCard
-import dev.vane.ui.theme.VaneKeyValue
+import dev.vane.ui.theme.VaneConfirmDialog
+import dev.vane.ui.theme.VaneEmptyState
+import dev.vane.ui.theme.VaneIcons
 import dev.vane.ui.theme.VaneLabel
 import dev.vane.ui.theme.VaneMono
 import dev.vane.ui.theme.VaneRule
+import dev.vane.ui.theme.VaneSearchBar
+import dev.vane.ui.theme.VaneSegmentedControl
+import dev.vane.ui.theme.VaneSubtitle
+import dev.vane.ui.theme.cleanNodeDisplayName
 import dev.vane.ui.theme.formatBytes
-import dev.vane.ui.theme.formatDelay
 import dev.vane.ui.theme.formatExpiry
+import kotlinx.coroutines.delay
+
+private val NODE_SCHEMES = listOf(
+    "vmess://", "vless://", "trojan://", "ss://", "ssr://",
+    "hysteria://", "hysteria2://", "hy2://", "tuic://",
+    "wireguard://", "socks5://", "http://", "https://",
+)
+
+private fun looksLikeNodes(text: String): Boolean {
+    val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    if (lines.isEmpty()) return false
+    if (lines.size > 1) {
+        return lines.all { line -> NODE_SCHEMES.any { line.lowercase().startsWith(it) } }
+    }
+    val only = lines[0].lowercase()
+    return NODE_SCHEMES.any { it != "http://" && it != "https://" && only.startsWith(it) }
+}
 
 // --- Providers ---------------------------------------------------------------
 
 @Composable
 fun ProvidersScreen(
     state: VaneUiState,
+    layoutMode: FoldLayoutMode,
     onRefreshAll: () -> Unit,
     onRefresh: (String) -> Unit,
     onToggle: (String, Boolean) -> Unit,
+    onPatchDialer: (String, String) -> Unit,
+    onUseImportedRouting: (String) -> Unit,
     onDelete: (String) -> Unit,
-    onAdd: (String, String, List<String>, Int) -> Unit,
-    onImport: (String, String, String) -> Unit,
+    onAdd: (String, String, List<String>, Int, String) -> Unit,
+    onImport: (String, String, String, String) -> Unit,
     onImportError: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var adding by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<Provider?>(null) }
+    var confirmImported by remember { mutableStateOf<Provider?>(null) }
+    var editingDialerFor by remember { mutableStateOf<Provider?>(null) }
     val colors = LocalVaneColors.current
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val proxyGroups = remember(state.snapshot.routes) { state.snapshot.routes.filter { it.isProxy } }
+    val refreshAllBusy = state.busy == "刷新订阅"
 
-    // SAF OpenDocument: the URI is read once here and never persisted; only the
-    // file's text reaches the core, which validates it and stages it privately.
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         runCatching { readPickedFile(context, uri) }
-            .onSuccess { (name, content) -> onImport(name, name, content) }
+            .onSuccess { (name, content) -> onImport(name, name, content, "") }
             .onFailure { onImportError(it.message ?: "无法读取所选文件") }
     }
 
     Column(modifier.fillMaxSize()) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            Modifier
+                .fillMaxWidth()
+                .background(colors.surface)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                "${state.snapshot.providers.size} 个订阅",
-                style = VaneLabel,
-                color = colors.textMuted,
+            Column(Modifier.weight(1f)) {
+                Text("订阅源", style = VaneSubtitle, color = colors.text)
+                Text(
+                    "${state.snapshot.providers.size} 个来源",
+                    style = VaneCaption,
+                    color = colors.textFaint,
+                )
+            }
+            VaneButton(
+                text = if (refreshAllBusy) "刷新中" else "刷新",
+                icon = VaneIcons.Refresh,
+                variant = VaneButtonVariant.Ghost,
+                enabled = state.snapshot.providers.isNotEmpty() && !refreshAllBusy,
+                onClick = onRefreshAll,
             )
-            Spacer(Modifier.weight(1f))
-            Text(
-                "全部刷新",
-                style = VaneLabel,
-                color = colors.accent,
-                modifier = Modifier.clickable(onClick = onRefreshAll).padding(horizontal = 8.dp, vertical = 4.dp),
+            VaneButton(
+                text = "导入",
+                icon = VaneIcons.Upload,
+                variant = VaneButtonVariant.Secondary,
+                enabled = !refreshAllBusy,
+                onClick = { picker.launch(arrayOf("*/*")) },
             )
-            Spacer(Modifier.width(4.dp))
-            Text(
-                "导入文件",
-                style = VaneLabel,
-                color = colors.accent,
-                modifier = Modifier.clickable { picker.launch(arrayOf("*/*")) }.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-            Spacer(Modifier.width(4.dp))
-            Text(
-                "添加",
-                style = VaneLabel,
-                color = colors.accent,
-                modifier = Modifier.clickable { adding = true }.padding(horizontal = 8.dp, vertical = 4.dp),
+            VaneButton(
+                text = "添加",
+                icon = VaneIcons.Plus,
+                variant = VaneButtonVariant.Primary,
+                enabled = !refreshAllBusy,
+                onClick = { adding = true },
             )
         }
         VaneRule()
 
         if (state.snapshot.providers.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("还没有订阅", style = VaneMono, color = colors.textFaint)
+            VaneEmptyState(
+                icon = VaneIcons.Providers,
+                title = "还没有订阅源",
+                subtitle = "支持粘贴机场订阅链接、单条或多条节点链接，或导入本地配置文件",
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VaneButton(
+                        text = "添加订阅",
+                        icon = VaneIcons.Plus,
+                        variant = VaneButtonVariant.Primary,
+                        onClick = { adding = true },
+                    )
+                    VaneButton(
+                        text = "导入文件",
+                        icon = VaneIcons.Upload,
+                        variant = VaneButtonVariant.Secondary,
+                        onClick = { picker.launch(arrayOf("*/*")) },
+                    )
+                }
             }
         } else {
+            val useTwoCols = layoutMode == FoldLayoutMode.ExpandedLandscape && state.snapshot.providers.size > 1
             LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                items(state.snapshot.providers, key = { it.id }) { provider ->
-                    ProviderCard(
-                        provider = provider,
-                        onRefresh = { onRefresh(provider.id) },
-                        onToggle = { onToggle(provider.id, it) },
-                        onDelete = { onDelete(provider.id) },
-                    )
+                if (useTwoCols) {
+                    val rows = state.snapshot.providers.chunked(2)
+                    items(rows, key = { it.joinToString("_") { p -> p.id } }) { pair ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEach { provider ->
+                                Box(Modifier.weight(1f)) {
+                                    ProviderCard(
+                                        provider = provider,
+                                        proxyGroups = proxyGroups,
+                                        busy = refreshAllBusy,
+                                        onRefresh = { onRefresh(provider.id) },
+                                        onToggle = { onToggle(provider.id, it) },
+                                        onEditDialer = { editingDialerFor = provider },
+                                        onUseImported = { confirmImported = provider },
+                                        onCopyUrl = { clipboard.setText(AnnotatedString(provider.url)) },
+                                        onDelete = { confirmDelete = provider },
+                                    )
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+                } else {
+                    items(state.snapshot.providers, key = { it.id }) { provider ->
+                        ProviderCard(
+                            provider = provider,
+                            proxyGroups = proxyGroups,
+                            busy = refreshAllBusy,
+                            onRefresh = { onRefresh(provider.id) },
+                            onToggle = { onToggle(provider.id, it) },
+                            onEditDialer = { editingDialerFor = provider },
+                            onUseImported = { confirmImported = provider },
+                            onCopyUrl = { clipboard.setText(AnnotatedString(provider.url)) },
+                            onDelete = { confirmDelete = provider },
+                        )
+                    }
                 }
             }
         }
@@ -157,119 +264,225 @@ fun ProvidersScreen(
 
     if (adding) {
         AddProviderDialog(
+            proxyGroups = proxyGroups,
             onDismiss = { adding = false },
-            onConfirm = { name, url, links, hours ->
+            onConfirm = { name, url, links, hours, dialer ->
                 adding = false
-                onAdd(name, url, links, hours)
+                onAdd(name, url, links, hours, dialer)
             },
         )
+    }
+
+    editingDialerFor?.let { target ->
+        DialerProxyDialog(
+            provider = target,
+            proxyGroups = proxyGroups,
+            onDismiss = { editingDialerFor = null },
+            onSelect = { dialer ->
+                editingDialerFor = null
+                onPatchDialer(target.id, dialer)
+            },
+        )
+    }
+
+    confirmImported?.let { target ->
+        VaneConfirmDialog(
+            title = "采用订阅自带分流",
+            message = "是否使用「${target.name}」配置中携带的规则覆盖当前分流结构？",
+            confirmLabel = "确认覆盖",
+            danger = false,
+            onConfirm = {
+                confirmImported = null
+                onUseImportedRouting(target.id)
+            },
+            onDismiss = { confirmImported = null },
+        )
+    }
+
+    confirmDelete?.let { target ->
+        VaneConfirmDialog(
+            title = "删除订阅源",
+            message = "确定删除「${target.name}」及包含的 ${target.nodeCount} 个节点吗？",
+            confirmLabel = "删除",
+            onConfirm = {
+                confirmDelete = null
+                onDelete(target.id)
+            },
+            onDismiss = { confirmDelete = null },
+        )
+    }
+}
+
+private fun dialerLabel(dialerProxy: String, proxyGroups: List<Route>): String {
+    if (dialerProxy.isBlank()) return ""
+    return if (dialerProxy.startsWith("group:")) {
+        val gid = dialerProxy.removePrefix("group:")
+        proxyGroups.firstOrNull { it.id == gid }?.name ?: gid
+    } else {
+        dialerProxy.removePrefix("node:")
     }
 }
 
 @Composable
 private fun ProviderCard(
     provider: Provider,
+    proxyGroups: List<Route>,
+    busy: Boolean,
     onRefresh: () -> Unit,
     onToggle: (Boolean) -> Unit,
+    onEditDialer: () -> Unit,
+    onUseImported: () -> Unit,
+    onCopyUrl: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = LocalVaneColors.current
+    val chainTarget = remember(provider.dialerProxy, proxyGroups) {
+        dialerLabel(provider.dialerProxy, proxyGroups)
+    }
     VaneCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp)) {
+        Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    provider.name,
-                    style = VaneBody.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.text,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                )
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            provider.name,
+                            style = VaneSubtitle,
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        VaneBadge(
+                            when (provider.kind) {
+                                "subscription" -> "订阅"
+                                "file" -> "文件"
+                                else -> "自建"
+                            },
+                            colors.textMuted,
+                            colors.raised,
+                        )
+                        if (chainTarget.isNotEmpty()) {
+                            VaneBadge("经 $chainTarget 中转", colors.accent, colors.accentSoft)
+                        }
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        buildString {
+                            append("${provider.nodeCount} 个节点")
+                            if (provider.updateHours > 0) append(" · 每 ${provider.updateHours}h 更新")
+                        },
+                        style = VaneMono.copy(fontSize = 11.sp),
+                        color = colors.textFaint,
+                    )
+                }
                 Switch(
                     checked = provider.enabled,
                     onCheckedChange = onToggle,
+                    enabled = !busy,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = colors.bg,
+                        checkedThumbColor = Color.White,
                         checkedTrackColor = colors.ok,
                         uncheckedThumbColor = colors.textFaint,
                         uncheckedTrackColor = colors.raised,
                     ),
-                    modifier = Modifier,
                 )
-            }
-            Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "${provider.kind} · ${provider.nodeCount} 节点",
-                    style = VaneMono.copy(fontSize = 10.sp),
-                    color = colors.textFaint,
-                )
-                if (provider.updateHours > 0) {
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "每 ${provider.updateHours}h",
-                        style = VaneMono.copy(fontSize = 10.sp),
-                        color = colors.textFaint,
-                    )
-                }
             }
 
-            // The quota bar, only when the server reported a total: a bar drawn for an
-            // unknown quota would be a progress the user could not act on.
             if (provider.total > 0) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(4.dp)
-                        .background(colors.raised, RoundedCornerShape(2.dp)),
+                        .height(5.dp)
+                        .background(colors.raised, RoundedCornerShape(999.dp)),
                 ) {
+                    val barColor = when {
+                        provider.quotaFraction > 0.9f -> colors.danger
+                        provider.quotaFraction > 0.75f -> colors.warn
+                        else -> colors.accent
+                    }
                     Box(
                         Modifier
                             .fillMaxWidth(provider.quotaFraction)
                             .fillMaxHeight()
-                            .background(
-                                if (provider.quotaFraction > 0.9f) colors.danger else colors.accent,
-                                RoundedCornerShape(2.dp),
-                            ),
+                            .background(barColor, RoundedCornerShape(999.dp)),
                     )
                 }
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(5.dp))
                 Row {
                     Text(
                         "${formatBytes(provider.used)} / ${formatBytes(provider.total)}",
-                        style = VaneMono.copy(fontSize = 10.sp),
+                        style = VaneMono.copy(fontSize = 11.sp),
                         color = colors.textMuted,
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
                         formatExpiry(provider.expireAt),
-                        style = VaneMono.copy(fontSize = 10.sp),
+                        style = VaneMono.copy(fontSize = 11.sp),
                         color = colors.textFaint,
                     )
                 }
             }
 
             if (provider.lastError.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
-                Text(provider.lastError, style = VaneLabel, color = colors.danger)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    provider.lastError,
+                    style = VaneCaption,
+                    color = colors.danger,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.dangerSoft, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                )
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(10.dp))
             VaneRule()
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "刷新",
-                    style = VaneLabel,
-                    color = colors.accent,
-                    modifier = Modifier.clickable(onClick = onRefresh).padding(vertical = 3.dp),
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                VaneButton(
+                    text = "刷新",
+                    icon = VaneIcons.Refresh,
+                    variant = VaneButtonVariant.Secondary,
+                    enabled = !busy,
+                    onClick = onRefresh,
                 )
+                VaneButton(
+                    text = if (chainTarget.isEmpty()) "链式中转" else "改中转",
+                    icon = VaneIcons.Link,
+                    variant = if (chainTarget.isNotEmpty()) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                    enabled = !busy && proxyGroups.isNotEmpty(),
+                    onClick = onEditDialer,
+                )
+                if (provider.url.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onCopyUrl)
+                            .padding(7.dp),
+                    ) {
+                        Icon(VaneIcons.Copy, contentDescription = "复制订阅地址", tint = colors.textMuted, modifier = Modifier.size(15.dp))
+                    }
+                }
                 Spacer(Modifier.weight(1f))
-                Text(
-                    "删除",
-                    style = VaneLabel,
-                    color = colors.danger,
-                    modifier = Modifier.clickable(onClick = onDelete).padding(vertical = 3.dp),
+                VaneButton(
+                    text = "删除",
+                    icon = VaneIcons.Trash,
+                    variant = VaneButtonVariant.Danger,
+                    enabled = !busy,
+                    onClick = onDelete,
+                )
+            }
+
+            if (provider.hasImportedRouting) {
+                Spacer(Modifier.height(6.dp))
+                VaneButton(
+                    text = "应用该订阅自带路由规则",
+                    variant = VaneButtonVariant.Ghost,
+                    enabled = !busy,
+                    onClick = onUseImported,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -277,40 +490,111 @@ private fun ProviderCard(
 }
 
 @Composable
-private fun AddProviderDialog(
+private fun DialerProxyDialog(
+    provider: Provider,
+    proxyGroups: List<Route>,
     onDismiss: () -> Unit,
-    onConfirm: (String, String, List<String>, Int) -> Unit,
+    onSelect: (String) -> Unit,
 ) {
-    var name by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
-    var links by remember { mutableStateOf("") }
-    var hours by remember { mutableStateOf("0") }
     val colors = LocalVaneColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        title = { Text("设置链式中转（前置代理）", style = VaneSubtitle, color = colors.text) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "将「${provider.name}」的节点经由下列路由组中转出站（适合落地家宽/原生 IP 订阅）。",
+                    style = VaneCaption,
+                    color = colors.textMuted,
+                )
+                VaneButton(
+                    text = if (provider.dialerProxy.isEmpty()) "✓ 直连（不使用前置中转）" else "直连（取消中转）",
+                    variant = if (provider.dialerProxy.isEmpty()) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { onSelect("") },
+                )
+                proxyGroups.forEach { group ->
+                    val token = "group:${group.id}"
+                    val active = provider.dialerProxy == token
+                    VaneButton(
+                        text = (if (active) "✓ " else "") + "经由「${group.name}」中转",
+                        variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { onSelect(token) },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", style = VaneLabel, color = colors.textMuted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun AddProviderDialog(
+    proxyGroups: List<Route>,
+    onDismiss: () -> Unit,
+    onConfirm: (String, String, List<String>, Int, String) -> Unit,
+) {
+    var draft by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
+    var hours by remember { mutableStateOf("0") }
+    var dialerProxy by remember { mutableStateOf("") }
+    val colors = LocalVaneColors.current
+    val clipboard = LocalClipboardManager.current
+
+    val isNodes = remember(draft) { looksLikeNodes(draft) }
+    val lineCount = remember(draft) { draft.lines().count { it.trim().isNotEmpty() } }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("添加订阅", style = VaneBody, color = colors.text) },
+        containerColor = colors.surface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("添加订阅源", style = VaneSubtitle, color = colors.text, modifier = Modifier.weight(1f))
+                if (draft.isNotBlank()) {
+                    VaneBadge(
+                        if (isNodes) "识别为 $lineCount 个节点" else "识别为订阅链接",
+                        colors.accent,
+                        colors.accentSoft,
+                    )
+                }
+            }
+        },
         text = {
             Column(Modifier.imePadding(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    VaneButton(
+                        text = "从剪贴板粘贴",
+                        icon = VaneIcons.Copy,
+                        variant = VaneButtonVariant.Ghost,
+                        onClick = {
+                            clipboard.getText()?.text?.let { clip ->
+                                if (clip.isNotBlank()) draft = clip.trim()
+                            }
+                        },
+                    )
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    minLines = 3,
+                    maxLines = 5,
+                    label = { Text("订阅地址或节点链接（每行一条）", style = VaneLabel) },
+                    textStyle = VaneMono.copy(fontSize = 11.sp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     singleLine = true,
-                    label = { Text("名称", style = VaneLabel) },
+                    label = { Text("名称（可留空自动生成）", style = VaneLabel) },
                     textStyle = VaneMono,
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    singleLine = true,
-                    label = { Text("订阅地址（http/https）", style = VaneLabel) },
-                    textStyle = VaneMono,
-                )
-                OutlinedTextField(
-                    value = links,
-                    onValueChange = { links = it },
-                    label = { Text("或粘贴节点链接，每行一个", style = VaneLabel) },
-                    textStyle = VaneMono,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = hours,
@@ -319,77 +603,132 @@ private fun AddProviderDialog(
                     label = { Text("自动刷新间隔（小时，0 为手动）", style = VaneLabel) },
                     textStyle = VaneMono,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
                 )
+                if (proxyGroups.isNotEmpty()) {
+                    Text("可选：前置链式中转组", style = VaneCaption, color = colors.textMuted)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            val active = dialerProxy.isEmpty()
+                            VaneButton(
+                                text = "直连（无中转）",
+                                variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                onClick = { dialerProxy = "" },
+                            )
+                        }
+                        items(proxyGroups, key = { it.id }) { g ->
+                            val token = "group:${g.id}"
+                            val active = dialerProxy == token
+                            VaneButton(
+                                text = g.name,
+                                variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                onClick = { dialerProxy = if (active) "" else token },
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(
+                enabled = draft.isNotBlank(),
                 onClick = {
-                    val list = links.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
-                    onConfirm(name.trim(), url.trim(), list, hours.toIntOrNull() ?: 0)
+                    val trimmed = draft.trim()
+                    val label = name.trim().ifEmpty { if (isNodes) "自建节点" else "新订阅" }
+                    if (isNodes) {
+                        val links = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                        onConfirm(label, "", links, hours.toIntOrNull() ?: 0, dialerProxy)
+                    } else {
+                        onConfirm(label, trimmed, emptyList(), hours.toIntOrNull() ?: 0, dialerProxy)
+                    }
                 },
-            ) { Text("保存", color = colors.accent) }
+            ) {
+                Text("添加", style = VaneLabel.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+            }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消", color = colors.textMuted) }
+            TextButton(onClick = onDismiss) { Text("取消", style = VaneLabel, color = colors.textMuted) }
         },
-        containerColor = colors.surface,
     )
 }
 
 // --- Routes ------------------------------------------------------------------
 
-/**
- * The route groups, and the selected one's detail.
- *
- * On an expanded screen this is two columns: the list at 240dp and the detail filling the
- * rest, which on the 860dp landscape screen is 620dp of detail - enough for a node list with
- * delays beside the rules. On the outer screen it is one column with a back bar, because two
- * columns at 425dp would be two cramped columns.
- */
 @Composable
 fun RoutesScreen(
     state: VaneUiState,
-    expanded: Boolean,
+    layoutMode: FoldLayoutMode,
     onOpen: (String?) -> Unit,
+    onReorder: (List<String>) -> Unit,
     onSelectNode: (String, String) -> Unit,
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
     onProbeSpeed: (String) -> Unit,
     onProbeExit: (String) -> Unit,
+    onProbeExitBatch: (String?, Boolean) -> Unit,
     onAddRule: (String, String) -> Unit,
     onDeleteRule: (String, String) -> Unit,
-    onTestAddress: (String, (dev.vane.data.RuleTest?) -> Unit) -> Unit,
-    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onAddRuleSet: (String, String, String) -> Unit,
+    onDeleteRuleSet: (String) -> Unit,
+    onRefreshRuleSet: (String) -> Unit,
+    onAddAppRule: (String, String) -> Unit,
+    onDeleteAppRule: (String) -> Unit,
+    onTestAddress: (String, (RuleTest?) -> Unit) -> Unit,
+    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (RouteFilterPreview?) -> Unit) -> Unit,
     onSetFilters: (String, String, List<String>, String, String, Boolean, List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val twoPane = layoutMode == FoldLayoutMode.ExpandedLandscape
     val selected = state.snapshot.routes.firstOrNull { it.id == state.selectedRouteId }
+        ?: if (twoPane) state.snapshot.routes.firstOrNull() else null
 
-    if (expanded) {
+    val onMoveRoute: (Int, Int) -> Unit = { from, to ->
+        val ids = state.snapshot.routes.map { it.id }.toMutableList()
+        if (from in ids.indices && to in ids.indices) {
+            val moved = ids.removeAt(from)
+            ids.add(to, moved)
+            onReorder(ids)
+        }
+    }
+
+    if (twoPane) {
         Row(modifier.fillMaxSize()) {
             RouteList(
                 routes = state.snapshot.routes,
-                selectedId = state.selectedRouteId,
+                exitProbes = state.exitProbes,
+                selectedId = selected?.id,
                 onOpen = onOpen,
-                modifier = Modifier.width(240.dp).fillMaxHeight(),
+                onMove = onMoveRoute,
+                modifier = Modifier.width(260.dp).fillMaxHeight(),
             )
             Box(Modifier.width(1.dp).fillMaxHeight().background(LocalVaneColors.current.border))
             if (selected == null) {
-                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                    Text("选择一个路由组", style = VaneMono, color = LocalVaneColors.current.textFaint)
-                }
+                VaneEmptyState(
+                    icon = VaneIcons.Routes,
+                    title = "选择一个路由组",
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                )
             } else {
                 RouteDetail(
                     route = selected,
+                    appRules = state.settings.local.appRules.filter { it.groupId == selected.id },
+                    exitProbes = state.exitProbes,
+                    probingNodes = state.probingNodes,
+                    batchProbing = state.batchProbing,
                     tunnelActive = state.tunnelActive,
                     onSelectNode = onSelectNode,
                     onSetPolicy = onSetPolicy,
                     onSetLock = onSetLock,
                     onProbeSpeed = onProbeSpeed,
                     onProbeExit = onProbeExit,
+                    onProbeExitBatch = onProbeExitBatch,
                     onAddRule = onAddRule,
                     onDeleteRule = onDeleteRule,
+                    onAddRuleSet = onAddRuleSet,
+                    onDeleteRuleSet = onDeleteRuleSet,
+                    onRefreshRuleSet = onRefreshRuleSet,
+                    onAddAppRule = onAddAppRule,
+                    onDeleteAppRule = onDeleteAppRule,
                     onTestAddress = onTestAddress,
                     onPreviewFilter = onPreviewFilter,
                     onSetFilters = onSetFilters,
@@ -400,21 +739,33 @@ fun RoutesScreen(
     } else if (selected == null) {
         RouteList(
             routes = state.snapshot.routes,
+            exitProbes = state.exitProbes,
             selectedId = null,
             onOpen = onOpen,
+            onMove = onMoveRoute,
             modifier = modifier.fillMaxSize(),
         )
     } else {
         RouteDetail(
             route = selected,
+            appRules = state.settings.local.appRules.filter { it.groupId == selected.id },
+            exitProbes = state.exitProbes,
+            probingNodes = state.probingNodes,
+            batchProbing = state.batchProbing,
             tunnelActive = state.tunnelActive,
             onSelectNode = onSelectNode,
             onSetPolicy = onSetPolicy,
             onSetLock = onSetLock,
             onProbeSpeed = onProbeSpeed,
             onProbeExit = onProbeExit,
+            onProbeExitBatch = onProbeExitBatch,
             onAddRule = onAddRule,
             onDeleteRule = onDeleteRule,
+            onAddRuleSet = onAddRuleSet,
+            onDeleteRuleSet = onDeleteRuleSet,
+            onRefreshRuleSet = onRefreshRuleSet,
+            onAddAppRule = onAddAppRule,
+            onDeleteAppRule = onDeleteAppRule,
             onTestAddress = onTestAddress,
             onPreviewFilter = onPreviewFilter,
             onSetFilters = onSetFilters,
@@ -427,41 +778,90 @@ fun RoutesScreen(
 @Composable
 private fun RouteList(
     routes: List<Route>,
+    exitProbes: Map<String, ExitProbeResult>,
     selectedId: String?,
     onOpen: (String?) -> Unit,
+    onMove: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalVaneColors.current
-    LazyColumn(modifier, contentPadding = androidx.compose.foundation.layout.PaddingValues(8.dp)) {
-        items(routes, key = { it.id }) { route ->
+    LazyColumn(
+        modifier,
+        contentPadding = PaddingValues(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        itemsIndexed(routes, key = { _, r -> r.id }) { index, route ->
             val active = route.id == selectedId
-            Column(
+            val shape = RoundedCornerShape(10.dp)
+            val currentObj = route.nodes.firstOrNull { it.name == route.currentNode || it.selected }
+            val eff = currentObj?.let { effectiveExitOf(it, exitProbes) }
+
+            Row(
                 Modifier
                     .fillMaxWidth()
-                    .background(
-                        if (active) colors.accentSoft else Color.Transparent,
-                        RoundedCornerShape(4.dp),
-                    )
+                    .clip(shape)
+                    .background(if (active) colors.accentSoft else colors.surface, shape)
+                    .border(1.dp, if (active) colors.accent.copy(alpha = 0.4f) else colors.border, shape)
                     .clickable { onOpen(route.id) }
-                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(route.name, style = VaneBody, color = colors.text, maxLines = 1, modifier = Modifier.weight(1f))
-                    if (route.isProxy) {
+                if (route.isProxy && eff != null) {
+                    RegionFlag(code = eff.flagCode, width = 18.dp)
+                    Spacer(Modifier.width(9.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            formatDelay(route.currentDelay),
-                            style = VaneMono.copy(fontSize = 10.sp),
-                            color = if (route.currentDelay > 0) colors.ok else colors.textFaint,
+                            route.name,
+                            style = VaneBody.copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
+                            color = if (active) colors.accent else colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (route.isProxy) {
+                            DelayBadge(route.currentDelay)
+                        }
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "${route.action.uppercase()} · ${route.ruleCount} 规则" +
+                            if (route.failedNodes > 0) " · ${route.failedNodes} 失效" else "",
+                        style = VaneMono.copy(fontSize = 10.5.sp),
+                        color = if (route.failedNodes > 0) colors.warn else colors.textFaint,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .clickable(enabled = index > 0) { onMove(index, index - 1) }
+                            .padding(3.dp),
+                    ) {
+                        Icon(
+                            VaneIcons.ArrowUp,
+                            contentDescription = "上移",
+                            tint = if (index > 0) colors.textMuted else colors.borderStrong,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .clickable(enabled = index < routes.lastIndex) { onMove(index, index + 1) }
+                            .padding(3.dp),
+                    ) {
+                        Icon(
+                            VaneIcons.ArrowDown,
+                            contentDescription = "下移",
+                            tint = if (index < routes.lastIndex) colors.textMuted else colors.borderStrong,
+                            modifier = Modifier.size(13.dp),
                         )
                     }
                 }
-                Text(
-                    "${route.action.uppercase()} · ${route.ruleCount} 条规则" +
-                        if (route.failedNodes > 0) " · ${route.failedNodes} 个失败" else "",
-                    style = VaneMono.copy(fontSize = 10.sp),
-                    color = if (route.failedNodes > 0) colors.warn else colors.textFaint,
-                    maxLines = 1,
-                )
             }
         }
     }
@@ -470,222 +870,575 @@ private fun RouteList(
 @Composable
 private fun RouteDetail(
     route: Route,
+    appRules: List<AppRule>,
+    exitProbes: Map<String, ExitProbeResult>,
+    probingNodes: Set<String>,
+    batchProbing: Boolean,
     tunnelActive: Boolean,
     onSelectNode: (String, String) -> Unit,
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
     onProbeSpeed: (String) -> Unit,
     onProbeExit: (String) -> Unit,
+    onProbeExitBatch: (String?, Boolean) -> Unit,
     onAddRule: (String, String) -> Unit,
     onDeleteRule: (String, String) -> Unit,
-    onTestAddress: (String, (dev.vane.data.RuleTest?) -> Unit) -> Unit,
-    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onAddRuleSet: (String, String, String) -> Unit,
+    onDeleteRuleSet: (String) -> Unit,
+    onRefreshRuleSet: (String) -> Unit,
+    onAddAppRule: (String, String) -> Unit,
+    onDeleteAppRule: (String) -> Unit,
+    onTestAddress: (String, (RuleTest?) -> Unit) -> Unit,
+    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (RouteFilterPreview?) -> Unit) -> Unit,
     onSetFilters: (String, String, List<String>, String, String, Boolean, List<String>) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
 ) {
     val colors = LocalVaneColors.current
+    var subTab by remember(route.id) { mutableStateOf(if (route.isProxy) 0 else 2) }
+    var nodeSearch by remember(route.id) { mutableStateOf("") }
+    var sortByDelay by remember(route.id) { mutableStateOf(false) }
+    var hideFailed by remember(route.id) { mutableStateOf(false) }
+    var nonCnOnly by remember(route.id) { mutableStateOf(false) }
+
     var newRule by remember(route.id) { mutableStateOf("") }
+    var newAppProc by remember(route.id) { mutableStateOf("") }
     var testHost by remember(route.id) { mutableStateOf("") }
-    var testResult by remember(route.id) { mutableStateOf<dev.vane.data.RuleTest?>(null) }
+    var testResult by remember(route.id) { mutableStateOf<RuleTest?>(null) }
+    var addingRuleSet by remember { mutableStateOf(false) }
+    val ruleFocusRequester = remember { FocusRequester() }
+
+    // Hoisted NodeSelectionEditor state synced to live route updates
+    var poolMode by remember(route.id, route.selectionMode) {
+        mutableStateOf(route.selectionMode.ifEmpty { "all" })
+    }
+    var poolSelected by remember(route.id, route.selectedNodes) {
+        mutableStateOf(route.selectedNodes)
+    }
+    var poolSearch by remember(route.id) { mutableStateOf("") }
+    var poolAdvanced by remember(route.id) { mutableStateOf(false) }
+    var poolInclude by remember(route.id, route.includeFilter) { mutableStateOf(route.includeFilter) }
+    var poolExclude by remember(route.id, route.excludeFilter) { mutableStateOf(route.excludeFilter) }
+    var poolRegex by remember(route.id, route.filterRegex) { mutableStateOf(route.filterRegex) }
+    var poolProviders by remember(route.id, route.providerFilter) {
+        mutableStateOf(route.providerFilter.joinToString(", "))
+    }
+    var poolPreview by remember(route.id) { mutableStateOf<RouteFilterPreview?>(null) }
+
+    val poolProviderList = remember(poolProviders) {
+        poolProviders.split(',', '，', ' ', '\t').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    LaunchedEffect(route.id, subTab, poolMode, poolSelected, poolInclude, poolExclude, poolRegex, poolProviders) {
+        if (subTab != 1 || !route.isProxy) return@LaunchedEffect
+        delay(300)
+        onPreviewFilter(
+            route.id,
+            poolMode,
+            poolSelected,
+            poolInclude,
+            poolExclude,
+            poolRegex,
+            poolProviderList,
+        ) { poolPreview = it }
+    }
 
     Column(modifier) {
         if (onBack != null) {
             Row(
-                Modifier.fillMaxWidth().clickable(onClick = onBack).padding(horizontal = 12.dp, vertical = 8.dp),
+                Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface)
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("←", style = VaneMono, color = colors.accent)
-                Spacer(Modifier.width(6.dp))
-                Text("路由组", style = VaneLabel, color = colors.accent)
+                Icon(VaneIcons.ArrowBack, contentDescription = "返回", tint = colors.accent, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("全部路由组", style = VaneLabel, color = colors.accent)
             }
             VaneRule()
         }
 
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        val currentObj = route.nodes.firstOrNull { it.name == route.currentNode || it.selected }
+        val currentEff = currentObj?.let { effectiveExitOf(it, exitProbes) }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
-            Text(route.name, style = VaneBody.copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp), color = colors.text)
-            VaneKeyValue("动作", route.action.uppercase())
-            VaneKeyValue("策略", route.policy.ifEmpty { "—" })
-            VaneKeyValue("规则数", "${route.ruleCount}")
-            VaneKeyValue("出站", route.outbound.ifEmpty { "—" })
+            item(key = "header_${route.id}") {
+                VaneCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (route.isProxy && currentEff != null) {
+                                RegionFlag(code = currentEff.flagCode, width = 20.dp)
+                                Spacer(Modifier.width(9.dp))
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text(route.name, style = VaneSubtitle, color = colors.text)
+                                Text(
+                                    if (route.isProxy) {
+                                        cleanNodeDisplayName(route.currentNode.ifEmpty { "未选择节点" })
+                                    } else {
+                                        route.outbound.ifEmpty { route.action }
+                                    },
+                                    style = VaneMono.copy(fontSize = 11.sp),
+                                    color = colors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (route.isProxy) {
+                                DelayBadge(route.currentDelay)
+                                Spacer(Modifier.width(6.dp))
+                                VaneButton(
+                                    text = "测速",
+                                    icon = VaneIcons.Refresh,
+                                    onClick = { onProbeSpeed(route.id) },
+                                )
+                            }
+                        }
+
+                        if (route.isProxy) {
+                            VaneSegmentedControl(
+                                selected = route.policy,
+                                options = listOf("auto" to "自动", "fallback" to "故障转移", "fixed" to "固定"),
+                                onSelect = { onSetPolicy(route.id, it) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("出口锁定", style = VaneLabel, color = colors.text)
+                                    Text(
+                                        if (route.lockEffective) {
+                                            "VPN 下强制执行，不会回落直连"
+                                        } else {
+                                            route.lockWarning.ifEmpty { "未接管时锁定不拦截流量" }
+                                        },
+                                        style = VaneCaption,
+                                        color = if (route.lockEffective) colors.ok else colors.warn,
+                                    )
+                                }
+                                Switch(
+                                    checked = route.locked,
+                                    onCheckedChange = { onSetLock(route.id, it) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = colors.warn,
+                                        uncheckedThumbColor = colors.textFaint,
+                                        uncheckedTrackColor = colors.raised,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             if (route.isProxy) {
-                // Policy: auto, fallback, or a fixed node. The lock is explained rather than
-                // disabled, because a lock that cannot be kept is exactly what the UI must not
-                // claim silently.
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("auto" to "自动", "fallback" to "回退").forEach { (value, label) ->
-                        val active = route.policy == value
-                        Text(
-                            label,
-                            style = VaneLabel,
-                            color = if (active) colors.accent else colors.textMuted,
-                            modifier = Modifier
-                                .background(
-                                    if (active) colors.accentSoft else colors.raised,
-                                    RoundedCornerShape(3.dp),
-                                )
-                                .clickable { onSetPolicy(route.id, value) }
-                                .padding(horizontal = 9.dp, vertical = 4.dp),
-                        )
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "测速",
-                        style = VaneLabel,
-                        color = colors.accent,
-                        modifier = Modifier
-                            .clickable { onProbeSpeed(route.id) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                item(key = "subtabs_${route.id}") {
+                    VaneSegmentedControl(
+                        selected = subTab,
+                        options = listOf(0 to "节点 (${route.nodes.size})", 1 to "节点池", 2 to "规则 (${route.rules.size})"),
+                        onSelect = { subTab = it },
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
+            }
 
-                VaneRule()
-                NodeSelectionEditor(route = route, onPreviewFilter = onPreviewFilter, onSetFilters = onSetFilters)
-                VaneRule()
+            if (subTab == 0 && route.isProxy) {
+                val nodes = route.nodes
+                    .let { if (hideFailed) it.filter { n -> !n.failed } else it }
+                    .let {
+                        if (nonCnOnly) {
+                            it.filter { n ->
+                                val eff = effectiveExitOf(n, exitProbes)
+                                !eff.isCn && !eff.isSpoof
+                            }
+                        } else {
+                            it
+                        }
+                    }
+                    .let {
+                        if (nodeSearch.isNotBlank()) {
+                            val needle = nodeSearch.trim()
+                            it.filter { n -> n.name.contains(needle, ignoreCase = true) }
+                        } else {
+                            it
+                        }
+                    }
+                    .let {
+                        if (sortByDelay) {
+                            it.sortedWith(
+                                compareBy<Node>(
+                                    { n -> if (n.failed) 2 else if (n.delay > 0) 0 else 1 },
+                                    { n -> if (n.delay > 0) n.delay else Int.MAX_VALUE },
+                                    { n -> n.name },
+                                ),
+                            )
+                        } else {
+                            it
+                        }
+                    }
 
-                if (route.nodes.isNotEmpty()) {
-                    Text("节点", style = VaneLabel, color = colors.textFaint)
-                    route.nodes.forEach { node ->
-                        NodeRow(
+                item(key = "node_toolbar") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        VaneSearchBar(
+                            value = nodeSearch,
+                            onValueChange = { nodeSearch = it },
+                            placeholder = "搜索节点名…",
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            item {
+                                VaneButton(
+                                    text = if (sortByDelay) "延迟↑ ✓" else "按延迟",
+                                    icon = VaneIcons.Sort,
+                                    variant = if (sortByDelay) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    onClick = { sortByDelay = !sortByDelay },
+                                )
+                            }
+                            item {
+                                VaneButton(
+                                    text = if (hideFailed) "仅可用 ✓" else "滤超时",
+                                    variant = if (hideFailed) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    onClick = { hideFailed = !hideFailed },
+                                )
+                            }
+                            item {
+                                VaneButton(
+                                    text = if (nonCnOnly) "非送中 ✓" else "非送中",
+                                    variant = if (nonCnOnly) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    onClick = { nonCnOnly = !nonCnOnly },
+                                )
+                            }
+                            item {
+                                VaneButton(
+                                    text = if (batchProbing) "验真中…" else "批量验真",
+                                    icon = VaneIcons.Globe,
+                                    variant = VaneButtonVariant.Secondary,
+                                    enabled = !batchProbing && route.nodes.isNotEmpty(),
+                                    onClick = { onProbeExitBatch(route.id, true) },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (nodes.isEmpty()) {
+                    item(key = "nodes_empty") {
+                        VaneCard(Modifier.fillMaxWidth()) {
+                            VaneEmptyState(icon = VaneIcons.Search, title = "没有可用节点")
+                        }
+                    }
+                } else {
+                    itemsIndexed(nodes, key = { idx, node -> "n_${idx}_${node.name}" }) { _, node ->
+                        NodeRowCard(
                             node = node,
+                            exitProbes = exitProbes,
+                            probing = node.name in probingNodes,
                             onSelect = { onSelectNode(route.id, node.name) },
                             onProbeExit = { onProbeExit(node.name) },
                         )
                     }
-                } else {
-                    Text("这个组没有可用节点", style = VaneMono, color = colors.warn)
                 }
+            }
 
-                VaneRule()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("出口锁定", style = VaneBody, color = colors.text)
-                        Text(
-                            if (route.lockEffective) {
-                                "TUN / VPN 下可强制执行，流量不会回落直连。"
-                            } else {
-                                route.lockWarning.ifEmpty {
-                                    "接管未生效时锁定不会拦截任何流量。"
+            if (subTab == 1 && route.isProxy) {
+                nodeSelectionItems(
+                    route = route,
+                    mode = poolMode,
+                    onModeChange = { poolMode = it },
+                    selected = poolSelected,
+                    onSelectedChange = { poolSelected = it },
+                    search = poolSearch,
+                    onSearchChange = { poolSearch = it },
+                    advanced = poolAdvanced,
+                    onToggleAdvanced = { poolAdvanced = !poolAdvanced },
+                    include = poolInclude,
+                    onIncludeChange = { poolInclude = it },
+                    exclude = poolExclude,
+                    onExcludeChange = { poolExclude = it },
+                    regex = poolRegex,
+                    onToggleRegex = { poolRegex = !poolRegex },
+                    providers = poolProviders,
+                    onProvidersChange = { poolProviders = it },
+                    providerList = poolProviderList,
+                    preview = poolPreview,
+                    exitProbes = exitProbes,
+                    onSetFilters = onSetFilters,
+                )
+            }
+
+            if (subTab == 2 || !route.isProxy) {
+                item(key = "rule_tester") {
+                    VaneCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("分流诊断测试", style = VaneLabel, color = colors.textMuted)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = testHost,
+                                    onValueChange = { testHost = it },
+                                    singleLine = true,
+                                    placeholder = { Text("example.com", style = VaneMono, color = colors.textFaint) },
+                                    textStyle = VaneMono,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = { if (testHost.isNotBlank()) onTestAddress(testHost.trim()) { testResult = it } },
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                VaneButton(
+                                    text = "测试",
+                                    variant = VaneButtonVariant.Primary,
+                                    enabled = testHost.isNotBlank(),
+                                    onClick = { onTestAddress(testHost.trim()) { testResult = it } },
+                                )
+                            }
+                            testResult?.let { result ->
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(colors.bg, RoundedCornerShape(8.dp))
+                                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                                        .padding(10.dp),
+                                ) {
+                                    Text("${result.host} → ${result.groupName.ifEmpty { result.action }}", style = VaneMono, color = colors.text)
+                                    if (result.matchedRule.isNotEmpty()) {
+                                        Text(result.matchedRule, style = VaneCaption, color = colors.textFaint)
+                                    }
+                                    if (result.note.isNotEmpty()) {
+                                        Text(result.note, style = VaneCaption, color = colors.warn)
+                                    }
                                 }
-                            },
-                            style = VaneMono.copy(fontSize = 10.sp),
-                            color = if (route.lockEffective) colors.ok else colors.warn,
-                        )
-                    }
-                    Switch(
-                        checked = route.locked,
-                        onCheckedChange = { onSetLock(route.id, it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = colors.bg,
-                            checkedTrackColor = colors.warn,
-                            uncheckedThumbColor = colors.textFaint,
-                            uncheckedTrackColor = colors.raised,
-                        ),
-                    )
-                }
-            }
-
-            VaneRule()
-
-            Text("规则测试", style = VaneLabel, color = colors.textFaint)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = testHost,
-                    onValueChange = { testHost = it },
-                    singleLine = true,
-                    placeholder = { Text("example.com", style = VaneMono, color = colors.textFaint) },
-                    textStyle = VaneMono,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { onTestAddress(testHost.trim()) { testResult = it } }) {
-                    Text("测试", color = colors.accent, style = VaneLabel)
-                }
-            }
-            testResult?.let { result ->
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .background(colors.raised, RoundedCornerShape(4.dp))
-                        .padding(8.dp),
-                ) {
-                    Text(
-                        "${result.host} → ${result.groupName.ifEmpty { result.action }}",
-                        style = VaneMono,
-                        color = colors.text,
-                    )
-                    if (result.matchedRule.isNotEmpty()) {
-                        Text(result.matchedRule, style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint)
-                    }
-                    if (result.note.isNotEmpty()) {
-                        Text(result.note, style = VaneMono.copy(fontSize = 10.sp), color = colors.warn)
-                    }
-                }
-            }
-
-            VaneRule()
-
-            Text("规则（${route.rules.size}）", style = VaneLabel, color = colors.textFaint)
-            route.rules.forEach { rule -> RuleRow(rule, onDelete = { onDeleteRule(route.id, rule.id) }) }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = newRule,
-                    onValueChange = { newRule = it },
-                    singleLine = true,
-                    placeholder = {
-                        Text("DOMAIN-SUFFIX,example.com", style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint)
-                    },
-                    textStyle = VaneMono.copy(fontSize = 11.sp),
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    onClick = {
-                        val text = newRule.trim()
-                        if (text.isNotEmpty()) {
-                            onAddRule(route.id, text)
-                            newRule = ""
+                            }
                         }
-                    },
-                ) { Text("添加", color = colors.accent, style = VaneLabel) }
+                    }
+                }
+
+                if (route.services.isNotEmpty()) {
+                    item(key = "services_${route.id}") {
+                        VaneCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("内置服务规则集 (${route.services.size})", style = VaneLabel, color = colors.textMuted)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(route.services, key = { it.id }) { svc ->
+                                        VaneBadge(svc.name.ifEmpty { svc.id }, colors.accent, colors.accentSoft)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "custom_rules_${route.id}") {
+                    VaneCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("自定义规则（${route.rules.size}）", style = VaneLabel, color = colors.textMuted)
+                            if (route.rules.isEmpty()) {
+                                Text("还没有自定义规则", style = VaneCaption, color = colors.textFaint)
+                            } else {
+                                route.rules.forEachIndexed { idx, rule ->
+                                    RuleRow(rule, onDelete = { onDeleteRule(route.id, rule.id) })
+                                    if (idx < route.rules.lastIndex) VaneRule()
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("DOMAIN-SUFFIX,", "DOMAIN,", "IP-CIDR,").forEach { prefix ->
+                                    val shape = RoundedCornerShape(6.dp)
+                                    Text(
+                                        prefix.removeSuffix(","),
+                                        style = VaneMono.copy(fontSize = 10.sp),
+                                        color = colors.textMuted,
+                                        modifier = Modifier
+                                            .clip(shape)
+                                            .background(colors.raised, shape)
+                                            .border(1.dp, colors.border, shape)
+                                            .clickable {
+                                                newRule = prefix
+                                                ruleFocusRequester.requestFocus()
+                                            }
+                                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = newRule,
+                                    onValueChange = { newRule = it },
+                                    singleLine = true,
+                                    placeholder = {
+                                        Text("DOMAIN-SUFFIX,example.com", style = VaneMono.copy(fontSize = 11.sp), color = colors.textFaint)
+                                    },
+                                    textStyle = VaneMono.copy(fontSize = 11.5.sp),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = {
+                                            val text = newRule.trim()
+                                            if (text.isNotEmpty()) {
+                                                onAddRule(route.id, text)
+                                                newRule = ""
+                                            }
+                                        },
+                                    ),
+                                    modifier = Modifier.weight(1f).focusRequester(ruleFocusRequester),
+                                )
+                                VaneButton(
+                                    text = "添加",
+                                    icon = VaneIcons.Plus,
+                                    variant = VaneButtonVariant.Primary,
+                                    enabled = newRule.isNotBlank(),
+                                    onClick = {
+                                        val text = newRule.trim()
+                                        if (text.isNotEmpty()) {
+                                            onAddRule(route.id, text)
+                                            newRule = ""
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "rulesets_${route.id}") {
+                    VaneCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("外部规则集 (${route.ruleSets.size})", style = VaneLabel, color = colors.textMuted, modifier = Modifier.weight(1f))
+                                VaneButton(
+                                    text = "添加",
+                                    icon = VaneIcons.Plus,
+                                    variant = VaneButtonVariant.Secondary,
+                                    onClick = { addingRuleSet = true },
+                                )
+                            }
+                            if (route.ruleSets.isEmpty()) {
+                                Text("暂无外部远程规则集", style = VaneCaption, color = colors.textFaint)
+                            } else {
+                                route.ruleSets.forEachIndexed { idx, rs ->
+                                    RuleSetRow(
+                                        rs = rs,
+                                        onRefresh = { onRefreshRuleSet(rs.id) },
+                                        onDelete = { onDeleteRuleSet(rs.id) },
+                                    )
+                                    if (idx < route.ruleSets.lastIndex) VaneRule()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "apprules_${route.id}") {
+                    VaneCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("本机应用分流 (${appRules.size})", style = VaneLabel, color = colors.textMuted)
+                            if (appRules.isEmpty()) {
+                                Text("暂无关联到「${route.name}」的进程名规则", style = VaneCaption, color = colors.textFaint)
+                            } else {
+                                appRules.forEachIndexed { idx, ar ->
+                                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(ar.process, style = VaneMono.copy(fontSize = 11.5.sp), color = colors.text, modifier = Modifier.weight(1f))
+                                        Box(
+                                            Modifier.clip(CircleShape).clickable { onDeleteAppRule(ar.process) }.padding(6.dp),
+                                        ) {
+                                            Icon(VaneIcons.Trash, contentDescription = "移除", tint = colors.textFaint, modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                    if (idx < appRules.lastIndex) VaneRule()
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = newAppProc,
+                                    onValueChange = { newAppProc = it },
+                                    singleLine = true,
+                                    placeholder = { Text("com.example.app", style = VaneMono.copy(fontSize = 11.sp), color = colors.textFaint) },
+                                    textStyle = VaneMono.copy(fontSize = 11.5.sp),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = {
+                                            val proc = newAppProc.trim()
+                                            if (proc.isNotEmpty()) {
+                                                onAddAppRule(route.id, proc)
+                                                newAppProc = ""
+                                            }
+                                        },
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                VaneButton(
+                                    text = "添加",
+                                    icon = VaneIcons.Plus,
+                                    variant = VaneButtonVariant.Secondary,
+                                    enabled = newAppProc.isNotBlank(),
+                                    onClick = {
+                                        val proc = newAppProc.trim()
+                                        if (proc.isNotEmpty()) {
+                                            onAddAppRule(route.id, proc)
+                                            newAppProc = ""
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (!tunnelActive) {
-                Text(
-                    "隧道未开启：节点与规则的选择已保存，开启 VPN 后生效。",
-                    style = VaneMono.copy(fontSize = 10.sp),
-                    color = colors.textFaint,
-                )
+                item(key = "offline_note") {
+                    Text(
+                        "隧道未开启：当前修改已保存，开启 VPN 后自动生效。",
+                        style = VaneCaption,
+                        color = colors.textFaint,
+                    )
+                }
             }
-            Spacer(Modifier.height(8.dp))
         }
+    }
+
+    if (addingRuleSet) {
+        AddRuleSetDialog(
+            onDismiss = { addingRuleSet = false },
+            onConfirm = { rsName, rsUrl ->
+                addingRuleSet = false
+                onAddRuleSet(rsName, route.id, rsUrl)
+            },
+        )
     }
 }
 
-@Composable
-private fun NodeSelectionEditor(
+private fun LazyListScope.nodeSelectionItems(
     route: Route,
-    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    mode: String,
+    onModeChange: (String) -> Unit,
+    selected: List<String>,
+    onSelectedChange: (List<String>) -> Unit,
+    search: String,
+    onSearchChange: (String) -> Unit,
+    advanced: Boolean,
+    onToggleAdvanced: () -> Unit,
+    include: String,
+    onIncludeChange: (String) -> Unit,
+    exclude: String,
+    onExcludeChange: (String) -> Unit,
+    regex: Boolean,
+    onToggleRegex: () -> Unit,
+    providers: String,
+    onProvidersChange: (String) -> Unit,
+    providerList: List<String>,
+    preview: RouteFilterPreview?,
+    exitProbes: Map<String, ExitProbeResult>,
     onSetFilters: (String, String, List<String>, String, String, Boolean, List<String>) -> Unit,
 ) {
-    val colors = LocalVaneColors.current
-    var mode by remember(route.id) { mutableStateOf(route.selectionMode.ifEmpty { "all" }) }
-    var selected by remember(route.id) { mutableStateOf(route.selectedNodes) }
-    var search by remember(route.id) { mutableStateOf("") }
-    var advanced by remember(route.id) { mutableStateOf(false) }
-    var include by remember(route.id) { mutableStateOf(route.includeFilter) }
-    var exclude by remember(route.id) { mutableStateOf(route.excludeFilter) }
-    var regex by remember(route.id) { mutableStateOf(route.filterRegex) }
-    var providers by remember(route.id) { mutableStateOf(route.providerFilter.joinToString(", ")) }
-    var preview by remember(route.id) { mutableStateOf<dev.vane.data.RouteFilterPreview?>(null) }
-
     val pool = route.poolNodes
     val poolNames = pool.map { it.name }.toSet()
     val stale = selected.filter { it !in poolNames }
-    val providerList = providers.split(',', '，', ' ', '\t').map { it.trim() }.filter { it.isNotEmpty() }
     val filtered = if (search.isBlank()) pool else pool.filter { it.name.contains(search.trim(), ignoreCase = true) }
     val validSelected = selected.filter { it in poolNames }
     val includeEmpty = mode == "include" && validSelected.isEmpty()
@@ -693,211 +1446,358 @@ private fun NodeSelectionEditor(
     val zeroHit = preview?.let { it.known && it.total > 0 && it.matched == 0 } == true
     val blocked = includeEmpty || (zeroHit && hasNarrowing)
 
-    LaunchedEffect(route.id, mode, selected, include, exclude, regex, providers) {
-        kotlinx.coroutines.delay(300)
-        onPreviewFilter(route.id, mode, selected, include, exclude, regex, providerList) { preview = it }
-    }
-
-    Text("节点选择（勾选式）", style = VaneLabel, color = colors.textFaint)
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        listOf("all" to "全部节点", "include" to "只选", "exclude" to "排除").forEach { (value, label) ->
-            val active = mode == value
-            Text(
-                label,
-                style = VaneLabel,
-                color = if (active) colors.accent else colors.textMuted,
-                modifier = Modifier
-                    .background(if (active) colors.accentSoft else colors.raised, RoundedCornerShape(3.dp))
-                    .clickable { mode = value }
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-            )
+    item(key = "pool_controls") {
+        val colors = LocalVaneColors.current
+        VaneCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("节点池筛选（勾选式）", style = VaneLabel, color = colors.textMuted)
+                VaneSegmentedControl(
+                    selected = mode,
+                    options = listOf("all" to "全部节点", "include" to "只选", "exclude" to "排除"),
+                    onSelect = onModeChange,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (mode != "all") {
+                    VaneSearchBar(
+                        value = search,
+                        onValueChange = onSearchChange,
+                        placeholder = "搜索节点名…",
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        VaneButton(
+                            text = "全选当前",
+                            variant = VaneButtonVariant.Secondary,
+                            onClick = { onSelectedChange((selected + filtered.map { it.name }).distinct()) },
+                        )
+                        VaneButton(
+                            text = "反选",
+                            variant = VaneButtonVariant.Secondary,
+                            onClick = {
+                                val set = selected.toMutableSet()
+                                filtered.forEach { node -> if (!set.add(node.name)) set.remove(node.name) }
+                                onSelectedChange(set.toList())
+                            },
+                        )
+                        if (stale.isNotEmpty()) {
+                            VaneButton(
+                                text = "清失效(${stale.size})",
+                                variant = VaneButtonVariant.Danger,
+                                onClick = { onSelectedChange(selected.filter { it in poolNames }) },
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text("${filtered.size}/${pool.size}", style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint)
+                    }
+                }
+            }
         }
     }
 
     if (mode != "all") {
-        OutlinedTextField(
-            value = search,
-            onValueChange = { search = it },
-            singleLine = true,
-            placeholder = { Text("搜索节点名（仅过滤列表）", style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint) },
-            textStyle = VaneMono.copy(fontSize = 11.sp),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("全选当前", style = VaneLabel, color = colors.accent, modifier = Modifier.clickable {
-                selected = (selected + filtered.map { it.name }).distinct()
-            }.padding(vertical = 3.dp))
-            Text("反选当前", style = VaneLabel, color = colors.accent, modifier = Modifier.clickable {
-                val set = selected.toMutableSet()
-                filtered.forEach { node -> if (!set.add(node.name)) set.remove(node.name) }
-                selected = set.toList()
-            }.padding(vertical = 3.dp))
-            if (stale.isNotEmpty()) {
-                Text("清理失效(${stale.size})", style = VaneLabel, color = colors.danger, modifier = Modifier.clickable {
-                    selected = selected.filter { it in poolNames }
-                }.padding(vertical = 3.dp))
-            }
-            Spacer(Modifier.weight(1f))
-            Text("共${pool.size} · 显示${filtered.size}", style = VaneMono.copy(fontSize = 9.sp), color = colors.textFaint)
-        }
-
         if (pool.isEmpty()) {
-            Text("引擎尚未上报节点，稍后刷新", style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint)
-        } else {
-            stale.forEach { name ->
-                NodeCheckRow(name = name, checked = true, stale = true, delay = 0, onToggle = {
-                    selected = selected.filter { it != name }
-                })
+            item(key = "pool_empty") {
+                val colors = LocalVaneColors.current
+                Text("引擎尚未上报节点，稍后刷新", style = VaneCaption, color = colors.textFaint)
             }
-            filtered.forEach { node ->
-                NodeCheckRow(
+        } else {
+            itemsIndexed(stale, key = { idx, name -> "stale_${idx}_$name" }) { _, name ->
+                NodeCheckRowCard(
+                    name = name,
+                    exitCountry = "",
+                    exitProbes = exitProbes,
+                    checked = true,
+                    stale = true,
+                    delay = 0,
+                    onToggle = { onSelectedChange(selected.filter { it != name }) },
+                )
+            }
+            itemsIndexed(filtered, key = { idx, node -> "pool_${idx}_${node.name}" }) { _, node ->
+                NodeCheckRowCard(
                     name = node.name,
+                    exitCountry = node.exitCountry,
+                    exitProbes = exitProbes,
                     checked = node.name in selected,
                     stale = false,
                     delay = node.delay,
                     onToggle = {
-                        selected = if (node.name in selected) selected - node.name else selected + node.name
+                        onSelectedChange(if (node.name in selected) selected - node.name else selected + node.name)
                     },
                 )
             }
         }
     }
 
-    val current = preview
-    val status = when {
-        current == null -> "勾选后实时预览命中节点"
-        current.error.isNotEmpty() -> "规则无效：${current.error}"
-        !current.known -> "引擎尚未上报节点，暂无法预览"
-        else -> "命中 ${current.matched} / ${current.total} 个节点" +
-            (if (current.missing.isNotEmpty()) " · 失效 ${current.missing.size}" else "") +
-            (if (blocked) (if (includeEmpty) " · 只选0个禁止保存" else " · 命中0禁止保存") else "")
-    }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            status,
-            style = VaneMono.copy(fontSize = 10.sp),
-            color = if (blocked || current?.error?.isNotEmpty() == true) colors.danger else colors.textMuted,
-            modifier = Modifier.weight(1f),
-        )
-        Text(if (advanced) "收起高级" else "高级匹配", style = VaneLabel, color = colors.accent, modifier = Modifier.clickable { advanced = !advanced }.padding(horizontal = 6.dp))
-        TextButton(enabled = !blocked, onClick = { onSetFilters(route.id, mode, selected, include, exclude, regex, providerList) }) {
-            Text(if (blocked) "禁止保存" else "保存", color = if (blocked) colors.textFaint else colors.accent, style = VaneLabel)
+    item(key = "pool_footer") {
+        val colors = LocalVaneColors.current
+        VaneCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val current = preview
+                val status = when {
+                    current == null -> "实时预览命中节点"
+                    current.error.isNotEmpty() -> "规则无效：${current.error}"
+                    !current.known -> "暂无法预览"
+                    else -> "命中 ${current.matched} / ${current.total} 个节点" +
+                        (if (current.missing.isNotEmpty()) " · 失效 ${current.missing.size}" else "") +
+                        (if (blocked) (if (includeEmpty) " · 请至少选 1 个" else " · 命中 0 禁止保存") else "")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        status,
+                        style = VaneMono.copy(fontSize = 10.5.sp),
+                        color = if (blocked || current?.error?.isNotEmpty() == true) colors.danger else colors.textMuted,
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaneButton(
+                        text = if (advanced) "收起高级" else "高级匹配",
+                        variant = VaneButtonVariant.Ghost,
+                        onClick = onToggleAdvanced,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    VaneButton(
+                        text = if (blocked) "禁止保存" else "保存",
+                        variant = VaneButtonVariant.Primary,
+                        enabled = !blocked,
+                        onClick = { onSetFilters(route.id, mode, selected, include, exclude, regex, providerList) },
+                    )
+                }
+
+                if (advanced) {
+                    VaneRule()
+                    Text("高级匹配（关键词/正则），在勾选结果之上进一步收窄", style = VaneCaption, color = colors.textFaint)
+                    OutlinedTextField(
+                        value = include,
+                        onValueChange = onIncludeChange,
+                        singleLine = true,
+                        label = { Text("只选关键词（空格/逗号）", style = VaneLabel) },
+                        textStyle = VaneMono.copy(fontSize = 11.sp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = exclude,
+                        onValueChange = onExcludeChange,
+                        singleLine = true,
+                        label = { Text("排除关键词", style = VaneLabel) },
+                        textStyle = VaneMono.copy(fontSize = 11.sp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = providers,
+                            onValueChange = onProvidersChange,
+                            singleLine = true,
+                            label = { Text("限定来源 Provider（可空=全部）", style = VaneLabel) },
+                            textStyle = VaneMono.copy(fontSize = 11.sp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        VaneButton(
+                            text = if (regex) "正则:开" else "关键词",
+                            variant = if (regex) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                            onClick = onToggleRegex,
+                        )
+                    }
+                }
+            }
         }
     }
+}
 
-    if (advanced) {
-        VaneRule()
-        Text("高级匹配（关键词/正则），在勾选结果之上进一步收窄", style = VaneMono.copy(fontSize = 9.sp), color = colors.textFaint)
-        OutlinedTextField(value = include, onValueChange = { include = it }, singleLine = true, label = { Text("只选关键词（空格/逗号）", style = VaneLabel) }, textStyle = VaneMono.copy(fontSize = 11.sp), modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(value = exclude, onValueChange = { exclude = it }, singleLine = true, label = { Text("排除关键词", style = VaneLabel) }, textStyle = VaneMono.copy(fontSize = 11.sp), modifier = Modifier.fillMaxWidth())
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(value = providers, onValueChange = { providers = it }, singleLine = true, label = { Text("限定来源 Provider（可空=全部）", style = VaneLabel) }, textStyle = VaneMono.copy(fontSize = 11.sp), modifier = Modifier.weight(1f))
-            Spacer(Modifier.width(8.dp))
+@Composable
+private fun NodeCheckRowCard(
+    name: String,
+    exitCountry: String,
+    exitProbes: Map<String, ExitProbeResult>,
+    checked: Boolean,
+    stale: Boolean,
+    delay: Int,
+    onToggle: () -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    val probeCountry = exitProbes[name]?.country ?: exitCountry
+    val flagCode = if (stale) "" else effectiveFlagCodeForName(name, probeCountry)
+
+    VaneCard(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(
+                checked = checked,
+                onCheckedChange = { onToggle() },
+                colors = CheckboxDefaults.colors(checkedColor = colors.accent, uncheckedColor = colors.borderStrong),
+            )
+            if (!stale) {
+                RegionFlag(code = flagCode, width = 16.dp)
+                Spacer(Modifier.width(8.dp))
+            }
             Text(
-                if (regex) "正则:开" else "关键词",
-                style = VaneLabel,
-                color = if (regex) colors.accent else colors.textMuted,
-                modifier = Modifier
-                    .background(if (regex) colors.accentSoft else colors.raised, RoundedCornerShape(3.dp))
-                    .clickable { regex = !regex }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                cleanNodeDisplayName(name),
+                style = VaneMono.copy(fontSize = 11.5.sp),
+                color = if (stale) colors.textFaint else colors.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            if (stale) {
+                VaneBadge("已失效", colors.warn, colors.warnSoft)
+            } else if (delay > 0) {
+                DelayBadge(delay)
+            }
         }
     }
 }
 
-@Composable
-private fun NodeCheckRow(name: String, checked: Boolean, stale: Boolean, delay: Int, onToggle: () -> Unit) {
-    val colors = LocalVaneColors.current
-    Row(
-        Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Checkbox(checked = checked, onCheckedChange = { onToggle() })
-        Text(
-            name,
-            style = VaneMono.copy(fontSize = 11.sp),
-            color = if (stale) colors.textFaint else colors.text,
-            maxLines = 1,
-            modifier = Modifier.weight(1f),
-        )
-        if (stale) {
-            VaneBadge("已失效", colors.warn, colors.warnSoft)
-        } else if (delay > 0) {
-            Text(formatDelay(delay), style = VaneMono.copy(fontSize = 9.sp), color = colors.ok)
-        }
-    }
+private fun effectiveFlagCodeForName(name: String, country: String): String {
+    val measured = country.trim().uppercase()
+    if (measured.length == 2) return if (measured == "UK") "GB" else measured
+    return dev.vane.ui.theme.resolveCountryCode(name, "")
 }
 
 @Composable
-private fun NodeRow(node: Node, onSelect: () -> Unit, onProbeExit: () -> Unit) {
+private fun NodeRowCard(
+    node: Node,
+    exitProbes: Map<String, ExitProbeResult>,
+    probing: Boolean,
+    onSelect: () -> Unit,
+    onProbeExit: () -> Unit,
+) {
     val colors = LocalVaneColors.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(
-                if (node.selected) colors.accentSoft else Color.Transparent,
-                RoundedCornerShape(3.dp),
-            )
-            .clickable(onClick = onSelect)
-            .padding(horizontal = 8.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val eff = effectiveExitOf(node, exitProbes)
+    VaneCard(
+        Modifier.fillMaxWidth(),
+        containerColor = if (node.selected) colors.accentSoft else colors.surface,
+        borderColor = if (node.selected) colors.accent.copy(alpha = 0.45f) else colors.border,
     ) {
-        Box(
-            Modifier.size(5.dp).background(
-                when {
-                    node.selected -> colors.accent
-                    node.failed -> colors.danger
-                    node.delay > 0 -> colors.ok
-                    else -> colors.textFaint
-                },
-                CircleShape,
-            ),
-        )
-        Spacer(Modifier.width(7.dp))
-        Column(Modifier.weight(1f)) {
-            Text(node.name, style = VaneMono.copy(fontSize = 11.sp), color = colors.text, maxLines = 1)
-            if (node.exitCountry.isNotEmpty() || node.exitColo.isNotEmpty()) {
-                Text(
-                    listOf(node.exitCountry, node.exitColo).filter { it.isNotEmpty() }.joinToString(" · "),
-                    style = VaneMono.copy(fontSize = 9.sp),
-                    color = colors.textFaint,
-                    maxLines = 1,
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onSelect)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RegionFlag(code = eff.flagCode, width = 18.dp)
+            Spacer(Modifier.width(9.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        cleanNodeDisplayName(node.name),
+                        style = VaneBody.copy(
+                            fontSize = 13.sp,
+                            fontWeight = if (node.selected) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                        color = if (node.selected) colors.accent else if (node.failed) colors.textFaint else colors.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (eff.isCn) {
+                        VaneBadge("送中 CN", colors.danger, colors.dangerSoft)
+                    } else if (eff.isSpoof) {
+                        VaneBadge("伪装→${eff.country}", colors.warn, colors.warnSoft)
+                    }
+                    if (eff.warp) {
+                        VaneBadge("WARP", colors.accent, colors.accentSoft)
+                    }
+                }
+                val loc = listOf(eff.country, eff.colo, eff.ip).filter { it.isNotEmpty() }.joinToString(" · ")
+                if (loc.isNotEmpty()) {
+                    Text(
+                        loc,
+                        style = VaneMono.copy(fontSize = 10.sp),
+                        color = if (eff.source == "probe") colors.ok else colors.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Spacer(Modifier.width(6.dp))
+            DelayBadge(node.delay, node.failed, node.refused, node.httpStatus)
+            Spacer(Modifier.width(6.dp))
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = !probing, onClick = onProbeExit)
+                    .padding(6.dp),
+            ) {
+                Icon(
+                    VaneIcons.Globe,
+                    contentDescription = "实测出口",
+                    tint = if (probing) colors.accent else colors.textMuted,
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
-        // A 403 is not a failure: it is the site refusing this exit, which is a fact the
-        // user needs to see rather than a red row to guess at.
-        if (node.refused) {
-            VaneBadge("403 拒绝", colors.warn, colors.warnSoft)
-            Spacer(Modifier.width(6.dp))
-        }
-        Text(
-            formatDelay(node.delay),
-            style = VaneMono.copy(fontSize = 10.sp),
-            color = when {
-                node.refused -> colors.warn
-                node.delay > 0 -> colors.ok
-                else -> colors.textFaint
-            },
-        )
-        Text(
-            "↵",
-            style = VaneMono.copy(fontSize = 10.sp),
-            color = colors.textFaint,
-            modifier = Modifier.clickable(onClick = onProbeExit).padding(start = 8.dp),
-        )
     }
 }
 
-/**
- * Reads a picked document once and returns its display name and UTF-8 text.
- *
- * The content:// URI is not kept: it is read inside this call and released, so no
- * permission grant outlives the pick and the app's private providers directory is
- * the only place the content ends up. Fails loudly rather than importing an empty
- * or oversize file.
- */
+@Composable
+private fun RuleSetRow(rs: RuleSetItem, onRefresh: () -> Unit, onDelete: () -> Unit) {
+    val colors = LocalVaneColors.current
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(rs.name, style = VaneLabel, color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                VaneBadge("${rs.ruleCount} 条", colors.textMuted, colors.raised)
+            }
+            if (rs.lastError.isNotEmpty()) {
+                Text(rs.lastError, style = VaneCaption, color = colors.danger, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            } else if (rs.url.isNotEmpty()) {
+                Text(rs.url, style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Box(Modifier.clip(CircleShape).clickable(onClick = onRefresh).padding(6.dp)) {
+            Icon(VaneIcons.Refresh, contentDescription = "更新规则集", tint = colors.textMuted, modifier = Modifier.size(14.dp))
+        }
+        Box(Modifier.clip(CircleShape).clickable(onClick = onDelete).padding(6.dp)) {
+            Icon(VaneIcons.Trash, contentDescription = "删除规则集", tint = colors.textFaint, modifier = Modifier.size(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun AddRuleSetDialog(onDismiss: () -> Unit, onConfirm: (String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    val colors = LocalVaneColors.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        title = { Text("添加远程规则集", style = VaneSubtitle, color = colors.text) },
+        text = {
+            Column(Modifier.imePadding(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("名称", style = VaneLabel) },
+                    textStyle = VaneMono,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    singleLine = true,
+                    label = { Text("规则列表 URL", style = VaneLabel) },
+                    textStyle = VaneMono.copy(fontSize = 11.sp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = name.isNotBlank() && url.isNotBlank(),
+                onClick = { onConfirm(name.trim(), url.trim()) },
+            ) {
+                Text("添加", style = VaneLabel.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", style = VaneLabel, color = colors.textMuted) }
+        },
+    )
+}
+
 private fun readPickedFile(context: Context, uri: Uri): Pair<String, String> {
     val resolver = context.contentResolver
     var name = "imported.yaml"
@@ -917,28 +1817,32 @@ private fun readPickedFile(context: Context, uri: Uri): Pair<String, String> {
 @Composable
 private fun RuleRow(rule: Rule, onDelete: () -> Unit) {
     val colors = LocalVaneColors.current
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(
                 rule.text,
-                style = VaneMono.copy(fontSize = 10.sp),
+                style = VaneMono.copy(fontSize = 11.5.sp),
                 color = if (rule.disabled) colors.textFaint else colors.text,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             if (rule.shadowedReason.isNotEmpty()) {
                 Text(
                     rule.shadowedReason,
-                    style = VaneMono.copy(fontSize = 9.sp),
+                    style = VaneCaption,
                     color = colors.warn,
                     maxLines = 1,
                 )
             }
         }
-        Text(
-            "×",
-            style = VaneMono,
-            color = colors.textFaint,
-            modifier = Modifier.clickable(onClick = onDelete).padding(horizontal = 8.dp),
-        )
+        Spacer(Modifier.width(6.dp))
+        Box(
+            Modifier
+                .clip(CircleShape)
+                .clickable(onClick = onDelete)
+                .padding(6.dp),
+        ) {
+            Icon(VaneIcons.Trash, contentDescription = "删除规则", tint = colors.textFaint, modifier = Modifier.size(14.dp))
+        }
     }
 }

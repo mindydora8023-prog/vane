@@ -1,14 +1,6 @@
 package dev.vane.data
 
-// The local API, from the phone.
-//
-// Everything the UI does goes through this: the pages never touch the Go layer directly and
-// never read a config file. That is what makes the phone and the desktop the same client of
-// one contract rather than two applications that happen to share a backend.
-//
-// The endpoint and the token arrive over the binder, not from a file: they are chosen per
-// run, so a hard-coded port would be wrong on the second launch. Requests carry the token in
-// an Authorization header, which is the same check the desktop makes.
+// The local API client from Android, aligned 1:1 with core/api & desktop/src/api/client.ts.
 
 import android.util.Log
 import okhttp3.Call
@@ -20,21 +12,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
-/** A failure the UI can put on screen. */
 class VaneApiException(message: String) : IOException(message)
 
-/**
- * One HTTP client per core endpoint.
- *
- * Built once and kept: an OkHttpClient owns a connection pool and a dispatcher, and making
- * one per request would mean a TLS-less handshake and a new socket pool every second. The
- * timeouts are short because the server is on loopback - a request that takes five seconds
- * is a hung core, not a slow network.
- */
 class VaneApiClient(endpoint: String, private val token: String) {
     private val base = "http://$endpoint"
     private val wsBase = "ws://$endpoint"
@@ -44,20 +29,9 @@ class VaneApiClient(endpoint: String, private val token: String) {
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
-        // The client is talking to a socket on this device; a proxy would be someone
-        // else's server in the middle of a loopback call.
         .proxy(java.net.Proxy.NO_PROXY)
         .build()
 
-    /**
-     * The same client with a longer read timeout, for the calls that wait on the network.
-     *
-     * A sync test or a pull reaches a WebDAV server, and a subscription refresh downloads
-     * from one; 20 seconds is a hung loopback core, not a slow cloud disk. `newBuilder`
-     * shares the connection pool and dispatcher, so this is a policy on those calls rather
-     * than a second client: the snapshot, the settings and the tick socket keep the short
-     * timeout, where a slow answer really does mean a wedged core.
-     */
     private val slowHttp: OkHttpClient = http.newBuilder()
         .readTimeout(100, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -75,7 +49,14 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     fun connections(): Connections = Connections.from(get("/v1/connections"))
 
-    fun logs(level: String, limit: Int = 200): List<LogLine> {
+    fun connectionHistory(): List<ConnectionHistoryItem> =
+        get("/v1/connections/history").optJSONArray("items").objects { ConnectionHistoryItem.from(it) }
+
+    fun clearConnectionHistory() {
+        delete("/v1/connections/history")
+    }
+
+    fun logs(level: String): List<LogLine> {
         val query = if (level.isEmpty()) "" else "?level=$level"
         return get("/v1/logs$query").optJSONArray("items").objects { LogLine.from(it) }
     }
@@ -85,13 +66,6 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     // --- takeover and mode -----------------------------------------------------
 
-    /**
-     * Switches the engine's mode.
-     *
-     * The takeover method is deliberately not sent: on Android there is one, the core
-     * coerces it, and a client that sent "system-proxy" would be describing a mechanism the
-     * phone does not have.
-     */
     fun setMode(mode: String) {
         post("/v1/mode", JSONObject().put("mode", mode))
     }
@@ -102,17 +76,17 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/providers/$id/refresh", JSONObject(), slowHttp)
     }
 
-    /**
-     * Re-reads the machine's own network.
-     *
-     * A POST because it can run `tailscale status` and reload the engine when the overlay
-     * changed: it is a button, not something that happens on a read.
-     */
     fun refreshDevNet() {
         post("/v1/devnet/refresh", "")
     }
 
-    fun addProvider(name: String, url: String, links: List<String>, updateHours: Int) {
+    fun addProvider(
+        name: String,
+        url: String,
+        links: List<String>,
+        updateHours: Int,
+        dialerProxy: String = "",
+    ) {
         val body = JSONObject()
             .put("name", name)
             .put("kind", if (links.isEmpty()) "subscription" else "inline")
@@ -120,24 +94,27 @@ class VaneApiClient(endpoint: String, private val token: String) {
             .put("enabled", true)
             .put("updateHours", updateHours)
         if (links.isNotEmpty()) {
-            body.put("links", org.json.JSONArray(links))
+            body.put("links", JSONArray(links))
+        }
+        if (dialerProxy.isNotBlank()) {
+            body.put("dialerProxy", dialerProxy)
         }
         post("/v1/providers", body, slowHttp)
     }
 
-    /**
-     * Imports a local file as a file provider.
-     *
-     * The file is read once by the caller (via the SAF ContentResolver) and never
-     * persisted as a content:// URI; only its text reaches here. The core validates
-     * it and answers with a provider row or the reason it was refused.
-     */
-    fun importProvider(name: String, fileName: String, content: String) {
+    fun importProvider(name: String, fileName: String, content: String, dialerProxy: String = "") {
         val body = JSONObject()
             .put("name", name)
             .put("fileName", fileName)
             .put("content", content)
+        if (dialerProxy.isNotBlank()) {
+            body.put("dialerProxy", dialerProxy)
+        }
         post("/v1/providers/import", body, slowHttp)
+    }
+
+    fun patchProvider(id: String, body: JSONObject) {
+        patch("/v1/providers/$id", body)
     }
 
     fun setProviderEnabled(id: String, enabled: Boolean) {
@@ -148,7 +125,15 @@ class VaneApiClient(endpoint: String, private val token: String) {
         delete("/v1/providers/$id")
     }
 
+    fun useImportedRouting(id: String) {
+        post("/v1/providers/$id/use-imported", JSONObject(), slowHttp)
+    }
+
     // --- routes ----------------------------------------------------------------
+
+    fun reorderRoutes(ids: List<String>) {
+        post("/v1/routes/reorder", JSONObject().put("ids", JSONArray(ids)))
+    }
 
     fun selectNode(groupId: String, node: String) {
         post("/v1/routes/$groupId/select", JSONObject().put("node", node))
@@ -162,12 +147,6 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/routes/$groupId/lock", JSONObject().put("locked", locked))
     }
 
-    /**
-     * Asks the core how many nodes a draft filter would select.
-     *
-     * A POST because it carries the draft, not the saved state; it changes nothing,
-     * so the editor can call it on every debounced keystroke.
-     */
     fun previewRouteFilter(
         groupId: String,
         selectionMode: String,
@@ -180,11 +159,11 @@ class VaneApiClient(endpoint: String, private val token: String) {
         val body = JSONObject()
             .put("groupId", groupId)
             .put("selectionMode", selectionMode)
-            .put("selectedNodes", org.json.JSONArray(selectedNodes))
+            .put("selectedNodes", JSONArray(selectedNodes))
             .put("includeFilter", includeFilter)
             .put("excludeFilter", excludeFilter)
             .put("filterRegex", filterRegex)
-            .put("providerFilter", org.json.JSONArray(providerFilter))
+            .put("providerFilter", JSONArray(providerFilter))
         return RouteFilterPreview.from(post("/v1/routes/filter-preview", body))
     }
 
@@ -199,11 +178,11 @@ class VaneApiClient(endpoint: String, private val token: String) {
     ) {
         val body = JSONObject()
             .put("selectionMode", selectionMode)
-            .put("selectedNodes", org.json.JSONArray(selectedNodes))
+            .put("selectedNodes", JSONArray(selectedNodes))
             .put("includeFilter", includeFilter)
             .put("excludeFilter", excludeFilter)
             .put("filterRegex", filterRegex)
-            .put("providerFilter", org.json.JSONArray(providerFilter))
+            .put("providerFilter", JSONArray(providerFilter))
         post("/v1/routes/$groupId/filters", body)
     }
 
@@ -215,13 +194,49 @@ class VaneApiClient(endpoint: String, private val token: String) {
         delete("/v1/rules/$groupId/$ruleId")
     }
 
+    fun addRuleSet(name: String, groupId: String, url: String) {
+        val body = JSONObject()
+            .put("name", name)
+            .put("groupId", groupId)
+            .put("url", url)
+            .put("enabled", true)
+        post("/v1/rulesets", body, slowHttp)
+    }
+
+    fun deleteRuleSet(id: String) {
+        delete("/v1/rulesets/$id")
+    }
+
+    fun refreshRuleSet(id: String) {
+        post("/v1/rulesets/$id/refresh", JSONObject(), slowHttp)
+    }
+
+    fun addAppRule(groupId: String, process: String) {
+        post("/v1/app-rules", JSONObject().put("groupId", groupId).put("process", process))
+    }
+
+    fun deleteAppRule(process: String) {
+        val encoded = URLEncoder.encode(process, "UTF-8").replace("+", "%20")
+        delete("/v1/app-rules/$encoded")
+    }
+
     fun probeSpeed(groupId: String?) {
         val body = if (groupId == null) "" else JSONObject().put("groupId", groupId).toString()
         post("/v1/probe/speed", body, slowHttp)
     }
 
-    fun probeExit(node: String) {
-        post("/v1/probe/exit", JSONObject().put("node", node), slowHttp)
+    fun probeExit(node: String): ExitProbeResult =
+        ExitProbeResult.from(post("/v1/probe/exit", JSONObject().put("node", node), slowHttp))
+
+    fun probeExitBatch(
+        groupId: String? = null,
+        nodes: List<String>? = null,
+        force: Boolean = false,
+    ): ExitBatchResult {
+        val body = JSONObject().put("force", force)
+        if (!groupId.isNullOrBlank()) body.put("groupId", groupId)
+        if (!nodes.isNullOrEmpty()) body.put("nodes", JSONArray(nodes))
+        return ExitBatchResult.from(post("/v1/probe/exit/batch", body, slowHttp))
     }
 
     // --- connections -----------------------------------------------------------
@@ -236,9 +251,8 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     // --- settings --------------------------------------------------------------
 
-    /** Saves the split-tunnel lists. An empty list is a real edit, hence the explicit body. */
     fun saveSplitTunnel(mode: String, apps: List<String>) {
-        val list = org.json.JSONArray(apps)
+        val list = JSONArray(apps)
         val body = JSONObject().put("splitTunnelMode", mode)
         if (mode == "include") {
             body.put("includedApps", list)
@@ -256,23 +270,11 @@ class VaneApiClient(endpoint: String, private val token: String) {
         patch("/v1/settings/shared", body)
     }
 
-    fun setDevNetDisabled(ids: List<String>) {
-        patch("/v1/settings/local", JSONObject().put("devnetDisabled", org.json.JSONArray(ids)))
-    }
-
     // --- the built-in tailnet --------------------------------------------------
 
-    /**
-     * Reads the tailnet's state, asking the tailnet where this phone is.
-     *
-     * This is the slow request of the section: the first call starts the client, opens a
-     * control connection and waits for MagicDNS, which can take several seconds. It is
-     * therefore a request of its own rather than something the snapshot carries.
-     */
     fun tailnetStatus(): TailnetStatus =
         TailnetStatus.from(get("/v1/tailnet", slowHttp))
 
-    /** Saves the switch, the node name and the suffix. */
     fun setTailnetPrefs(enabled: Boolean, hostname: String, suffix: String): TailnetStatus {
         val body = JSONObject()
             .put("enabled", enabled)
@@ -281,12 +283,6 @@ class VaneApiClient(endpoint: String, private val token: String) {
         return TailnetStatus.from(put("/v1/tailnet", body, slowHttp))
     }
 
-    /**
-     * Stores the auth key.
-     *
-     * The key is sent once, over the loopback API, into the :vpn process, which seals it
-     * with the Keystore and never returns it. Nothing in this client keeps a copy.
-     */
     fun setTailnetKey(authKey: String): TailnetStatus {
         val body = JSONObject().put("authKey", authKey)
         return TailnetStatus.from(put("/v1/tailnet/key", body, slowHttp))
@@ -295,7 +291,6 @@ class VaneApiClient(endpoint: String, private val token: String) {
     fun clearTailnetKey(): TailnetStatus =
         TailnetStatus.from(delete("/v1/tailnet/key", slowHttp))
 
-    /** Forgets the node identity as well as the key. The next enrolment is a new node. */
     fun resetTailnetIdentity(): TailnetStatus =
         TailnetStatus.from(post("/v1/tailnet/reset", JSONObject(), slowHttp))
 
@@ -304,10 +299,13 @@ class VaneApiClient(endpoint: String, private val token: String) {
     fun updateSyncConfig(body: JSONObject): SyncConfig =
         SyncConfig.from(post("/v1/sync/config", body))
 
-    fun testSync() {
-        // An empty body tests what is already saved. A "{}" body would be a request to
-        // test unsaved fields, which is not what a saved-settings page means by "test".
-        post("/v1/sync/test", "", slowHttp)
+    fun clearSyncConfig() {
+        delete("/v1/sync/config")
+    }
+
+    fun testSync(draft: JSONObject? = null) {
+        val payload = draft?.toString() ?: ""
+        post("/v1/sync/test", payload, slowHttp)
     }
 
     fun syncNow() {
@@ -324,20 +322,9 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     // --- the event stream ------------------------------------------------------
 
-    /**
-     * Opens the snapshot/tick stream.
-     *
-     * The token goes in the query string rather than in a header because a browser's native
-     * WebSocket cannot set one; the Go server accepts both, and the phone is the client that
-     * needs the query form.
-     *
-     * [onClosed] is called for every way the stream can end - a clean close, a failed
-     * handshake, a dropped socket - so the view model has one place to decide whether to
-     * retry. It is not called when [closeEvents] was the cause.
-     */
     fun openEvents(
         onSnapshot: (VaneSnapshot) -> Unit,
-        onTick: (downBps: Long, upBps: Long, ts: Long, counters: Counters) -> Unit,
+        onTick: (downBps: Long, upBps: Long, ts: Long, counters: Counters, routeNodes: Map<String, TickRoute>) -> Unit,
         onClosed: () -> Unit,
     ) {
         closeEvents()
@@ -347,20 +334,31 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
         val listener = object : WebSocketListener() {
             override fun onMessage(socket: WebSocket, text: String) {
+                if (this@VaneApiClient.socket !== socket) return
                 try {
                     val event = JSONObject(text)
                     event.optJSONObject("snapshot")?.let { onSnapshot(VaneSnapshot.from(it)) }
 
-                    // A tick nests the rate inside `sample` (monitor.Sample) and the totals
-                    // beside it. Reading the rate off the tick itself returns zero, which
-                    // draws a flat sparkline under a working tunnel.
                     event.optJSONObject("tick")?.let { tick ->
                         val sample = tick.optJSONObject("sample")
+                        val routesJson = tick.optJSONObject("routeNodes")
+                        val routeMap = if (routesJson != null) {
+                            buildMap {
+                                val keys = routesJson.keys()
+                                while (keys.hasNext()) {
+                                    val key = keys.next()
+                                    routesJson.optJSONObject(key)?.let { put(key, TickRoute.from(it)) }
+                                }
+                            }
+                        } else {
+                            emptyMap()
+                        }
                         onTick(
                             sample?.optLong("downBps", 0) ?: 0L,
                             sample?.optLong("upBps", 0) ?: 0L,
                             sample?.optLong("ts", 0) ?: tick.optLong("ts", 0),
                             Counters.from(tick.optJSONObject("counters")),
+                            routeMap,
                         )
                     }
                 } catch (error: Throwable) {
@@ -369,18 +367,19 @@ class VaneApiClient(endpoint: String, private val token: String) {
             }
 
             override fun onFailure(socket: WebSocket, error: Throwable, response: Response?) {
+                if (this@VaneApiClient.socket !== socket) return
                 Log.w(Tag, "the event stream failed", error)
                 onClosed()
             }
 
             override fun onClosed(socket: WebSocket, code: Int, reason: String) {
+                if (this@VaneApiClient.socket !== socket) return
                 onClosed()
             }
         }
         socket = http.newWebSocket(request, listener)
     }
 
-    /** Closes the stream without invoking the closed callback. */
     fun closeEvents() {
         socket?.let { current ->
             socket = null
@@ -452,13 +451,6 @@ class VaneApiClient(endpoint: String, private val token: String) {
         return execute(request, client)
     }
 
-    /**
-     * Runs one request and reads its answer.
-     *
-     * A non-2xx answer is turned into the core's own message, because "400" is not something
-     * a settings page can show next to a field. An empty body is a success: PATCH and DELETE
-     * answer with nothing.
-     */
     private fun execute(request: Request, client: OkHttpClient = http): JSONObject {
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
@@ -474,14 +466,11 @@ class VaneApiClient(endpoint: String, private val token: String) {
             return try {
                 JSONObject(body)
             } catch (error: Throwable) {
-                // A 200 whose body is not JSON is a broken core, and saying so is better
-                // than pretending the request worked.
                 throw VaneApiException("the core answered with something that is not JSON")
             }
         }
     }
 
-    /** Fire-and-forget form of a call, for a page that only wants the side effect. */
     fun enqueue(request: Request, onDone: (Throwable?) -> Unit) {
         http.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, error: IOException) = onDone(error)

@@ -1,24 +1,18 @@
 package dev.vane.ui.theme
 
-// Vane's visual language on the phone, in one place.
-//
-// The tokens are the desktop's, value for value: cooling neutral greys, 1px hairlines,
-// tabular numerals, one dark and one light palette with no skin system. A phone that looked
-// like a different product would make the shared snapshot feel like two applications. The
-// differences are the ones the device forces - dp instead of px, and a type scale that
-// accounts for a hand rather than a mouse.
-//
-// Density is the other half. This is a tool for reading numbers: a row is 30-36dp rather
-// than Material's 48-56dp, and hairlines are 1dp rather than an elevation. Vertical space is
-// the scarcest thing on the unfolded 608dp screen, so it is spent on rows, not on padding.
+// Vane's flagship visual language on Android, aligned value-for-value with desktop/src/styles/theme.css.
+// Supports the three Xiaomi 18 Fold postures (425x623, 860x608, 608x860) with crisp 1dp borders,
+// layered neutral surfaces, tabular figures, dual-series Bezier sparklines, and shared primitives.
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -26,8 +20,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -35,24 +33,35 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.vane.data.SpeedSample
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-/** The tokens, as data rather than as a Material scheme the components would have to mine. */
 data class VaneColors(
     val bg: Color,
+    val sidebar: Color,
     val surface: Color,
     val raised: Color,
     val hover: Color,
+    val surfaceActive: Color,
     val border: Color,
     val borderStrong: Color,
     val text: Color,
@@ -66,111 +75,122 @@ data class VaneColors(
     val warnSoft: Color,
     val dangerSoft: Color,
     val accentSoft: Color,
+    val heroOkBg: Color,
+    val heroOkBorder: Color,
     val isDark: Boolean,
 )
 
 private val Dark = VaneColors(
-    bg = Color(0xFF0B0C0E),
-    surface = Color(0xFF121417),
-    raised = Color(0xFF181B20),
-    hover = Color(0xFF1C2027),
-    border = Color(0xFF23272F),
-    borderStrong = Color(0xFF2E333D),
-    text = Color(0xFFECEEF2),
-    textMuted = Color(0xFF8B94A3),
-    textFaint = Color(0xFF5C6472),
-    ok = Color(0xFF10B981),
-    warn = Color(0xFFF59E0B),
-    danger = Color(0xFFEF4444),
-    accent = Color(0xFF3B82F6),
-    okSoft = Color(0x1F10B981),
-    warnSoft = Color(0x1FF59E0B),
-    dangerSoft = Color(0x1FEF4444),
-    accentSoft = Color(0x1F3B82F6),
+    bg = Color(0xFF0C0D10),
+    sidebar = Color(0xFF101216),
+    surface = Color(0xFF14171D),
+    raised = Color(0xFF1A1E26),
+    hover = Color(0xFF212630),
+    surfaceActive = Color(0xFF272D39),
+    border = Color(0xFF252A36),
+    borderStrong = Color(0xFF363D4E),
+    text = Color(0xFFF3F5F8),
+    textMuted = Color(0xFF98A2B3),
+    textFaint = Color(0xFF626C7D),
+    ok = Color(0xFF22C58B),
+    warn = Color(0xFFF2A93B),
+    danger = Color(0xFFF05D6C),
+    accent = Color(0xFF5294FF),
+    okSoft = Color(0x2422C58B),
+    warnSoft = Color(0x24F2A93B),
+    dangerSoft = Color(0x24F05D6C),
+    accentSoft = Color(0x265294FF),
+    heroOkBg = Color(0xFF101B19),
+    heroOkBorder = Color(0x5522C58B),
     isDark = true,
 )
 
 private val Light = VaneColors(
-    bg = Color(0xFFF7F8FA),
+    bg = Color(0xFFF5F6F8),
+    sidebar = Color(0xFFEDEFF3),
     surface = Color(0xFFFFFFFF),
-    raised = Color(0xFFF1F3F6),
-    hover = Color(0xFFE9ECF1),
-    border = Color(0xFFE2E5EC),
-    borderStrong = Color(0xFFCDD2DB),
-    text = Color(0xFF111318),
-    textMuted = Color(0xFF5B6474),
-    textFaint = Color(0xFF8A93A3),
+    raised = Color(0xFFF1F3F7),
+    hover = Color(0xFFE7EBF2),
+    surfaceActive = Color(0xFFDDE3EC),
+    border = Color(0xFFE2E6EE),
+    borderStrong = Color(0xFFCBD2DF),
+    text = Color(0xFF0F172A),
+    textMuted = Color(0xFF525F73),
+    textFaint = Color(0xFF8490A3),
     ok = Color(0xFF059669),
-    warn = Color(0xFFB45309),
+    warn = Color(0xFFD97706),
     danger = Color(0xFFDC2626),
     accent = Color(0xFF2563EB),
-    okSoft = Color(0x1A059669),
-    warnSoft = Color(0x1AB45309),
+    okSoft = Color(0x1C059669),
+    warnSoft = Color(0x1CD97706),
     dangerSoft = Color(0x1ADC2626),
     accentSoft = Color(0x1A2563EB),
+    heroOkBg = Color(0xFFF2FBF7),
+    heroOkBorder = Color(0x52059669),
     isDark = false,
 )
 
-/** The current palette, readable from any composable without prop-drilling it. */
 val LocalVaneColors = staticCompositionLocalOf { Dark }
 
-/** Which of the three postures the window is in. */
 enum class FoldLayoutMode {
-    /** Outer screen: 425 x 623. One column, bottom navigation, everything scrolls. */
+    /** Outer screen: ~425 x 623 dp. */
     CompactPortrait,
 
-    /** Inner screen, held sideways: 860 x 608. The vertical budget is the tight one. */
+    /** Inner screen, landscape: ~860 x 608 dp. */
     ExpandedLandscape,
 
-    /** Inner screen, held upright: 608 x 860. Rail plus list-detail. */
+    /** Inner screen, portrait: ~608 x 860 dp. */
     ExpandedPortrait,
 }
 
-/**
- * Classifies the window from its size.
- *
- * The threshold is the unfolded width: 608dp portrait and 860dp landscape are both wider
- * than 560, and the outer screen is 425. A single width test therefore separates "folded"
- * from "unfolded" without asking how the device is held, and the aspect ratio then picks
- * between the two unfolded layouts - which is a different question, because 608dp of height
- * cannot afford the same chrome that 860dp can.
- */
 fun foldLayoutMode(width: Dp, height: Dp): FoldLayoutMode = when {
     width < 560.dp -> FoldLayoutMode.CompactPortrait
-    width >= 560.dp && height < 680.dp -> FoldLayoutMode.ExpandedLandscape
+    width >= 740.dp && width > height -> FoldLayoutMode.ExpandedLandscape
     else -> FoldLayoutMode.ExpandedPortrait
 }
 
-/** Numbers that line up: every figure a reader compares lives in this style. */
+val VaneTitle = TextStyle(
+    fontSize = 17.sp,
+    lineHeight = 22.sp,
+    fontWeight = FontWeight.SemiBold,
+)
+
+val VaneSubtitle = TextStyle(
+    fontSize = 15.sp,
+    lineHeight = 20.sp,
+    fontWeight = FontWeight.SemiBold,
+)
+
+val VaneBody = TextStyle(
+    fontSize = 14.sp,
+    lineHeight = 19.sp,
+    fontWeight = FontWeight.Normal,
+)
+
+val VaneLabel = TextStyle(
+    fontSize = 12.sp,
+    lineHeight = 16.sp,
+    fontWeight = FontWeight.Medium,
+)
+
 val VaneMono = TextStyle(
     fontFamily = FontFamily.Monospace,
     fontSize = 12.sp,
-    lineHeight = 15.sp,
+    lineHeight = 16.sp,
     fontWeight = FontWeight.Normal,
     letterSpacing = (-0.01).sp,
+    fontFeatureSettings = "tnum",
 )
 
-/** A label: the small caps-ish text that names a section or a field. */
-val VaneLabel = TextStyle(
+val VaneCaption = TextStyle(
     fontSize = 11.sp,
     lineHeight = 14.sp,
-    fontWeight = FontWeight.Medium,
-    letterSpacing = 0.02.sp,
-)
-
-/** Body text at the size a 440dpi phone actually reads comfortably. */
-val VaneBody = TextStyle(
-    fontSize = 13.sp,
-    lineHeight = 17.sp,
     fontWeight = FontWeight.Normal,
 )
 
-/** The theme, wrapping Material but not depending on its type scale. */
 @Composable
 fun VaneTheme(dark: Boolean, content: @Composable () -> Unit) {
     val colors = if (dark) Dark else Light
-    // Material still backs the few components used as-is (Dialog, TextField): mapping the
-    // tokens into its scheme is what keeps a dialog from arriving in purple.
     val scheme = if (dark) {
         darkColorScheme(
             primary = colors.accent,
@@ -200,39 +220,40 @@ fun VaneTheme(dark: Boolean, content: @Composable () -> Unit) {
     }
 }
 
-/** The one border style: a 1dp hairline in the border token. */
 fun Modifier.hairline(colors: VaneColors, strong: Boolean = false): Modifier =
-    border(1.dp, if (strong) colors.borderStrong else colors.border, RoundedCornerShape(4.dp))
+    border(1.dp, if (strong) colors.borderStrong else colors.border, RoundedCornerShape(10.dp))
 
-/** A card: the surface, a hairline, and nothing else. */
 @Composable
 fun VaneCard(
     modifier: Modifier = Modifier,
     strong: Boolean = false,
+    containerColor: Color? = null,
+    borderColor: Color? = null,
     content: @Composable () -> Unit,
 ) {
     val colors = LocalVaneColors.current
+    val shape = RoundedCornerShape(12.dp)
     Box(
         modifier = modifier
-            .background(colors.surface, RoundedCornerShape(4.dp))
+            .clip(shape)
+            .background(containerColor ?: colors.surface, shape)
             .border(
                 1.dp,
-                if (strong) colors.borderStrong else colors.border,
-                RoundedCornerShape(4.dp),
+                borderColor ?: if (strong) colors.borderStrong else colors.border,
+                shape,
             ),
     ) {
         content()
     }
 }
 
-/** A status light: the one place health is colour rather than words. */
 @Composable
 fun StatusDot(health: String, size: Dp = 7.dp) {
     val colors = LocalVaneColors.current
-    val colour = when (health) {
-        "ok" -> colors.ok
-        "degraded" -> colors.warn
-        "error" -> colors.danger
+    val colour = when (health.lowercase()) {
+        "ok", "active" -> colors.ok
+        "degraded", "warning", "tampered" -> colors.warn
+        "error", "critical" -> colors.danger
         else -> colors.textFaint
     }
     Box(
@@ -242,80 +263,360 @@ fun StatusDot(health: String, size: Dp = 7.dp) {
     )
 }
 
-/** A word-sized badge: "403 拒绝", "TUN", a delay. */
 @Composable
-fun VaneBadge(text: String, colour: Color, soft: Color) {
+fun VaneBadge(text: String, colour: Color, soft: Color, modifier: Modifier = Modifier) {
     Text(
         text = text,
-        style = VaneMono.copy(fontSize = 10.sp, lineHeight = 12.sp),
+        style = VaneMono.copy(fontSize = 10.5.sp, lineHeight = 13.sp, fontWeight = FontWeight.Medium),
         color = colour,
         maxLines = 1,
-        modifier = Modifier
-            .background(soft, RoundedCornerShape(3.dp))
-            .padding(horizontal = 5.dp, vertical = 1.dp),
+        modifier = modifier
+            .background(soft, RoundedCornerShape(999.dp))
+            .padding(horizontal = 7.dp, vertical = 2.dp),
     )
 }
 
-/**
- * The throughput sparkline.
- *
- * Drawn rather than charted: sixty samples of one number do not justify a charting library,
- * and a Canvas that draws a polyline is both smaller and easier to keep at the hairline
- * weight the rest of the UI uses. The line is the download rate; the fill under it is the
- * same colour at low alpha, which reads as a rate rather than as a graph of one.
- */
 @Composable
-fun Sparkline(samples: List<Long>, modifier: Modifier = Modifier, height: Dp = 34.dp) {
+fun DelayBadge(delay: Int, failed: Boolean = false, refused: Boolean = false, httpStatus: Int = 0) {
+    val colors = LocalVaneColors.current
+    when {
+        refused -> VaneBadge(
+            text = "${if (httpStatus > 0) httpStatus else 403} 拒绝",
+            colour = colors.warn,
+            soft = colors.warnSoft,
+        )
+        failed -> VaneBadge("超时", colors.danger, colors.dangerSoft)
+        delay <= 0 -> Text("—", style = VaneMono.copy(fontSize = 11.sp), color = colors.textFaint)
+        else -> {
+            val fg = when {
+                delay < 150 -> colors.ok
+                delay < 350 -> colors.warn
+                else -> colors.danger
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Box(Modifier.size(6.dp).background(fg, CircleShape))
+                Text(
+                    "${delay}ms",
+                    style = VaneMono.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                    color = fg,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+enum class VaneButtonVariant { Primary, Secondary, Danger, Ghost }
+
+@Composable
+fun VaneButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    variant: VaneButtonVariant = VaneButtonVariant.Secondary,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+) {
+    val colors = LocalVaneColors.current
+    val (bg, fg, border) = when (variant) {
+        VaneButtonVariant.Primary -> Triple(colors.accent, Color.White, Color.Transparent)
+        VaneButtonVariant.Secondary -> Triple(colors.raised, colors.text, colors.border)
+        VaneButtonVariant.Danger -> Triple(colors.dangerSoft, colors.danger, colors.danger.copy(alpha = 0.3f))
+        VaneButtonVariant.Ghost -> Triple(Color.Transparent, colors.textMuted, Color.Transparent)
+    }
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(if (enabled) bg else bg.copy(alpha = 0.5f), shape)
+            .then(
+                if (border != Color.Transparent) Modifier.border(1.dp, border, shape) else Modifier,
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (icon != null) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = if (enabled) fg else fg.copy(alpha = 0.5f),
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(5.dp))
+        }
+        Text(
+            text = text,
+            style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+            color = if (enabled) fg else fg.copy(alpha = 0.5f),
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+fun <T> VaneSegmentedControl(
+    selected: T,
+    options: List<Pair<T, String>>,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalVaneColors.current
+    val outerShape = RoundedCornerShape(9.dp)
+    val innerShape = RoundedCornerShape(7.dp)
+    val thumbBg = if (colors.isDark) colors.raised else colors.surface
+    Row(
+        modifier = modifier
+            .background(colors.bg, outerShape)
+            .border(1.dp, colors.border, outerShape)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        options.forEach { (value, label) ->
+            val active = selected == value
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(innerShape)
+                    .background(if (active) thumbBg else Color.Transparent, innerShape)
+                    .then(
+                        if (active) Modifier.border(1.dp, colors.borderStrong, innerShape) else Modifier,
+                    )
+                    .clickable { onSelect(value) }
+                    .padding(vertical = 7.dp, horizontal = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = VaneLabel,
+                    color = if (active) colors.text else colors.textMuted,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun VaneSearchBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalVaneColors.current
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .background(colors.bg, shape)
+            .border(1.dp, colors.border, shape)
+            .padding(horizontal = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            VaneIcons.Search,
+            contentDescription = null,
+            tint = colors.textFaint,
+            modifier = Modifier.size(15.dp),
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) {
+                Text(placeholder, style = VaneLabel, color = colors.textFaint, maxLines = 1)
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = VaneBody.copy(color = colors.text, fontSize = 13.sp),
+                cursorBrush = SolidColor(colors.accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { onValueChange("") }
+                    .padding(4.dp),
+            ) {
+                Icon(
+                    VaneIcons.Close,
+                    contentDescription = "清空",
+                    tint = colors.textFaint,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun VaneEmptyState(
+    icon: ImageVector,
+    title: String,
+    subtitle: String = "",
+    modifier: Modifier = Modifier,
+    action: (@Composable () -> Unit)? = null,
+) {
+    val colors = LocalVaneColors.current
+    Column(
+        modifier = modifier.fillMaxWidth().padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Box(
+            Modifier
+                .size(44.dp)
+                .background(colors.raised, RoundedCornerShape(11.dp))
+                .border(1.dp, colors.border, RoundedCornerShape(11.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(title, style = VaneSubtitle, color = colors.text)
+        if (subtitle.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(subtitle, style = VaneLabel, color = colors.textFaint)
+        }
+        if (action != null) {
+            Spacer(Modifier.height(14.dp))
+            action()
+        }
+    }
+}
+
+@Composable
+fun VaneConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    danger: Boolean = true,
+) {
+    val colors = LocalVaneColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        title = { Text(title, style = VaneSubtitle, color = colors.text) },
+        text = { Text(message, style = VaneBody, color = colors.textMuted) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(
+                    confirmLabel,
+                    style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (danger) colors.danger else colors.accent,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", style = VaneLabel, color = colors.textMuted)
+            }
+        },
+    )
+}
+
+/** Dual-series (download + upload) smooth Bezier sparkline matching Desktop flagship telemetry. */
+@Composable
+fun Sparkline(samples: List<SpeedSample>, modifier: Modifier = Modifier, height: Dp = 44.dp) {
     val colors = LocalVaneColors.current
     if (samples.isEmpty()) {
         Box(modifier.fillMaxWidth().height(height))
         return
     }
-    val peak = samples.maxOrNull()?.coerceAtLeast(1L) ?: 1L
+    val peak = samples.maxOfOrNull { maxOf(it.downBps, it.upBps) }?.coerceAtLeast(1024L) ?: 1024L
     Canvas(modifier = modifier.fillMaxWidth().height(height)) {
+        val padBottom = 2.dp.toPx()
+        val usableH = (size.height - 5.dp.toPx()).coerceAtLeast(4f)
         val stepX = if (samples.size <= 1) size.width else size.width / (samples.size - 1)
-        val line = Path()
-        val fill = Path()
-        fill.moveTo(0f, size.height)
-        samples.forEachIndexed { index, value ->
+
+        fun pointAt(index: Int, value: Long): Offset {
             val ratio = (value.toFloat() / peak.toFloat()).coerceIn(0f, 1f)
-            val x = index * stepX
-            // A floor of 1dp keeps a flat zero visibly flat rather than pinned to the axis.
-            val y = size.height - 1.dp.toPx() - ratio * (size.height - 2.dp.toPx())
-            if (index == 0) {
-                line.moveTo(x, y)
-                fill.lineTo(x, y)
-            } else {
-                line.lineTo(x, y)
-                fill.lineTo(x, y)
-            }
+            return Offset(
+                x = index * stepX,
+                y = size.height - padBottom - ratio * usableH,
+            )
         }
-        fill.lineTo(size.width, size.height)
-        fill.close()
-        drawPath(fill, colors.accent.copy(alpha = 0.12f))
-        drawPath(line, colors.accent, style = Stroke(width = 1.2.dp.toPx(), cap = StrokeCap.Round))
-        // The latest sample, marked: without it the eye cannot tell which end is now.
-        val lastIndex = samples.size - 1
-        val lastRatio = (samples[lastIndex].toFloat() / peak.toFloat()).coerceIn(0f, 1f)
-        drawCircle(
-            color = colors.accent,
-            radius = 1.8.dp.toPx(),
-            center = Offset(
-                x = lastIndex * stepX,
-                y = size.height - 1.dp.toPx() - lastRatio * (size.height - 2.dp.toPx()),
+
+        fun buildSmoothPath(points: List<Offset>): Path {
+            val path = Path()
+            if (points.isEmpty()) return path
+            path.moveTo(points.first().x, points.first().y)
+            for (i in 1 until points.size) {
+                val prev = points[i - 1]
+                val curr = points[i]
+                val midX = (prev.x + curr.x) * 0.5f
+                path.cubicTo(midX, prev.y, midX, curr.y, curr.x, curr.y)
+            }
+            return path
+        }
+
+        val upPoints = samples.mapIndexed { idx, s -> pointAt(idx, s.upBps) }
+        val downPoints = samples.mapIndexed { idx, s -> pointAt(idx, s.downBps) }
+
+        val downLine = buildSmoothPath(downPoints)
+        val downFill = Path().apply {
+            addPath(downLine)
+            lineTo(downPoints.last().x, size.height)
+            lineTo(downPoints.first().x, size.height)
+            close()
+        }
+
+        // Baseline rule
+        drawLine(
+            color = colors.border.copy(alpha = 0.6f),
+            start = Offset(0f, size.height - padBottom),
+            end = Offset(size.width, size.height - padBottom),
+            strokeWidth = 0.8.dp.toPx(),
+        )
+
+        drawPath(
+            downFill,
+            brush = Brush.verticalGradient(
+                colors = listOf(colors.accent.copy(alpha = 0.28f), colors.accent.copy(alpha = 0.01f)),
             ),
         )
+
+        // Upload dashed secondary line (emerald)
+        val upLine = buildSmoothPath(upPoints)
+        drawPath(
+            upLine,
+            color = colors.ok.copy(alpha = 0.72f),
+            style = Stroke(
+                width = 1.2.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(), 3.dp.toPx()), 0f),
+            ),
+        )
+
+        // Download primary smooth stroke
+        drawPath(
+            downLine,
+            color = colors.accent,
+            style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+
+        val endPt = downPoints.last()
+        drawCircle(color = colors.accent.copy(alpha = 0.28f), radius = 4.5.dp.toPx(), center = endPt)
+        drawCircle(color = colors.accent, radius = 2.2.dp.toPx(), center = endPt)
     }
 }
 
-/** A horizontal rule, hairline weight, which is how sections are separated here. */
 @Composable
 fun VaneRule(modifier: Modifier = Modifier) {
     val colors = LocalVaneColors.current
     Box(modifier.fillMaxWidth().height(1.dp).background(colors.border))
 }
 
-/** A labelled value on one line, with the value in tabular figures. */
 @Composable
 fun VaneKeyValue(
     label: String,
@@ -325,10 +626,10 @@ fun VaneKeyValue(
 ) {
     val colors = LocalVaneColors.current
     Row(
-        modifier = modifier.fillMaxWidth().padding(vertical = 3.dp),
+        modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = VaneLabel, color = colors.textFaint, modifier = Modifier.width(96.dp))
+        Text(label, style = VaneLabel, color = colors.textFaint, modifier = Modifier.width(88.dp))
         Text(
             value,
             style = VaneMono,
@@ -338,7 +639,6 @@ fun VaneKeyValue(
     }
 }
 
-/** A health word, for a header that needs one. */
 fun healthLabel(health: String): String = when (health) {
     "ok" -> "已接管"
     "degraded" -> "降级"
@@ -346,31 +646,43 @@ fun healthLabel(health: String): String = when (health) {
     else -> "未接管"
 }
 
-/** A rate, at the precision a person reads: B/s, KB/s, MB/s. */
 fun formatRate(bytesPerSecond: Long): String {
     val value = bytesPerSecond.coerceAtLeast(0)
     return when {
         value < 1024 -> "$value B/s"
-        value < 1024L * 1024L -> String.format("%.1f KB/s", value / 1024.0)
-        else -> String.format("%.2f MB/s", value / (1024.0 * 1024.0))
+        value < 1024L * 1024L -> String.format(Locale.US, "%.1f KB/s", value / 1024.0)
+        else -> String.format(Locale.US, "%.2f MB/s", value / (1024.0 * 1024.0))
     }
 }
 
-/** A byte total, at the precision a quota bar needs. */
 fun formatBytes(bytes: Long): String {
     val value = bytes.coerceAtLeast(0)
     return when {
         value < 1024 -> "$value B"
-        value < 1024L * 1024L -> String.format("%.1f KB", value / 1024.0)
-        value < 1024L * 1024L * 1024L -> String.format("%.1f MB", value / (1024.0 * 1024.0))
-        else -> String.format("%.2f GB", value / (1024.0 * 1024.0 * 1024.0))
+        value < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", value / 1024.0)
+        value < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", value / (1024.0 * 1024.0))
+        else -> String.format(Locale.US, "%.2f GB", value / (1024.0 * 1024.0 * 1024.0))
     }
 }
 
-/** A delay, or a mark for one that never answered. */
 fun formatDelay(ms: Int): String = if (ms <= 0) "—" else "${ms}ms"
 
-/** A byte count as the engine reports it, in seconds since the epoch. */
+fun formatDurationMs(ms: Long): String {
+    val v = ms.coerceAtLeast(0)
+    return when {
+        v < 1000L -> "${v}ms"
+        v < 60_000L -> String.format(Locale.US, "%.1fs", v / 1000.0)
+        v < 3_600_000L -> "${v / 60_000L}m${(v % 60_000L) / 1000L}s"
+        else -> "${v / 3_600_000L}h${(v % 3_600_000L) / 60_000L}m"
+    }
+}
+
+fun formatTimeOfDay(epochMillis: Long): String {
+    if (epochMillis <= 0L) return ""
+    val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    return fmt.format(Date(epochMillis))
+}
+
 fun formatExpiry(atMillis: Long): String {
     if (atMillis <= 0) return "未提供"
     val days = ((atMillis - System.currentTimeMillis()) / 86_400_000L)
@@ -382,11 +694,10 @@ fun formatExpiry(atMillis: Long): String {
     }
 }
 
-/** A column of labelled rows, at the density this UI uses. */
 @Composable
 fun VaneColumn(
     modifier: Modifier = Modifier,
-    spacing: Dp = 8.dp,
+    spacing: Dp = 10.dp,
     content: @Composable () -> Unit,
 ) {
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(spacing)) {
