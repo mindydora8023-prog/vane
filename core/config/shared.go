@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // SchemaVersion is the version of shared.json's shape. A reader refuses a file
@@ -192,10 +193,26 @@ type RouteGroupSpec struct {
 	// compiled into mihomo's group-level `filter` and `exclude-filter`.
 	RegionFilter   []string `json:"regionFilter,omitempty"`
 	ProviderFilter []string `json:"providerFilter,omitempty"`
+	// SelectionMode is the node-picking model the editor leads with:
+	//
+	//	""       legacy/unset, treated as "all"
+	//	"all"    every node of the group's providers (optionally narrowed by the
+	//	         advanced filters below)
+	//	"include" only the nodes named in SelectedNodes
+	//	"exclude" every node except the ones named in SelectedNodes
+	//
+	// It is the primary control; the keyword/regex filters are the secondary
+	// "advanced match" that most users never open.
+	SelectionMode string `json:"selectionMode,omitempty"`
+	// SelectedNodes are exact node names (including a provider's suffix) for
+	// include/exclude mode. They are matched verbatim; a name that no longer
+	// exists after a subscription refresh is reported as stale by the UI and
+	// ignored by the compiler rather than generating a rule that matches nothing.
+	SelectedNodes []string `json:"selectedNodes,omitempty"`
 	// IncludeFilter and ExcludeFilter are the raw text a user typed: keywords
 	// separated by spaces or commas, or a regular expression when FilterRegex is
 	// set. In keyword mode each term is escaped and joined into a case-insensitive
-	// alternation, so a term is matched literally.
+	// alternation, so a term is matched literally. They are the advanced option.
 	IncludeFilter string `json:"includeFilter,omitempty"`
 	ExcludeFilter string `json:"excludeFilter,omitempty"`
 	// FilterRegex treats IncludeFilter/ExcludeFilter as raw regular expressions
@@ -239,6 +256,16 @@ type SharedConfig struct {
 	ImportedRoutingProviderID string `json:"importedRoutingProviderId,omitempty"`
 	General                   GeneralPrefs `json:"general"`
 }
+
+// Node selection modes a route group can use.
+const (
+	// SelectionAll uses every node of the participating providers.
+	SelectionAll = "all"
+	// SelectionInclude uses only the nodes named in SelectedNodes.
+	SelectionInclude = "include"
+	// SelectionExclude uses every node except the ones named in SelectedNodes.
+	SelectionExclude = "exclude"
+)
 
 // GroupIDs of the six groups Vane ships with.
 const (
@@ -371,6 +398,12 @@ func (c *SharedConfig) Validate() error {
 		if g.Action == ActionProxy && g.Policy == "" {
 			g.Policy = PolicyAuto
 		}
+		switch g.SelectionMode {
+		case SelectionAll, SelectionInclude, SelectionExclude:
+		default:
+			g.SelectionMode = SelectionAll
+		}
+		g.SelectedNodes = uniqueTrimmed(g.SelectedNodes)
 		if g.ID == GroupDefault {
 			// The fallback group is last by definition: any rule inside it
 			// could never change an outcome, so it holds none.
@@ -461,6 +494,24 @@ func (c SharedConfig) GroupIndex(id string) int {
 
 // SortProviderIDs sorts ids, used where a deterministic order matters.
 func SortProviderIDs(ids []string) { sort.Strings(ids) }
+
+// uniqueTrimmed trims, drops blanks and de-duplicates a list, keeping order.
+func uniqueTrimmed(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	seen := map[string]bool{}
+	for _, item := range list {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
 
 // shortID is the last four characters of an id, enough to tell two providers
 // apart in a suffix without making node names unreadable.

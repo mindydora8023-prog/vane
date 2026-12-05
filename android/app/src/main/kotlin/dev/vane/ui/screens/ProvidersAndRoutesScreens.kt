@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -359,8 +360,8 @@ fun RoutesScreen(
     onAddRule: (String, String) -> Unit,
     onDeleteRule: (String, String) -> Unit,
     onTestAddress: (String, (dev.vane.data.RuleTest?) -> Unit) -> Unit,
-    onPreviewFilter: (String, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
-    onSetFilters: (String, String, String, Boolean, List<String>) -> Unit,
+    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onSetFilters: (String, String, List<String>, String, String, Boolean, List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val selected = state.snapshot.routes.firstOrNull { it.id == state.selectedRouteId }
@@ -478,8 +479,8 @@ private fun RouteDetail(
     onAddRule: (String, String) -> Unit,
     onDeleteRule: (String, String) -> Unit,
     onTestAddress: (String, (dev.vane.data.RuleTest?) -> Unit) -> Unit,
-    onPreviewFilter: (String, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
-    onSetFilters: (String, String, String, Boolean, List<String>) -> Unit,
+    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onSetFilters: (String, String, List<String>, String, String, Boolean, List<String>) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
 ) {
@@ -543,7 +544,7 @@ private fun RouteDetail(
                 }
 
                 VaneRule()
-                NodeFilterEditor(route = route, onPreviewFilter = onPreviewFilter, onSetFilters = onSetFilters)
+                NodeSelectionEditor(route = route, onPreviewFilter = onPreviewFilter, onSetFilters = onSetFilters)
                 VaneRule()
 
                 if (route.nodes.isNotEmpty()) {
@@ -665,93 +666,166 @@ private fun RouteDetail(
 }
 
 @Composable
-private fun NodeFilterEditor(
+private fun NodeSelectionEditor(
     route: Route,
-    onPreviewFilter: (String, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
-    onSetFilters: (String, String, String, Boolean, List<String>) -> Unit,
+    onPreviewFilter: (String, String, List<String>, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onSetFilters: (String, String, List<String>, String, String, Boolean, List<String>) -> Unit,
 ) {
     val colors = LocalVaneColors.current
+    var mode by remember(route.id) { mutableStateOf(route.selectionMode.ifEmpty { "all" }) }
+    var selected by remember(route.id) { mutableStateOf(route.selectedNodes) }
+    var search by remember(route.id) { mutableStateOf("") }
+    var advanced by remember(route.id) { mutableStateOf(false) }
     var include by remember(route.id) { mutableStateOf(route.includeFilter) }
     var exclude by remember(route.id) { mutableStateOf(route.excludeFilter) }
     var regex by remember(route.id) { mutableStateOf(route.filterRegex) }
     var providers by remember(route.id) { mutableStateOf(route.providerFilter.joinToString(", ")) }
     var preview by remember(route.id) { mutableStateOf<dev.vane.data.RouteFilterPreview?>(null) }
 
+    val pool = route.poolNodes
+    val poolNames = pool.map { it.name }.toSet()
+    val stale = selected.filter { it !in poolNames }
     val providerList = providers.split(',', '，', ' ', '\t').map { it.trim() }.filter { it.isNotEmpty() }
-    val hasFilter = include.trim().isNotEmpty() || exclude.trim().isNotEmpty()
-    val blocked = preview?.blocksSave(hasFilter) == true
+    val filtered = if (search.isBlank()) pool else pool.filter { it.name.contains(search.trim(), ignoreCase = true) }
+    val validSelected = selected.filter { it in poolNames }
+    val includeEmpty = mode == "include" && validSelected.isEmpty()
+    val hasNarrowing = mode != "all" || include.trim().isNotEmpty() || exclude.trim().isNotEmpty()
+    val zeroHit = preview?.let { it.known && it.total > 0 && it.matched == 0 } == true
+    val blocked = includeEmpty || (zeroHit && hasNarrowing)
 
-    // Debounced live preview: the core measures against the same filter it compiles.
-    LaunchedEffect(route.id, include, exclude, regex, providers) {
+    LaunchedEffect(route.id, mode, selected, include, exclude, regex, providers) {
         kotlinx.coroutines.delay(300)
-        onPreviewFilter(route.id, include, exclude, regex, providerList) { preview = it }
+        onPreviewFilter(route.id, mode, selected, include, exclude, regex, providerList) { preview = it }
     }
 
-    Text("节点筛选（只选 / 排除）", style = VaneLabel, color = colors.textFaint)
-    OutlinedTextField(
-        value = include,
-        onValueChange = { include = it },
-        singleLine = true,
-        label = { Text("只选关键词（空格/逗号分隔）", style = VaneLabel) },
-        textStyle = VaneMono.copy(fontSize = 11.sp),
-        modifier = Modifier.fillMaxWidth(),
-    )
-    OutlinedTextField(
-        value = exclude,
-        onValueChange = { exclude = it },
-        singleLine = true,
-        label = { Text("排除关键词（如 剩余流量 到期 官网）", style = VaneLabel) },
-        textStyle = VaneMono.copy(fontSize = 11.sp),
-        modifier = Modifier.fillMaxWidth(),
-    )
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Text("节点选择（勾选式）", style = VaneLabel, color = colors.textFaint)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("all" to "全部节点", "include" to "只选", "exclude" to "排除").forEach { (value, label) ->
+            val active = mode == value
+            Text(
+                label,
+                style = VaneLabel,
+                color = if (active) colors.accent else colors.textMuted,
+                modifier = Modifier
+                    .background(if (active) colors.accentSoft else colors.raised, RoundedCornerShape(3.dp))
+                    .clickable { mode = value }
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+            )
+        }
+    }
+
+    if (mode != "all") {
         OutlinedTextField(
-            value = providers,
-            onValueChange = { providers = it },
+            value = search,
+            onValueChange = { search = it },
             singleLine = true,
-            label = { Text("限定来源 Provider（可空=全部）", style = VaneLabel) },
+            placeholder = { Text("搜索节点名（仅过滤列表）", style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint) },
             textStyle = VaneMono.copy(fontSize = 11.sp),
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
         )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            if (regex) "正则:开" else "关键词",
-            style = VaneLabel,
-            color = if (regex) colors.accent else colors.textMuted,
-            modifier = Modifier
-                .background(if (regex) colors.accentSoft else colors.raised, RoundedCornerShape(3.dp))
-                .clickable { regex = !regex }
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("全选当前", style = VaneLabel, color = colors.accent, modifier = Modifier.clickable {
+                selected = (selected + filtered.map { it.name }).distinct()
+            }.padding(vertical = 3.dp))
+            Text("反选当前", style = VaneLabel, color = colors.accent, modifier = Modifier.clickable {
+                val set = selected.toMutableSet()
+                filtered.forEach { node -> if (!set.add(node.name)) set.remove(node.name) }
+                selected = set.toList()
+            }.padding(vertical = 3.dp))
+            if (stale.isNotEmpty()) {
+                Text("清理失效(${stale.size})", style = VaneLabel, color = colors.danger, modifier = Modifier.clickable {
+                    selected = selected.filter { it in poolNames }
+                }.padding(vertical = 3.dp))
+            }
+            Spacer(Modifier.weight(1f))
+            Text("共${pool.size} · 显示${filtered.size}", style = VaneMono.copy(fontSize = 9.sp), color = colors.textFaint)
+        }
+
+        if (pool.isEmpty()) {
+            Text("引擎尚未上报节点，稍后刷新", style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint)
+        } else {
+            stale.forEach { name ->
+                NodeCheckRow(name = name, checked = true, stale = true, delay = 0, onToggle = {
+                    selected = selected.filter { it != name }
+                })
+            }
+            filtered.forEach { node ->
+                NodeCheckRow(
+                    name = node.name,
+                    checked = node.name in selected,
+                    stale = false,
+                    delay = node.delay,
+                    onToggle = {
+                        selected = if (node.name in selected) selected - node.name else selected + node.name
+                    },
+                )
+            }
+        }
+    }
+
+    val current = preview
+    val status = when {
+        current == null -> "勾选后实时预览命中节点"
+        current.error.isNotEmpty() -> "规则无效：${current.error}"
+        !current.known -> "引擎尚未上报节点，暂无法预览"
+        else -> "命中 ${current.matched} / ${current.total} 个节点" +
+            (if (current.missing.isNotEmpty()) " · 失效 ${current.missing.size}" else "") +
+            (if (blocked) (if (includeEmpty) " · 只选0个禁止保存" else " · 命中0禁止保存") else "")
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        val current = preview
-        val text = when {
-            current == null -> "输入关键词后实时预览"
-            current.error.isNotEmpty() -> "规则无效：${current.error}"
-            !current.known -> "引擎尚未上报节点，暂无法预览"
-            else -> "命中 ${current.matched} / ${current.total} 个节点" +
-                (if (current.sample.isNotEmpty()) " · ${current.sample.take(5).joinToString("、")}" else "")
-        }
         Text(
-            text,
+            status,
             style = VaneMono.copy(fontSize = 10.sp),
             color = if (blocked || current?.error?.isNotEmpty() == true) colors.danger else colors.textMuted,
             modifier = Modifier.weight(1f),
         )
-        TextButton(
-            enabled = !blocked,
-            onClick = { onSetFilters(route.id, include, exclude, regex, providerList) },
-        ) {
+        Text(if (advanced) "收起高级" else "高级匹配", style = VaneLabel, color = colors.accent, modifier = Modifier.clickable { advanced = !advanced }.padding(horizontal = 6.dp))
+        TextButton(enabled = !blocked, onClick = { onSetFilters(route.id, mode, selected, include, exclude, regex, providerList) }) {
+            Text(if (blocked) "禁止保存" else "保存", color = if (blocked) colors.textFaint else colors.accent, style = VaneLabel)
+        }
+    }
+
+    if (advanced) {
+        VaneRule()
+        Text("高级匹配（关键词/正则），在勾选结果之上进一步收窄", style = VaneMono.copy(fontSize = 9.sp), color = colors.textFaint)
+        OutlinedTextField(value = include, onValueChange = { include = it }, singleLine = true, label = { Text("只选关键词（空格/逗号）", style = VaneLabel) }, textStyle = VaneMono.copy(fontSize = 11.sp), modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = exclude, onValueChange = { exclude = it }, singleLine = true, label = { Text("排除关键词", style = VaneLabel) }, textStyle = VaneMono.copy(fontSize = 11.sp), modifier = Modifier.fillMaxWidth())
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(value = providers, onValueChange = { providers = it }, singleLine = true, label = { Text("限定来源 Provider（可空=全部）", style = VaneLabel) }, textStyle = VaneMono.copy(fontSize = 11.sp), modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
             Text(
-                if (blocked) "命中为 0" else "保存筛选",
-                color = if (blocked) colors.textFaint else colors.accent,
+                if (regex) "正则:开" else "关键词",
                 style = VaneLabel,
+                color = if (regex) colors.accent else colors.textMuted,
+                modifier = Modifier
+                    .background(if (regex) colors.accentSoft else colors.raised, RoundedCornerShape(3.dp))
+                    .clickable { regex = !regex }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
     }
-    if (blocked) {
-        Text("筛选命中 0 个节点，已禁止保存。", style = VaneMono.copy(fontSize = 10.sp), color = colors.danger)
+}
+
+@Composable
+private fun NodeCheckRow(name: String, checked: Boolean, stale: Boolean, delay: Int, onToggle: () -> Unit) {
+    val colors = LocalVaneColors.current
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        Text(
+            name,
+            style = VaneMono.copy(fontSize = 11.sp),
+            color = if (stale) colors.textFaint else colors.text,
+            maxLines = 1,
+            modifier = Modifier.weight(1f),
+        )
+        if (stale) {
+            VaneBadge("已失效", colors.warn, colors.warnSoft)
+        } else if (delay > 0) {
+            Text(formatDelay(delay), style = VaneMono.copy(fontSize = 9.sp), color = colors.ok)
+        }
     }
 }
 

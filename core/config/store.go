@@ -225,6 +225,7 @@ func (c SharedConfig) clone() SharedConfig {
 		out.RouteGroups[i].Rules = append([]UserRule(nil), c.RouteGroups[i].Rules...)
 		out.RouteGroups[i].RegionFilter = append([]string(nil), c.RouteGroups[i].RegionFilter...)
 		out.RouteGroups[i].ProviderFilter = append([]string(nil), c.RouteGroups[i].ProviderFilter...)
+		out.RouteGroups[i].SelectedNodes = append([]string(nil), c.RouteGroups[i].SelectedNodes...)
 	}
 	out.RuleSets = append([]RuleSetSpec(nil), c.RuleSets...)
 	return out

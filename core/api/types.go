@@ -263,7 +263,14 @@ type RouteView struct {
 	// FailedNodes is how many of its nodes are currently failing.
 	FailedNodes int `json:"failedNodes"`
 
-	// IncludeFilter and ExcludeFilter are the group's node selectors, as the user
+	// SelectionMode is "all"/"include"/"exclude"; SelectedNodes are exact names.
+	SelectionMode string `json:"selectionMode"`
+	SelectedNodes []string `json:"selectedNodes"`
+	// PoolNodes is every node the group's providers currently hold, before the
+	// group's selection narrows it. The editor renders its checkbox list from this
+	// and marks a SelectedNodes entry not present here as stale.
+	PoolNodes []NodeView `json:"poolNodes"`
+	// IncludeFilter and ExcludeFilter are the advanced node selectors, as the user
 	// typed them. FilterRegex says they are raw regular expressions rather than a
 	// keyword list. ProviderFilter limits the participating providers.
 	IncludeFilter  string   `json:"includeFilter"`
@@ -581,6 +588,8 @@ type ProviderImportRequest struct {
 
 // RouteFilterRequest updates one group's node selection scope and filters.
 type RouteFilterRequest struct {
+	SelectionMode  string   `json:"selectionMode,omitempty"`
+	SelectedNodes  []string `json:"selectedNodes,omitempty"`
 	IncludeFilter  string   `json:"includeFilter,omitempty"`
 	ExcludeFilter  string   `json:"excludeFilter,omitempty"`
 	FilterRegex    bool     `json:"filterRegex,omitempty"`
@@ -593,6 +602,8 @@ type RouteFilterRequest struct {
 // are the draft the user is editing, not necessarily what is saved.
 type RouteFilterPreviewRequest struct {
 	GroupID        string   `json:"groupId,omitempty"`
+	SelectionMode  string   `json:"selectionMode,omitempty"`
+	SelectedNodes  []string `json:"selectedNodes,omitempty"`
 	IncludeFilter  string   `json:"includeFilter,omitempty"`
 	ExcludeFilter  string   `json:"excludeFilter,omitempty"`
 	FilterRegex    bool     `json:"filterRegex,omitempty"`
@@ -608,6 +619,9 @@ type RouteFilterPreview struct {
 	Matched int      `json:"matched"`
 	Sample  []string `json:"sample"`
 	Known   bool     `json:"known"`
+	// Missing lists selected node names that are not in the current pool, so the
+	// editor can grey them and offer to clear them.
+	Missing []string `json:"missing"`
 	Error   string   `json:"error,omitempty"`
 }
 

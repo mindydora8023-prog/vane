@@ -460,49 +460,64 @@ func (a *App) refreshProviderNodes(ctx context.Context) {
 	if controller == nil {
 		return
 	}
-	// A start or a reload leaves the engine briefly busy; reading the proxy table at
-	// that instant can fail, and a single failed read would leave the per-provider
-	// map empty until the next reload. A few short retries close that window without
-	// holding anything else up.
-	var (
-		proxies engine.Proxies
-		err     error
-	)
-	for attempt := 0; attempt < 6; attempt++ {
-		proxies, err = controller.GetProxies(ctx)
-		if err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-	if err != nil {
+	// One fast read, so a start or reload is never delayed by a busy engine. If it
+	// comes back with no nodes, a short background retry fills the map without
+	// blocking the caller: the window after a reload is exactly when a single read
+	// can fail.
+	if a.readProviderNodes(ctx, controller) {
 		return
 	}
+	go func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		for attempt := 0; attempt < 8; attempt++ {
+			select {
+			case <-rctx.Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+			if a.readProviderNodes(rctx, controller) {
+				a.broadcastSnapshot()
+				return
+			}
+		}
+	}()
+}
 
-	// A provider's nodes all carry its suffix, which is how they are told apart.
+// readProviderNodes performs one read and returns whether it found any node.
+//
+// It prefers the per-provider endpoint, which names exactly which nodes belong to
+// which provider; the flat proxy table does not always expose provider nodes as
+// top-level entries. A flat-table suffix match is the fallback.
+func (a *App) readProviderNodes(ctx context.Context, controller *engine.Controller) bool {
 	shared := a.store.Shared()
 	nodes := map[string][]string{}
-	for _, p := range shared.Providers {
-		var names []string
-		for name, proxy := range proxies {
-			if p.Suffix != "" && len(name) > len(p.Suffix) &&
-				name[len(name)-len(p.Suffix):] == p.Suffix {
-				names = append(names, name)
-				continue
+	if provNames, err := controller.GetProviderProxies(ctx); err == nil {
+		for _, p := range shared.Providers {
+			if names := provNames[routes.ProviderNameFor(p.FileName)]; len(names) > 0 {
+				nodes[p.ID] = append([]string(nil), names...)
 			}
-			_ = proxy
 		}
-		if len(names) > 0 {
-			nodes[p.ID] = names
+	} else if proxies, perr := controller.GetProxies(ctx); perr == nil {
+		for _, p := range shared.Providers {
+			var names []string
+			for name := range proxies {
+				if p.Suffix != "" && len(name) > len(p.Suffix) &&
+					name[len(name)-len(p.Suffix):] == p.Suffix {
+					names = append(names, name)
+				}
+			}
+			if len(names) > 0 {
+				nodes[p.ID] = names
+			}
 		}
+	} else {
+		return false
 	}
 	a.mu.Lock()
 	a.providerNodes = nodes
 	a.mu.Unlock()
+	return len(nodes) > 0
 }
 
 // tickLoop pushes a throughput sample and a tick event every second, and resets
@@ -727,6 +742,7 @@ func (a *App) Snapshot() *api.Snapshot {
 	devnetEnv := a.devnetEnv
 	uwpStatus := a.uwpStatus
 	serviceStatus := a.serviceStatus
+	providerNodes := a.providerNodes
 	a.mu.RUnlock()
 
 	shared := a.store.Shared()
@@ -872,7 +888,7 @@ func (a *App) Snapshot() *api.Snapshot {
 		shadowed[g.ID] = routes.FindShadowed(g.Rules)
 	}
 	for _, g := range shared.RouteGroups {
-		snap.Routes = append(snap.Routes, a.routeView(g, proxies, shadowed[g.ID], res))
+		snap.Routes = append(snap.Routes, a.routeView(g, proxies, shadowed[g.ID], res, providerNodes))
 	}
 
 	// Which groups have no working node, for the status light.
@@ -917,19 +933,23 @@ func (a *App) Snapshot() *api.Snapshot {
 
 // routeView builds one route's row.
 func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
-	shadowed map[string]string, res *routes.CompileResult) api.RouteView {
+	shadowed map[string]string, res *routes.CompileResult, providerNodes map[string][]string) api.RouteView {
 
+	shared := a.store.Shared()
 	view := api.RouteView{
 		ID: g.ID, Name: g.Name, Action: g.Action, Policy: g.Policy,
 		TargetURL: g.TargetURL, ExpectedStatus: g.ExpectedStatus, RefusedStatus: g.RefusedStatus,
 		Outbound:       routes.OutboundSelector(g.ID),
 		Locked:         g.Locked,
 		Builtin:        g.Builtin,
+		SelectionMode:  g.SelectionMode,
+		SelectedNodes:  append([]string{}, g.SelectedNodes...),
 		IncludeFilter:  g.IncludeFilter,
 		ExcludeFilter:  g.ExcludeFilter,
 		FilterRegex:    g.FilterRegex,
 		ProviderFilter: append([]string{}, g.ProviderFilter...),
 		Nodes:          []api.NodeView{},
+		PoolNodes:      []api.NodeView{},
 		Services:       []api.ServiceView{},
 		Rules:          []api.RuleView{},
 		RuleSets:       []api.RuleSetView{},
@@ -937,11 +957,23 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	if g.Action != config.ActionProxy {
 		view.Outbound = string(g.Action)
 	}
-	// How many of this group's pooled nodes the filter currently passes. This is
-	// the number the editor shows beside its preview; the same count the compiler
-	// uses for its zero-hit guard.
+	// The full pool and the count the current selection keeps. The editor renders
+	// its checkbox list from PoolNodes and greys a SelectedNodes entry not in it.
 	if g.Action == config.ActionProxy {
-		view.MatchedNodes = matchedNodeCount(g, proxies)
+		pool, _ := poolForGroup(shared, providerNodes, proxies, g)
+		view.MatchedNodes = matchedNodeCount(g, pool)
+		selected := make(map[string]bool, len(g.SelectedNodes))
+		for _, name := range g.SelectedNodes {
+			selected[name] = true
+		}
+		for _, name := range pool {
+			node := api.NodeView{Name: name, Selected: selected[name]}
+			if p, ok := proxies[name]; ok && len(p.History) > 0 {
+				node.Delay = p.History[len(p.History)-1].Delay
+				node.Failed = node.Delay <= 0
+			}
+			view.PoolNodes = append(view.PoolNodes, node)
+		}
 	}
 	if res != nil {
 		for _, plan := range res.Groups {

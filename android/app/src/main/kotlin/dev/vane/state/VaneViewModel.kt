@@ -547,15 +547,21 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setRouteFilters(
         groupId: String,
+        selectionMode: String,
+        selectedNodes: List<String>,
         include: String,
         exclude: String,
         regex: Boolean,
         providers: List<String>,
-    ) = mutate("保存筛选") { it.setRouteFilters(groupId, include, exclude, regex, providers) }
+    ) = mutate("保存节点选择") {
+        it.setRouteFilters(groupId, selectionMode, selectedNodes, include, exclude, regex, providers)
+    }
 
-    /** Measures a draft filter; a failure leaves the editor showing nothing rather than a wrong count. */
+    /** Measures a draft selection; a failure leaves the editor showing nothing rather than a wrong count. */
     fun previewRouteFilter(
         groupId: String,
+        selectionMode: String,
+        selectedNodes: List<String>,
         include: String,
         exclude: String,
         regex: Boolean,
@@ -565,7 +571,9 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         val api = client ?: return
         viewModelScope.launch {
             val result = try {
-                withContext(Dispatchers.IO) { api.previewRouteFilter(groupId, include, exclude, regex, providers) }
+                withContext(Dispatchers.IO) {
+                    api.previewRouteFilter(groupId, selectionMode, selectedNodes, include, exclude, regex, providers)
+                }
             } catch (error: Throwable) {
                 null
             }

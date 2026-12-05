@@ -196,6 +196,85 @@ func TestCompileZeroHitFallsBackToUnfilteredPool(t *testing.T) {
 	runMihomoTest(t, in, res)
 }
 
+// suffix names since the engine labels provider nodes with their suffix.
+func TestCompileSelectionIncludeUsesAnchoredFilter(t *testing.T) {
+	in := providerInputWithNodes(t, []string{"HK-01", "HK-02", "JP-01"})
+	for i := range in.Shared.RouteGroups {
+		if in.Shared.RouteGroups[i].ID == config.GroupAI {
+			in.Shared.RouteGroups[i].SelectionMode = config.SelectionInclude
+			in.Shared.RouteGroups[i].SelectedNodes = []string{"HK-01 · filt", "JP-01 · filt"}
+		}
+	}
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	cfg := decodeConfig(t, res)
+	auto := groupByName(t, cfg, OutboundAuto(config.GroupAI))
+	filter, _ := auto["filter"].(string)
+	if !strings.HasPrefix(filter, "^(") || !strings.HasSuffix(filter, ")$") {
+		t.Errorf("include selection is not anchored: %q", filter)
+	}
+	if !strings.Contains(filter, "HK-01") || !strings.Contains(filter, "JP-01") || strings.Contains(filter, "HK-02") {
+		t.Errorf("include selection has the wrong names: %q", filter)
+	}
+	// The exact node list must never land in a group's proxies: mihomo rejects it.
+	if _, present := auto["proxies"]; present {
+		t.Errorf("selection wrote proxies:, which mihomo rejects for provider nodes: %v", auto["proxies"])
+	}
+	runMihomoTest(t, in, res)
+}
+
+func TestCompileSelectionExcludeUsesAnchoredExclude(t *testing.T) {
+	in := providerInputWithNodes(t, []string{"HK-01", "HK-02", "剩余流量"})
+	for i := range in.Shared.RouteGroups {
+		if in.Shared.RouteGroups[i].ID == config.GroupAI {
+			in.Shared.RouteGroups[i].SelectionMode = config.SelectionExclude
+			in.Shared.RouteGroups[i].SelectedNodes = []string{"剩余流量 · filt"}
+		}
+	}
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	cfg := decodeConfig(t, res)
+	auto := groupByName(t, cfg, OutboundAuto(config.GroupAI))
+	exclude, _ := auto["exclude-filter"].(string)
+	if !strings.HasPrefix(exclude, "^(") || !strings.Contains(exclude, "剩余流量") {
+		t.Errorf("exclude selection missing or unanchored: %q", exclude)
+	}
+	runMihomoTest(t, in, res)
+}
+
+func TestCompileSelectionAllStaleFallsBack(t *testing.T) {
+	in := providerInputWithNodes(t, []string{"HK-01", "HK-02"})
+	for i := range in.Shared.RouteGroups {
+		if in.Shared.RouteGroups[i].ID == config.GroupAI {
+			in.Shared.RouteGroups[i].SelectionMode = config.SelectionInclude
+			in.Shared.RouteGroups[i].SelectedNodes = []string{"已删除 · filt"}
+		}
+	}
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	warned := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "失效") || strings.Contains(w, "命中 0") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("an all-stale selection did not warn: %v", res.Warnings)
+	}
+	cfg := decodeConfig(t, res)
+	auto := groupByName(t, cfg, OutboundAuto(config.GroupAI))
+	if filter, ok := auto["filter"].(string); ok && filter != "" {
+		t.Errorf("all-stale include kept a filter that would empty the group: %q", filter)
+	}
+	runMihomoTest(t, in, res)
+}
+
 func TestCompileProviderFilterScopesUse(t *testing.T) {
 	in := baseInput(t)
 	provDir := filepath.Join(in.WorkDir, "providers")

@@ -766,13 +766,34 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 		filter = &NodeFilter{}
 	}
 
-	// Zero-hit guard. A filter that matches none of the pool leaves the group
-	// with an empty member list; mihomo would refuse it (or the group would carry
-	// nothing). With the pool known, that is detectable here, and an unfiltered
-	// pool is a safer answer than an empty one. When the pool is unknown the
-	// empty-fallback below keeps the config legal.
-	if !filter.IsEmpty() {
-		if pool, known := ProviderNodePool(in.Shared, in.ProviderNodes, g.ProviderFilter); known && len(pool) > 0 {
+	// Stale selections: a node the user ticked that a subscription refresh removed.
+	// The compiler ignores it (an anchored regex that matches nothing is harmless)
+	// and says so; the UI greys and clears the same names.
+	if g.SelectionMode == config.SelectionInclude && len(g.SelectedNodes) == 0 {
+		warnings = append(warnings, fmt.Sprintf("%s：只选模式未选择任何节点，已按全部节点处理。", g.Name))
+	}
+	if pool, known := ProviderNodePool(in.Shared, in.ProviderNodes, g.ProviderFilter); known && len(pool) > 0 {
+		if len(g.SelectedNodes) > 0 {
+			present := make(map[string]bool, len(pool))
+			for _, node := range pool {
+				present[node] = true
+			}
+			missing := 0
+			for _, node := range g.SelectedNodes {
+				if !present[node] {
+					missing++
+				}
+			}
+			if missing > 0 {
+				warnings = append(warnings, fmt.Sprintf("%s：%d 个已勾选节点已失效，已忽略。", g.Name, missing))
+			}
+		}
+		// Zero-hit guard. A filter that matches none of the pool leaves the group
+		// with an empty member list; mihomo would refuse it (or the group would
+		// carry nothing). With the pool known, that is detectable here, and an
+		// unfiltered pool is a safer answer than an empty one. When the pool is
+		// unknown the empty-fallback below keeps the config legal.
+		if !filter.IsEmpty() {
 			matched := 0
 			for _, node := range pool {
 				if filter.Matches(node) {

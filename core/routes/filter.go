@@ -138,9 +138,87 @@ func keywordAlternation(text string) []string {
 }
 
 // NodeFilterFor is the filter a stored group compiles to, or an error a caller
-// must decide how to survive.
+// must decide how to survive. It folds the primary node-selection mode and the
+// advanced keyword/regex filters into one include/exclude pair.
 func NodeFilterFor(g config.RouteGroupSpec) (*NodeFilter, error) {
-	return BuildNodeFilter(g.RegionFilter, g.IncludeFilter, g.ExcludeFilter, g.FilterRegex)
+	return BuildRouteFilter(g)
+}
+
+// BuildRouteFilter compiles a group's full node selection.
+//
+// The primary control is SelectionMode over exact node names. In "include" mode
+// those names become the include side, anchored and escaped (`^(A|B)$`), so a
+// node called "HK.01" matches only itself and not "HKX01". In "exclude" mode they
+// become an extra alternative on the exclude side. The advanced keyword/regex
+// filters still apply: the exclude side always, and the include side in "all" and
+// "exclude" modes (in "include" mode the exact list is the include side).
+//
+// An exact node list is deliberately NOT written into a group's `proxies:`. mihomo
+// refuses to let a group name a provider's nodes there; it only filters them
+// through `filter`/`exclude-filter` on a `use:` group, which is what this produces.
+func BuildRouteFilter(g config.RouteGroupSpec) (*NodeFilter, error) {
+	advInc := buildIncludeRegex(g.RegionFilter, g.IncludeFilter, g.FilterRegex)
+	advExc := buildExcludeRegex(g.ExcludeFilter, g.FilterRegex)
+
+	var include, exclude string
+	switch g.SelectionMode {
+	case config.SelectionInclude:
+		include = anchoredNodeRegex(g.SelectedNodes)
+		exclude = advExc
+	case config.SelectionExclude:
+		include = advInc
+		exclude = joinAlternation(advExc, anchoredNodeRegex(g.SelectedNodes))
+	default: // all / unset
+		include = advInc
+		exclude = advExc
+	}
+
+	f := &NodeFilter{Include: include, Exclude: exclude}
+	if include != "" {
+		re, err := regexp.Compile(include)
+		if err != nil {
+			return nil, fmt.Errorf("include filter %q: %w", include, err)
+		}
+		f.inc = re
+	}
+	if exclude != "" {
+		re, err := regexp.Compile(exclude)
+		if err != nil {
+			return nil, fmt.Errorf("exclude filter %q: %w", exclude, err)
+		}
+		f.exc = re
+	}
+	return f, nil
+}
+
+// anchoredNodeRegex turns exact node names into `^(A|B)$` with each name escaped,
+// so a name is matched literally and only in full.
+func anchoredNodeRegex(names []string) string {
+	alts := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		alts = append(alts, regexp.QuoteMeta(name))
+	}
+	if len(alts) == 0 {
+		return ""
+	}
+	return "^(" + strings.Join(alts, "|") + ")$"
+}
+
+// joinAlternation merges two regex fragments as alternatives, tolerating either
+// being empty.
+func joinAlternation(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return "(" + a + ")|(" + b + ")"
+	}
 }
 
 // ProviderNodePoolFromNames selects, from a flat list of proxy names (e.g. the

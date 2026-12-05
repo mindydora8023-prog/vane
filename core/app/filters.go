@@ -1,12 +1,13 @@
 package app
 
-// Route-group node filters: the preview the editor calls as a user types, the save
-// that follows it, and the one number the two share.
+// Route-group node selection: the primary mode (all / include / exclude) over exact
+// node names, the advanced keyword/regex filters folded on top, the live preview the
+// editor calls as a user ticks boxes, and the save that refuses an empty selection.
 //
-// The preview compiles the same NodeFilter the compiler writes, so "the preview
-// says 12 nodes" and "the engine kept 12 nodes" are the same statement. A known
-// zero-hit selection is refused here as well as in the UI, because a client is not
-// where a config that empties a group should be stopped.
+// The preview compiles the same filter the compiler writes, so "the preview says 12
+// nodes" and "the engine kept 12 nodes" are one statement. An exact node list is
+// never written into a group's `proxies:` (mihomo rejects provider nodes there); it
+// becomes an anchored `^(A|B)$` on the group's `filter`/`exclude-filter`.
 
 import (
 	"context"
@@ -21,13 +22,9 @@ import (
 	"github.com/vane-proxy/vane/core/routes"
 )
 
-// groupNodePool returns the node names a proxy group currently governs.
-//
-// The source is the group's automatic outbound in the engine's proxy table: for a
-// `use` group its `all` list is exactly the provider nodes that passed the stored
-// filter, with their suffixes. Reading it is more reliable than a per-provider map,
-// whose suffix match can lag a reload, and it needs no live provider query.
-func groupNodePool(proxies engine.Proxies, groupID string) ([]string, bool) {
+// groupNodePoolFromTable is the fallback pool: the nodes a group's automatic
+// outbound currently governs, read from the engine's proxy table.
+func groupNodePoolFromTable(proxies engine.Proxies, groupID string) ([]string, bool) {
 	if proxies == nil {
 		return nil, false
 	}
@@ -48,14 +45,20 @@ func groupNodePool(proxies engine.Proxies, groupID string) ([]string, bool) {
 	return out, true
 }
 
-// matchedNodeCount is how many of a group's pooled nodes its stored filter keeps.
-func matchedNodeCount(g config.RouteGroupSpec, proxies engine.Proxies) int {
+// poolForGroup is a group's full node pool: every node its participating providers
+// hold, before the group's selection narrows it. The per-provider cache is the
+// unfiltered source; the proxy table's group list is the fallback.
+func poolForGroup(shared config.SharedConfig, nodes map[string][]string, proxies engine.Proxies, g config.RouteGroupSpec) ([]string, bool) {
+	if pool, known := routes.ProviderNodePool(shared, nodes, g.ProviderFilter); known {
+		return pool, true
+	}
+	return groupNodePoolFromTable(proxies, g.ID)
+}
+
+// matchedNodeCount is how many of a pool the group's stored filter keeps.
+func matchedNodeCount(g config.RouteGroupSpec, pool []string) int {
 	filter, err := routes.NodeFilterFor(g)
 	if err != nil {
-		return 0
-	}
-	pool, known := groupNodePool(proxies, g.ID)
-	if !known {
 		return 0
 	}
 	matched := 0
@@ -67,27 +70,42 @@ func matchedNodeCount(g config.RouteGroupSpec, proxies engine.Proxies) int {
 	return matched
 }
 
-// PreviewRouteFilter reports what a draft filter would select right now.
-func (a *App) PreviewRouteFilter(req api.RouteFilterPreviewRequest) api.RouteFilterPreview {
-	shared := a.store.Shared()
-	// The legacy region allow list on the group still narrows the include side, so
-	// it is merged in exactly as the compiler does.
-	var regions []string
-	if req.GroupID != "" {
-		if g, ok := shared.GroupByID(req.GroupID); ok {
-			regions = g.RegionFilter
+// draftGroup builds a RouteGroupSpec from a preview request plus the stored group's
+// legacy region list, so the draft compiles exactly as it would be saved.
+func draftGroup(shared config.SharedConfig, groupID string, req api.RouteFilterPreviewRequest) config.RouteGroupSpec {
+	g := config.RouteGroupSpec{
+		ID:            groupID,
+		SelectionMode: req.SelectionMode,
+		SelectedNodes: req.SelectedNodes,
+		IncludeFilter: req.IncludeFilter,
+		ExcludeFilter: req.ExcludeFilter,
+		FilterRegex:   req.FilterRegex,
+	}
+	if groupID != "" {
+		if stored, ok := shared.GroupByID(groupID); ok {
+			g.RegionFilter = stored.RegionFilter
 		}
 	}
+	return g
+}
 
-	filter, err := routes.BuildNodeFilter(regions, req.IncludeFilter, req.ExcludeFilter, req.FilterRegex)
+// PreviewRouteFilter reports what a draft selection would pick right now, and which
+// of the ticked nodes no longer exist.
+func (a *App) PreviewRouteFilter(req api.RouteFilterPreviewRequest) api.RouteFilterPreview {
+	shared := a.store.Shared()
+	g := draftGroup(shared, req.GroupID, req)
+
+	filter, err := routes.BuildRouteFilter(g)
 	if err != nil {
-		return api.RouteFilterPreview{Sample: []string{}, Error: err.Error()}
+		return api.RouteFilterPreview{Sample: []string{}, Missing: []string{}, Error: err.Error()}
 	}
 
 	pool, known := a.previewPool(req.GroupID, req.ProviderFilter)
 	sample := []string{}
 	matched := 0
+	present := make(map[string]bool, len(pool))
 	for _, name := range pool {
+		present[name] = true
 		if filter.Matches(name) {
 			matched++
 			if len(sample) < 8 {
@@ -95,47 +113,64 @@ func (a *App) PreviewRouteFilter(req api.RouteFilterPreviewRequest) api.RouteFil
 			}
 		}
 	}
+	missing := []string{}
+	for _, name := range req.SelectedNodes {
+		if !present[name] {
+			missing = append(missing, name)
+		}
+	}
 	return api.RouteFilterPreview{
 		Total:   len(pool),
 		Matched: matched,
 		Sample:  sample,
 		Known:   known,
+		Missing: missing,
 	}
 }
 
-// previewPool is the node names a preview measures against: the group's own nodes
-// from the live proxy table, or the cached per-provider map when the engine cannot
-// be read.
+// previewPool is the node names a preview measures against.
 func (a *App) previewPool(groupID string, providerFilter []string) ([]string, bool) {
 	a.mu.RLock()
 	controller := a.controller
 	nodes := a.providerNodes
 	a.mu.RUnlock()
 
+	g := config.RouteGroupSpec{ID: groupID, ProviderFilter: providerFilter}
+	if pool, known := routes.ProviderNodePool(a.store.Shared(), nodes, providerFilter); known {
+		return pool, true
+	}
 	if controller != nil && groupID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if proxies, err := controller.GetProxies(ctx); err == nil {
-			if pool, known := groupNodePool(proxies, groupID); known {
+			if pool, known := groupNodePoolFromTable(proxies, g.ID); known {
 				return pool, true
 			}
 		}
 	}
-	return routes.ProviderNodePool(a.store.Shared(), nodes, providerFilter)
+	return nil, false
 }
 
-// SetRouteFilters saves a group's node filters, refusing a config that would empty
-// the group when the pool is known.
+// SetRouteFilters saves a group's node selection, refusing a config that would
+// empty the group or an include list with nothing valid selected.
 func (a *App) SetRouteFilters(groupID string, req api.RouteFilterRequest) error {
-	// A bad regex is refused before the store is touched; the compiler would only
-	// warn and drop it, which is right for a config that already exists but wrong
-	// for one a user is saved from.
-	if _, err := routes.BuildNodeFilter(nil, req.IncludeFilter, req.ExcludeFilter, req.FilterRegex); err != nil {
+	g := config.RouteGroupSpec{
+		ID:            groupID,
+		SelectionMode: req.SelectionMode,
+		SelectedNodes: req.SelectedNodes,
+		IncludeFilter: req.IncludeFilter,
+		ExcludeFilter: req.ExcludeFilter,
+		FilterRegex:   req.FilterRegex,
+	}
+	// A bad regex is refused before the store is touched.
+	if _, err := routes.BuildRouteFilter(g); err != nil {
 		return err
 	}
 
 	preview := a.PreviewRouteFilter(api.RouteFilterPreviewRequest{
 		GroupID:        groupID,
+		SelectionMode:  req.SelectionMode,
+		SelectedNodes:  req.SelectedNodes,
 		IncludeFilter:  req.IncludeFilter,
 		ExcludeFilter:  req.ExcludeFilter,
 		FilterRegex:    req.FilterRegex,
@@ -144,9 +179,24 @@ func (a *App) SetRouteFilters(groupID string, req api.RouteFilterRequest) error 
 	if preview.Error != "" {
 		return errors.New(preview.Error)
 	}
-	hasFilter := strings.TrimSpace(req.IncludeFilter) != "" || strings.TrimSpace(req.ExcludeFilter) != ""
-	if hasFilter && preview.Known && preview.Total > 0 && preview.Matched == 0 {
-		return fmt.Errorf("筛选命中 0 个节点（共 %d 个），请调整关键词后再保存", preview.Total)
+
+	mode := req.SelectionMode
+	if mode == "" {
+		mode = config.SelectionAll
+	}
+	if mode == config.SelectionInclude && len(normaliseList(req.SelectedNodes)) == 0 {
+		return errors.New("只选模式请至少勾选一个节点")
+	}
+	if preview.Known && preview.Total > 0 && preview.Matched == 0 {
+		if mode == config.SelectionInclude {
+			return errors.New("所勾选节点均已失效，请重新选择或清理后再保存")
+		}
+		if mode == config.SelectionExclude && len(req.SelectedNodes) >= preview.Total {
+			return fmt.Errorf("排除后没有剩余节点（共 %d 个）", preview.Total)
+		}
+		if strings.TrimSpace(req.IncludeFilter) != "" || strings.TrimSpace(req.ExcludeFilter) != "" {
+			return fmt.Errorf("筛选命中 0 个节点（共 %d 个），请调整后再保存", preview.Total)
+		}
 	}
 
 	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
@@ -154,6 +204,8 @@ func (a *App) SetRouteFilters(groupID string, req api.RouteFilterRequest) error 
 			if c.RouteGroups[i].ID != groupID {
 				continue
 			}
+			c.RouteGroups[i].SelectionMode = mode
+			c.RouteGroups[i].SelectedNodes = normaliseList(req.SelectedNodes)
 			c.RouteGroups[i].IncludeFilter = strings.TrimSpace(req.IncludeFilter)
 			c.RouteGroups[i].ExcludeFilter = strings.TrimSpace(req.ExcludeFilter)
 			c.RouteGroups[i].FilterRegex = req.FilterRegex
@@ -185,3 +237,4 @@ func normaliseList(list []string) []string {
 	}
 	return out
 }
+

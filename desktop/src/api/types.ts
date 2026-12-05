@@ -183,7 +183,13 @@ export interface RouteView {
   ruleSets: RuleSetView[]
   builtin: boolean
   failedNodes: number
-  /** The node selectors the user typed; filterRegex makes them raw expressions. */
+  /** "all" | "include" | "exclude": the primary node-picking model. */
+  selectionMode: string
+  /** Exact node names picked in include/exclude mode. */
+  selectedNodes: string[]
+  /** Every node the group's providers hold, before selection narrows it. */
+  poolNodes: NodeView[]
+  /** The advanced selectors; filterRegex makes them raw expressions. */
   includeFilter: string
   excludeFilter: string
   filterRegex: boolean
@@ -566,24 +572,28 @@ export interface ProviderImportRequest {
   content: string
 }
 
-/** Updates one group's node selection scope and filters. */
+/** Updates one group's node selection. */
 export interface RouteFilterRequest {
+  selectionMode?: string
+  selectedNodes?: string[]
   includeFilter?: string
   excludeFilter?: string
   filterRegex?: boolean
   providerFilter?: string[]
 }
 
-/** Asks what a draft filter would select, before saving it. */
+/** Asks what a draft selection would pick, before saving it. */
 export interface RouteFilterPreviewRequest {
   groupId?: string
+  selectionMode?: string
+  selectedNodes?: string[]
   includeFilter?: string
   excludeFilter?: string
   filterRegex?: boolean
   providerFilter?: string[]
 }
 
-/** How many nodes a draft filter matches, with a sample. */
+/** How many nodes a draft selection matches, with a sample and stale names. */
 export interface RouteFilterPreview {
   total: number
   matched: number
@@ -591,6 +601,8 @@ export interface RouteFilterPreview {
   sample: string[]
   /** False when the engine has reported no nodes yet. */
   known: boolean
+  /** Selected names not in the current pool (stale). */
+  missing: string[]
   error?: string
 }
 

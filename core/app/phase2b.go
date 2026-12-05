@@ -12,6 +12,7 @@ package app
 // struct, not in a file per read), and the approval list comes from a mutex-guarded map.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -329,7 +330,12 @@ func (a *App) hydrateSyncedAssets(ctx context.Context) {
 		if !p.Enabled || p.FileName == "" {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(providersDir, p.FileName)); err == nil {
+		dest := filepath.Join(providersDir, p.FileName)
+		// A file that is already here is the user's own copy and is left alone -
+		// except for an imported-file provider whose payload is authoritative: that
+		// one is compared by bytes and overwritten when it differs, so a same-name
+		// update and an Undo both leave disk and shared.json in agreement.
+		if _, statErr := os.Stat(dest); statErr == nil && !(p.Kind == config.ProviderFile && p.LocalPayload != "") {
 			continue
 		}
 
@@ -360,12 +366,16 @@ func (a *App) hydrateSyncedAssets(ctx context.Context) {
 			if p.LocalPayload == "" {
 				continue
 			}
-			if err := provider.Save(providersDir, p.FileName, []byte(p.LocalPayload)); err != nil {
+			desired := []byte(p.LocalPayload)
+			if existing, readErr := os.ReadFile(dest); readErr == nil && bytes.Equal(existing, desired) {
+				continue
+			}
+			if err := provider.Save(providersDir, p.FileName, desired); err != nil {
 				a.opts.Log.Printf("sync: save imported file %s: %v", p.Name, err)
 				continue
 			}
 			count := 0
-			if inspected, err := provider.Inspect([]byte(p.LocalPayload)); err == nil {
+			if inspected, err := provider.Inspect(desired); err == nil {
 				count = inspected.NodeCount
 			}
 			metas[p.ID] = provider.Meta{ID: p.ID, NodeCount: count, Fetched: time.Now()}

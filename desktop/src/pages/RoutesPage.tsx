@@ -409,7 +409,7 @@ export function RoutesPage() {
               </div>
             </Section>
 
-            {selected.action === 'proxy' ? <NodeFilterEditor key={selected.id} route={selected} /> : null}
+            {selected.action === 'proxy' ? <NodeSelectionEditor key={selected.id} route={selected} /> : null}
 
             <Section
               title={`自定义规则（${selected.rules.length}）`}
@@ -707,15 +707,21 @@ function splitProviders(text: string): string[] {
 }
 
 /**
- * NodeFilterEditor edits a group's node selectors and previews the hit count live.
+ * NodeSelectionEditor is the primary way to pick a group's nodes: a mode switch
+ * (all / include / exclude) and a real checkbox list of the provider's nodes.
  *
- * A rule that hits zero nodes is not saved: an empty group is a group that carries
- * nothing, and the guard exists because "type a keyword and save" is a one-keystroke
- * mistake. The preview is the same compiler the engine uses, so the count shown is
- * the count enforced.
+ * The search box only filters the list for quick finding; "select all" and "invert"
+ * act on the current search result. The keyword/regex filters are still there, folded
+ * into an "advanced" section that stays closed by default. A ticked node a refresh
+ * removed is shown greyed as "已失效" with a one-click clear, and include mode with no
+ * valid tick refuses to save.
  */
-function NodeFilterEditor({ route }: { route: RouteView }) {
+function NodeSelectionEditor({ route }: { route: RouteView }) {
   const showToast = useUIStore((state) => state.showToast)
+  const [mode, setMode] = useState(route.selectionMode || 'all')
+  const [selected, setSelected] = useState<string[]>(route.selectedNodes)
+  const [search, setSearch] = useState('')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [include, setInclude] = useState(route.includeFilter)
   const [exclude, setExclude] = useState(route.excludeFilter)
   const [regex, setRegex] = useState(route.filterRegex)
@@ -723,12 +729,22 @@ function NodeFilterEditor({ route }: { route: RouteView }) {
   const [preview, setPreview] = useState<RouteFilterPreview | null>(null)
   const [saving, setSaving] = useState(false)
 
+  const pool = route.poolNodes
+  const poolNames = useMemo(() => new Set(pool.map((node) => node.name)), [pool])
+  const stale = useMemo(() => selected.filter((name) => !poolNames.has(name)), [selected, poolNames])
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return q ? pool.filter((node) => node.name.toLowerCase().includes(q)) : pool
+  }, [pool, search])
+
   useEffect(() => {
     let cancelled = false
     const timer = window.setTimeout(async () => {
       try {
         const result = await api.previewRouteFilter({
           groupId: route.id,
+          selectionMode: mode,
+          selectedNodes: selected,
           includeFilter: include,
           excludeFilter: exclude,
           filterRegex: regex,
@@ -743,25 +759,44 @@ function NodeFilterEditor({ route }: { route: RouteView }) {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [route.id, include, exclude, regex, providers])
+  }, [route.id, mode, selected, include, exclude, regex, providers])
 
-  const hasFilter = include.trim() !== '' || exclude.trim() !== ''
-  const emptyBlocked = !!preview && preview.known && preview.total > 0 && preview.matched === 0 && hasFilter
+  const toggle = (name: string) =>
+    setSelected((prev) => (prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]))
+  const selectVisible = () => setSelected((prev) => Array.from(new Set([...prev, ...filtered.map((n) => n.name)])))
+  const invertVisible = () =>
+    setSelected((prev) => {
+      const set = new Set(prev)
+      for (const node of filtered) {
+        if (set.has(node.name)) set.delete(node.name)
+        else set.add(node.name)
+      }
+      return Array.from(set)
+    })
+  const clearStale = () => setSelected((prev) => prev.filter((name) => poolNames.has(name)))
+
+  const validSelected = selected.filter((name) => poolNames.has(name))
+  const zeroHit = !!preview && preview.known && preview.total > 0 && preview.matched === 0
+  const hasNarrowing = mode !== 'all' || include.trim() !== '' || exclude.trim() !== ''
+  const includeEmpty = mode === 'include' && validSelected.length === 0
+  const blocked = includeEmpty || (zeroHit && hasNarrowing)
 
   const save = async () => {
-    if (emptyBlocked) {
-      showToast('error', '筛选命中 0 个节点，禁止保存')
+    if (blocked) {
+      showToast('error', includeEmpty ? '只选模式请至少勾选一个有效节点' : '当前选择命中 0 个节点，禁止保存')
       return
     }
     setSaving(true)
     try {
       await api.setRouteFilters(route.id, {
+        selectionMode: mode,
+        selectedNodes: selected,
         includeFilter: include,
         excludeFilter: exclude,
         filterRegex: regex,
         providerFilter: splitProviders(providers),
       })
-      showToast('ok', '节点筛选已保存')
+      showToast('ok', '节点选择已保存')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '保存失败')
     } finally {
@@ -769,66 +804,161 @@ function NodeFilterEditor({ route }: { route: RouteView }) {
     }
   }
 
+  const modeLabel: Record<string, string> = { all: '全部节点', include: '只选节点', exclude: '排除节点' }
+
   return (
     <Section
-      title="节点筛选"
-      right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>只选 / 排除 · 命中预览</span>}
+      title="节点选择"
+      right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>勾选式 · 实时命中预览</span>}
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>只选</span>
-          <input
-            style={{ ...inputStyle, flex: '1 1 auto' }}
-            placeholder="关键词，空格或逗号分隔，例如 香港 hk 日本"
-            value={include}
-            spellCheck={false}
-            onChange={(event) => setInclude(event.target.value)}
-          />
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', border: '1px solid var(--border)', borderRadius: 4, overflow: 'hidden' }}>
+            {(['all', 'include', 'exclude'] as const).map((value) => {
+              const active = mode === value
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setMode(value)}
+                  style={{
+                    padding: '3px 12px',
+                    fontSize: 11,
+                    border: 'none',
+                    borderRight: value === 'exclude' ? 'none' : '1px solid var(--border)',
+                    background: active ? 'var(--accent-soft)' : 'transparent',
+                    color: active ? 'var(--accent)' : 'var(--text-muted)',
+                    fontWeight: active ? 600 : 400,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {modeLabel[value]}
+                </button>
+              )
+            })}
+          </div>
+          {mode !== 'all' ? (
+            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
+              {mode === 'include' ? '仅使用勾选的节点' : '勾选的节点将被排除'}
+              {' · '}已勾选 {validSelected.length}
+            </span>
+          ) : (
+            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>使用所有参与来源的节点</span>
+          )}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>排除</span>
-          <input
-            style={{ ...inputStyle, flex: '1 1 auto' }}
-            placeholder="例如 剩余流量 到期 官网"
-            value={exclude}
-            spellCheck={false}
-            onChange={(event) => setExclude(event.target.value)}
-          />
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>来源</span>
-          <input
-            style={{ ...inputStyle, flex: '1 1 auto' }}
-            placeholder="限定参与的 Provider（可留空=全部）"
-            value={providers}
-            spellCheck={false}
-            onChange={(event) => setProviders(event.target.value)}
-          />
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer' }}>
-            <input type="checkbox" checked={regex} onChange={(event) => setRegex(event.target.checked)} />
-            正则模式
-          </label>
-        </div>
+
+        {mode !== 'all' ? (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <input
+                style={{ ...inputStyle, flex: '0 1 220px' }}
+                placeholder="搜索节点名…"
+                value={search}
+                spellCheck={false}
+                onChange={(event) => setSearch(event.target.value)}
+              />
+              <Button small onClick={selectVisible}>全选当前</Button>
+              <Button small onClick={invertVisible}>反选当前</Button>
+              {stale.length > 0 ? (
+                <Button small variant="danger" onClick={clearStale}>
+                  清理 {stale.length} 个已失效
+                </Button>
+              ) : null}
+              <span style={{ flex: '1 1 auto' }} />
+              <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
+                共 {pool.length} 节点 · 当前显示 {filtered.length}
+              </span>
+            </div>
+
+            <div
+              style={{
+                maxHeight: 220,
+                overflowY: 'auto',
+                border: '1px solid var(--border)',
+                borderRadius: 4,
+              }}
+            >
+              {stale.map((name) => (
+                <label
+                  key={`stale:${name}`}
+                  style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 8px', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}
+                >
+                  <input type="checkbox" checked onChange={() => toggle(name)} />
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)', textDecoration: 'line-through', flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {name}
+                  </span>
+                  <Pill colour="var(--warn)">已失效</Pill>
+                </label>
+              ))}
+              {filtered.length === 0 ? (
+                <div style={{ padding: '8px', fontSize: 11, color: 'var(--text-faint)' }}>
+                  {pool.length === 0 ? '引擎尚未上报节点，稍后刷新。' : '没有匹配的节点'}
+                </div>
+              ) : (
+                filtered.map((node) => (
+                  <label
+                    key={node.name}
+                    style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 8px', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}
+                  >
+                    <input type="checkbox" checked={selected.includes(node.name)} onChange={() => toggle(node.name)} />
+                    <span className="mono" style={{ fontSize: 11, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {node.name}
+                    </span>
+                    {node.failed ? <Pill colour="var(--danger)">失败</Pill> : null}
+                    <span className="tnum" style={{ fontSize: 10, color: node.delay > 0 ? 'var(--ok)' : 'var(--text-faint)' }}>
+                      {node.delay > 0 ? `${node.delay}ms` : '—'}
+                    </span>
+                  </label>
+                ))
+              )}
+            </div>
+          </>
+        ) : null}
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           {preview?.error ? (
             <span style={{ fontSize: 11, color: 'var(--danger)' }}>规则无效：{preview.error}</span>
           ) : preview ? (
-            <span style={{ fontSize: 11, color: emptyBlocked ? 'var(--danger)' : 'var(--text-muted)' }}>
+            <span style={{ fontSize: 11, color: blocked ? 'var(--danger)' : 'var(--text-muted)' }}>
               {preview.known
                 ? `命中 ${preview.matched} / ${preview.total} 个节点`
                 : '引擎尚未上报节点，暂无法预览'}
-              {preview.known && preview.sample.length > 0 ? ` · 示例：${preview.sample.slice(0, 5).join('、')}` : ''}
-              {emptyBlocked ? ' · 命中为 0，禁止保存' : ''}
+              {preview.missing.length > 0 ? ` · 失效 ${preview.missing.length}` : ''}
+              {blocked ? (includeEmpty ? ' · 只选 0 个有效节点，禁止保存' : ' · 命中为 0，禁止保存') : ''}
             </span>
           ) : (
-            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>输入关键词后实时预览命中节点</span>
+            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>勾选后实时预览命中节点</span>
           )}
           <span style={{ flex: '1 1 auto' }} />
-          <Button small disabled={saving || emptyBlocked} onClick={() => void save()}>
-            {saving ? '保存中…' : '保存筛选'}
+          <Button small variant="ghost" onClick={() => setAdvancedOpen((open) => !open)}>
+            {advancedOpen ? '收起高级匹配' : '高级匹配'}
+          </Button>
+          <Button small disabled={saving || blocked} onClick={() => void save()}>
+            {saving ? '保存中…' : '保存节点选择'}
           </Button>
         </div>
+
+        {advancedOpen ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
+            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>高级匹配（关键词/正则），在勾选结果之上进一步收窄</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>只选</span>
+              <input style={{ ...inputStyle, flex: '1 1 auto' }} placeholder="关键词，空格或逗号分隔" value={include} spellCheck={false} onChange={(event) => setInclude(event.target.value)} />
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>排除</span>
+              <input style={{ ...inputStyle, flex: '1 1 auto' }} placeholder="例如 剩余流量 到期 官网" value={exclude} spellCheck={false} onChange={(event) => setExclude(event.target.value)} />
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>来源</span>
+              <input style={{ ...inputStyle, flex: '1 1 auto' }} placeholder="限定参与的 Provider（可留空=全部）" value={providers} spellCheck={false} onChange={(event) => setProviders(event.target.value)} />
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer' }}>
+                <input type="checkbox" checked={regex} onChange={(event) => setRegex(event.target.checked)} />
+                正则模式
+              </label>
+            </div>
+          </div>
+        ) : null}
       </div>
     </Section>
   )

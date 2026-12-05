@@ -170,6 +170,8 @@ class VaneApiClient(endpoint: String, private val token: String) {
      */
     fun previewRouteFilter(
         groupId: String,
+        selectionMode: String,
+        selectedNodes: List<String>,
         includeFilter: String,
         excludeFilter: String,
         filterRegex: Boolean,
@@ -177,6 +179,8 @@ class VaneApiClient(endpoint: String, private val token: String) {
     ): RouteFilterPreview {
         val body = JSONObject()
             .put("groupId", groupId)
+            .put("selectionMode", selectionMode)
+            .put("selectedNodes", org.json.JSONArray(selectedNodes))
             .put("includeFilter", includeFilter)
             .put("excludeFilter", excludeFilter)
             .put("filterRegex", filterRegex)
@@ -186,12 +190,16 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     fun setRouteFilters(
         groupId: String,
+        selectionMode: String,
+        selectedNodes: List<String>,
         includeFilter: String,
         excludeFilter: String,
         filterRegex: Boolean,
         providerFilter: List<String>,
     ) {
         val body = JSONObject()
+            .put("selectionMode", selectionMode)
+            .put("selectedNodes", org.json.JSONArray(selectedNodes))
             .put("includeFilter", includeFilter)
             .put("excludeFilter", excludeFilter)
             .put("filterRegex", filterRegex)

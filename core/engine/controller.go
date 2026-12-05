@@ -168,6 +168,37 @@ func (c *Controller) GetProxies(ctx context.Context) (Proxies, error) {
 	return body.Proxies, nil
 }
 
+// ProviderProxies maps a provider name (the staged file's stem) to the node
+// names it currently holds, after any override suffix. This is the authoritative
+// "which nodes exist" view for a provider: the flat /proxies table does not
+// always expose provider nodes as top-level entries.
+type ProviderProxies map[string][]string
+
+// GetProviderProxies reads the per-provider node lists.
+func (c *Controller) GetProviderProxies(ctx context.Context) (ProviderProxies, error) {
+	var body struct {
+		Providers map[string]struct {
+			Proxies []struct {
+				Name string `json:"name"`
+			} `json:"proxies"`
+		} `json:"providers"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/providers/proxies", nil, &body); err != nil {
+		return nil, err
+	}
+	out := ProviderProxies{}
+	for name, p := range body.Providers {
+		names := make([]string, 0, len(p.Proxies))
+		for _, node := range p.Proxies {
+			if node.Name != "" {
+				names = append(names, node.Name)
+			}
+		}
+		out[name] = names
+	}
+	return out, nil
+}
+
 // GetProxy reads one entry.
 func (c *Controller) GetProxy(ctx context.Context, name string) (Proxy, error) {
 	var p Proxy

@@ -95,8 +95,12 @@ foreach ($name in @('vane-desktop.exe', 'vane-core.exe', 'vane.exe')) {
     }
 }
 $resSrc = Join-Path $Source 'resources'
+# Compute the relative path by string subtraction rather than [IO.Path]::GetRelativePath,
+# which does not exist on Windows PowerShell 5.1's .NET Framework. This works on both
+# 5.1 and pwsh 7, which is the point: the script must run from either shell.
+$resRoot = (Resolve-Path -LiteralPath $resSrc).Path.TrimEnd('\')
 Get-ChildItem -LiteralPath $resSrc -Recurse -File | ForEach-Object {
-    $rel = 'resources\' + [IO.Path]::GetRelativePath($resSrc, $_.FullName)
+    $rel = 'resources\' + $_.FullName.Substring($resRoot.Length).TrimStart('\')
     $plan += [pscustomobject]@{ Relative = $rel; Src = $_.FullName; Dst = (Join-Path $dest $rel) }
 }
 

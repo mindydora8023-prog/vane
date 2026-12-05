@@ -174,6 +174,40 @@ func TestHydrateSyncedAssetsMaterializesImportedFile(t *testing.T) {
 	}
 }
 
+// An imported file whose payload changed must be overwritten by bytes, not skipped
+// because a file of that name already exists - otherwise a same-name update (or an
+// Undo) leaves the staged file and shared.json disagreeing.
+func TestHydrateOverwritesImportedFileWhenPayloadDiffers(t *testing.T) {
+	a := androidApp(t)
+	providersDir := filepath.Join(a.opts.DataDir, "providers")
+	if err := os.MkdirAll(providersDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(providersDir, "p-local.yaml"), []byte("proxies:\n  - { name: OLD, type: ss }\n"), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	newPayload := "proxies:\n  - { name: NEW, type: ss, server: 192.0.2.9, port: 443 }\n"
+
+	incoming := config.DefaultShared()
+	incoming.Providers = []config.ProviderSpec{{
+		ID: "p-local", Name: "本地文件", Kind: config.ProviderFile,
+		FileName: "p-local.yaml", Enabled: true, LocalPayload: newPayload,
+	}}
+	if err := a.store.ReplaceShared(incoming); err != nil {
+		t.Fatalf("ReplaceShared: %v", err)
+	}
+
+	a.hydrateSyncedAssets(context.Background())
+
+	got, err := os.ReadFile(filepath.Join(providersDir, "p-local.yaml"))
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(got) != newPayload {
+		t.Errorf("staged file was not overwritten by the payload:\n got: %q\nwant: %q", got, newPayload)
+	}
+}
+
 // syncProxyAddr must be empty whenever trying the proxy cannot work.
 //
 // Every request through a mixed port with no nodes costs a connect timeout and answers

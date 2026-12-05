@@ -206,6 +206,9 @@ data class Route(
     val lockWarning: String,
     val rules: List<Rule>,
     val targetUrl: String,
+    val selectionMode: String = "all",
+    val selectedNodes: List<String> = emptyList(),
+    val poolNodes: List<Node> = emptyList(),
     val includeFilter: String = "",
     val excludeFilter: String = "",
     val filterRegex: Boolean = false,
@@ -231,6 +234,9 @@ data class Route(
             lockWarning = json.optString("lockWarning", ""),
             rules = json.optJSONArray("rules").objects { Rule.from(it) },
             targetUrl = json.optString("targetUrl", ""),
+            selectionMode = json.optString("selectionMode", "all").ifEmpty { "all" },
+            selectedNodes = json.optJSONArray("selectedNodes").stringList(),
+            poolNodes = json.optJSONArray("poolNodes").objects { Node.from(it) },
             includeFilter = json.optString("includeFilter", ""),
             excludeFilter = json.optString("excludeFilter", ""),
             filterRegex = json.optBoolean("filterRegex", false),
@@ -246,6 +252,7 @@ data class RouteFilterPreview(
     val matched: Int,
     val sample: List<String>,
     val known: Boolean,
+    val missing: List<String>,
     val error: String,
 ) {
     /** A known zero-hit result is the state the editor must refuse to save. */
@@ -254,12 +261,13 @@ data class RouteFilterPreview(
 
     companion object {
         fun from(json: JSONObject?): RouteFilterPreview {
-            if (json == null) return RouteFilterPreview(0, 0, emptyList(), false, "")
+            if (json == null) return RouteFilterPreview(0, 0, emptyList(), false, emptyList(), "")
             return RouteFilterPreview(
                 total = json.optInt("total", 0),
                 matched = json.optInt("matched", 0),
                 sample = json.optJSONArray("sample").stringList(),
                 known = json.optBoolean("known", false),
+                missing = json.optJSONArray("missing").stringList(),
                 error = json.optString("error", ""),
             )
         }
