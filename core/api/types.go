@@ -207,6 +207,8 @@ type ProviderView struct {
 	HasImportedRouting bool `json:"hasImportedRouting"`
 	// UpdateHours is the automatic refresh interval, 0 for only by hand.
 	UpdateHours int `json:"updateHours"`
+	// DialerProxy optionally chains this provider's nodes through a group or node.
+	DialerProxy string `json:"dialerProxy,omitempty"`
 }
 
 // UsageView is a subscription's quota.
@@ -307,6 +309,8 @@ type NodeView struct {
 	// it. ExitSource says whether that was measured or guessed from the name.
 	ExitCountry string `json:"exitCountry,omitempty"`
 	ExitColo    string `json:"exitColo,omitempty"`
+	ExitIP      string `json:"exitIp,omitempty"`
+	ExitWarp    bool   `json:"exitWarp,omitempty"`
 	ExitSource  string `json:"exitSource,omitempty"`
 }
 
@@ -484,6 +488,19 @@ type ExitProbeRequest struct {
 	Node string `json:"node"`
 }
 
+// ExitBatchRequest asks to verify exit info for many nodes concurrently.
+type ExitBatchRequest struct {
+	GroupID string   `json:"groupId,omitempty"`
+	Nodes   []string `json:"nodes,omitempty"`
+	Force   bool     `json:"force,omitempty"`
+}
+
+// ExitBatchResult returns the batch exit probe outcomes.
+type ExitBatchResult struct {
+	Results []ExitProbeResult `json:"results"`
+	Failed  int               `json:"failed"`
+}
+
 // AppRuleRequest sends one program's traffic to one route group.
 type AppRuleRequest struct {
 	GroupID string `json:"groupId"`
@@ -566,6 +583,11 @@ type ConnectionsView struct {
 	Items     []ConnectionItem `json:"items"`
 }
 
+// ConnectionHistoryView is the recent connection history ledger (including short-lived & closed).
+type ConnectionHistoryView struct {
+	Items []monitor.ConnRecord `json:"items"`
+}
+
 // LogsView is the log list.
 type LogsView struct {
 	Items []monitor.LogEntry `json:"items"`
@@ -634,6 +656,7 @@ type ProviderRequest struct {
 	FileName    string              `json:"fileName,omitempty"`
 	Enabled     bool                `json:"enabled"`
 	UpdateHours int                 `json:"updateHours,omitempty"`
+	DialerProxy string              `json:"dialerProxy,omitempty"`
 }
 
 // ProviderPatch changes one provider.
@@ -641,6 +664,7 @@ type ProviderPatch struct {
 	Name        *string `json:"name,omitempty"`
 	Enabled     *bool   `json:"enabled,omitempty"`
 	UpdateHours *int    `json:"updateHours,omitempty"`
+	DialerProxy *string `json:"dialerProxy,omitempty"`
 }
 
 // ProviderImportRequest imports a local file as a file provider.
@@ -650,9 +674,10 @@ type ProviderPatch struct {
 // than saving a broken provider; on Android the picker never persists the
 // content:// URI, it reads once and sends this.
 type ProviderImportRequest struct {
-	Name     string `json:"name,omitempty"`
-	FileName string `json:"fileName"`
-	Content  string `json:"content"`
+	Name        string `json:"name,omitempty"`
+	FileName    string `json:"fileName"`
+	Content     string `json:"content"`
+	DialerProxy string `json:"dialerProxy,omitempty"`
 }
 
 // RouteFilterRequest updates one group's node selection scope and filters.

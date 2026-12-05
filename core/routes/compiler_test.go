@@ -438,3 +438,53 @@ func TestCompileStagedAssetsExist(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileChainedDialerProxyAndProbeListeners(t *testing.T) {
+	in := baseInput(t)
+	in.ProbePorts = []int{17911, 17912}
+	provDir := filepath.Join(in.WorkDir, "providers")
+	if err := os.MkdirAll(provDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	relayYAML := `proxies:
+  - { name: Relay-HK, type: ss, server: 192.0.2.10, port: 443, cipher: aes-128-gcm, password: secret }
+`
+	landingYAML := `proxies:
+  - { name: Clean-US, type: ss, server: 192.0.2.11, port: 443, cipher: aes-128-gcm, password: secret }
+`
+	if err := os.WriteFile(filepath.Join(provDir, "p-relay.yaml"), []byte(relayYAML), 0o600); err != nil {
+		t.Fatalf("write relay: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(provDir, "p-land.yaml"), []byte(landingYAML), 0o600); err != nil {
+		t.Fatalf("write landing: %v", err)
+	}
+
+	in.Shared.Providers = []config.ProviderSpec{
+		{
+			ID: "p-relay", Name: "Relay", Kind: config.ProviderSubscription,
+			FileName: "p-relay.yaml", Enabled: true,
+		},
+		{
+			ID: "p-land", Name: "Landing", Kind: config.ProviderFile,
+			FileName: "p-land.yaml", Enabled: true, Suffix: " · land",
+			DialerProxy: "group:default",
+		},
+	}
+
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	yaml := string(res.ConfigYAML)
+	if !strings.Contains(yaml, "dialer-proxy: vane-default") {
+		t.Fatalf("expected dialer-proxy: vane-default in compiled config:\n%s", yaml)
+	}
+	if !strings.Contains(yaml, "additional-suffix: ' · land'") && !strings.Contains(yaml, "additional-suffix: \" · land\"") && !strings.Contains(yaml, "additional-suffix:  · land") {
+		t.Fatalf("expected additional-suffix preserved alongside dialer-proxy:\n%s", yaml)
+	}
+	if !strings.Contains(yaml, "vane-probe-sel-0") || !strings.Contains(yaml, "vane-probe-0") {
+		t.Fatalf("expected probe listeners in compiled config:\n%s", yaml)
+	}
+	runMihomoTest(t, in, res)
+}
+

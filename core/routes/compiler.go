@@ -200,6 +200,9 @@ type CompileInput struct {
 	// talks to the official client, whose MagicDNS arrives on 100.100.100.100 through
 	// the machine's own routing rather than through an outbound here.
 	Tailscale *TailscaleEgress
+	// ProbePorts holds dedicated loopback HTTP listener ports for isolated per-node
+	// exit verification without interfering with user traffic.
+	ProbePorts []int
 }
 
 // GroupPlan is what the compiler did for one route group, for the UI to show.
@@ -360,6 +363,7 @@ type runtimeConfig struct {
 	Proxies     []map[string]any `yaml:"proxies,omitempty"`
 	ProxyGroups []outbound       `yaml:"proxy-groups"`
 	Rules       []string         `yaml:"rules"`
+	Listeners   []map[string]any `yaml:"listeners,omitempty"`
 	// Provider blocks are maps rather than typed structs because Vane's own
 	// entries and an imported config's entries share them: an imported config may
 	// use fields Vane does not model, and rewriting it into Vane's types would
@@ -599,6 +603,7 @@ func Compile(in CompileInput) (*CompileResult, error) {
 			cfg.Rules = append(head, cfg.Rules...)
 		}
 		res.RuleCount = len(cfg.Rules)
+		appendProbeListeners(&cfg, in.ProbePorts, mapKeysSorted(cfg.ProxyProviders), importedProxyNames(cfg.Proxies))
 	} else {
 		if err := buildVaneRouting(in, &cfg, res, tailnetRulesFor(tailnet)); err != nil {
 			return nil, err
@@ -869,6 +874,8 @@ func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult, t
 	}
 	cfg.Rules = append(rules, "MATCH,"+outboundFor(def))
 	res.RuleCount = len(cfg.Rules)
+
+	appendProbeListeners(cfg, in.ProbePorts, providerNames, nil)
 	return nil
 }
 
@@ -917,13 +924,32 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 	}
 	lazy := true
 
+	providerByName := make(map[string]config.ProviderSpec, len(in.Shared.Providers)*2)
+	for _, p := range in.Shared.Providers {
+		providerByName[p.ID] = p
+		if p.FileName != "" {
+			providerByName[ProviderNameFor(p.FileName)] = p
+		}
+	}
 	var use []string
+	var skippedChained []string
 	for _, name := range providerNames {
 		id := strings.TrimPrefix(name, "p-")
 		if len(g.ProviderFilter) > 0 && !contains(g.ProviderFilter, id) && !contains(g.ProviderFilter, name) {
 			continue
 		}
+		// Structural loop guard: a provider that dials out via this group must not
+		// appear inside this group's own outbound pool.
+		if p, ok := providerByName[name]; ok {
+			if _, dialGroup := resolveDialerProxy(p.DialerProxy, in.Shared); dialGroup == g.ID {
+				skippedChained = append(skippedChained, p.Name)
+				continue
+			}
+		}
 		use = append(use, name)
+	}
+	if len(skippedChained) > 0 && len(use) == 0 {
+		warnings = append(warnings, fmt.Sprintf("%s：关联订阅（%s）以当前组作为前置中转，已跳过以防止路由成环。", g.Name, strings.Join(skippedChained, "、")))
 	}
 	sort.Strings(use)
 
@@ -1099,12 +1125,19 @@ func enabledProviders(in CompileInput) (map[string]any, []string, error) {
 			// staged.
 			"path": "./providers/" + p.FileName,
 		}
+		override := map[string]any{}
 		if p.Suffix != "" {
 			// The suffix keeps one provider's "HK-01" from colliding with
 			// another's. No interval: Vane updates the file itself and reloads,
 			// where an interval would have the engine re-read it behind Vane's
 			// back.
-			entry["override"] = map[string]any{"additional-suffix": p.Suffix}
+			override["additional-suffix"] = p.Suffix
+		}
+		if dialer, _ := resolveDialerProxy(p.DialerProxy, shared); dialer != "" {
+			override["dialer-proxy"] = dialer
+		}
+		if len(override) > 0 {
+			entry["override"] = override
 		}
 		// Only a subscription ships banner lines beside its nodes: remaining traffic,
 		// the plan's expiry date, the operator's own site. Those parse as nodes and
@@ -1566,4 +1599,87 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return os.Rename(tmpName, dst)
+}
+
+// ProbeSelectorName returns the hidden mihomo selector outbound name for probe slot idx.
+func ProbeSelectorName(idx int) string {
+	return fmt.Sprintf("vane-probe-sel-%d", idx)
+}
+
+func resolveDialerProxy(raw string, shared config.SharedConfig) (outboundName, groupID string) {
+	spec := strings.TrimSpace(raw)
+	if spec == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(spec, "group:") {
+		gid := strings.TrimSpace(strings.TrimPrefix(spec, "group:"))
+		if gid == "" {
+			return "", ""
+		}
+		if g, ok := shared.GroupByID(gid); ok && g.Action == config.ActionProxy {
+			return OutboundSelector(gid), gid
+		}
+		return "", ""
+	}
+	if strings.HasPrefix(spec, "node:") {
+		node := strings.TrimSpace(strings.TrimPrefix(spec, "node:"))
+		if node != "" {
+			return node, ""
+		}
+		return "", ""
+	}
+	return spec, ""
+}
+
+func appendProbeListeners(cfg *runtimeConfig, ports []int, providerNames, topProxies []string) {
+	if len(ports) == 0 {
+		return
+	}
+	proxies := append([]string(nil), topProxies...)
+	if len(proxies) == 0 && len(providerNames) == 0 {
+		proxies = []string{"DIRECT"}
+	} else if !contains(proxies, "DIRECT") {
+		proxies = append(proxies, "DIRECT")
+	}
+	for i, port := range ports {
+		if port <= 0 {
+			continue
+		}
+		selName := ProbeSelectorName(i)
+		cfg.ProxyGroups = append(cfg.ProxyGroups, outbound{
+			Name:    selName,
+			Type:    "select",
+			Proxies: proxies,
+			Use:     providerNames,
+		})
+		cfg.Listeners = append(cfg.Listeners, map[string]any{
+			"name":   fmt.Sprintf("vane-probe-%d", i),
+			"type":   "http",
+			"listen": "127.0.0.1",
+			"port":   port,
+			"proxy":  selName,
+		})
+	}
+}
+
+func importedProxyNames(proxies []map[string]any) []string {
+	var names []string
+	for _, p := range proxies {
+		if name, ok := p["name"].(string); ok && name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func mapKeysSorted(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

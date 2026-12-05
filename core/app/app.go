@@ -11,11 +11,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,6 +130,10 @@ type App struct {
 	compileResult *routes.CompileResult
 	// providerNodes maps a provider id to the node names the engine reported.
 	providerNodes map[string][]string
+	// probePorts and probeSlots isolate per-node exit verification on dedicated listeners.
+	probePorts      []int
+	probeSlots      chan int
+	logStreamCancel context.CancelFunc
 	// instanceID identifies this run. It is generated once, at construction, so two
 	// cores - or the same core restarted - are never mistaken for one another.
 	instanceID string
@@ -407,6 +414,8 @@ func (a *App) startEngine(ctx context.Context) error {
 	devnetOverlay := a.devnetOverlay
 	a.mu.RUnlock()
 
+	probePorts := a.ensureProbePorts()
+
 	res, err := routes.Compile(routes.CompileInput{
 		Shared:            shared,
 		Local:             local,
@@ -422,6 +431,7 @@ func (a *App) startEngine(ctx context.Context) error {
 		TUNFileDescriptor: a.tunFileDescriptor(),
 		Platform:          a.opts.Platform,
 		Tailscale:         a.tailnetEgress(),
+		ProbePorts:        probePorts,
 	})
 	if err != nil {
 		return err
@@ -459,7 +469,8 @@ func (a *App) startEngine(ctx context.Context) error {
 	}
 
 	a.mu.Lock()
-	a.controller = engine.NewController(info.ControllerEndpoint, info.ControllerSecret)
+	ctrl := engine.NewController(info.ControllerEndpoint, info.ControllerSecret)
+	a.controller = ctrl
 	a.controllerAddr = info.ControllerEndpoint
 	a.controllerSecret = info.ControllerSecret
 	a.activeDriver = driver
@@ -469,6 +480,7 @@ func (a *App) startEngine(ctx context.Context) error {
 
 	// The engine lost its node names on a restart, so they are read back.
 	a.refreshProviderNodes(ctx)
+	a.startLogStream(ctrl)
 	return nil
 }
 
@@ -594,6 +606,30 @@ func (a *App) tick(now time.Time) {
 		cancel()
 		if connErr == nil {
 			conns = len(conn.Connections)
+			records := make([]monitor.ConnRecord, 0, len(conn.Connections))
+			for _, c := range conn.Connections {
+				rec := monitor.ConnRecord{
+					ID:          c.ID,
+					Upload:      c.Upload,
+					Download:    c.Download,
+					Chains:      c.Chains,
+					Rule:        c.Rule,
+					RulePayload: c.RulePayload,
+					Network:     c.Metadata.Network,
+					Host:        c.Metadata.Host,
+					DestIP:      c.Metadata.DestinationIP,
+					DestPort:    c.Metadata.DestinationPort,
+					Process:     c.Metadata.Process,
+					SourceIP:    c.Metadata.SourceIP,
+					RouteGroup:  monitor.RouteGroupFromChains(c.Chains),
+				}
+				if started, parseErr := time.Parse(time.RFC3339, c.Start); parseErr == nil {
+					rec.Started = started.UnixMilli()
+				}
+				records = append(records, rec)
+			}
+			a.mon.SyncLiveConnections(now, records)
+
 			// The engine reports cumulative bytes for this run, so a rate is the
 			// difference since the last reading. A closing connection takes its
 			// bytes out of the sum, which is why a negative difference reads as
@@ -885,6 +921,7 @@ func (a *App) Snapshot() *api.Snapshot {
 			ID: p.ID, Name: p.Name, Kind: p.Kind, Enabled: p.Enabled,
 			URL: p.URL, UpdateHours: p.UpdateHours,
 			HasImportedRouting: p.HasImportedRouting,
+			DialerProxy:        p.DialerProxy,
 		}
 		if meta, ok := metas[p.ID]; ok {
 			view.NodeCount = meta.NodeCount
@@ -1072,11 +1109,13 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 					}
 					// The probe's opinion, from the cache: a refusal is not a failure, and
 					// where the node exits is worth showing beside its delay.
-					refused, httpStatus, country, colo, source := a.nodeProbeView(g.ID, name)
+					refused, httpStatus, country, colo, ip, warp, source := a.nodeProbeView(g.ID, name)
 					node.Refused = refused
 					node.HTTPStatus = httpStatus
 					node.ExitCountry = country
 					node.ExitColo = colo
+					node.ExitIP = ip
+					node.ExitWarp = warp
 					node.ExitSource = source
 					if node.Failed {
 						view.FailedNodes++
@@ -1185,7 +1224,12 @@ func (a *App) stopActiveEngine(ctx context.Context) error {
 		driver = a.driver
 	}
 	running := a.controller != nil
+	cancelLogs := a.logStreamCancel
 	a.mu.RUnlock()
+
+	if cancelLogs != nil {
+		cancelLogs()
+	}
 
 	if running {
 		if err := driver.Stop(ctx); err != nil && !errors.Is(err, engine.ErrNotRunning) {
@@ -1198,6 +1242,7 @@ func (a *App) stopActiveEngine(ctx context.Context) error {
 	a.controllerAddr = ""
 	a.controllerSecret = ""
 	a.activeDriver = nil
+	a.logStreamCancel = nil
 	a.mu.Unlock()
 	return nil
 }
@@ -1683,6 +1728,7 @@ func (a *App) reload(ctx context.Context) error {
 		TUNFileDescriptor: a.tunFileDescriptor(),
 		Platform:          a.opts.Platform,
 		Tailscale:         a.tailnetEgress(),
+		ProbePorts:        a.ensureProbePorts(),
 	})
 	if err != nil {
 		return err
@@ -1796,6 +1842,13 @@ func (a *App) Shutdown(ctx context.Context) error {
 	a.shutdownOnce.Do(func() {
 		a.shuttingDown.Store(true)
 		close(a.shutdownCh)
+		a.mu.Lock()
+		cancelLogs := a.logStreamCancel
+		a.logStreamCancel = nil
+		a.mu.Unlock()
+		if cancelLogs != nil {
+			cancelLogs()
+		}
 		// A pending automatic sync is cancelled before anything else: it would write to
 		// a data directory that is being torn down.
 		a.stopAutoSync()
@@ -1866,4 +1919,98 @@ func randomToken() string {
 func shortHash(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:4])
+}
+
+func (a *App) ensureProbePorts() []int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.probePorts) > 0 {
+		return append([]int(nil), a.probePorts...)
+	}
+	count := 4
+	if a.isAndroid() {
+		count = 2
+	}
+	var ports []int
+	for i := 0; i < count; i++ {
+		addr, err := engine.PickFreeLoopbackAddr()
+		if err != nil {
+			continue
+		}
+		_, portStr, err := net.SplitHostPort(addr)
+		if err != nil {
+			continue
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port <= 0 {
+			continue
+		}
+		ports = append(ports, port)
+	}
+	if len(ports) > 0 {
+		a.probePorts = ports
+		a.probeSlots = make(chan int, len(ports))
+		for i := range ports {
+			a.probeSlots <- i
+		}
+	}
+	return append([]int(nil), a.probePorts...)
+}
+
+func (a *App) startLogStream(controller *engine.Controller) {
+	if controller == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.mu.Lock()
+	prev := a.logStreamCancel
+	a.logStreamCancel = cancel
+	a.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	go a.logStreamLoop(ctx, controller)
+}
+
+func (a *App) logStreamLoop(ctx context.Context, controller *engine.Controller) {
+	backoff := 500 * time.Millisecond
+	for {
+		if ctx.Err() != nil || a.shuttingDown.Load() {
+			return
+		}
+		err := controller.StreamLogs(ctx, "info", func(raw json.RawMessage) error {
+			var entry engine.LogEntry
+			if unmarshalErr := json.Unmarshal(raw, &entry); unmarshalErr != nil {
+				return nil
+			}
+			now := time.Now()
+			if entry.Payload != "" {
+				a.mon.PushLog(now, entry.Type, entry.Payload)
+				if rec, ok := monitor.ParseMihomoConnLog(entry.Payload); ok {
+					a.mon.RecordLogConnection(now, rec)
+				}
+			}
+			backoff = 500 * time.Millisecond
+			return nil
+		})
+		if ctx.Err() != nil || a.shuttingDown.Load() {
+			return
+		}
+		if err != nil {
+			a.opts.Log.Printf("log stream ended (%v); retrying", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.shutdownCh:
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 3*time.Second {
+			backoff *= 2
+			if backoff > 3*time.Second {
+				backoff = 3 * time.Second
+			}
+		}
+	}
 }

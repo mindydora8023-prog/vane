@@ -80,6 +80,8 @@ type App interface {
 	ProbeSpeed(ctx context.Context, groupID string) error
 	// ProbeExit asks where one node appears from.
 	ProbeExit(ctx context.Context, node string) (ExitProbeResult, error)
+	// ProbeExitBatch probes exit locations for a group or explicit node list.
+	ProbeExitBatch(ctx context.Context, req ExitBatchRequest) (ExitBatchResult, error)
 	// DevNetView summarises the machine's own network overlay.
 	DevNetView() DevNetView
 	// RefreshDevNet re-reads the machine's network and rebuilds the overlay.
@@ -209,6 +211,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/rules/", s.auth(s.handleRuleByID))
 	mux.HandleFunc("/v1/rulesets", s.auth(s.handleRuleSets))
 	mux.HandleFunc("/v1/rulesets/", s.auth(s.handleRuleSetByID))
+	mux.HandleFunc("/v1/connections/history", s.auth(s.handleConnectionHistory))
 	mux.HandleFunc("/v1/connections", s.auth(s.handleConnections))
 	mux.HandleFunc("/v1/connections/", s.auth(s.handleConnectionByID))
 	mux.HandleFunc("/v1/logs", s.auth(s.handleLogs))
@@ -219,6 +222,7 @@ func (s *Server) handler() http.Handler {
 	// Phase 2A: probing, the machine's own network, per-app routing, UWP loopback and
 	// the elevated service's state.
 	mux.HandleFunc("/v1/probe/speed", s.auth(s.handleProbeSpeed))
+	mux.HandleFunc("/v1/probe/exit/batch", s.auth(s.handleProbeExitBatch))
 	mux.HandleFunc("/v1/probe/exit", s.auth(s.handleProbeExit))
 	mux.HandleFunc("/v1/devnet", s.auth(s.handleDevNet))
 	mux.HandleFunc("/v1/devnet/refresh", s.auth(s.handleDevNetRefresh))
@@ -656,20 +660,41 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 
 // connectionItem maps the engine's connection onto the API's shape.
 func connectionItem(c engine.Connection) ConnectionItem {
+	chains := c.Chains
+	if chains == nil {
+		chains = []string{}
+	}
 	item := ConnectionItem{
 		ID: c.ID, Upload: c.Upload, Download: c.Download,
-		Chains: c.Chains, Rule: c.Rule, RulePayload: c.RulePayload,
+		Chains: chains, Rule: c.Rule, RulePayload: c.RulePayload,
 		Network: c.Metadata.Network, Host: c.Metadata.Host,
 		DestIP: c.Metadata.DestinationIP, DestPort: c.Metadata.DestinationPort,
 		Process: c.Metadata.Process, SourceIP: c.Metadata.SourceIP,
+		RouteGroup: monitor.RouteGroupFromChains(chains),
 	}
 	if started, err := time.Parse(time.RFC3339, c.Start); err == nil {
 		item.Started = started.UnixMilli()
 	}
-	if item.Chains == nil {
-		item.Chains = []string{}
-	}
 	return item
+}
+
+// handleConnectionHistory returns or clears the recent connection history ledger.
+func (s *Server) handleConnectionHistory(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if s.monitor == nil {
+			writeJSON(w, ConnectionHistoryView{Items: []monitor.ConnRecord{}})
+			return
+		}
+		writeJSON(w, ConnectionHistoryView{Items: nonNil(s.monitor.ConnHistory(0))})
+	case http.MethodDelete:
+		if s.monitor != nil {
+			s.monitor.ClearConnHistory()
+		}
+		writeJSON(w, OKResponse{OK: true})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "use GET or DELETE")
+	}
 }
 
 // handleConnectionByID closes one connection.

@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vane-proxy/vane/core/api"
@@ -25,6 +27,7 @@ import (
 	"github.com/vane-proxy/vane/core/engine"
 	"github.com/vane-proxy/vane/core/platform"
 	"github.com/vane-proxy/vane/core/probe"
+	"github.com/vane-proxy/vane/core/routes"
 	"github.com/vane-proxy/vane/core/service"
 )
 
@@ -653,15 +656,15 @@ func classifyDelayError(err error) probe.Status {
 	}
 }
 
-// ProbeExit asks where a node appears from.
+// ProbeExit asks where a node appears from, routing through an isolated probe
+// listener so user traffic and group selectors are never disturbed.
 func (a *App) ProbeExit(ctx context.Context, node string) (api.ExitProbeResult, error) {
 	node = strings.TrimSpace(node)
 	if node == "" {
 		return api.ExitProbeResult{}, errors.New("app: no node named")
 	}
 
-	proxyAddr := fmt.Sprintf("127.0.0.1:%d", a.mixedPort())
-	info, err := a.locator.Probe(ctx, node, proxyAddr)
+	info, err := a.probeNodeExit(ctx, node)
 	if err != nil {
 		// A failed probe still has an answer worth returning: the guess from the name,
 		// labelled as a guess.
@@ -670,6 +673,156 @@ func (a *App) ProbeExit(ctx context.Context, node string) (api.ExitProbeResult, 
 	}
 	a.broadcastSnapshot()
 	return exitProbeResult(node, info), nil
+}
+
+// ProbeExitBatch probes exit locations concurrently across isolated probe listeners.
+func (a *App) ProbeExitBatch(ctx context.Context, req api.ExitBatchRequest) (api.ExitBatchResult, error) {
+	a.mu.RLock()
+	controller := a.controller
+	engineErr := a.engineErr
+	probePorts := append([]int(nil), a.probePorts...)
+	a.mu.RUnlock()
+	if controller == nil || engineErr != "" {
+		return api.ExitBatchResult{}, errors.New("app: the engine is not running, so there is nothing to test")
+	}
+
+	nodes := a.collectBatchProbeNodes(req)
+	if len(nodes) == 0 {
+		return api.ExitBatchResult{Results: []api.ExitProbeResult{}}, nil
+	}
+
+	results := make([]api.ExitProbeResult, len(nodes))
+	var pending []int
+	for i, name := range nodes {
+		if !req.Force {
+			if cached, ok := a.locator.Cached(name); ok {
+				results[i] = exitProbeResult(name, cached)
+				continue
+			}
+		}
+		pending = append(pending, i)
+	}
+	if len(pending) == 0 {
+		return api.ExitBatchResult{Results: results}, nil
+	}
+
+	workers := len(probePorts)
+	if workers <= 0 {
+		workers = 1
+	}
+	if workers > len(pending) {
+		workers = len(pending)
+	}
+
+	jobs := make(chan int, len(pending))
+	for _, idx := range pending {
+		jobs <- idx
+	}
+	close(jobs)
+
+	var failed atomic.Int64
+	var done atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					failed.Add(1)
+					results[idx] = exitProbeResult(nodes[idx], a.locator.Guess(nodes[idx], nodes[idx]))
+					continue
+				}
+				info, err := a.probeNodeExit(ctx, nodes[idx])
+				if err != nil {
+					failed.Add(1)
+					results[idx] = exitProbeResult(nodes[idx], a.locator.Guess(nodes[idx], nodes[idx]))
+				} else {
+					results[idx] = exitProbeResult(nodes[idx], info)
+				}
+				if done.Add(1)%3 == 0 {
+					a.broadcastSnapshot()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	a.broadcastSnapshot()
+	return api.ExitBatchResult{
+		Results: results,
+		Failed:  int(failed.Load()),
+	}, nil
+}
+
+func (a *App) probeNodeExit(ctx context.Context, node string) (probe.ExitInfo, error) {
+	a.mu.RLock()
+	controller := a.controller
+	engineErr := a.engineErr
+	probePorts := append([]int(nil), a.probePorts...)
+	probeSlots := a.probeSlots
+	a.mu.RUnlock()
+
+	if controller != nil && engineErr == "" && len(probePorts) > 0 && probeSlots != nil {
+		var slot int
+		select {
+		case slot = <-probeSlots:
+			defer func() { probeSlots <- slot }()
+		case <-ctx.Done():
+			return probe.ExitInfo{Source: probe.SourceUnknown, At: time.Now().UnixMilli()}, ctx.Err()
+		}
+		if err := controller.SelectProxy(ctx, routes.ProbeSelectorName(slot), node); err == nil {
+			proxyAddr := fmt.Sprintf("127.0.0.1:%d", probePorts[slot])
+			return a.locator.ProbeDirect(ctx, node, proxyAddr)
+		}
+	}
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", a.mixedPort())
+	return a.locator.Probe(ctx, node, proxyAddr)
+}
+
+func (a *App) collectBatchProbeNodes(req api.ExitBatchRequest) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || name == "DIRECT" || name == "REJECT" || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	if len(req.Nodes) > 0 {
+		for _, n := range req.Nodes {
+			add(n)
+		}
+		return out
+	}
+
+	shared := a.store.Shared()
+	groups := shared.RouteGroups
+	if req.GroupID != "" {
+		if g, ok := shared.GroupByID(req.GroupID); ok {
+			groups = []config.RouteGroupSpec{g}
+		} else {
+			return nil
+		}
+	}
+	for _, g := range groups {
+		if g.Action != config.ActionProxy {
+			continue
+		}
+		filter, err := routes.NodeFilterFor(g)
+		if err != nil {
+			filter = nil
+		}
+		for _, n := range a.routeNodeNames(g) {
+			if filter != nil && !filter.IsEmpty() && !filter.Matches(n) {
+				continue
+			}
+			add(n)
+		}
+	}
+	return out
 }
 
 // exitProbeResult converts a probe result to the API's shape.
@@ -690,7 +843,7 @@ func exitProbeResult(node string, info probe.ExitInfo) api.ExitProbeResult {
 // It is called from Snapshot, so it must not touch the network: every value here comes
 // from a map or the locator's in-memory cache. The group is part of the key because the
 // same node can be usable for one route and refused by another.
-func (a *App) nodeProbeView(groupID, name string) (refused bool, httpStatus int, country, colo, source string) {
+func (a *App) nodeProbeView(groupID, name string) (refused bool, httpStatus int, country, colo, ip string, warp bool, source string) {
 	a.mu.RLock()
 	result, ok := a.speedResults[groupID+"\x00"+name]
 	if !ok {
@@ -706,5 +859,5 @@ func (a *App) nodeProbeView(groupID, name string) (refused bool, httpStatus int,
 	// A country from a probe is a measurement; from the name it is a guess, and the UI
 	// shows the difference.
 	info := a.locator.Guess(name, name)
-	return refused, httpStatus, info.Country, info.Colo, info.Source
+	return refused, httpStatus, info.Country, info.Colo, info.IP, info.WARP, info.Source
 }

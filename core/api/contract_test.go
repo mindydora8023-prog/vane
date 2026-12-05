@@ -45,10 +45,14 @@ var contractTypes = map[string]reflect.Type{
 	"DevNetView":           reflect.TypeOf(DevNetView{}),
 	"UWPLoopbackView":      reflect.TypeOf(UWPLoopbackView{}),
 	"ServiceStatusView":    reflect.TypeOf(ServiceStatusView{}),
-	"ExitProbeResult":      reflect.TypeOf(ExitProbeResult{}),
-	"SpeedProbeRequest":    reflect.TypeOf(SpeedProbeRequest{}),
-	"ExitProbeRequest":     reflect.TypeOf(ExitProbeRequest{}),
-	"AppRuleRequest":       reflect.TypeOf(AppRuleRequest{}),
+	"ExitProbeResult":       reflect.TypeOf(ExitProbeResult{}),
+	"SpeedProbeRequest":     reflect.TypeOf(SpeedProbeRequest{}),
+	"ExitProbeRequest":      reflect.TypeOf(ExitProbeRequest{}),
+	"ExitBatchRequest":      reflect.TypeOf(ExitBatchRequest{}),
+	"ExitBatchResult":       reflect.TypeOf(ExitBatchResult{}),
+	"AppRuleRequest":        reflect.TypeOf(AppRuleRequest{}),
+	"ConnectionHistoryItem": reflect.TypeOf(monitor.ConnRecord{}),
+	"ConnectionHistoryView": reflect.TypeOf(ConnectionHistoryView{}),
 
 	// Phase 2B: the sync setup, the MCP policy table and the approval gate.
 	"SyncConfigView":              reflect.TypeOf(SyncConfigView{}),

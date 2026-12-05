@@ -216,9 +216,10 @@ type Monitor struct {
 	window  []Sample
 	next    int
 	filled  bool
-	logs    []LogEntry
-	logNext int
+	logs     []LogEntry
+	logNext  int
 	counters Counters
+	history  connHistory
 }
 
 // New returns an empty monitor.

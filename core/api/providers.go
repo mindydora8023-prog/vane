@@ -107,6 +107,7 @@ func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
 		ID: id, Name: name, Kind: req.Kind, URL: strings.TrimSpace(req.URL),
 		Links: req.Links, FileName: fileName,
 		Enabled: req.Enabled, UpdateHours: req.UpdateHours,
+		DialerProxy: strings.TrimSpace(req.DialerProxy),
 	}
 	if spec.Kind == "" {
 		spec.Kind = config.ProviderSubscription
@@ -200,6 +201,7 @@ func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
 		},
 		HasImportedRouting: spec.HasImportedRouting,
 		UpdateHours:        spec.UpdateHours,
+		DialerProxy:        spec.DialerProxy,
 	}, nil
 }
 
@@ -276,6 +278,9 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 				}
 				if patch.UpdateHours != nil {
 					c.Providers[i].UpdateHours = *patch.UpdateHours
+				}
+				if patch.DialerProxy != nil {
+					c.Providers[i].DialerProxy = strings.TrimSpace(*patch.DialerProxy)
 				}
 				return nil
 			}
@@ -392,6 +397,7 @@ func (s *Server) refreshProvider(id string) (ProviderView, error) {
 		},
 		HasImportedRouting: meta.HasImportedRouting,
 		UpdateHours:        spec.UpdateHours,
+		DialerProxy:        spec.DialerProxy,
 	}, nil
 }
 
@@ -528,6 +534,7 @@ func (s *Server) importProvider(req ProviderImportRequest) (ProviderView, error)
 	spec := config.ProviderSpec{
 		ID: id, Name: name, Kind: config.ProviderFile,
 		FileName: fileName, Enabled: true,
+		DialerProxy: strings.TrimSpace(req.DialerProxy),
 		// The payload travels inside shared.json so the other device can stage the
 		// file without a source to re-fetch it from. Only in the encrypted envelope.
 		LocalPayload: string(normalized),
@@ -561,5 +568,6 @@ func (s *Server) importProvider(req ProviderImportRequest) (ProviderView, error)
 	return ProviderView{
 		ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
 		NodeCount: count, FetchedAt: nowTime().UnixMilli(),
+		DialerProxy: spec.DialerProxy,
 	}, nil
 }

@@ -105,6 +105,9 @@ type ProviderSpec struct {
 	// the encrypted sync envelope on the wire - shared.json itself never leaves
 	// this machine in the clear. Empty for every other kind.
 	LocalPayload string `json:"localPayload,omitempty"`
+	// DialerProxy configures chained proxying ("group:<groupId>" or "node:<nodeName>")
+	// compiled into mihomo's provider override.dialer-proxy.
+	DialerProxy string `json:"dialerProxy,omitempty"`
 }
 
 // MaxLocalPayloadBytes caps the payload a local file import may carry into

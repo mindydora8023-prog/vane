@@ -80,6 +80,15 @@ func (f *fakeApp) ProbeExit(_ context.Context, node string) (ExitProbeResult, er
 	return ExitProbeResult{Node: node, Country: "DE", Colo: "FRA", IP: "198.51.100.7", Source: "probe", At: 1}, nil
 }
 
+func (f *fakeApp) ProbeExitBatch(_ context.Context, req ExitBatchRequest) (ExitBatchResult, error) {
+	f.record("ProbeExitBatch:" + req.GroupID)
+	return ExitBatchResult{
+		Results: []ExitProbeResult{
+			{Node: "HK-01", Country: "HK", Colo: "HKG", IP: "198.51.100.1", Source: "probe", At: 1},
+		},
+	}, nil
+}
+
 func (f *fakeApp) DevNetView() DevNetView {
 	f.record("DevNetView")
 	return f.devnet

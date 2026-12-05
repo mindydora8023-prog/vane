@@ -75,6 +75,30 @@ func (s *Server) handleProbeExit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, result)
 }
 
+// handleProbeExitBatch probes exit locations concurrently for a group or list of nodes.
+func (s *Server) handleProbeExitBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req ExitBatchRequest
+	if r.ContentLength > 0 {
+		if !decode(w, r, &req) {
+			return
+		}
+	}
+	ctx, cancel := requestContext(r)
+	defer cancel()
+
+	res, err := s.app.ProbeExitBatch(ctx, req)
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	res.Results = nonNil(res.Results)
+	writeJSON(w, res)
+}
+
 // handleDevNet reports the machine's own network overlay.
 func (s *Server) handleDevNet(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

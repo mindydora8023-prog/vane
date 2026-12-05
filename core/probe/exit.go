@@ -226,6 +226,21 @@ func (l *Locator) Probe(ctx context.Context, node, proxyAddr string) (ExitInfo, 
 	return info, nil
 }
 
+// ProbeDirect fetches the trace through a dedicated per-probe proxy listener without
+// contending on the single global slot, allowing concurrent batch probes.
+func (l *Locator) ProbeDirect(ctx context.Context, node, proxyAddr string) (ExitInfo, error) {
+	body, err := FetchTrace(ctx, proxyAddr)
+	if err != nil {
+		return ExitInfo{Source: SourceUnknown, At: l.now().UnixMilli()}, err
+	}
+	info, err := ParseCFTrace(body)
+	if err != nil {
+		return info, err
+	}
+	l.Store(node, info)
+	return info, nil
+}
+
 // FetchTrace requests the trace through a local proxy.
 //
 // It is a function rather than a method so a test can exercise it against its own
