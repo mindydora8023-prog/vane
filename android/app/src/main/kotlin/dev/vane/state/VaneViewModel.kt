@@ -291,11 +291,12 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         val api = client ?: return
         api.openEvents(
             onSnapshot = { snapshot ->
+                val active = realTunnelActive()
                 _state.update {
                     it.copy(
                         snapshot = snapshot,
                         connected = true,
-                        tunnelActive = snapshot.takeover.enabled,
+                        tunnelActive = active,
                         speedRing = (it.speedRing + tailRate(snapshot)).takeLast(RingSize),
                     )
                 }
@@ -321,6 +322,21 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     private fun tailRate(snapshot: VaneSnapshot): Long =
         snapshot.speed.lastOrNull()?.downBps ?: 0
 
+    /**
+     * The tunnel's real state, asked of the `:vpn` process that owns it.
+     *
+     * Deliberately not `snapshot.takeover.enabled`: that is the core's stored flag, and a
+     * killed `:vpn` leaves it saying true over a tunnel that no longer exists. The switch
+     * must follow the device. A binder that has gone away (process dying) answers false,
+     * which is the truthful answer and drops the switch back to off instead of hanging on
+     * a dead tunnel - the user then turns it on again with a normal consent-checked tap.
+     */
+    private fun realTunnelActive(): Boolean = try {
+        control?.isVpnRunning() == true
+    } catch (error: Throwable) {
+        false
+    }
+
     // --- reads -----------------------------------------------------------------
 
     fun refreshAll() {
@@ -330,6 +346,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                 val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
                 val settings = withContext(Dispatchers.IO) { api.settings() }
                 val sync = withContext(Dispatchers.IO) { api.syncConfig() }
+                val active = realTunnelActive()
                 _state.update {
                     it.copy(
                         snapshot = snapshot,
@@ -337,7 +354,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                         syncConfig = sync,
                         connected = true,
                         coreReady = true,
-                        tunnelActive = snapshot.takeover.enabled,
+                        tunnelActive = active,
                     )
                 }
             } catch (error: Throwable) {

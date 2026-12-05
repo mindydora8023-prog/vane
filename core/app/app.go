@@ -66,6 +66,14 @@ type Options struct {
 	// recompile has to see the current descriptor. Nil means "this platform has no
 	// descriptor", which is the Windows case.
 	TUNFileDescriptor func() int
+	// TunnelActive reports whether the platform's tunnel device is *actually* in use
+	// right now, as opposed to the takeover flag stored in local.json, which is only a
+	// request. Android supplies it (the VpnService's live descriptor) so a snapshot can
+	// never claim a takeover the :vpn process is not performing; a process killed with
+	// the switch on leaves local.json saying true while no device exists, and a UI that
+	// trusted the file would draw an on switch over a dead tunnel. Nil means "trust the
+	// stored flag", which is the Windows case.
+	TunnelActive func() bool
 	// Platform names the platform this run is on: "windows" or "android". An empty
 	// value means Windows, which is what every caller but the Android bridge wants.
 	//
@@ -753,6 +761,12 @@ func (a *App) Snapshot() *api.Snapshot {
 		ProxyBackend:  a.proxy.Backend(),
 		NoSystemProxy: a.opts.NoSystemProxy,
 	}
+	// The stored takeover flag is the request; the tunnel being up is the fact. Where the
+	// platform can report the fact (Android's VpnService), the snapshot states the fact so
+	// the switch reflects a live tunnel rather than a stale local.json.
+	if a.opts.TunnelActive != nil {
+		snap.Takeover.Enabled = a.opts.TunnelActive()
+	}
 
 	// The platform block is what lets one document serve two UIs. Android reports no
 	// system proxy, no elevated service, no UWP and no MCP, because none of those exist
@@ -771,14 +785,14 @@ func (a *App) Snapshot() *api.Snapshot {
 		// No WinINet entry, and no "system proxy" row at all: there is nothing on this
 		// platform for the row to measure. The tunnel row is the only interception path.
 		tunStatus := api.EntryUnused
-		if local.TakeoverEnabled {
+		if snap.Takeover.Enabled {
 			tunStatus = api.EntryActive
 		}
 		snap.Entries = append(snap.Entries, api.EntryView{
 			Kind:   "tun",
 			Label:  "VPN 隧道",
 			Status: tunStatus,
-			Detail: androidTunnelDetail(local.TakeoverEnabled),
+			Detail: androidTunnelDetail(snap.Takeover.Enabled),
 		})
 	} else {
 		// Entries: the system proxy's measured state, and the local port.

@@ -259,7 +259,17 @@ class VaneVpnService : VpnService() {
         Log.i(Tag, "the VPN was revoked")
         tunnelActive = false
         syncTile(this)
-        stopVpnInternal()
+        // Clear the core's takeover and record why: a revoke is exactly the case where the
+        // stored flag would otherwise stay true with no tunnel, leaving the switch stuck on.
+        worker.execute {
+            try {
+                NativeBridge.nativeMarkVpnStopped("the VPN was revoked by the system")
+            } catch (error: Throwable) {
+                Log.w(Tag, "could not record the revoke", error)
+            }
+        }
+        stopForegroundCompat()
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -556,11 +566,10 @@ class VaneVpnService : VpnService() {
         syncTile(this)
         worker.execute {
             try {
-                if (NativeBridge.nativeIsVpnRunning()) {
-                    // This is what closes the descriptor: the engine owns it from the
-                    // moment nativeStartVpn returned, and stopping the engine closes it.
-                    NativeBridge.nativeStopVpn()
-                }
+                // Always ask the bridge to stop, not only when a descriptor is held: the
+                // bridge now also clears a stale takeover flag, which is the only way a
+                // switch stuck on over a dead tunnel can be turned back off.
+                NativeBridge.nativeStopVpn()
             } catch (error: Throwable) {
                 Log.e(Tag, "the engine did not stop cleanly", error)
             }
@@ -575,6 +584,14 @@ class VaneVpnService : VpnService() {
         Log.e(Tag, reason)
         tunnelActive = false
         syncTile(this)
+        // Record the failure in the core so the snapshot stops claiming a takeover over a
+        // tunnel that never came up, and so the reason is observable. Without this the
+        // stored flag stayed true and the switch had nothing to fall back to.
+        try {
+            NativeBridge.nativeMarkVpnStopped(reason)
+        } catch (error: Throwable) {
+            Log.w(Tag, "could not record the start failure", error)
+        }
         stopForegroundCompat()
         stopSelf()
     }

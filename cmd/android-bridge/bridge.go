@@ -119,7 +119,7 @@ func (b *Bridge) init(dataDir, assetsDir string, protect ProtectFunc,
 	logger := log.New(os.Stderr, "vane-android: ", log.LstdFlags)
 
 	a, err := app.New(app.Options{
-		DataDir:  dataDir,
+		DataDir:   dataDir,
 		AssetsDir: assetsDir,
 		// Android has no WinINet and no system-wide proxy setting: the VPN is the only
 		// way traffic reaches the core, and a no-op backend says so in the snapshot.
@@ -129,16 +129,31 @@ func (b *Bridge) init(dataDir, assetsDir string, protect ProtectFunc,
 		Driver:        driver,
 		// The platform is named because the snapshot reports what it can do, and
 		// because the takeover method is normalised to the VPN at construction.
-		Platform: "android",
+		Platform:  "android",
 		SecretBox: box,
 		TUNFileDescriptor: func() int {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			return b.tunFd
 		},
+		// The snapshot's takeover switch must mirror the live descriptor, not the stored
+		// flag: a killed process leaves local.json saying true with no device behind it.
+		TunnelActive: b.IsVPNRunning,
 	})
 	if err != nil {
 		return b.record(fmt.Errorf("vane: open the app: %w", err))
+	}
+
+	// A process start has no tunnel. If the app was killed while the VPN was on, the stored
+	// takeover flag is still true but no descriptor exists, and compiling with it would ask
+	// the engine for a TUN it was never handed. Clear it before the first compile so both
+	// the engine and the snapshot start from the truth, not a stale claim.
+	if err := a.Store().UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = false
+		c.TakeoverMethod = config.TakeoverTUN
+		return nil
+	}); err != nil {
+		return b.record(fmt.Errorf("vane: reset the stored takeover at start: %w", err))
 	}
 
 	startCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -277,12 +292,19 @@ func (b *Bridge) StopVPN() error {
 	b.mu.Lock()
 	a := b.app
 	had := b.tunFd > 0
+	b.tunFd = 0
 	b.mu.Unlock()
 
 	if a == nil {
 		return b.record(errors.New("vane: the bridge is not initialised"))
 	}
-	if !had {
+
+	// Clear the persisted takeover even when no descriptor is held. A stale "true" left by
+	// a killed process is exactly what made the switch stick on: the only writer that turns
+	// it off is here, and skipping it when tunFd==0 left the fact and the flag permanently
+	// disagreeing, so a tap on the switch could never clear it.
+	stale := a.Store().Local().TakeoverEnabled
+	if !had && !stale {
 		return nil
 	}
 
@@ -294,14 +316,46 @@ func (b *Bridge) StopVPN() error {
 		return b.record(fmt.Errorf("vane: record the takeover for the VPN: %w", err))
 	}
 
-	b.mu.Lock()
-	b.tunFd = 0
-	b.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := a.RestartEngine(ctx); err != nil {
 		return b.record(fmt.Errorf("vane: stop the VPN: %w", err))
+	}
+	return nil
+}
+
+// MarkVPNStopped records that the tunnel is not running, without requiring a descriptor.
+//
+// The VpnService calls it when establish() returns null, when a rebuild fails and when the
+// VPN is revoked: those paths never reach nativeStopVpn (there is no descriptor to stop),
+// yet the stored takeover flag is what the switch and the snapshot read. It drops the
+// descriptor, clears the flag, records the reason so it is observable, and brings the
+// engine back to a plain in-process core. Idempotent.
+func (b *Bridge) MarkVPNStopped(reason string) error {
+	b.mu.Lock()
+	a := b.app
+	b.tunFd = 0
+	if strings.TrimSpace(reason) != "" {
+		b.lastErr = reason
+	}
+	b.mu.Unlock()
+
+	if a == nil {
+		return b.record(errors.New("vane: the bridge is not initialised"))
+	}
+
+	if err := a.Store().UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = false
+		c.TakeoverMethod = config.TakeoverTUN
+		return nil
+	}); err != nil {
+		return b.record(fmt.Errorf("vane: record the stopped takeover: %w", err))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := a.RestartEngine(ctx); err != nil {
+		return b.record(fmt.Errorf("vane: restart the engine after the tunnel stopped: %w", err))
 	}
 	return nil
 }

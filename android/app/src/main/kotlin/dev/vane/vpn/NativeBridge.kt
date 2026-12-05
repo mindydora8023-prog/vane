@@ -189,6 +189,17 @@ object NativeBridge {
     external fun nativeStopVpn()
 
     /**
+     * Records that the tunnel is not running, without needing a descriptor.
+     *
+     * Called by the service when establish() returns null, a rebuild fails, or the VPN is
+     * revoked: those paths never reach [nativeStopVpn], yet the stored takeover flag is
+     * what the switch reads. Clearing it here is what lets the switch fall back to off and
+     * keeps the snapshot honest. The reason is kept for [nativeLastError].
+     */
+    @JvmStatic
+    external fun nativeMarkVpnStopped(reason: String)
+
+    /**
      * Pushes the platform's resolvers into the engine.
      *
      * Called on every network change. A comma separated list, possibly empty: an empty

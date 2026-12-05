@@ -471,16 +471,16 @@ func TestBridgeInitServesLocalAPIWithoutVPN(t *testing.T) {
 
 // snapshotShape is the part of the snapshot this test reads.
 type snapshotShape struct {
-	InstanceID   string         `json:"instanceId"`
-	Version      string         `json:"version"`
-	Health       string         `json:"health"`
-	Mode         string         `json:"mode"`
-	Capabilities map[string]any `json:"capabilities"`
-	Takeover     any            `json:"takeover"`
+	InstanceID   string           `json:"instanceId"`
+	Version      string           `json:"version"`
+	Health       string           `json:"health"`
+	Mode         string           `json:"mode"`
+	Capabilities map[string]any   `json:"capabilities"`
+	Takeover     any              `json:"takeover"`
 	Entries      []map[string]any `json:"entries"`
-	Routes       []any          `json:"routes"`
-	Alerts       []any          `json:"alerts"`
-	Sync         map[string]any `json:"sync"`
+	Routes       []any            `json:"routes"`
+	Alerts       []any            `json:"alerts"`
+	Sync         map[string]any   `json:"sync"`
 }
 
 // getSnapshot reads the snapshot over loopback with the token.
@@ -577,5 +577,97 @@ func TestProtoNumber(t *testing.T) {
 	}
 	if got := protoNumber("tcp"); got != 6 {
 		t.Errorf("protoNumber(tcp) = %d, want 6", got)
+	}
+}
+
+// newTestBridge starts a bridge against a fresh data dir and shuts it down on cleanup.
+func newTestBridge(t *testing.T) *Bridge {
+	t.Helper()
+	b := NewBridge()
+	if err := b.Init(testTempDir(t), testAssets(t), nil, nil); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := b.Shutdown(); err != nil {
+			t.Logf("Shutdown: %v", err)
+		}
+	})
+	return b
+}
+
+// TestStopVPNClearsAStaleTakeover is the switch-deadlock regression: a killed process
+// leaves local.json saying takeover=true with no descriptor, and the switch-off path calls
+// StopVPN with tunFd==0. StopVPN must still clear the flag, or a tap on the switch can
+// never leave the on state because the only writer that clears it runs here.
+func TestStopVPNClearsAStaleTakeover(t *testing.T) {
+	b := newTestBridge(t)
+	if err := b.app.Store().UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = true
+		c.TakeoverMethod = config.TakeoverTUN
+		return nil
+	}); err != nil {
+		t.Fatalf("seed takeover: %v", err)
+	}
+	if b.IsVPNRunning() {
+		t.Fatal("the VPN reports running with no descriptor")
+	}
+	if err := b.StopVPN(); err != nil {
+		t.Fatalf("StopVPN: %v", err)
+	}
+	if b.app.Store().Local().TakeoverEnabled {
+		t.Error("StopVPN left a stale takeover flag set with no descriptor")
+	}
+}
+
+// TestMarkVPNStoppedRecordsTheReason covers establish()==null and onRevoke: there is no
+// descriptor to stop, yet the stored flag must be cleared and the reason made observable.
+func TestMarkVPNStoppedRecordsTheReason(t *testing.T) {
+	b := newTestBridge(t)
+	if err := b.app.Store().UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = true
+		c.TakeoverMethod = config.TakeoverTUN
+		return nil
+	}); err != nil {
+		t.Fatalf("seed takeover: %v", err)
+	}
+	if err := b.MarkVPNStopped("establish returned null"); err != nil {
+		t.Fatalf("MarkVPNStopped: %v", err)
+	}
+	if b.app.Store().Local().TakeoverEnabled {
+		t.Error("MarkVPNStopped left the takeover flag set")
+	}
+	if got := b.LastError(); got != "establish returned null" {
+		t.Errorf("LastError = %q, want the stopped reason", got)
+	}
+}
+
+// TestSnapshotTakeoverFollowsTheDescriptor is the single-source-of-truth guard: the
+// snapshot must report the live descriptor, never the stored flag. A stale flag with no
+// descriptor reads off; a descriptor with no stored flag reads on.
+func TestSnapshotTakeoverFollowsTheDescriptor(t *testing.T) {
+	b := newTestBridge(t)
+	if err := b.app.Store().UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = true
+		c.TakeoverMethod = config.TakeoverTUN
+		return nil
+	}); err != nil {
+		t.Fatalf("seed takeover: %v", err)
+	}
+	snap := getSnapshot(t, b.APIEndpoint(), b.APIToken())
+	if enabled, _ := snap.Takeover.(map[string]any)["enabled"].(bool); enabled {
+		t.Error("snapshot claims takeover with no descriptor (stale flag trusted)")
+	}
+
+	b.mu.Lock()
+	b.tunFd = 4242
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.tunFd = 0
+		b.mu.Unlock()
+	}()
+	snap = getSnapshot(t, b.APIEndpoint(), b.APIToken())
+	if enabled, _ := snap.Takeover.(map[string]any)["enabled"].(bool); !enabled {
+		t.Error("snapshot missed a live descriptor")
 	}
 }

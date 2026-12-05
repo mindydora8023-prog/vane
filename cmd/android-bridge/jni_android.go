@@ -487,6 +487,16 @@ func Java_dev_vane_vpn_NativeBridge_nativeStopVpn(env *C.JNIEnv, _ C.jclass) {
 	}
 }
 
+//export Java_dev_vane_vpn_NativeBridge_nativeMarkVpnStopped
+func Java_dev_vane_vpn_NativeBridge_nativeMarkVpnStopped(env *C.JNIEnv, _ C.jclass, reason C.jstring) {
+	if err := bridge.MarkVPNStopped(jstringToGo(env, reason)); err != nil {
+		// Not thrown: the service is already tearing the tunnel down, and a pending JNI
+		// exception here would only complicate that teardown. The reason is recorded in
+		// the bridge and surfaced through nativeLastError.
+		logger.Printf("nativeMarkVpnStopped: %v", err)
+	}
+}
+
 //export Java_dev_vane_vpn_NativeBridge_nativeUpdateNetworks
 func Java_dev_vane_vpn_NativeBridge_nativeUpdateNetworks(
 	env *C.JNIEnv, _ C.jclass, dnsCSV C.jstring,
