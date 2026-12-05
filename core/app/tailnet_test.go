@@ -236,8 +236,40 @@ func TestTailnetSwitchOnWithoutAKeyCompilesNothing(t *testing.T) {
 	}
 }
 
-func TestTailnetRejectsSomethingThatIsNotAKey(t *testing.T) {
+// TestTailnetUnreadableCredentialIsReportedAsItself is the "restored another phone's
+// backup" case: a sealed blob this device's key cannot open.
+//
+// The message has to name the credential, because the alternative is a DNS error from the
+// status probe - which sends the user to the tailnet looking for a problem that is in a
+// text box on their own phone.
+func TestTailnetUnreadableCredentialIsReportedAsItself(t *testing.T) {
 	a := tailnetApp(t)
+	if err := os.WriteFile(a.tailnet.KeyPath(), []byte{0x00, 0x01, 0x02, 0x03}, 0o600); err != nil {
+		t.Fatalf("write an unopenable blob: %v", err)
+	}
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		c.Tailscale = config.TailscalePrefs{
+			Enabled: true, Hostname: "xiao18-fold",
+			Suffix: "tail000000.ts.net", CredentialStored: true,
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateLocal: %v", err)
+	}
+
+	if egress := a.tailnetEgress(); egress != nil {
+		t.Errorf("an unopenable credential produced an egress: %+v", egress)
+	}
+	view := a.TailnetStatus(context.Background())
+	if view.Status != TailnetStatusError {
+		t.Errorf("status = %q, want %q", view.Status, TailnetStatusError)
+	}
+	if !strings.Contains(view.Error, "凭据") {
+		t.Errorf("the reason does not mention the credential: %q", view.Error)
+	}
+}
+
+func TestTailnetRejectsSomethingThatIsNotAKey(t *testing.T) {	a := tailnetApp(t)
 	for _, bad := range []string{"", "   ", "hunter2", "tskey-auth-with space"} {
 		if _, err := a.SetTailnetKey(bad); err == nil {
 			t.Errorf("SetTailnetKey(%q) was accepted", bad)

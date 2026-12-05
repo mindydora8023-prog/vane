@@ -193,6 +193,11 @@ func (a *App) tailnetBaseView() api.TailnetView {
 	switch {
 	case !a.isAndroid():
 		view.Status = TailnetStatusUnsupported
+	case view.Error != "":
+		// The stored key cannot be opened here (a restored backup, a Keystore that was
+		// invalidated). Probing would replace this reason with a DNS error, which would
+		// send the user looking at the tailnet instead of at the credential.
+		view.Status = TailnetStatusError
 	case !prefs.Enabled:
 	case !prefs.CredentialStored:
 		view.Status = TailnetStatusNoKey
