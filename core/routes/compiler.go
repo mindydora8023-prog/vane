@@ -79,6 +79,56 @@ const tailscaleMagicDNS = "100.100.100.100"
 // policy keyed on "+.ts.net" covers every one of them without a live read.
 const tailscaleSuffix = "+.ts.net"
 
+// The built-in tailnet's names and addresses, as mihomo spells them.
+const (
+	// TailscaleOutbound is the proxy name the tailnet egress is compiled under.
+	TailscaleOutbound = "vane-tailnet"
+	// TailscaleZone is the domain every tailnet lives under. A rule on the bare zone
+	// covers a node name, a Funnel name and a shared node without knowing which
+	// suffix this user's tailnet has.
+	TailscaleZone = "ts.net"
+	// TailscaleCGNAT is the range Tailscale assigns node addresses from. It is also
+	// the carrier-grade NAT range, which is why the LAN rules would otherwise claim
+	// it.
+	TailscaleCGNAT = "100.64.0.0/10"
+	// TailscaleULA is the IPv6 range tailnet addresses come from.
+	TailscaleULA = "fd7a:115c:a1e0::/48"
+)
+
+// TailscaleEgress is the Android app's own tailnet, as the compiler needs it.
+//
+// It exists only when the phone runs its own Tailscale client inside the engine. The
+// desktop's official client is a different thing entirely and takes a different path:
+// there, MagicDNS answers on 100.100.100.100 and the traffic goes DIRECT, which is what
+// devnet and the DNS policy for a running tailnet already describe.
+type TailscaleEgress struct {
+	// Name is the proxy name in the compiled config. TailscaleOutbound unless a test
+	// wants another.
+	Name string
+	// Hostname is the node name this phone registers as.
+	Hostname string
+	// Suffix is the tailnet's MagicDNS suffix, e.g. "tail000000.ts.net". Empty is
+	// allowed: the zone rule still matches, only the status probe loses its name.
+	Suffix string
+	// AuthKey is the pre-auth key. It reaches the engine through this struct and
+	// nowhere else: it is not logged, not returned by the API and not written to
+	// shared.json.
+	AuthKey string
+	// StateDir is tsnet's persistent directory, absolute.
+	StateDir string
+}
+
+// ProxyName returns the name the egress is compiled under, with the default filled in.
+func (e *TailscaleEgress) ProxyName() string {
+	if e == nil {
+		return ""
+	}
+	if e.Name == "" {
+		return TailscaleOutbound
+	}
+	return e.Name
+}
+
 // subscriptionExcludeFilter matches the information lines a subscription ships beside
 // its nodes: remaining traffic, plan expiry, the provider's own website.
 //
@@ -144,6 +194,12 @@ type CompileInput struct {
 	// wakes the radio on a schedule for no reason the battery can afford. Empty means
 	// desktop, which is what every caller but the Android bridge wants.
 	Platform string
+	// Tailscale is the phone's own tailnet, when it runs one inside the engine.
+	//
+	// Nil on every platform that does not, and always nil on a desktop: the desktop
+	// talks to the official client, whose MagicDNS arrives on 100.100.100.100 through
+	// the machine's own routing rather than through an outbound here.
+	Tailscale *TailscaleEgress
 }
 
 // GroupPlan is what the compiler did for one route group, for the UI to show.
@@ -405,6 +461,32 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		}
 	}
 
+	// The phone's own tailnet is the third case: the tailnet is not a machine on this
+	// device, it is an outbound inside the engine, so its resolver is the outbound's own
+	// and the policy has to name it. `tailscale://<proxy>` is mihomo's spelling for "ask
+	// this outbound's tsnet for an answer", which is what MagicDNS is.
+	tailnet := tailnetFor(in, isAndroid)
+	if tailnet != nil {
+		if cfg.DNS.NameServerPolicy == nil {
+			cfg.DNS.NameServerPolicy = map[string][]string{}
+		}
+		cfg.DNS.NameServerPolicy[tailscaleSuffix] = []string{"tailscale://" + tailnet.ProxyName()}
+
+		// The egress itself. udp is on because a tailnet carries DNS and QUIC over it;
+		// accept-routes and exit-node are off, because this phone is a node and not a
+		// subnet router, and taking the tailnet's default route would send the public
+		// internet through it - the opposite of what this switch is for.
+		cfg.Proxies = append(cfg.Proxies, map[string]any{
+			"name":      tailnet.ProxyName(),
+			"type":      "tailscale",
+			"hostname":  tailnet.Hostname,
+			"auth-key":  tailnet.AuthKey,
+			"state-dir": tailnet.StateDir,
+			"udp":       true,
+		})
+	}
+
+
 	cfg.Sniffer = buildSniffer(in.DevNet)
 	// A TUN block on a machine that cannot provide a device makes the whole
 	// config fail to load, so it is written only when TUN is actually in use.
@@ -469,17 +551,24 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		// send traffic to it. The base config's domestic DoH is left in place - it is
 		// reachable without the tunnel, which is what a rule-based query cannot promise.
 	}
-	if len(in.DevNet.FakeIPFilter) > 0 {
+	if len(in.DevNet.FakeIPFilter) > 0 || tailnet != nil {
 		// The overlay's own entries, plus the tailnet zone: a MagicDNS name that was
 		// assigned a fake address would be unreachable for as long as the fake answer was
 		// cached, and that outlives a Vane restart. The zone is added only while a tailnet
 		// is up, for the same reason the policy above is: with no tailnet, *.ts.net names
 		// are ordinary public names and must resolve like any other.
-		if isAndroid || !in.DevNet.TailscaleRunning {
-			cfg.DNS.FakeIPFilter = uniqueStrings(in.DevNet.FakeIPFilter)
-		} else {
-			cfg.DNS.FakeIPFilter = fakeIPFilterFor(in.DevNet.FakeIPFilter)
+		var filters []string
+		if len(in.DevNet.FakeIPFilter) > 0 {
+			if isAndroid || !in.DevNet.TailscaleRunning {
+				filters = uniqueStrings(in.DevNet.FakeIPFilter)
+			} else {
+				filters = fakeIPFilterFor(in.DevNet.FakeIPFilter)
+			}
 		}
+		if tailnet != nil {
+			filters = uniqueStrings(append(filters, tailscaleSuffix))
+		}
+		cfg.DNS.FakeIPFilter = filters
 	}
 
 	// A provider's own routing replaces Vane's, and only one can be in use. If it
@@ -498,9 +587,20 @@ func Compile(in CompileInput) (*CompileResult, error) {
 	}
 
 	if importedOK {
+		// An imported routing replaces Vane's rules, but not the switch the user flipped
+		// on this phone: a tailnet the app enrolled into and then silently stopped
+		// routing to would be a switch that lies. The three rules go in front, where the
+		// imported rules cannot shadow them.
+		if lines := tailnetRulesFor(tailnet); len(lines) > 0 {
+			head := make([]string, 0, len(lines))
+			for _, line := range lines {
+				head = append(head, line.String())
+			}
+			cfg.Rules = append(head, cfg.Rules...)
+		}
 		res.RuleCount = len(cfg.Rules)
 	} else {
-		if err := buildVaneRouting(in, &cfg, res); err != nil {
+		if err := buildVaneRouting(in, &cfg, res, tailnetRulesFor(tailnet)); err != nil {
 			return nil, err
 		}
 	}
@@ -532,7 +632,7 @@ func Compile(in CompileInput) (*CompileResult, error) {
 //
 // The compiler and the address test both go through it, so what "test an address" walks
 // is exactly the order the engine was given.
-func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRules []devnet.Rule) (lines []ruleLine, counts map[string]int, warnings []string) {
+func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRules []devnet.Rule, tailnetRules []ruleLine) (lines []ruleLine, counts map[string]int, warnings []string) {
 	counts = map[string]int{}
 	for _, g := range shared.RouteGroups {
 		counts[g.ID] = 0
@@ -605,12 +705,27 @@ func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRu
 		})
 	}
 
+	// The tailnet goes between the per-app rules and the machine's own network.
+	//
+	// The order is the whole point. 100.64.0.0/10 is both Tailscale's range and the
+	// carrier-grade NAT range, so the LAN rules claim it too; with the tailnet rules
+	// first, a tailnet address reaches the tailnet and everything else in that range
+	// still goes direct. A per-app rule stays in front of both, because a user who
+	// singled out one program meant it.
+	head = append(head, tailnetRules...)
+
 	// The machine's own network goes after the per-app rules and before every scene
 	// group: a user who singled out a program meant it, and a printer that is sent to a
 	// node is a printer that is gone. These rules are already written as
 	// "TYPE,value,DIRECT" or "...DIRECT,no-resolve", so they are parsed back into the
 	// same shape the rest of this function builds.
 	for _, devnetRule := range devnetRules {
+		if len(tailnetRules) > 0 && claimsTailscaleRange(devnetRule.Text) {
+			// The tailnet owns this range on this device now, and a DIRECT rule under the
+			// tailnet rules could never be reached anyway. Dropping it keeps the compiled
+			// config honest about what it decided.
+			continue
+		}
 		line, ok := parseDevNetRule(devnetRule.Text)
 		if !ok {
 			warnings = append(warnings,
@@ -620,6 +735,51 @@ func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRu
 		head = append(head, line)
 	}
 	return append(head, lines...), counts, warnings
+}
+
+// claimsTailscaleRange reports whether a devnet rule is about an address range the
+// phone's own tailnet has taken over.
+func claimsTailscaleRange(text string) bool {
+	parts := strings.Split(text, ",")
+	if len(parts) < 2 {
+		return false
+	}
+	value := strings.TrimSpace(parts[1])
+	return strings.EqualFold(value, TailscaleCGNAT) || strings.EqualFold(value, TailscaleULA)
+}
+
+// tailnetRulesFor is the block that sends the tailnet to its own outbound.
+//
+// Three rules, in this order: the zone, because a name is what a person types; then the
+// addresses, because a MagicDNS answer is what the engine dials. no-resolve on both
+// address rules, because matching an address must never cost a lookup.
+func tailnetRulesFor(e *TailscaleEgress) []ruleLine {
+	if e == nil {
+		return nil
+	}
+	name := e.ProxyName()
+	return []ruleLine{
+		{Type: "DOMAIN-SUFFIX", Value: TailscaleZone, Target: name, Source: "tailnet"},
+		{Type: "IP-CIDR", Value: TailscaleCGNAT, Target: name, NoResolve: true, Source: "tailnet"},
+		{Type: "IP-CIDR6", Value: TailscaleULA, Target: name, NoResolve: true, Source: "tailnet"},
+	}
+}
+
+// tailnetFor decides whether the compiled config carries the phone's own tailnet.
+//
+// Three conditions, and missing any of them produces a config that cannot start: the
+// platform has to be Android (a desktop's tailnet is the official client's), the user has
+// to have turned it on, and there has to be both a key and a hostname. A missing key is
+// reported as "no tailnet" rather than as an error, because the settings page is how a
+// user fixes it and a config that failed to build would take the whole proxy down with it.
+func tailnetFor(in CompileInput, isAndroid bool) *TailscaleEgress {
+	e := in.Tailscale
+	if !isAndroid || e == nil || strings.TrimSpace(e.AuthKey) == "" || strings.TrimSpace(e.Hostname) == "" {
+		return nil
+	}
+	out := *e
+	out.Name = e.ProxyName()
+	return &out
 }
 
 // parseDevNetRule splits a devnet rule line into the shape the compiler writes.
@@ -647,7 +807,17 @@ func parseDevNetRule(text string) (ruleLine, bool) {
 // compiler produces. The UI's "test an address" calls this, so it cannot drift
 // from what the engine actually does.
 func ExplainHost(shared config.SharedConfig, local config.LocalConfig, host string) TestResult {
-	lines, _, _ := ruleLinesFor(shared, local, nil)
+	return ExplainHostWith(shared, local, nil, host)
+}
+
+// ExplainHostWith is ExplainHost for a device that carries the phone's own tailnet.
+//
+// The tailnet rules are the only ones the tester takes from outside the config's own
+// groups, and they take them for the same reason the compiler writes them: on a phone,
+// an address in 100.64.0.0/10 goes to the tailnet, and an explanation that said otherwise
+// would send the user looking for a node problem that does not exist.
+func ExplainHostWith(shared config.SharedConfig, local config.LocalConfig, tailnet *TailscaleEgress, host string) TestResult {
+	lines, _, _ := ruleLinesFor(shared, local, nil, tailnetRulesFor(tailnet))
 	groups := map[string]config.RouteGroupSpec{}
 	for _, g := range shared.RouteGroups {
 		groups[OutboundSelector(g.ID)] = g
@@ -656,7 +826,7 @@ func ExplainHost(shared config.SharedConfig, local config.LocalConfig, host stri
 }
 
 // buildVaneRouting writes Vane's own outbounds and rules, in group order.
-func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult) error {
+func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult, tailnetRules []ruleLine) error {
 	shared := in.Shared
 
 	// Providers first: their node names are needed to order a fallback group.
@@ -668,7 +838,7 @@ func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult) e
 		cfg.ProxyProviders = providers
 	}
 
-	lines, counts, warnings := ruleLinesFor(shared, in.Local, in.DevNet.Rules)
+	lines, counts, warnings := ruleLinesFor(shared, in.Local, in.DevNet.Rules, tailnetRules)
 	res.Warnings = append(res.Warnings, warnings...)
 
 	cfg.ProxyGroups = nil

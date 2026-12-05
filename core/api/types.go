@@ -129,6 +129,8 @@ type Snapshot struct {
 
 	// DevNet is the machine's own network: the LAN and any overlay, kept direct.
 	DevNet DevNetView `json:"devnet"`
+	// Tailnet is the phone's own Tailscale client, if it has one.
+	Tailnet TailnetSummary `json:"tailnet"`
 	// UWPLoopback is the UWP loopback exemption state.
 	UWPLoopback UWPLoopbackView `json:"uwpLoopback"`
 	// Service is vane-service's state, which is what makes TUN possible.
@@ -374,9 +376,76 @@ type DevNetView struct {
 	RuleCount int `json:"ruleCount"`
 }
 
-// UWPLoopbackView is the UWP loopback exemption state.
-type UWPLoopbackView struct {
+// TailnetSummary is the built-in Tailscale client as the snapshot carries it.
+//
+// It deliberately has no credential field. What the settings page needs to know is
+// whether one is stored, and that is a boolean; the key itself is a bearer credential
+// that never crosses this boundary in either direction.
+type TailnetSummary struct {
+	// Supported is false on every platform without the client, so the page can hide the
+	// section rather than offer a switch that does nothing.
 	Supported bool `json:"supported"`
+	Enabled   bool `json:"enabled"`
+	// Hostname is the node name this phone registers as.
+	Hostname string `json:"hostname"`
+	// Suffix is the tailnet's MagicDNS suffix, "" until the user records it.
+	Suffix string `json:"suffix"`
+	// CredentialStored says a sealed auth key is on this device.
+	CredentialStored bool `json:"credentialStored"`
+	// Active is true when the compiled config actually carries the tailnet outbound,
+	// which needs the switch, a hostname and a stored key together.
+	Active bool `json:"active"`
+	// Error is why the enrolment cannot be compiled, "" when it can or when there is
+	// nothing to compile.
+	Error string `json:"error,omitempty"`
+}
+
+// TailnetView is TailnetSummary plus the result of asking the tailnet where this phone is.
+//
+// The probe is a MagicDNS lookup, so it is a request of its own: the first one starts the
+// client and can take several seconds, which is not something the snapshot can afford on
+// every tick.
+//
+// The summary's fields are repeated rather than embedded on purpose. The wire contract is
+// checked field by field against the TypeScript declarations, and an anonymous embedded
+// struct does not appear in that check at all: a field added to the summary would then
+// reach the page without the contract noticing.
+type TailnetView struct {
+	Supported        bool   `json:"supported"`
+	Enabled          bool   `json:"enabled"`
+	Hostname         string `json:"hostname"`
+	Suffix           string `json:"suffix"`
+	CredentialStored bool   `json:"credentialStored"`
+	Active           bool   `json:"active"`
+	Error            string `json:"error,omitempty"`
+
+	// Status is one of off, waiting-credential, no-suffix, engine-stopped, running,
+	// error, unsupported.
+	Status string `json:"status"`
+	// SelfIP is the address MagicDNS answered for this node, "" until it answers.
+	SelfIP string `json:"selfIp,omitempty"`
+	// NeedsTunnelRebuild tells the Android service to re-establish its device.
+	//
+	// A change to the tailnet while the VPN is up cannot restart the engine - stopping it
+	// closes the TUN descriptor the service owns - so the service rebuilds the tunnel
+	// instead, which gives the new engine a fresh device and closes the old one.
+	NeedsTunnelRebuild bool `json:"needsTunnelRebuild,omitempty"`
+}
+
+// TailnetPrefsRequest sets the switch, the node name and the suffix.
+type TailnetPrefsRequest struct {
+	Enabled  bool   `json:"enabled"`
+	Hostname string `json:"hostname,omitempty"`
+	Suffix   string `json:"suffix,omitempty"`
+}
+
+// TailnetKeyRequest carries an auth key in, and nothing ever carries one out.
+type TailnetKeyRequest struct {
+	AuthKey string `json:"authKey"`
+}
+
+// UWPLoopbackView is the UWP loopback exemption state.
+type UWPLoopbackView struct {	Supported bool `json:"supported"`
 	Total     int  `json:"total"`
 	Exempted  int  `json:"exempted"`
 	// Error is why the state could not be read, when it could not.

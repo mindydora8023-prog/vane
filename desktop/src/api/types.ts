@@ -244,6 +244,56 @@ export interface UWPLoopbackView {
   error?: string
 }
 
+/**
+ * The phone's own Tailscale client, as the snapshot carries it.
+ *
+ * There is no credential field on purpose: what a page needs to know is whether one is
+ * stored, and that is a boolean. The key itself never crosses the API in either
+ * direction.
+ */
+export interface TailnetSummary {
+  /** False on every platform without the client, so a page can hide the section. */
+  supported: boolean
+  enabled: boolean
+  /** The node name this phone registers as. */
+  hostname: string
+  /** The tailnet's MagicDNS suffix, "" until the user records it. */
+  suffix: string
+  credentialStored: boolean
+  /** True when the compiled config actually carries the tailnet outbound. */
+  active: boolean
+  error?: string
+}
+
+/** The summary plus the answer to "where is this phone on the tailnet". */
+export interface TailnetView {
+  supported: boolean
+  enabled: boolean
+  hostname: string
+  suffix: string
+  credentialStored: boolean
+  active: boolean
+  error?: string
+  /** One of off, waiting-credential, no-suffix, engine-stopped, running, error, unsupported. */
+  status: string
+  /** The address MagicDNS answered for this node. */
+  selfIp?: string
+  /** Set when the Android service has to re-establish its tunnel for the change to apply. */
+  needsTunnelRebuild?: boolean
+}
+
+/** Sets the switch, the node name and the suffix. */
+export interface TailnetPrefsRequest {
+  enabled: boolean
+  hostname?: string
+  suffix?: string
+}
+
+/** Carries an auth key in; nothing carries one out. */
+export interface TailnetKeyRequest {
+  authKey: string
+}
+
 /** vane-service's registration and pipe state. */
 export interface ServiceStatusView {
   installed: boolean
@@ -406,6 +456,8 @@ export interface Snapshot {
   sync: SyncView
   /** The machine's own network, kept direct. */
   devnet: DevNetView
+  /** The phone's own Tailscale client; unsupported everywhere else. */
+  tailnet: TailnetSummary
   /** The UWP loopback exemption state. */
   uwpLoopback: UWPLoopbackView
   /** vane-service's state, which is what makes TUN possible. */

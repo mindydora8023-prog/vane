@@ -43,6 +43,47 @@ const (
 	EngineModeDirect EngineMode = "direct"
 )
 
+// TailscalePrefs is the Android app's built-in Tailscale client.
+//
+// It is local by construction, and the reason is the same one that makes every other
+// field here local: this is a *second* device on the user's tailnet, enrolled with its
+// own node identity. A laptop that shares a config must not thereby enrol the phone,
+// and a phone that is switched to a tailnet must not switch the desktop's official
+// Tailscale client anywhere. local.json is the only file the sync layer does not read,
+// so these three values never leave the device.
+//
+// The auth key is deliberately absent: it is a credential, so it lives sealed by the
+// Android Keystore beside the state directory and never enters this file. What is here
+// is the fact that one was stored, which is not a secret and is what the settings page
+// shows.
+type TailscalePrefs struct {
+	// Enabled turns the built-in client on. Off means the config has no tailscale
+	// outbound at all, which is the state every other platform stays in.
+	Enabled bool `json:"enabled"`
+	// Hostname is the node name this phone registers as, e.g. "xiao18-fold". It is
+	// stable across restarts so the tailnet keeps one node rather than a new one per
+	// launch.
+	Hostname string `json:"hostname,omitempty"`
+	// Suffix is the tailnet's MagicDNS suffix, e.g. "tail000000.ts.net". It is what
+	// the status probe looks the node's own name up under.
+	Suffix string `json:"suffix,omitempty"`
+	// CredentialStored records that a sealed auth key exists. False is a real state:
+	// the user turned the client on but has not enrolled yet.
+	CredentialStored bool `json:"credentialStored,omitempty"`
+}
+
+// DefaultTailscaleHostname is the node name a fresh install registers as.
+//
+// It is not the device's os.Hostname: on Android that is "localhost", and every phone
+// in the tailnet would then be the same node name.
+const DefaultTailscaleHostname = "vane-phone"
+
+// maxTailscaleHostname is the DNS label limit, which is also tailscale's.
+const maxTailscaleHostname = 63
+
+// Armed reports whether the built-in client is on and configured enough to compile.
+func (p TailscalePrefs) Armed() bool { return p.Enabled && p.Hostname != "" }
+
 // AppRule sends one program's traffic to one route group. The identifier is a
 // process name on Windows and a package name on Android; the same rule is
 // meaningless on the other platform, which is why it lives here.
@@ -105,6 +146,9 @@ type LocalConfig struct {
 	// decision: a policy synced from a desktop to a phone would grant permissions nobody
 	// asked for on the phone.
 	MCPToolPolicy map[string]string `json:"mcpToolPolicy,omitempty"`
+	// Tailscale is the Android app's own tailnet client. It is never synced, and no
+	// other platform reads it.
+	Tailscale TailscalePrefs `json:"tailscale,omitempty"`
 	// ThemeOverride is "light", "dark" or "system".
 	ThemeOverride string `json:"themeOverride,omitempty"`
 	// DefaultMixedPort is what a fresh install uses.
@@ -165,7 +209,81 @@ func (c *LocalConfig) Validate() error {
 			c.AppRules[i].Disabled = true
 		}
 	}
+	c.Tailscale.Normalise()
 	return nil
+}
+
+// Normalise fixes the two strings a person types, in place.
+//
+// It repairs rather than refuses for the same reason the port defaults: a settings page
+// that will not save because a hostname has a capital letter is worse than one that saves
+// "xiao18-fold" and shows it back. A suffix that is not a domain is dropped instead of
+// repaired, because a wrong search domain silently sends every MagicDNS lookup to a
+// resolver that has never heard of it.
+func (p *TailscalePrefs) Normalise() {
+	p.Hostname = NormaliseHostname(p.Hostname)
+	p.Suffix = NormaliseSuffix(p.Suffix)
+}
+
+// NormaliseHostname turns what a person typed into a valid tailscale node name.
+//
+// Tailscale requires a DNS label: lowercase letters, digits and hyphens, not starting or
+// ending with a hyphen, at most 63 characters. Everything outside that is replaced with a
+// hyphen rather than rejected, and an empty result becomes the default name.
+func NormaliseHostname(raw string) string {
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastHyphen = false
+		case r == '.' || r == '_' || r == ' ' || r == '-':
+			if b.Len() > 0 && !lastHyphen {
+				b.WriteByte('-')
+				lastHyphen = true
+			}
+		}
+		if b.Len() >= maxTailscaleHostname {
+			break
+		}
+	}
+	name := strings.Trim(b.String(), "-")
+	if name == "" {
+		return DefaultTailscaleHostname
+	}
+	return name
+}
+
+// NormaliseSuffix turns a pasted tailnet suffix into a bare domain.
+//
+// People paste "https://tail000000.ts.net/" or ".tail000000.ts.net" from the admin
+// console. The contract the compiler relies on is a lowercase domain with no dots at
+// either end, and anything that is not that shape is dropped: an empty suffix only costs
+// the status probe, while a malformed one would be written into a DNS policy that then
+// matches nothing.
+func NormaliseSuffix(raw string) string {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if i := strings.Index(value, "://"); i >= 0 {
+		value = value[i+3:]
+	}
+	if i := strings.IndexAny(value, "/\\?#"); i >= 0 {
+		value = value[:i]
+	}
+	value = strings.Trim(value, ".")
+	if value == "" || !strings.Contains(value, ".") {
+		return ""
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' {
+			continue
+		}
+		return ""
+	}
+	if strings.Contains(value, "..") {
+		return ""
+	}
+	return value
 }
 
 // AppSplitPackages returns the package list the tunnel builder should apply for

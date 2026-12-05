@@ -260,6 +260,45 @@ class VaneApiClient(endpoint: String, private val token: String) {
         patch("/v1/settings/local", JSONObject().put("devnetDisabled", org.json.JSONArray(ids)))
     }
 
+    // --- the built-in tailnet --------------------------------------------------
+
+    /**
+     * Reads the tailnet's state, asking the tailnet where this phone is.
+     *
+     * This is the slow request of the section: the first call starts the client, opens a
+     * control connection and waits for MagicDNS, which can take several seconds. It is
+     * therefore a request of its own rather than something the snapshot carries.
+     */
+    fun tailnetStatus(): TailnetStatus =
+        TailnetStatus.from(get("/v1/tailnet", slowHttp))
+
+    /** Saves the switch, the node name and the suffix. */
+    fun setTailnetPrefs(enabled: Boolean, hostname: String, suffix: String): TailnetStatus {
+        val body = JSONObject()
+            .put("enabled", enabled)
+            .put("hostname", hostname)
+            .put("suffix", suffix)
+        return TailnetStatus.from(put("/v1/tailnet", body, slowHttp))
+    }
+
+    /**
+     * Stores the auth key.
+     *
+     * The key is sent once, over the loopback API, into the :vpn process, which seals it
+     * with the Keystore and never returns it. Nothing in this client keeps a copy.
+     */
+    fun setTailnetKey(authKey: String): TailnetStatus {
+        val body = JSONObject().put("authKey", authKey)
+        return TailnetStatus.from(put("/v1/tailnet/key", body, slowHttp))
+    }
+
+    fun clearTailnetKey(): TailnetStatus =
+        TailnetStatus.from(delete("/v1/tailnet/key", slowHttp))
+
+    /** Forgets the node identity as well as the key. The next enrolment is a new node. */
+    fun resetTailnetIdentity(): TailnetStatus =
+        TailnetStatus.from(post("/v1/tailnet/reset", JSONObject(), slowHttp))
+
     // --- sync ------------------------------------------------------------------
 
     fun updateSyncConfig(body: JSONObject): SyncConfig =
@@ -361,13 +400,24 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     // --- transport -------------------------------------------------------------
 
-    private fun get(path: String): JSONObject {
+    private fun get(path: String): JSONObject = get(path, http)
+
+    private fun get(path: String, client: OkHttpClient): JSONObject {
         val request = Request.Builder()
             .url(base + path)
             .header("Authorization", "Bearer $token")
             .get()
             .build()
-        return execute(request)
+        return execute(request, client)
+    }
+
+    private fun put(path: String, body: JSONObject, client: OkHttpClient = http): JSONObject {
+        val request = Request.Builder()
+            .url(base + path)
+            .header("Authorization", "Bearer $token")
+            .put(body.toString().toRequestBody(jsonType))
+            .build()
+        return execute(request, client)
     }
 
     private fun post(path: String, body: JSONObject, client: OkHttpClient = http): JSONObject =
@@ -391,13 +441,15 @@ class VaneApiClient(endpoint: String, private val token: String) {
         return execute(request)
     }
 
-    private fun delete(path: String): JSONObject {
+    private fun delete(path: String): JSONObject = delete(path, http)
+
+    private fun delete(path: String, client: OkHttpClient): JSONObject {
         val request = Request.Builder()
             .url(base + path)
             .header("Authorization", "Bearer $token")
             .delete()
             .build()
-        return execute(request)
+        return execute(request, client)
     }
 
     /**

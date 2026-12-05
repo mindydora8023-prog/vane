@@ -96,6 +96,14 @@ var contractTypes = map[string]reflect.Type{
 	"ErrorResponse":        reflect.TypeOf(ErrorResponse{}),
 	"OKResponse":           reflect.TypeOf(OKResponse{}),
 	"WarningResponse":      reflect.TypeOf(WarningResponse{}),
+
+	// Phase 5C: the phone's built-in Tailscale client. The summary is what the
+	// snapshot carries, the view adds the MagicDNS probe, and the two request types
+	// are the only way in - neither is ever answered with a credential.
+	"TailnetSummary":      reflect.TypeOf(TailnetSummary{}),
+	"TailnetView":         reflect.TypeOf(TailnetView{}),
+	"TailnetPrefsRequest": reflect.TypeOf(TailnetPrefsRequest{}),
+	"TailnetKeyRequest":   reflect.TypeOf(TailnetKeyRequest{}),
 }
 
 // tsTypesPath is where the frozen contract lives, relative to this package.

@@ -76,6 +76,7 @@ import org.json.JSONObject
 /** The sections this platform actually offers, in the order the rail shows them. */
 fun settingsSectionsFor(state: VaneUiState): List<SettingsSection> = buildList {
     if (state.snapshot.capabilities.appSplitTunnel) add(SettingsSection.SplitTunnel)
+    if (state.snapshot.tailnet.supported) add(SettingsSection.Tailnet)
     add(SettingsSection.Sync)
     add(SettingsSection.DevNet)
     add(SettingsSection.Proxy)
@@ -98,6 +99,11 @@ fun SettingsScreen(
     onRefreshDevNet: () -> Unit,
     onPatchLocal: (JSONObject, String) -> Unit,
     onPatchShared: (JSONObject, String) -> Unit,
+    onSaveTailnet: (Boolean, String, String) -> Unit,
+    onSaveTailnetKey: (String) -> Unit,
+    onClearTailnetKey: () -> Unit,
+    onResetTailnet: () -> Unit,
+    onRefreshTailnet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val sections = remember(state.snapshot.capabilities.appSplitTunnel) { settingsSectionsFor(state) }
@@ -142,6 +148,11 @@ fun SettingsScreen(
                 onRefreshDevNet = onRefreshDevNet,
                 onPatchLocal = onPatchLocal,
                 onPatchShared = onPatchShared,
+                onSaveTailnet = onSaveTailnet,
+                onSaveTailnetKey = onSaveTailnetKey,
+                onClearTailnetKey = onClearTailnetKey,
+                onResetTailnet = onResetTailnet,
+                onRefreshTailnet = onRefreshTailnet,
                 modifier = Modifier.weight(1f).fillMaxHeight(),
             )
         }
@@ -167,6 +178,11 @@ fun SettingsScreen(
                     onRefreshDevNet = onRefreshDevNet,
                     onPatchLocal = onPatchLocal,
                     onPatchShared = onPatchShared,
+                    onSaveTailnet = onSaveTailnet,
+                    onSaveTailnetKey = onSaveTailnetKey,
+                    onClearTailnetKey = onClearTailnetKey,
+                    onResetTailnet = onResetTailnet,
+                    onRefreshTailnet = onRefreshTailnet,
                 )
             }
             Spacer(Modifier.height(20.dp))
@@ -198,6 +214,11 @@ private fun SectionBody(
     onRefreshDevNet: () -> Unit,
     onPatchLocal: (JSONObject, String) -> Unit,
     onPatchShared: (JSONObject, String) -> Unit,
+    onSaveTailnet: (Boolean, String, String) -> Unit,
+    onSaveTailnetKey: (String) -> Unit,
+    onClearTailnetKey: () -> Unit,
+    onResetTailnet: () -> Unit,
+    onRefreshTailnet: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     // Two callers, two scrolling arrangements: the expanded layout gives the section its own
@@ -216,6 +237,14 @@ private fun SectionBody(
                 onRebuild = onRebuildTunnel,
                 onRefreshApps = onRefreshApps,
             )
+            SettingsSection.Tailnet -> TailnetSection(
+                state = state,
+                onSave = onSaveTailnet,
+                onSaveKey = onSaveTailnetKey,
+                onClearKey = onClearTailnetKey,
+                onReset = onResetTailnet,
+                onRefresh = onRefreshTailnet,
+            )
             SettingsSection.Sync -> SyncSection(
                 state = state,
                 onSave = onSaveSync,
@@ -232,6 +261,177 @@ private fun SectionBody(
                 onPatchShared = onPatchShared,
             )
         }
+    }
+}
+
+// --- built-in tailnet --------------------------------------------------------
+
+/**
+ * The phone's own Tailscale client.
+ *
+ * Two deliberate omissions. There is no field that shows a stored key back: the core
+ * answers with a boolean, so the page can say "已保存" but never re-display a credential.
+ * And there is no "exit node" or "accept routes" switch, because this client exists to let
+ * the phone reach a tailnet, not to move the phone's internet through it - a tailnet exit
+ * node would be a second way to lose the public route the proxy already provides.
+ */
+@Composable
+private fun TailnetSection(
+    state: VaneUiState,
+    onSave: (Boolean, String, String) -> Unit,
+    onSaveKey: (String) -> Unit,
+    onClearKey: () -> Unit,
+    onReset: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    val tailnet = state.snapshot.tailnet
+    var enabled by remember(tailnet.enabled) { mutableStateOf(tailnet.enabled) }
+    var hostname by remember(tailnet.hostname) { mutableStateOf(tailnet.hostname) }
+    var suffix by remember(tailnet.suffix) { mutableStateOf(tailnet.suffix) }
+    var authKey by remember { mutableStateOf("") }
+    var confirmReset by remember { mutableStateOf(false) }
+
+    Text(
+        "在 Vane 内部运行一个 Tailscale 节点，只把 100.64.0.0/10、fd7a:115c:a1e0::/48 和 *.ts.net " +
+            "分流过去；公网流量仍走现有的代理节点。设置只保存在本机。",
+        style = VaneLabel,
+        color = colors.textMuted,
+    )
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("启用内置 Tailscale", style = VaneBody, color = colors.text, modifier = Modifier.weight(1f))
+        Switch(
+            checked = enabled,
+            onCheckedChange = { enabled = it },
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = colors.bg,
+                checkedTrackColor = colors.accent,
+                uncheckedThumbColor = colors.textFaint,
+                uncheckedTrackColor = colors.raised,
+            ),
+        )
+    }
+
+    OutlinedTextField(
+        value = hostname,
+        onValueChange = { hostname = it },
+        singleLine = true,
+        label = { Text("设备名", style = VaneLabel, color = colors.textMuted) },
+        placeholder = { Text("vane-phone", style = VaneMono, color = colors.textFaint) },
+        textStyle = VaneMono,
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    OutlinedTextField(
+        value = suffix,
+        onValueChange = { suffix = it },
+        singleLine = true,
+        label = { Text("tailnet 后缀", style = VaneLabel, color = colors.textMuted) },
+        placeholder = { Text("tailabc123.ts.net", style = VaneMono, color = colors.textFaint) },
+        textStyle = VaneMono,
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    TextButton(
+        onClick = { onSave(enabled, hostname, suffix) },
+        enabled = state.busy == null,
+    ) {
+        Text("保存设备名与后缀", color = colors.accent, style = VaneLabel)
+    }
+
+    Text("凭据", style = VaneLabel.copy(fontWeight = FontWeight.SemiBold), color = colors.textMuted)
+    Text(
+        if (tailnet.credentialStored) {
+            "已保存（加密存放在 :vpn 进程的 Keystore 中，本页不会显示原文）"
+        } else {
+            "未设置：填入 Tailscale 管理台生成的 auth key"
+        },
+        style = VaneLabel,
+        color = if (tailnet.credentialStored) colors.text else colors.textMuted,
+    )
+
+    OutlinedTextField(
+        value = authKey,
+        onValueChange = { authKey = it },
+        singleLine = true,
+        label = { Text("Auth Key", style = VaneLabel, color = colors.textMuted) },
+        placeholder = { Text("tskey-auth-…", style = VaneMono, color = colors.textFaint) },
+        textStyle = VaneMono,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        TextButton(
+            onClick = {
+                onSaveKey(authKey)
+                // The field is cleared whatever the outcome: a key that stayed on screen
+                // would be a credential in a screenshot.
+                authKey = ""
+            },
+            enabled = state.busy == null && authKey.isNotBlank(),
+        ) {
+            Text("保存 Auth Key", color = colors.accent, style = VaneLabel)
+        }
+        TextButton(onClick = onClearKey, enabled = state.busy == null && tailnet.credentialStored) {
+            Text("清除凭据", color = colors.textMuted, style = VaneLabel)
+        }
+    }
+
+    Text("运行状态", style = VaneLabel.copy(fontWeight = FontWeight.SemiBold), color = colors.textMuted)
+    val status = state.tailnetStatus
+    Text(
+        when (status.status) {
+            "running" -> "运行中"
+            "waiting-credential" -> "已开启，待录入 Auth Key"
+            "no-suffix" -> "已开启，请填写 tailnet 后缀以便自检"
+            "engine-stopped" -> "已开启，引擎未运行"
+            "error" -> "已开启，未连通"
+            else -> if (tailnet.active) "已编译进配置" else "未启用"
+        },
+        style = VaneBody,
+        color = if (status.running) colors.accent else colors.text,
+    )
+    if (status.selfIp.isNotEmpty()) {
+        Text("本机 tailnet 地址 ${status.selfIp}", style = VaneMono, color = colors.text)
+    }
+    val detail = if (status.tailnet.error.isNotEmpty()) status.tailnet.error else tailnet.error
+    if (detail.isNotEmpty()) {
+        Text(detail, style = VaneLabel, color = colors.textMuted)
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        TextButton(onClick = onRefresh, enabled = state.busy == null) {
+            Text(if (state.busy == "检查 tailnet") "检查中…" else "检查连通性", color = colors.accent, style = VaneLabel)
+        }
+        // Two taps rather than a dialog: the confirmation is the second tap, and it is
+        // about an action nothing local can undo.
+        TextButton(
+            onClick = {
+                if (confirmReset) {
+                    onReset()
+                    confirmReset = false
+                } else {
+                    confirmReset = true
+                }
+            },
+            enabled = state.busy == null,
+        ) {
+            Text(
+                if (confirmReset) "确认重置？点此执行" else "重置节点身份",
+                color = if (confirmReset) colors.text else colors.textMuted,
+                style = VaneLabel,
+            )
+        }
+    }
+    if (confirmReset) {
+        Text(
+            "会删除本机的节点密钥与凭据，下次录入将注册成新设备；旧设备请到 Tailscale 管理台删除。",
+            style = VaneLabel,
+            color = colors.textMuted,
+        )
     }
 }
 

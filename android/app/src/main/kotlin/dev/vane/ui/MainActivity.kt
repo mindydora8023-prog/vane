@@ -323,6 +323,11 @@ private fun Page(
             onRefreshDevNet = viewModel::refreshDevNet,
             onPatchLocal = viewModel::patchLocal,
             onPatchShared = viewModel::patchShared,
+            onSaveTailnet = viewModel::saveTailnet,
+            onSaveTailnetKey = viewModel::saveTailnetKey,
+            onClearTailnetKey = viewModel::clearTailnetKey,
+            onResetTailnet = viewModel::resetTailnetIdentity,
+            onRefreshTailnet = viewModel::refreshTailnetStatus,
         )
     }
 }

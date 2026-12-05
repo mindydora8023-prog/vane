@@ -127,15 +127,54 @@ func (c *Controller) do(ctx context.Context, method, path string, body any, out 
 type Version struct {
 	Meta    bool   `json:"meta"`
 	Version string `json:"version"`
-}
-
-// Version asks the controller what it is. A successful answer is the only proof
+}// Version asks the controller what it is. A successful answer is the only proof
 // that the engine is really up: the child process may have started and then
 // refused its config.
 func (c *Controller) Version(ctx context.Context) (Version, error) {
 	var v Version
 	err := c.do(ctx, http.MethodGet, "/version", nil, &v)
 	return v, err
+}
+
+// DNSAnswer is what the controller's resolver said, as far as Vane needs it.
+//
+// The endpoint returns the whole DNS message; only the status and the answers are read,
+// because the one question Vane asks it is "what address does this name have".
+type DNSAnswer struct {
+	Status int `json:"Status"`
+	Answer []struct {
+		Name string `json:"name"`
+		Type int    `json:"type"`
+		TTL  int    `json:"TTL"`
+		Data string `json:"data"`
+	} `json:"Answer"`
+}
+
+// QueryDNS resolves a name through the engine's own resolver.
+//
+// It exists for the built-in tailnet's status line: the answer to "what address does this
+// node have" is a MagicDNS query, and the only resolver that can answer it is the one the
+// engine was configured with. Asking it through the controller is also what makes the
+// answer evidence: a name that resolves here resolves for every connection the engine
+// makes.
+func (c *Controller) QueryDNS(ctx context.Context, name, qtype string) (DNSAnswer, error) {
+	var answer DNSAnswer
+	if qtype == "" {
+		qtype = "A"
+	}
+	path := "/dns/query?name=" + url.QueryEscape(name) + "&type=" + url.QueryEscape(qtype)
+	err := c.do(ctx, http.MethodGet, path, nil, &answer)
+	return answer, err
+}
+
+// A returns the first IPv4 answer, or "".
+func (a DNSAnswer) A() string {
+	for _, record := range a.Answer {
+		if record.Type == 1 && record.Data != "" {
+			return record.Data
+		}
+	}
+	return ""
 }
 
 // Proxy is one entry in mihomo's proxy table: a node, a group, or the built-in

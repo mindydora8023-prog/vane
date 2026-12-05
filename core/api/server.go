@@ -117,6 +117,21 @@ type App interface {
 	DecideMCPApproval(id string, approve bool) error
 	// ExecuteMCPTool runs one tool through the policy gate.
 	ExecuteMCPTool(ctx context.Context, tool string, args map[string]any) (any, error)
+
+	// --- Phase 5C ------------------------------------------------------------
+	// TailnetSummary is the built-in Tailscale switch, without asking the tailnet
+	// anything. It is what the snapshot carries.
+	TailnetSummary() TailnetSummary
+	// TailnetStatus probes MagicDNS for this node's own address.
+	TailnetStatus(ctx context.Context) TailnetView
+	// SetTailnetPrefs sets the switch, the node name and the suffix.
+	SetTailnetPrefs(enabled bool, hostname, suffix string) (TailnetView, error)
+	// SetTailnetKey seals and stores an auth key.
+	SetTailnetKey(authKey string) (TailnetView, error)
+	// ClearTailnetKey removes the sealed key and keeps the node identity.
+	ClearTailnetKey() (TailnetView, error)
+	// ResetTailnetIdentity removes the key and the state directory.
+	ResetTailnetIdentity() (TailnetView, error)
 }
 
 // NewServer returns a server for app. The token is required: an API with no token
@@ -221,6 +236,12 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/mcp/policy", s.auth(s.handleMCPPolicy))
 	mux.HandleFunc("/v1/mcp/call", s.auth(s.handleMCPCall))
 	mux.HandleFunc("/v1/mcp/approvals/", s.auth(s.handleMCPApprovalByID))
+
+	// Phase 5C: the phone's built-in Tailscale client. The key has its own endpoint so
+	// the state read and the credential write can never be the same request.
+	mux.HandleFunc("/v1/tailnet", s.auth(s.handleTailnet))
+	mux.HandleFunc("/v1/tailnet/key", s.auth(s.handleTailnetKey))
+	mux.HandleFunc("/v1/tailnet/reset", s.auth(s.handleTailnetReset))
 
 	// CORS wraps the whole router: a preflight must be answered before auth, and
 	// every response to a local page needs the origin header.

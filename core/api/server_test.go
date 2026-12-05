@@ -43,6 +43,9 @@ type fakeApp struct {
 	devnet           DevNetView
 	service          ServiceStatusView
 
+	// Phase 5C: the built-in Tailscale client.
+	tailnet tailnetState
+
 	// Phase 2B answers and failures.
 	syncConfig SyncConfigView
 	syncErr    error

@@ -35,6 +35,7 @@ import dev.vane.data.RuleTest
 import dev.vane.data.Settings
 import dev.vane.data.SpeedSample
 import dev.vane.data.SyncConfig
+import dev.vane.data.TailnetStatus
 import dev.vane.data.VaneApiClient
 import dev.vane.data.VaneSnapshot
 import dev.vane.vpn.IVaneControl
@@ -62,6 +63,7 @@ enum class VaneTab(val label: String) {
 /** Which section of the settings page is open. Used by the rail and the compact list. */
 enum class SettingsSection(val label: String) {
     SplitTunnel("分应用代理"),
+    Tailnet("内置 Tailscale"),
     Sync("加密同步"),
     DevNet("局域网直连"),
     Proxy("本地代理"),
@@ -104,6 +106,15 @@ data class VaneUiState(
 
     /** Whether the tunnel is up, from the service rather than from the snapshot. */
     val tunnelActive: Boolean = false,
+
+    /**
+     * The last answer from the built-in tailnet's own status request.
+     *
+     * It is separate from the snapshot because it costs a MagicDNS round trip: the
+     * snapshot carries the switch (which is a file read), and this carries the address the
+     * node was given (which is a network answer).
+     */
+    val tailnetStatus: TailnetStatus = TailnetStatus.empty,
 )
 
 class VaneViewModel(app: Application) : AndroidViewModel(app) {
@@ -696,6 +707,82 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     fun undoSync() = mutate("撤销同步") { it.undoSync() }
 
     fun refreshDevNet() = mutate("刷新局域网拓扑") { it.refreshDevNet() }
+
+    // --- the built-in tailnet --------------------------------------------------
+
+    /**
+     * Saves the switch, the node name and the suffix.
+     *
+     * The answer is kept as the section's own state rather than thrown away, because the
+     * core may have repaired what was typed (a hostname with a capital letter becomes
+     * lowercase) and the field has to show what was actually saved.
+     */
+    fun saveTailnet(enabled: Boolean, hostname: String, suffix: String) =
+        tailnetCall("保存内置 Tailscale") { it.setTailnetPrefs(enabled, hostname, suffix) }
+
+    /**
+     * Stores the auth key.
+     *
+     * The key is handed to the core once and not kept: the field is cleared after this
+     * returns, so a screenshot of the page cannot contain a credential.
+     */
+    fun saveTailnetKey(authKey: String) {
+        if (authKey.isBlank()) {
+            toast("Auth Key 不能为空", error = true)
+            return
+        }
+        tailnetCall("保存 Auth Key") { it.setTailnetKey(authKey.trim()) }
+    }
+
+    fun clearTailnetKey() = tailnetCall("清除 Auth Key") { it.clearTailnetKey() }
+
+    fun resetTailnetIdentity() = tailnetCall("重置节点身份") { it.resetTailnetIdentity() }
+
+    /** Asks the tailnet where this phone is. Slow by nature: it may start the client. */
+    fun refreshTailnetStatus() = tailnetCall("检查 tailnet", announce = false) { it.tailnetStatus() }
+
+    /**
+     * Runs one tailnet request, stores what came back, and rebuilds the tunnel if the core
+     * says the change needs one.
+     *
+     * A change made while the VPN is up cannot restart the engine - stopping it closes the
+     * TUN device the service owns - so the core answers with needsTunnelRebuild and the
+     * service re-establishes the device, which is the only way to close the old tailscale
+     * client without leaving it connected.
+     */
+    private fun tailnetCall(
+        label: String,
+        announce: Boolean = true,
+        block: (VaneApiClient) -> TailnetStatus,
+    ) {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        _state.update { it.copy(busy = label) }
+        viewModelScope.launch {
+            try {
+                val status = withContext(Dispatchers.IO) { block(api) }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                _state.update { it.copy(snapshot = snapshot, tailnetStatus = status, busy = null) }
+                if (status.needsTunnelRebuild && _state.value.tunnelActive) {
+                    rebuildTunnel()
+                    return@launch
+                }
+                if (announce) {
+                    val message = if (status.running || status.tailnet.active) {
+                        "$label 完成"
+                    } else {
+                        "$label 完成，tailnet 尚未连通"
+                    }
+                    this@VaneViewModel.toast(message)
+                }
+            } catch (error: Throwable) {
+                _state.update { it.copy(busy = null) }
+                this@VaneViewModel.toast(error.message ?: "$label 失败", error = true)
+            }
+        }
+    }
 
     fun patchLocal(body: JSONObject, label: String) = mutate(label) { it.patchLocal(body) }
 

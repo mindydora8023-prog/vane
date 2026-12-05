@@ -380,8 +380,7 @@ data class SyncConfig(
 data class DevNetScenario(val id: String, val name: String, val disabled: Boolean)
 
 /** The machine's own network, kept direct. */
-data class DevNet(val scenarios: List<DevNetScenario>) {
-    companion object {
+data class DevNet(val scenarios: List<DevNetScenario>) {    companion object {
         val empty = DevNet(emptyList())
 
         fun from(json: JSONObject?): DevNet {
@@ -394,6 +393,72 @@ data class DevNet(val scenarios: List<DevNetScenario>) {
                 )
             }
             return DevNet(list)
+        }
+    }
+}
+
+/**
+ * The phone's own Tailscale client, as the snapshot carries it.
+ *
+ * No credential field, by construction: [credentialStored] is the whole answer, and the
+ * key itself only ever travels into the core, through [VaneApiClient.setTailnetKey].
+ */
+data class Tailnet(
+    val supported: Boolean,
+    val enabled: Boolean,
+    val hostname: String,
+    val suffix: String,
+    val credentialStored: Boolean,
+    val active: Boolean,
+    val error: String,
+) {
+    companion object {
+        val empty = Tailnet(
+            supported = false,
+            enabled = false,
+            hostname = "",
+            suffix = "",
+            credentialStored = false,
+            active = false,
+            error = "",
+        )
+
+        fun from(json: JSONObject?): Tailnet {
+            if (json == null) return empty
+            return Tailnet(
+                supported = json.optBoolean("supported", false),
+                enabled = json.optBoolean("enabled", false),
+                hostname = json.optString("hostname", ""),
+                suffix = json.optString("suffix", ""),
+                credentialStored = json.optBoolean("credentialStored", false),
+                active = json.optBoolean("active", false),
+                error = json.optString("error", ""),
+            )
+        }
+    }
+}
+
+/** The tailnet plus the answer to "where is this phone", which costs a DNS round trip. */
+data class TailnetStatus(
+    val tailnet: Tailnet,
+    val status: String,
+    val selfIp: String,
+    val needsTunnelRebuild: Boolean,
+) {
+    /** Whether the last probe found a working node. */
+    val running: Boolean get() = status == "running"
+
+    companion object {
+        val empty = TailnetStatus(Tailnet.empty, "unsupported", "", false)
+
+        fun from(json: JSONObject?): TailnetStatus {
+            if (json == null) return empty
+            return TailnetStatus(
+                tailnet = Tailnet.from(json),
+                status = json.optString("status", "off"),
+                selfIp = json.optString("selfIp", ""),
+                needsTunnelRebuild = json.optBoolean("needsTunnelRebuild", false),
+            )
         }
     }
 }
@@ -570,6 +635,7 @@ data class VaneSnapshot(
     val speed: List<SpeedSample>,
     val sync: SyncState,
     val devnet: DevNet,
+    val tailnet: Tailnet,
     val lockEffective: Boolean,
     val lockWarning: String,
 ) {
@@ -591,6 +657,7 @@ data class VaneSnapshot(
             speed = emptyList(),
             sync = SyncState.empty,
             devnet = DevNet.empty,
+            tailnet = Tailnet.empty,
             lockEffective = false,
             lockWarning = "",
         )
@@ -613,6 +680,7 @@ data class VaneSnapshot(
             },
             sync = SyncState.from(json.optJSONObject("sync")),
             devnet = DevNet.from(json.optJSONObject("devnet")),
+            tailnet = Tailnet.from(json.optJSONObject("tailnet")),
             lockEffective = json.optBoolean("lockEffective", false),
             lockWarning = json.optString("lockWarning", ""),
         )

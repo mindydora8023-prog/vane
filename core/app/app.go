@@ -32,6 +32,7 @@ import (
 	"github.com/vane-proxy/vane/core/runtimeinfo"
 	"github.com/vane-proxy/vane/core/service"
 	vanesync "github.com/vane-proxy/vane/core/sync"
+	"github.com/vane-proxy/vane/core/tailnet"
 )
 
 // Options configure one run.
@@ -171,6 +172,19 @@ type App struct {
 	// secretBox protects the sync credentials; never nil after New.
 	secretBox platform.SecretBox
 
+	// --- Phase 5C state ---------------------------------------------------------
+	// tailnet is the phone's built-in Tailscale enrolment: the sealed auth key and
+	// tsnet's state directory. Nil until New, and only ever used on Android.
+	tailnet *tailnet.Store
+	// tailnetMu guards the two fields below, which are written by a compile and read by
+	// a snapshot from a different goroutine.
+	tailnetMu sync.RWMutex
+	// tailnetKey is the plaintext key the last compile used, kept for one purpose:
+	// redacting it out of an engine error. It is never returned, logged or written.
+	tailnetKey string
+	// tailnetErr is why the enrolment could not be compiled, for the snapshot.
+	tailnetErr string
+
 	// subscribers receive events. Each has its own buffered channel; a slow
 	// reader drops events rather than blocking the tick loop.
 	subscribers map[int]chan api.Event
@@ -250,6 +264,11 @@ func New(opts Options) (*App, error) {
 	a.normalisePlatformTakeover()
 	a.initPhase2()
 	a.initPhase2B()
+	// The tailnet store is built after the secret box, because it seals with the same
+	// Keystore-backed box the sync credentials use. It is constructed on every platform
+	// and reaches the filesystem only when a caller in tailnet.go asks it to, which only
+	// the Android app does.
+	a.tailnet = tailnet.NewStore(opts.DataDir, a.secretBox)
 	return a, nil
 }
 
@@ -402,10 +421,12 @@ func (a *App) startEngine(ctx context.Context) error {
 		DevNet:            devnetOverlay,
 		TUNFileDescriptor: a.tunFileDescriptor(),
 		Platform:          a.opts.Platform,
+		Tailscale:         a.tailnetEgress(),
 	})
 	if err != nil {
 		return err
 	}
+	a.redactCompileWarnings(res)
 
 	// Which driver runs the engine depends on what the config asks for. TUN needs the
 	// elevated service, because a TUN device needs rights this process does not have;
@@ -775,6 +796,10 @@ func (a *App) Snapshot() *api.Snapshot {
 	// runs once a second, so a pipe round-trip or a firewall enumeration here would be a
 	// stall in the overview.
 	snap.DevNet = devnetView(devnetOverlay, devnetEnv)
+	// The phone's own tailnet. Cheap by construction: no Keystore round trip and no DNS
+	// lookup, because a snapshot is rebuilt on every tick and the switch has to be
+	// answerable without touching either.
+	snap.Tailnet = a.TailnetSummary()
 	snap.UWPLoopback = api.UWPLoopbackView{
 		Supported: uwpStatus.Supported,
 		Total:     uwpStatus.Total,
@@ -1657,10 +1682,12 @@ func (a *App) reload(ctx context.Context) error {
 		DevNet:            devnetOverlay,
 		TUNFileDescriptor: a.tunFileDescriptor(),
 		Platform:          a.opts.Platform,
+		Tailscale:         a.tailnetEgress(),
 	})
 	if err != nil {
 		return err
 	}
+	a.redactCompileWarnings(res)
 	if err := a.currentDriver().Reload(ctx, res.ConfigYAML); err != nil {
 		return err
 	}
@@ -1739,7 +1766,10 @@ func (a *App) setEngineErr(err error) {
 		a.engineErr = ""
 		return
 	}
-	a.engineErr = err.Error()
+	// Scrubbed here rather than at each caller: this field is what the snapshot, the log
+	// buffer and the MCP bridge all read, and a tailnet credential that reached it once
+	// would reach all three.
+	a.engineErr = a.redactTailnet(err.Error())
 }
 
 // Controller is the running engine's client, for the parts of the API that need
