@@ -290,6 +290,8 @@ private fun Page(
             onToggle = viewModel::setProviderEnabled,
             onDelete = viewModel::deleteProvider,
             onAdd = viewModel::addProvider,
+            onImport = viewModel::importProvider,
+            onImportError = { viewModel.toast(it, error = true) },
         )
         VaneTab.Routes -> RoutesScreen(
             state = state,
@@ -303,6 +305,8 @@ private fun Page(
             onAddRule = viewModel::addRule,
             onDeleteRule = viewModel::deleteRule,
             onTestAddress = viewModel::testAddress,
+            onPreviewFilter = viewModel::previewRouteFilter,
+            onSetFilters = viewModel::setRouteFilters,
         )
         VaneTab.Settings -> SettingsScreen(
             state = state,

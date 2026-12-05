@@ -7,6 +7,11 @@ package dev.vane.ui.screens
 // three back-taps. On the outer screen they fall back to push-detail, which is the only thing
 // 425dp can honestly do.
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +41,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -74,10 +81,22 @@ fun ProvidersScreen(
     onToggle: (String, Boolean) -> Unit,
     onDelete: (String) -> Unit,
     onAdd: (String, String, List<String>, Int) -> Unit,
+    onImport: (String, String, String) -> Unit,
+    onImportError: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var adding by remember { mutableStateOf(false) }
     val colors = LocalVaneColors.current
+    val context = LocalContext.current
+
+    // SAF OpenDocument: the URI is read once here and never persisted; only the
+    // file's text reaches the core, which validates it and stages it privately.
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching { readPickedFile(context, uri) }
+            .onSuccess { (name, content) -> onImport(name, name, content) }
+            .onFailure { onImportError(it.message ?: "无法读取所选文件") }
+    }
 
     Column(modifier.fillMaxSize()) {
         Row(
@@ -95,6 +114,13 @@ fun ProvidersScreen(
                 style = VaneLabel,
                 color = colors.accent,
                 modifier = Modifier.clickable(onClick = onRefreshAll).padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                "导入文件",
+                style = VaneLabel,
+                color = colors.accent,
+                modifier = Modifier.clickable { picker.launch(arrayOf("*/*")) }.padding(horizontal = 8.dp, vertical = 4.dp),
             )
             Spacer(Modifier.width(4.dp))
             Text(
@@ -333,6 +359,8 @@ fun RoutesScreen(
     onAddRule: (String, String) -> Unit,
     onDeleteRule: (String, String) -> Unit,
     onTestAddress: (String, (dev.vane.data.RuleTest?) -> Unit) -> Unit,
+    onPreviewFilter: (String, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onSetFilters: (String, String, String, Boolean, List<String>) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val selected = state.snapshot.routes.firstOrNull { it.id == state.selectedRouteId }
@@ -362,6 +390,8 @@ fun RoutesScreen(
                     onAddRule = onAddRule,
                     onDeleteRule = onDeleteRule,
                     onTestAddress = onTestAddress,
+                    onPreviewFilter = onPreviewFilter,
+                    onSetFilters = onSetFilters,
                     modifier = Modifier.weight(1f).fillMaxHeight(),
                 )
             }
@@ -385,6 +415,8 @@ fun RoutesScreen(
             onAddRule = onAddRule,
             onDeleteRule = onDeleteRule,
             onTestAddress = onTestAddress,
+            onPreviewFilter = onPreviewFilter,
+            onSetFilters = onSetFilters,
             onBack = { onOpen(null) },
             modifier = modifier.fillMaxSize(),
         )
@@ -446,6 +478,8 @@ private fun RouteDetail(
     onAddRule: (String, String) -> Unit,
     onDeleteRule: (String, String) -> Unit,
     onTestAddress: (String, (dev.vane.data.RuleTest?) -> Unit) -> Unit,
+    onPreviewFilter: (String, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onSetFilters: (String, String, String, Boolean, List<String>) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
 ) {
@@ -507,6 +541,10 @@ private fun RouteDetail(
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
+
+                VaneRule()
+                NodeFilterEditor(route = route, onPreviewFilter = onPreviewFilter, onSetFilters = onSetFilters)
+                VaneRule()
 
                 if (route.nodes.isNotEmpty()) {
                     Text("节点", style = VaneLabel, color = colors.textFaint)
@@ -627,6 +665,97 @@ private fun RouteDetail(
 }
 
 @Composable
+private fun NodeFilterEditor(
+    route: Route,
+    onPreviewFilter: (String, String, String, Boolean, List<String>, (dev.vane.data.RouteFilterPreview?) -> Unit) -> Unit,
+    onSetFilters: (String, String, String, Boolean, List<String>) -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    var include by remember(route.id) { mutableStateOf(route.includeFilter) }
+    var exclude by remember(route.id) { mutableStateOf(route.excludeFilter) }
+    var regex by remember(route.id) { mutableStateOf(route.filterRegex) }
+    var providers by remember(route.id) { mutableStateOf(route.providerFilter.joinToString(", ")) }
+    var preview by remember(route.id) { mutableStateOf<dev.vane.data.RouteFilterPreview?>(null) }
+
+    val providerList = providers.split(',', '，', ' ', '\t').map { it.trim() }.filter { it.isNotEmpty() }
+    val hasFilter = include.trim().isNotEmpty() || exclude.trim().isNotEmpty()
+    val blocked = preview?.blocksSave(hasFilter) == true
+
+    // Debounced live preview: the core measures against the same filter it compiles.
+    LaunchedEffect(route.id, include, exclude, regex, providers) {
+        kotlinx.coroutines.delay(300)
+        onPreviewFilter(route.id, include, exclude, regex, providerList) { preview = it }
+    }
+
+    Text("节点筛选（只选 / 排除）", style = VaneLabel, color = colors.textFaint)
+    OutlinedTextField(
+        value = include,
+        onValueChange = { include = it },
+        singleLine = true,
+        label = { Text("只选关键词（空格/逗号分隔）", style = VaneLabel) },
+        textStyle = VaneMono.copy(fontSize = 11.sp),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = exclude,
+        onValueChange = { exclude = it },
+        singleLine = true,
+        label = { Text("排除关键词（如 剩余流量 到期 官网）", style = VaneLabel) },
+        textStyle = VaneMono.copy(fontSize = 11.sp),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            value = providers,
+            onValueChange = { providers = it },
+            singleLine = true,
+            label = { Text("限定来源 Provider（可空=全部）", style = VaneLabel) },
+            textStyle = VaneMono.copy(fontSize = 11.sp),
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            if (regex) "正则:开" else "关键词",
+            style = VaneLabel,
+            color = if (regex) colors.accent else colors.textMuted,
+            modifier = Modifier
+                .background(if (regex) colors.accentSoft else colors.raised, RoundedCornerShape(3.dp))
+                .clickable { regex = !regex }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        )
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        val current = preview
+        val text = when {
+            current == null -> "输入关键词后实时预览"
+            current.error.isNotEmpty() -> "规则无效：${current.error}"
+            !current.known -> "引擎尚未上报节点，暂无法预览"
+            else -> "命中 ${current.matched} / ${current.total} 个节点" +
+                (if (current.sample.isNotEmpty()) " · ${current.sample.take(5).joinToString("、")}" else "")
+        }
+        Text(
+            text,
+            style = VaneMono.copy(fontSize = 10.sp),
+            color = if (blocked || current?.error?.isNotEmpty() == true) colors.danger else colors.textMuted,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(
+            enabled = !blocked,
+            onClick = { onSetFilters(route.id, include, exclude, regex, providerList) },
+        ) {
+            Text(
+                if (blocked) "命中为 0" else "保存筛选",
+                color = if (blocked) colors.textFaint else colors.accent,
+                style = VaneLabel,
+            )
+        }
+    }
+    if (blocked) {
+        Text("筛选命中 0 个节点，已禁止保存。", style = VaneMono.copy(fontSize = 10.sp), color = colors.danger)
+    }
+}
+
+@Composable
 private fun NodeRow(node: Node, onSelect: () -> Unit, onProbeExit: () -> Unit) {
     val colors = LocalVaneColors.current
     Row(
@@ -685,6 +814,30 @@ private fun NodeRow(node: Node, onSelect: () -> Unit, onProbeExit: () -> Unit) {
             modifier = Modifier.clickable(onClick = onProbeExit).padding(start = 8.dp),
         )
     }
+}
+
+/**
+ * Reads a picked document once and returns its display name and UTF-8 text.
+ *
+ * The content:// URI is not kept: it is read inside this call and released, so no
+ * permission grant outlives the pick and the app's private providers directory is
+ * the only place the content ends up. Fails loudly rather than importing an empty
+ * or oversize file.
+ */
+private fun readPickedFile(context: Context, uri: Uri): Pair<String, String> {
+    val resolver = context.contentResolver
+    var name = "imported.yaml"
+    resolver.query(uri, null, null, null, null)?.use { cursor ->
+        val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (index >= 0 && cursor.moveToFirst()) {
+            cursor.getString(index)?.takeIf { it.isNotBlank() }?.let { name = it }
+        }
+    }
+    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+        ?: throw IllegalArgumentException("无法打开所选文件")
+    if (bytes.isEmpty()) throw IllegalArgumentException("文件为空")
+    if (bytes.size > (1 shl 20)) throw IllegalArgumentException("文件超过 1 MB 上限")
+    return name to String(bytes, Charsets.UTF_8)
 }
 
 @Composable

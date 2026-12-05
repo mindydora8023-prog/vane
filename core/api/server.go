@@ -58,6 +58,10 @@ type App interface {
 	SelectNode(groupID, target string) error
 	SetPolicy(groupID string, policy config.Policy) error
 	SetLock(groupID string, locked bool) (string, error)
+	// PreviewRouteFilter measures a draft node filter against the current pool.
+	PreviewRouteFilter(req RouteFilterPreviewRequest) RouteFilterPreview
+	// SetRouteFilters saves a group's include/exclude node filters.
+	SetRouteFilters(groupID string, req RouteFilterRequest) error
 	Reorder(ids []string) error
 	AddRule(groupID, text string) (RuleView, error)
 	RemoveRule(groupID, ruleID string) error
@@ -173,12 +177,17 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/takeover/repair", s.auth(s.handleRepair))
 	mux.HandleFunc("/v1/mode", s.auth(s.handleMode))
 	mux.HandleFunc("/v1/providers", s.auth(s.handleProviders))
+	// Registered before the /v1/providers/ prefix so "import" is not read as a
+	// provider id. ServeMux prefers the longer literal, but explicit is clearer.
+	mux.HandleFunc("/v1/providers/import", s.auth(s.handleProviderImport))
 	mux.HandleFunc("/v1/providers/", s.auth(s.handleProviderByID))
 	mux.HandleFunc("/v1/routes", s.auth(s.handleRoutes))
-	// Registered before /v1/routes/ so that "/v1/routes/reorder" is not read as a
-	// group named "reorder". ServeMux prefers the longer pattern, but being explicit
+	// Registered before /v1/routes/ so that "/v1/routes/reorder" and
+	// "/v1/routes/filter-preview" are not read as a group named "reorder" or
+	// "filter-preview". ServeMux prefers the longer pattern, but being explicit
 	// keeps the intent visible.
 	mux.HandleFunc("/v1/routes/reorder", s.auth(s.handleRouteReorder))
+	mux.HandleFunc("/v1/routes/filter-preview", s.auth(s.handleRouteFilterPreview))
 	mux.HandleFunc("/v1/routes/", s.auth(s.handleRouteByID))
 	mux.HandleFunc("/v1/rules", s.auth(s.handleRules))
 	mux.HandleFunc("/v1/rules/test", s.auth(s.handleRuleTest))
@@ -465,6 +474,21 @@ func (s *Server) handleRouteByID(w http.ResponseWriter, r *http.Request) {
 		// cannot be kept under a system proxy.
 		writeJSON(w, WarningResponse{OK: true, Warning: warning})
 
+	case "filters":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req RouteFilterRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := s.app.SetRouteFilters(groupID, req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, OKResponse{OK: true})
+
 	case "reorder":
 		// Handled by its own route, which is registered before this one.
 		writeError(w, http.StatusMethodNotAllowed, "use POST /v1/routes/reorder")
@@ -489,6 +513,22 @@ func (s *Server) handleRouteReorder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleRouteFilterPreview measures a draft node filter against the current pool.
+//
+// A POST because it carries the draft filter rather than reading stored state; it
+// changes nothing, so it is safe for a UI to call on every keystroke (debounced).
+func (s *Server) handleRouteFilterPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req RouteFilterPreviewRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	writeJSON(w, s.app.PreviewRouteFilter(req))
 }
 
 // handleRules adds a rule.

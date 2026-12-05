@@ -107,6 +107,18 @@ func (f *fakeApp) ServiceStatus() ServiceStatusView {
 	return f.service
 }
 
+// --- route filters -----------------------------------------------------------
+
+func (f *fakeApp) PreviewRouteFilter(req RouteFilterPreviewRequest) RouteFilterPreview {
+	f.record("PreviewRouteFilter:" + req.GroupID)
+	return RouteFilterPreview{Total: 3, Matched: 2, Sample: []string{"HK-01", "JP-01"}, Known: true}
+}
+
+func (f *fakeApp) SetRouteFilters(groupID string, req RouteFilterRequest) error {
+	f.record("SetRouteFilters:" + groupID)
+	return nil
+}
+
 // --- Phase 2B methods --------------------------------------------------------
 
 func (f *fakeApp) SyncConfigView() SyncConfigView {

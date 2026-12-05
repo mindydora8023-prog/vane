@@ -24,10 +24,14 @@ import type {
   ModeRequest,
   OKResponse,
   PolicyRequest,
+  ProviderImportRequest,
   ProviderPatch,
   ProviderRequest,
   ProviderView,
   ReorderRequest,
+  RouteFilterPreview,
+  RouteFilterPreviewRequest,
+  RouteFilterRequest,
   RuleRequest,
   RuleSetRequest,
   RuleSetView,
@@ -181,6 +185,7 @@ export const api = {
 
   /** Providers. */
   addProvider: (body: ProviderRequest) => post<ProviderView>('/v1/providers', body),
+  importProvider: (body: ProviderImportRequest) => post<ProviderView>('/v1/providers/import', body),
   patchProvider: (id: string, body: ProviderPatch) => patch<OKResponse>(`/v1/providers/${id}`, body),
   deleteProvider: (id: string) => del<OKResponse>(`/v1/providers/${id}`),
   refreshProvider: (id: string) => post<ProviderView>(`/v1/providers/${id}/refresh`),
@@ -194,6 +199,10 @@ export const api = {
     post<OKResponse>(`/v1/routes/${groupId}/policy`, { policy } satisfies PolicyRequest),
   setLock: (groupId: string, locked: boolean) =>
     post<WarningResponse>(`/v1/routes/${groupId}/lock`, { locked }),
+  previewRouteFilter: (body: RouteFilterPreviewRequest) =>
+    post<RouteFilterPreview>('/v1/routes/filter-preview', body),
+  setRouteFilters: (groupId: string, body: RouteFilterRequest) =>
+    post<OKResponse>(`/v1/routes/${groupId}/filters`, body),
 
   /** Rules and rule sets. */
   addRule: (groupId: string, text: string) =>

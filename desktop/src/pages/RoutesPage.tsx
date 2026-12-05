@@ -10,7 +10,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
-import type { Action, AppRule, Policy, RuleTestResult, RouteView } from '../api/types'
+import type { Action, AppRule, Policy, RouteFilterPreview, RuleTestResult, RouteView } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import { Button, Empty, Pill, Section, inputStyle } from '../components/primitives'
@@ -409,6 +409,8 @@ export function RoutesPage() {
               </div>
             </Section>
 
+            {selected.action === 'proxy' ? <NodeFilterEditor key={selected.id} route={selected} /> : null}
+
             <Section
               title={`自定义规则（${selected.rules.length}）`}
               right={
@@ -693,6 +695,142 @@ export function RoutesPage() {
         ) : null}
       </div>
     </div>
+  )
+}
+
+/** splitProviders turns the comma/space list a user typed into an array. */
+function splitProviders(text: string): string[] {
+  return text
+    .split(/[,\s]+/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+}
+
+/**
+ * NodeFilterEditor edits a group's node selectors and previews the hit count live.
+ *
+ * A rule that hits zero nodes is not saved: an empty group is a group that carries
+ * nothing, and the guard exists because "type a keyword and save" is a one-keystroke
+ * mistake. The preview is the same compiler the engine uses, so the count shown is
+ * the count enforced.
+ */
+function NodeFilterEditor({ route }: { route: RouteView }) {
+  const showToast = useUIStore((state) => state.showToast)
+  const [include, setInclude] = useState(route.includeFilter)
+  const [exclude, setExclude] = useState(route.excludeFilter)
+  const [regex, setRegex] = useState(route.filterRegex)
+  const [providers, setProviders] = useState(route.providerFilter.join(', '))
+  const [preview, setPreview] = useState<RouteFilterPreview | null>(null)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api.previewRouteFilter({
+          groupId: route.id,
+          includeFilter: include,
+          excludeFilter: exclude,
+          filterRegex: regex,
+          providerFilter: splitProviders(providers),
+        })
+        if (!cancelled) setPreview(result)
+      } catch {
+        if (!cancelled) setPreview(null)
+      }
+    }, 300)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [route.id, include, exclude, regex, providers])
+
+  const hasFilter = include.trim() !== '' || exclude.trim() !== ''
+  const emptyBlocked = !!preview && preview.known && preview.total > 0 && preview.matched === 0 && hasFilter
+
+  const save = async () => {
+    if (emptyBlocked) {
+      showToast('error', '筛选命中 0 个节点，禁止保存')
+      return
+    }
+    setSaving(true)
+    try {
+      await api.setRouteFilters(route.id, {
+        includeFilter: include,
+        excludeFilter: exclude,
+        filterRegex: regex,
+        providerFilter: splitProviders(providers),
+      })
+      showToast('ok', '节点筛选已保存')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Section
+      title="节点筛选"
+      right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>只选 / 排除 · 命中预览</span>}
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>只选</span>
+          <input
+            style={{ ...inputStyle, flex: '1 1 auto' }}
+            placeholder="关键词，空格或逗号分隔，例如 香港 hk 日本"
+            value={include}
+            spellCheck={false}
+            onChange={(event) => setInclude(event.target.value)}
+          />
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>排除</span>
+          <input
+            style={{ ...inputStyle, flex: '1 1 auto' }}
+            placeholder="例如 剩余流量 到期 官网"
+            value={exclude}
+            spellCheck={false}
+            onChange={(event) => setExclude(event.target.value)}
+          />
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>来源</span>
+          <input
+            style={{ ...inputStyle, flex: '1 1 auto' }}
+            placeholder="限定参与的 Provider（可留空=全部）"
+            value={providers}
+            spellCheck={false}
+            onChange={(event) => setProviders(event.target.value)}
+          />
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer' }}>
+            <input type="checkbox" checked={regex} onChange={(event) => setRegex(event.target.checked)} />
+            正则模式
+          </label>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {preview?.error ? (
+            <span style={{ fontSize: 11, color: 'var(--danger)' }}>规则无效：{preview.error}</span>
+          ) : preview ? (
+            <span style={{ fontSize: 11, color: emptyBlocked ? 'var(--danger)' : 'var(--text-muted)' }}>
+              {preview.known
+                ? `命中 ${preview.matched} / ${preview.total} 个节点`
+                : '引擎尚未上报节点，暂无法预览'}
+              {preview.known && preview.sample.length > 0 ? ` · 示例：${preview.sample.slice(0, 5).join('、')}` : ''}
+              {emptyBlocked ? ' · 命中为 0，禁止保存' : ''}
+            </span>
+          ) : (
+            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>输入关键词后实时预览命中节点</span>
+          )}
+          <span style={{ flex: '1 1 auto' }} />
+          <Button small disabled={saving || emptyBlocked} onClick={() => void save()}>
+            {saving ? '保存中…' : '保存筛选'}
+          </Button>
+        </div>
+      </div>
+    </Section>
   )
 }
 

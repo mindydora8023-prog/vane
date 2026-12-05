@@ -96,7 +96,20 @@ type ProviderSpec struct {
 	// proxy groups and rules, which makes it eligible for "use its routing".
 	HasImportedRouting bool     `json:"hasImportedRouting,omitempty"`
 	ImportedGroupNames []string `json:"importedGroupNames,omitempty"`
+	// LocalPayload carries an imported local file's normalised bytes, for a
+	// ProviderFile only. A subscription carries a URL it can be re-fetched from;
+	// a file the user picked from disk has no such source, so its nodes must
+	// travel with the snapshot or the other device comes up with a provider it
+	// cannot stage. It is bounded by MaxLocalPayloadBytes and only ever lands in
+	// the encrypted sync envelope on the wire - shared.json itself never leaves
+	// this machine in the clear. Empty for every other kind.
+	LocalPayload string `json:"localPayload,omitempty"`
 }
+
+// MaxLocalPayloadBytes caps the payload a local file import may carry into
+// shared.json, so one import cannot bloat every snapshot. It matches the import
+// limit: a file bigger than this is not a node file worth syncing byte for byte.
+const MaxLocalPayloadBytes = 1 << 20
 
 // ServiceRef names one built-in rule set from the catalog. The compiler turns
 // it into a rule-provider pointing at a local .mrs file.
@@ -172,8 +185,25 @@ type RouteGroupSpec struct {
 	// Rules are the user's own rules, tried before the services.
 	Rules []UserRule `json:"rules,omitempty"`
 	// Filters narrow which nodes the group may use. Empty means all of them.
+	//
+	// RegionFilter is the original region allow list. IncludeFilter and
+	// ExcludeFilter are the newer node-name selectors: an include list (只选) and
+	// an exclude list (排除). All three are positive/negative name filters
+	// compiled into mihomo's group-level `filter` and `exclude-filter`.
 	RegionFilter   []string `json:"regionFilter,omitempty"`
 	ProviderFilter []string `json:"providerFilter,omitempty"`
+	// IncludeFilter and ExcludeFilter are the raw text a user typed: keywords
+	// separated by spaces or commas, or a regular expression when FilterRegex is
+	// set. In keyword mode each term is escaped and joined into a case-insensitive
+	// alternation, so a term is matched literally.
+	IncludeFilter string `json:"includeFilter,omitempty"`
+	ExcludeFilter string `json:"excludeFilter,omitempty"`
+	// FilterRegex treats IncludeFilter/ExcludeFilter as raw regular expressions
+	// instead of a keyword list.
+	FilterRegex bool `json:"filterRegex,omitempty"`
+	// Tolerance is how much worse the current node may measure before a url-test
+	// group switches away, in milliseconds. 0 means the built-in default (50ms).
+	Tolerance int `json:"tolerance,omitempty"`
 	// Locked asks that this group's traffic never fall back to a direct
 	// connection. It is only enforceable under TUN or a VPN; see
 	// LockEffective in the compiled plan and the warning the API reports.
@@ -313,6 +343,12 @@ func (c *SharedConfig) Validate() error {
 		seenProviders[p.ID] = true
 		if p.Suffix == "" {
 			p.Suffix = " · " + shortID(p.ID)
+		}
+		// A payload over the cap can only come from a hand edit or a bad import; it
+		// must never reach the snapshot, where it would be carried on every sync.
+		if len(p.LocalPayload) > MaxLocalPayloadBytes {
+			return fmt.Errorf("config: provider %q carries a local payload of %d bytes, over the %d limit",
+				p.ID, len(p.LocalPayload), MaxLocalPayloadBytes)
 		}
 	}
 

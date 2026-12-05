@@ -30,6 +30,7 @@ import androidx.lifecycle.viewModelScope
 import dev.vane.data.Connections
 import dev.vane.data.InstalledApp
 import dev.vane.data.LogLine
+import dev.vane.data.RouteFilterPreview
 import dev.vane.data.RuleTest
 import dev.vane.data.Settings
 import dev.vane.data.SpeedSample
@@ -544,6 +545,34 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setLock(groupId: String, locked: Boolean) = mutate("出口锁定") { it.setLock(groupId, locked) }
 
+    fun setRouteFilters(
+        groupId: String,
+        include: String,
+        exclude: String,
+        regex: Boolean,
+        providers: List<String>,
+    ) = mutate("保存筛选") { it.setRouteFilters(groupId, include, exclude, regex, providers) }
+
+    /** Measures a draft filter; a failure leaves the editor showing nothing rather than a wrong count. */
+    fun previewRouteFilter(
+        groupId: String,
+        include: String,
+        exclude: String,
+        regex: Boolean,
+        providers: List<String>,
+        onResult: (RouteFilterPreview?) -> Unit,
+    ) {
+        val api = client ?: return
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) { api.previewRouteFilter(groupId, include, exclude, regex, providers) }
+            } catch (error: Throwable) {
+                null
+            }
+            onResult(result)
+        }
+    }
+
     fun addRule(groupId: String, text: String) = mutate("添加规则") { it.addRule(groupId, text) }
 
     fun deleteRule(groupId: String, ruleId: String) = mutate("删除规则") { it.deleteRule(groupId, ruleId) }
@@ -588,6 +617,26 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     fun addProvider(name: String, url: String, links: List<String>, hours: Int) =
         mutate("添加订阅") { it.addProvider(name, url, links, hours) }
+
+    /** Imports a local file the picker already read via the ContentResolver. */
+    fun importProvider(name: String, fileName: String, content: String) {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        _state.update { it.copy(busy = "导入文件") }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.importProvider(name, fileName, content) }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                _state.update { it.copy(snapshot = snapshot, busy = null) }
+                toast("已导入本地节点文件")
+            } catch (error: Throwable) {
+                _state.update { it.copy(busy = null) }
+                toast(error.message ?: "导入失败", error = true)
+            }
+        }
+    }
 
     fun setProviderEnabled(id: String, enabled: Boolean) =
         mutate(if (enabled) "启用订阅" else "停用订阅") { it.setProviderEnabled(id, enabled) }

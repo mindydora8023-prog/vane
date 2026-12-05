@@ -187,6 +187,8 @@ type outbound struct {
 	Interval       int      `yaml:"interval,omitempty"`
 	Lazy           *bool    `yaml:"lazy,omitempty"`
 	Filter         string   `yaml:"filter,omitempty"`
+	// ExcludeFilter is the group-level 排除 list: nodes it matches are dropped.
+	ExcludeFilter  string   `yaml:"exclude-filter,omitempty"`
 	ExpectedStatus string   `yaml:"expected-status,omitempty"`
 	// EmptyFallback keeps a group of zero nodes from being an error. DIRECT is
 	// honest when nothing is locked; REJECT when the user asked for a lock.
@@ -671,7 +673,9 @@ func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult) e
 
 	cfg.ProxyGroups = nil
 	for _, g := range shared.RouteGroups {
-		cfg.ProxyGroups = append(cfg.ProxyGroups, outboundsFor(g, in, providerNames)...)
+		outs, warns := outboundsFor(g, in, providerNames)
+		res.Warnings = append(res.Warnings, warns...)
+		cfg.ProxyGroups = append(cfg.ProxyGroups, outs...)
 		res.Groups = append(res.Groups, GroupPlan{
 			ID: g.ID, Name: g.Name, Action: g.Action, Outbound: outboundFor(g),
 			RuleCount: counts[g.ID],
@@ -724,12 +728,13 @@ func outboundFor(g config.RouteGroupSpec) string {
 
 // outboundsFor writes one group's selector and the automatic groups it points
 // at. A reject or direct group needs no automatic group of its own.
-func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []string) []outbound {
+func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []string) ([]outbound, []string) {
+	var warnings []string
 	if g.Action != config.ActionProxy {
 		return []outbound{{
 			Name: OutboundSelector(g.ID), Type: "select",
 			Proxies: []string{outboundFor(g)},
-		}}
+		}}, nil
 	}
 
 	url := g.TargetURL
@@ -752,6 +757,35 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 	}
 	sort.Strings(use)
 
+	// Compile the group's include/exclude filters. A bad regex falls back to no
+	// filter with a warning: a config that loads is worth more than one rejected
+	// for a typo, and the preview refuses to save such a rule in the first place.
+	filter, err := NodeFilterFor(g)
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("%s：节点筛选规则无效（%v），已忽略筛选。", g.Name, err))
+		filter = &NodeFilter{}
+	}
+
+	// Zero-hit guard. A filter that matches none of the pool leaves the group
+	// with an empty member list; mihomo would refuse it (or the group would carry
+	// nothing). With the pool known, that is detectable here, and an unfiltered
+	// pool is a safer answer than an empty one. When the pool is unknown the
+	// empty-fallback below keeps the config legal.
+	if !filter.IsEmpty() {
+		if pool, known := ProviderNodePool(in.Shared, in.ProviderNodes, g.ProviderFilter); known && len(pool) > 0 {
+			matched := 0
+			for _, node := range pool {
+				if filter.Matches(node) {
+					matched++
+				}
+			}
+			if matched == 0 {
+				warnings = append(warnings, fmt.Sprintf("%s：节点筛选命中 0 个节点，已临时回落到未过滤节点池，避免空组。", g.Name))
+				filter = &NodeFilter{}
+			}
+		}
+	}
+
 	// A locked group that cannot be honoured still gets the lock written, so
 	// turning TUN on later starts enforcing it without another edit. What it does
 	// not get is the claim that it works now.
@@ -765,7 +799,8 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 		URL:            url,
 		Interval:       interval,
 		Lazy:           &lazy,
-		Filter:         regionFilter(g.RegionFilter),
+		Filter:         filter.Include,
+		ExcludeFilter:  filter.Exclude,
 		ExpectedStatus: g.ExpectedStatus,
 		EmptyFallback:  emptyFallback,
 	}
@@ -783,25 +818,19 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 	// noise, and every connection in flight rides a node the user did not choose. The
 	// tolerance is what makes "fastest" mean "fastest by enough to matter".
 	auto.Tolerance = autoTolerance
+	if g.Tolerance > 0 {
+		// A group may raise or lower its own hysteresis; the default stays 50.
+		auto.Tolerance = g.Tolerance
+	}
 
 	fb := common
 	fb.Name, fb.Type = OutboundFallback(g.ID), "fallback"
-	// A fallback group walks its list in order. mihomo accepts `use` on a
-	// fallback group and takes provider nodes in provider order, so it needs no
-	// node names here; naming them explicitly is only an improvement once they
-	// are known, which is what ProviderNodes carries.
-	var explicit []string
-	for _, id := range use {
-		for _, node := range in.ProviderNodes[id] {
-			if regionMatches(g.RegionFilter, node) {
-				explicit = append(explicit, node)
-			}
-		}
-	}
-	if len(explicit) > 0 {
-		fb.Use = nil
-		fb.Proxies = explicit
-	}
+	// A fallback group walks its nodes in order. It keeps `use` plus the same
+	// filter/exclude the group applies and lets mihomo take the provider nodes in
+	// provider order: naming those nodes in `proxies` is rejected by the engine,
+	// because a provider's nodes are not top-level proxies. So the order is the
+	// provider's, narrowed by the same filter, which is exactly what a fallback
+	// promises.
 
 	var selector outbound
 	selector.Name, selector.Type = OutboundSelector(g.ID), "select"
@@ -817,7 +846,7 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 			// A locked fixed group must never resolve to a direct leak.
 			selector.Proxies = replaceDirect(selector.Proxies, "REJECT")
 		}
-		return []outbound{selector}
+		return []outbound{selector}, warnings
 	}
 
 	// The selector lists both automatic groups and every node, so the UI can
@@ -830,11 +859,13 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 	// `include-all-proxies` would add every node beneath the automatic groups;
 	// the provider filter is what the group's own choice of nodes is.
 	selector.Use = use
-	selector.Filter = regionFilter(g.RegionFilter)
+	selector.Filter = filter.Include
+	selector.ExcludeFilter = filter.Exclude
 	selector.EmptyFallback = emptyFallback
 
-	return []outbound{selector, auto, fb}
+	return []outbound{selector, auto, fb}, warnings
 }
+
 
 // enabledProviders returns the proxy-provider block and its names, and stages each
 // enabled provider's file into the work directory.

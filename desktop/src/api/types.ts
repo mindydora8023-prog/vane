@@ -183,6 +183,14 @@ export interface RouteView {
   ruleSets: RuleSetView[]
   builtin: boolean
   failedNodes: number
+  /** The node selectors the user typed; filterRegex makes them raw expressions. */
+  includeFilter: string
+  excludeFilter: string
+  filterRegex: boolean
+  /** Limits which providers the group draws nodes from; empty means all. */
+  providerFilter: string[]
+  /** How many of the group's pooled nodes the filter passes right now. */
+  matchedNodes: number
 }
 
 /** One second of throughput. */
@@ -549,6 +557,41 @@ export interface ProviderPatch {
   name?: string
   enabled?: boolean
   updateHours?: number
+}
+
+/** Imports a local file as a file provider. Content is the file's UTF-8 text. */
+export interface ProviderImportRequest {
+  name?: string
+  fileName: string
+  content: string
+}
+
+/** Updates one group's node selection scope and filters. */
+export interface RouteFilterRequest {
+  includeFilter?: string
+  excludeFilter?: string
+  filterRegex?: boolean
+  providerFilter?: string[]
+}
+
+/** Asks what a draft filter would select, before saving it. */
+export interface RouteFilterPreviewRequest {
+  groupId?: string
+  includeFilter?: string
+  excludeFilter?: string
+  filterRegex?: boolean
+  providerFilter?: string[]
+}
+
+/** How many nodes a draft filter matches, with a sample. */
+export interface RouteFilterPreview {
+  total: number
+  matched: number
+  /** Always present; empty when nothing matches. */
+  sample: string[]
+  /** False when the engine has reported no nodes yet. */
+  known: boolean
+  error?: string
 }
 
 /** Points a route group at one node, or at its automatic group. */

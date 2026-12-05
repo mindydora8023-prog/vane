@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -234,6 +235,110 @@ func Inspect(body []byte) (Result, error) {
 	}
 
 	return res, errors.New("provider: the download is neither a Clash config nor a list of node links")
+}
+
+// MaxImportBytes caps a local file import. A node file larger than this is not
+// one the sync snapshot should carry byte for byte, and it matches the size the
+// sync payload is allowed to hold.
+const MaxImportBytes = 1 << 20
+
+// importExtensions are the file types a local import accepts.
+var importExtensions = map[string]bool{".yaml": true, ".yml": true, ".txt": true}
+
+// ImportFile validates a picked local file and returns the normalised proxy-
+// provider bytes plus the node count.
+//
+// Two inputs are accepted and both become a plain `proxies:` file:
+//
+//	a complete Clash config - only its proxies are kept; its groups and rules are
+//	the operator's, not this device's, so importing them would silently replace
+//	Vane's routing; and
+//
+//	a pure proxy-provider file, which already is a `proxies:` document.
+//
+// A .txt that is really a list of node links is also accepted. Anything else -
+// oversize, non-UTF-8, unparseable, or holding zero usable nodes - is refused with
+// a reason, because a provider with no nodes is a group with nothing to route.
+func ImportFile(name string, body []byte) ([]byte, int, error) {
+	if len(body) == 0 {
+		return nil, 0, errors.New("provider: the file is empty")
+	}
+	if len(body) > MaxImportBytes {
+		return nil, 0, fmt.Errorf("provider: the file is larger than the %d KB limit", MaxImportBytes>>10)
+	}
+	if !utf8.Valid(body) {
+		return nil, 0, errors.New("provider: the file is not UTF-8 text")
+	}
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
+	if ext == "" || !importExtensions[ext] {
+		return nil, 0, fmt.Errorf("provider: unsupported file type %q (use .yaml, .yml or .txt)", ext)
+	}
+
+	var cfg clashConfig
+	parseErr := yaml.Unmarshal(body, &cfg)
+	if parseErr == nil && len(cfg.Proxies) > 0 {
+		proxies := validProxies(cfg.Proxies)
+		if len(proxies) == 0 {
+			return nil, 0, errors.New("provider: no usable node was found (each node needs a name and a type)")
+		}
+		out, err := yaml.Marshal(struct {
+			Proxies []map[string]any `yaml:"proxies"`
+		}{Proxies: proxies})
+		if err != nil {
+			return nil, 0, fmt.Errorf("provider: encode the node file: %w", err)
+		}
+		return out, len(proxies), nil
+	}
+
+	// A plain list of node links, which is a legitimate node file even though it
+	// is not YAML. The same link-list path a pasted provider uses applies.
+	if IsLinkList(body) {
+		decoded := body
+		if !looksLikeLinkList(body) {
+			if d, ok := decodeBase64(body); ok {
+				decoded = d
+			}
+		}
+		wrapped, count, err := WrapLinks(splitNonEmptyLines(decoded))
+		if err != nil {
+			return nil, 0, err
+		}
+		return wrapped, count, nil
+	}
+
+	if parseErr != nil {
+		return nil, 0, errors.New("provider: the file is neither valid YAML nor a list of node links")
+	}
+	return nil, 0, errors.New("provider: no usable node was found (each node needs a name and a type)")
+}
+
+// validProxies keeps the entries that carry the two fields every node must have.
+// An entry without a name or a type cannot be referenced or dialled, so it is
+// dropped rather than handed to mihomo to reject the whole file.
+func validProxies(in []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(in))
+	for _, proxy := range in {
+		name, _ := proxy["name"].(string)
+		typ, _ := proxy["type"].(string)
+		if strings.TrimSpace(name) == "" || strings.TrimSpace(typ) == "" {
+			continue
+		}
+		out = append(out, proxy)
+	}
+	return out
+}
+
+// splitNonEmptyLines returns the non-blank, non-comment lines of a text body.
+func splitNonEmptyLines(body []byte) []string {
+	var out []string
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 // countLinks counts non-empty, non-comment lines that start with a known scheme.

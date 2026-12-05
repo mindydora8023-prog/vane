@@ -5,8 +5,12 @@ package api
 // fetch, not through anything the caller chooses beyond a URL.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -14,6 +18,11 @@ import (
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/provider"
 )
+
+// maxImportBodyBytes bounds the JSON body of a local file import. It is larger than
+// maxBodyBytes because a 1 MB file arrives as a JSON string, whose escaping and
+// envelope push it past the generic limit; anything above this is not a node file.
+const maxImportBodyBytes = 3 << 20
 
 // handleProviders lists and adds providers.
 func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
@@ -448,4 +457,109 @@ func hostOf(raw string) string {
 		rest = rest[:i]
 	}
 	return rest
+}
+
+// handleProviderImport imports a local file as a file provider.
+//
+// The body carries the file's UTF-8 text, read by the picker. Validation is the
+// core's job, not the picker's: the Windows webview and the Android SAF flow both
+// send the same shape, and the answer (a provider view or the reason it was
+// refused) is the same on both.
+func (s *Server) handleProviderImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxImportBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not read the body")
+		return
+	}
+	if len(body) > maxImportBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "导入内容过大")
+		return
+	}
+	var req ProviderImportRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	view, err := s.importProvider(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, view)
+}
+
+// importProvider validates a picked file, stores it under the providers directory,
+// and records a file provider whose payload travels with the sync snapshot.
+func (s *Server) importProvider(req ProviderImportRequest) (ProviderView, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		stem := strings.TrimSuffix(filepath.Base(req.FileName), filepath.Ext(req.FileName))
+		if stem != "" {
+			name = stem
+		} else {
+			name = "本地导入"
+		}
+	}
+
+	normalized, count, err := provider.ImportFile(req.FileName, []byte(req.Content))
+	if err != nil {
+		return ProviderView{}, err
+	}
+	// The normalised bytes travel inside every sync snapshot, so they must respect
+	// the payload cap even if the raw input did (a link list re-encodes larger).
+	if len(normalized) > config.MaxLocalPayloadBytes {
+		return ProviderView{}, fmt.Errorf("provider: the normalised file is larger than the %d KB sync limit", config.MaxLocalPayloadBytes>>10)
+	}
+
+	// The id is derived from the source name and the normalised bytes, so importing
+	// the same file twice is an update rather than a duplicate.
+	sum := sha256.Sum256([]byte(req.FileName + "\x00" + string(normalized)))
+	id := "p-" + hex.EncodeToString(sum[:6])
+	fileName := id + ".yaml"
+
+	if err := provider.Save(filepath.Join(s.app.Store().Dir(), "providers"), fileName, normalized); err != nil {
+		return ProviderView{}, err
+	}
+
+	spec := config.ProviderSpec{
+		ID: id, Name: name, Kind: config.ProviderFile,
+		FileName: fileName, Enabled: true,
+		// The payload travels inside shared.json so the other device can stage the
+		// file without a source to re-fetch it from. Only in the encrypted envelope.
+		LocalPayload: string(normalized),
+	}
+	if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.Providers {
+			if c.Providers[i].ID == id {
+				c.Providers[i] = spec
+				return nil
+			}
+		}
+		c.Providers = append(c.Providers, spec)
+		return nil
+	}); err != nil {
+		return ProviderView{}, err
+	}
+
+	metas, _ := provider.LoadMeta(s.app.Store().Dir())
+	metas[id] = provider.Meta{ID: id, NodeCount: count, Fetched: nowTime()}
+	if err := provider.SaveMeta(s.app.Store().Dir(), metas); err != nil {
+		return ProviderView{}, err
+	}
+
+	// A new provider the engine does not yet know must be reloaded into it and the
+	// windows told, or "I imported it and nothing happened".
+	if err := s.reloadAfterChange(); err != nil {
+		return ProviderView{}, err
+	}
+	s.app.BroadcastSnapshot()
+
+	return ProviderView{
+		ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
+		NodeCount: count, FetchedAt: nowTime().UnixMilli(),
+	}, nil
 }

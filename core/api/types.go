@@ -262,6 +262,17 @@ type RouteView struct {
 	Builtin bool `json:"builtin"`
 	// FailedNodes is how many of its nodes are currently failing.
 	FailedNodes int `json:"failedNodes"`
+
+	// IncludeFilter and ExcludeFilter are the group's node selectors, as the user
+	// typed them. FilterRegex says they are raw regular expressions rather than a
+	// keyword list. ProviderFilter limits the participating providers.
+	IncludeFilter  string   `json:"includeFilter"`
+	ExcludeFilter  string   `json:"excludeFilter"`
+	FilterRegex    bool     `json:"filterRegex"`
+	ProviderFilter []string `json:"providerFilter"`
+	// MatchedNodes is how many of the group's pooled nodes pass the filter right
+	// now. 0 with a non-empty pool is the state the UI must not let a user save.
+	MatchedNodes int `json:"matchedNodes"`
 }
 
 // NodeView is one node as a route group sees it.
@@ -554,6 +565,50 @@ type ProviderPatch struct {
 	Name        *string `json:"name,omitempty"`
 	Enabled     *bool   `json:"enabled,omitempty"`
 	UpdateHours *int    `json:"updateHours,omitempty"`
+}
+
+// ProviderImportRequest imports a local file as a file provider.
+//
+// Content is the file's UTF-8 text, as the picker read it. The core validates it
+// (size, encoding, node structure) and answers with the rejected reason rather
+// than saving a broken provider; on Android the picker never persists the
+// content:// URI, it reads once and sends this.
+type ProviderImportRequest struct {
+	Name     string `json:"name,omitempty"`
+	FileName string `json:"fileName"`
+	Content  string `json:"content"`
+}
+
+// RouteFilterRequest updates one group's node selection scope and filters.
+type RouteFilterRequest struct {
+	IncludeFilter  string   `json:"includeFilter,omitempty"`
+	ExcludeFilter  string   `json:"excludeFilter,omitempty"`
+	FilterRegex    bool     `json:"filterRegex,omitempty"`
+	ProviderFilter []string `json:"providerFilter,omitempty"`
+}
+
+// RouteFilterPreviewRequest asks what a filter would select, before saving it.
+//
+// GroupID scopes the pool to that group's current providers; the filter fields
+// are the draft the user is editing, not necessarily what is saved.
+type RouteFilterPreviewRequest struct {
+	GroupID        string   `json:"groupId,omitempty"`
+	IncludeFilter  string   `json:"includeFilter,omitempty"`
+	ExcludeFilter  string   `json:"excludeFilter,omitempty"`
+	FilterRegex    bool     `json:"filterRegex,omitempty"`
+	ProviderFilter []string `json:"providerFilter,omitempty"`
+}
+
+// RouteFilterPreview is the answer: how many nodes match, and a sample.
+//
+// Known is false when the engine has reported no node names yet, in which case
+// Matched is not evidence of a zero-hit filter.
+type RouteFilterPreview struct {
+	Total   int      `json:"total"`
+	Matched int      `json:"matched"`
+	Sample  []string `json:"sample"`
+	Known   bool     `json:"known"`
+	Error   string   `json:"error,omitempty"`
 }
 
 // SelectNodeRequest points a route group at one node, or at its automatic group.

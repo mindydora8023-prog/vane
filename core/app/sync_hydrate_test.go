@@ -140,6 +140,40 @@ func TestHydrateSyncedAssetsMaterializesMissingAndToleratesFailures(t *testing.T
 	}
 }
 
+// An imported local file has no URL to re-fetch, so a pull must write the payload
+// carried in shared.json to the providers directory or the provider has no nodes.
+func TestHydrateSyncedAssetsMaterializesImportedFile(t *testing.T) {
+	a := androidApp(t)
+	providersDir := filepath.Join(a.opts.DataDir, "providers")
+	payload := "proxies:\n  - { name: HK-01, type: ss, server: 192.0.2.1, port: 443, cipher: aes-128-gcm, password: x }\n"
+
+	incoming := config.DefaultShared()
+	incoming.Providers = []config.ProviderSpec{{
+		ID: "p-local", Name: "本地文件", Kind: config.ProviderFile,
+		FileName: "p-local.yaml", Enabled: true, LocalPayload: payload,
+	}}
+	if err := a.store.ReplaceShared(incoming); err != nil {
+		t.Fatalf("ReplaceShared: %v", err)
+	}
+
+	a.hydrateSyncedAssets(context.Background())
+
+	onDisk, err := os.ReadFile(filepath.Join(providersDir, "p-local.yaml"))
+	if err != nil {
+		t.Fatalf("imported file was not materialized: %v", err)
+	}
+	if string(onDisk) != payload {
+		t.Errorf("materialized file differs from the payload:\n got: %q\nwant: %q", onDisk, payload)
+	}
+	metas, err := provider.LoadMeta(a.opts.DataDir)
+	if err != nil {
+		t.Fatalf("LoadMeta: %v", err)
+	}
+	if metas["p-local"].NodeCount != 1 {
+		t.Errorf("meta node count = %d, want 1", metas["p-local"].NodeCount)
+	}
+}
+
 // syncProxyAddr must be empty whenever trying the proxy cannot work.
 //
 // Every request through a mixed port with no nodes costs a connect timeout and answers

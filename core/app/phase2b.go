@@ -353,6 +353,24 @@ func (a *App) hydrateSyncedAssets(ctx context.Context) {
 			metas[p.ID] = provider.Meta{ID: p.ID, NodeCount: count, Fetched: time.Now()}
 			metaChanged = true
 
+		case config.ProviderFile:
+			// An imported local file has no source to re-fetch, so its payload
+			// travels inside shared.json. Writing it here is what turns a pulled
+			// provider description into a staged file the compiler can read.
+			if p.LocalPayload == "" {
+				continue
+			}
+			if err := provider.Save(providersDir, p.FileName, []byte(p.LocalPayload)); err != nil {
+				a.opts.Log.Printf("sync: save imported file %s: %v", p.Name, err)
+				continue
+			}
+			count := 0
+			if inspected, err := provider.Inspect([]byte(p.LocalPayload)); err == nil {
+				count = inspected.NodeCount
+			}
+			metas[p.ID] = provider.Meta{ID: p.ID, NodeCount: count, Fetched: time.Now()}
+			metaChanged = true
+
 		case config.ProviderSubscription:
 			rawURL := strings.TrimSpace(p.URL)
 			if rawURL == "" {

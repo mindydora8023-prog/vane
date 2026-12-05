@@ -9,7 +9,7 @@
  * `proxy-providers`, so a new protocol mihomo learns works here without a change.
  */
 
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import type { ProviderView } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
@@ -128,6 +128,31 @@ export function ProvidersPage() {
     }
   }
 
+  const fileInput = useRef<HTMLInputElement>(null)
+
+  /** importLocalFile reads a picked file in the webview and hands it to the core. */
+  const importLocalFile = async (file: File) => {
+    if (file.size > 1 << 20) {
+      showToast('error', '文件超过 1 MB 上限')
+      return
+    }
+    if (!/\.(ya?ml|txt)$/i.test(file.name)) {
+      showToast('error', '仅支持 .yaml / .yml / .txt')
+      return
+    }
+    setBusy('import')
+    try {
+      const content = await file.text()
+      await api.importProvider({ name: name.trim() || file.name, fileName: file.name, content })
+      setName('')
+      showToast('ok', '已导入本地节点文件')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '导入失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const act = async (id: string, action: () => Promise<unknown>, ok: string) => {
     setBusy(id)
     try {
@@ -170,8 +195,22 @@ export function ProvidersPage() {
             <Button variant="primary" disabled={!draft.trim() || adding} onClick={() => void add()}>
               {adding ? '添加中…' : '添加'}
             </Button>
+            <Button disabled={busy === 'import'} onClick={() => fileInput.current?.click()}>
+              {busy === 'import' ? '导入中…' : '导入本地文件'}
+            </Button>
+            <input
+              ref={fileInput}
+              type="file"
+              accept=".yaml,.yml,.txt"
+              style={{ display: 'none' }}
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                if (file) void importLocalFile(file)
+              }}
+            />
             <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-              协议解析交给 mihomo，Vane 只负责受控拉取与落盘。
+              支持 .yaml/.yml/.txt（Clash 配置或纯 proxies 文件，≤1 MB）
             </span>
           </div>
         </div>

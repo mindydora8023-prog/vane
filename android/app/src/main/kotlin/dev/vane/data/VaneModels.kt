@@ -206,6 +206,11 @@ data class Route(
     val lockWarning: String,
     val rules: List<Rule>,
     val targetUrl: String,
+    val includeFilter: String = "",
+    val excludeFilter: String = "",
+    val filterRegex: Boolean = false,
+    val providerFilter: List<String> = emptyList(),
+    val matchedNodes: Int = 0,
 ) {
     val isProxy: Boolean get() = action == "proxy"
 
@@ -226,7 +231,38 @@ data class Route(
             lockWarning = json.optString("lockWarning", ""),
             rules = json.optJSONArray("rules").objects { Rule.from(it) },
             targetUrl = json.optString("targetUrl", ""),
+            includeFilter = json.optString("includeFilter", ""),
+            excludeFilter = json.optString("excludeFilter", ""),
+            filterRegex = json.optBoolean("filterRegex", false),
+            providerFilter = json.optJSONArray("providerFilter").stringList(),
+            matchedNodes = json.optInt("matchedNodes", 0),
         )
+    }
+}
+
+/** A live preview of a route group's node filter, from the core. */
+data class RouteFilterPreview(
+    val total: Int,
+    val matched: Int,
+    val sample: List<String>,
+    val known: Boolean,
+    val error: String,
+) {
+    /** A known zero-hit result is the state the editor must refuse to save. */
+    fun blocksSave(hasFilter: Boolean): Boolean =
+        known && total > 0 && matched == 0 && hasFilter
+
+    companion object {
+        fun from(json: JSONObject?): RouteFilterPreview {
+            if (json == null) return RouteFilterPreview(0, 0, emptyList(), false, "")
+            return RouteFilterPreview(
+                total = json.optInt("total", 0),
+                matched = json.optInt("matched", 0),
+                sample = json.optJSONArray("sample").stringList(),
+                known = json.optBoolean("known", false),
+                error = json.optString("error", ""),
+            )
+        }
     }
 }
 

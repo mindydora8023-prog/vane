@@ -125,6 +125,21 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/providers", body, slowHttp)
     }
 
+    /**
+     * Imports a local file as a file provider.
+     *
+     * The file is read once by the caller (via the SAF ContentResolver) and never
+     * persisted as a content:// URI; only its text reaches here. The core validates
+     * it and answers with a provider row or the reason it was refused.
+     */
+    fun importProvider(name: String, fileName: String, content: String) {
+        val body = JSONObject()
+            .put("name", name)
+            .put("fileName", fileName)
+            .put("content", content)
+        post("/v1/providers/import", body, slowHttp)
+    }
+
     fun setProviderEnabled(id: String, enabled: Boolean) {
         patch("/v1/providers/$id", JSONObject().put("enabled", enabled))
     }
@@ -145,6 +160,43 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     fun setLock(groupId: String, locked: Boolean) {
         post("/v1/routes/$groupId/lock", JSONObject().put("locked", locked))
+    }
+
+    /**
+     * Asks the core how many nodes a draft filter would select.
+     *
+     * A POST because it carries the draft, not the saved state; it changes nothing,
+     * so the editor can call it on every debounced keystroke.
+     */
+    fun previewRouteFilter(
+        groupId: String,
+        includeFilter: String,
+        excludeFilter: String,
+        filterRegex: Boolean,
+        providerFilter: List<String>,
+    ): RouteFilterPreview {
+        val body = JSONObject()
+            .put("groupId", groupId)
+            .put("includeFilter", includeFilter)
+            .put("excludeFilter", excludeFilter)
+            .put("filterRegex", filterRegex)
+            .put("providerFilter", org.json.JSONArray(providerFilter))
+        return RouteFilterPreview.from(post("/v1/routes/filter-preview", body))
+    }
+
+    fun setRouteFilters(
+        groupId: String,
+        includeFilter: String,
+        excludeFilter: String,
+        filterRegex: Boolean,
+        providerFilter: List<String>,
+    ) {
+        val body = JSONObject()
+            .put("includeFilter", includeFilter)
+            .put("excludeFilter", excludeFilter)
+            .put("filterRegex", filterRegex)
+            .put("providerFilter", org.json.JSONArray(providerFilter))
+        post("/v1/routes/$groupId/filters", body)
     }
 
     fun addRule(groupId: String, text: String) {
