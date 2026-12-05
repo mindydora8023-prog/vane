@@ -5,10 +5,16 @@ package platform
 // The real UWP loopback backend.
 //
 // Reading uses FirewallAPI's network isolation functions, which need no elevation.
-// Writing runs CheckNetIsolation.exe elevated, because the exemption list is a
-// machine-wide security setting and there is no unprivileged way to change it.
+// Writing runs CheckNetIsolation.exe.
 //
-// None of this runs during a test: `go test` never sees a UAC prompt.
+// The elevation story, measured on Windows 11 rather than assumed: the loopback
+// exemption list is per-user, and `CheckNetIsolation LoopbackExempt -a -p=<sid>`
+// succeeds from a standard user's own token for that user's app containers. It does
+// not need right the service would provide, so this file never asks for UAC and
+// never goes through VaneService. What it does need is the SID to belong to an
+// installed container, because an unknown SID is refused.
+//
+// None of this runs during a test: `go test` never launches CheckNetIsolation.
 
 import (
 	"fmt"
@@ -119,19 +125,17 @@ func (windowsLoopback) Exempted() ([]string, error) {
 	return out, nil
 }
 
-// Exempt adds SIDs to the list by running CheckNetIsolation elevated.
+// Exempt adds SIDs to the list by running CheckNetIsolation.
 //
-// One elevated process for the whole batch: asking per SID would be one prompt per app,
-// which is exactly the interruption this feature exists to avoid.
+// One process per SID rather than per batch, because the tool ignores every `-p=`
+// but the last and still exits 0. The argument building lives in
+// buildCheckNetIsolationArgs, which is pure and tested without touching this machine.
 func (windowsLoopback) Exempt(sids []string) error {
-	valid := make([]string, 0, len(sids))
-	for _, sid := range sids {
-		if !ValidateAppContainerSID(sid) {
-			return fmt.Errorf("platform: %q is not an app container SID", sid)
-		}
-		valid = append(valid, sid)
+	invocations, err := buildCheckNetIsolationArgs(sids)
+	if err != nil {
+		return err
 	}
-	if len(valid) == 0 {
+	if len(invocations) == 0 {
 		return nil
 	}
 
@@ -141,26 +145,21 @@ func (windowsLoopback) Exempt(sids []string) error {
 	}
 	tool := filepath.Join(systemDir, "CheckNetIsolation.exe")
 
-	args := []string{"LoopbackExempt"}
-	for _, sid := range valid {
-		args = append(args, "-a", "-p="+sid)
-	}
-
-	// Elevation is a separate process, so the prompt is the OS's own: this is the one
-	// place Vane asks for administrator rights, and it is the user's action.
-	cmd := exec.Command(tool, args...)
-	cmd.SysProcAttr = &windows.SysProcAttr{
-		// A window is never wanted: this runs from a Tauri command, and a console
-		// flashing behind the window is the kind of thing that reads as a fault.
-		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
-	}
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		message := strings.TrimSpace(string(output))
-		if message == "" {
-			message = err.Error()
+	for _, args := range invocations {
+		cmd := exec.Command(tool, args...)
+		cmd.SysProcAttr = &windows.SysProcAttr{
+			// A window is never wanted: this runs from a Tauri command, and a console
+			// flashing behind the window is the kind of thing that reads as a fault.
+			CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 		}
-		return fmt.Errorf("platform: CheckNetIsolation failed: %s", message)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			message := strings.TrimSpace(string(output))
+			if message == "" {
+				message = err.Error()
+			}
+			return fmt.Errorf("platform: CheckNetIsolation failed for %s (%v): %s", args[2], err, message)
+		}
 	}
 	return nil
 }

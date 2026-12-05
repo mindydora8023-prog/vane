@@ -161,6 +161,49 @@ func countValid(sids []string) int {
 	return count
 }
 
+// buildCheckNetIsolationArgs turns SIDs into the argument lists for
+// CheckNetIsolation.exe: one invocation per SID, and never more.
+//
+// This is one SID per process because of two measured behaviours of the tool, both
+// of which produce a command that looks like it worked:
+//
+//   - `-a` given once per SID (`-a -p=A -a -p=B`) is rejected with exit code 87 and
+//     a usage banner.
+//   - `-a -p=A -p=B` exits 0 and silently applies only the last SID. Nothing on
+//     stdout or stderr says that A was ignored, so a batched call reports success
+//     while exempting one app out of the batch.
+//
+// The cost is a process per SID, which measures at roughly 28 ms each: a few seconds
+// for a machine with a hundred app containers, once, when a person presses the
+// button. A silent no-op is worse than a slow button.
+//
+// Duplicates are dropped in first-seen order: adding the same exemption twice is
+// harmless to Windows, but it costs a process and would make the count the caller
+// reports wrong.
+func buildCheckNetIsolationArgs(sids []string) ([][]string, error) {
+	seen := make(map[string]bool, len(sids))
+	unique := make([]string, 0, len(sids))
+	for _, sid := range sids {
+		if !ValidateAppContainerSID(sid) {
+			return nil, fmt.Errorf("platform: %q is not an app container SID", sid)
+		}
+		if seen[sid] {
+			continue
+		}
+		seen[sid] = true
+		unique = append(unique, sid)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+
+	invocations := make([][]string, 0, len(unique))
+	for _, sid := range unique {
+		invocations = append(invocations, []string{"LoopbackExempt", "-a", "-p=" + sid})
+	}
+	return invocations, nil
+}
+
 // countExempted counts app containers that are both present and exempted.
 //
 // The exemption list can hold SIDs for apps that have since been uninstalled, so the

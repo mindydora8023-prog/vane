@@ -6,7 +6,9 @@ package platform
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -232,6 +234,88 @@ func TestExplainStatus(t *testing.T) {
 	if partial == "" {
 		t.Error("a partial state should explain itself")
 	}
+}
+
+// buildCheckNetIsolationArgs is the pure half of the exemption write: it decides the
+// argument lists, and the Windows backend only runs them.
+func TestBuildCheckNetIsolationArgs(t *testing.T) {
+	t.Run("one invocation per SID, each with a single -p=", func(t *testing.T) {
+		invocations, err := buildCheckNetIsolationArgs([]string{"S-1-15-2-1", "S-1-15-2-2"})
+		if err != nil {
+			t.Fatalf("invocations: %v", err)
+		}
+		want := [][]string{
+			{"LoopbackExempt", "-a", "-p=S-1-15-2-1"},
+			{"LoopbackExempt", "-a", "-p=S-1-15-2-2"},
+		}
+		if !reflect.DeepEqual(invocations, want) {
+			t.Fatalf("invocations = %v, want %v", invocations, want)
+		}
+		// The two Windows behaviours this covers: -a repeated per SID is exit 87, and
+		// several -p= in one call silently exempts only the last one.
+		for i, args := range invocations {
+			flags, targets := 0, 0
+			for _, arg := range args {
+				if arg == "-a" {
+					flags++
+				}
+				if strings.HasPrefix(arg, "-p=") {
+					targets++
+				}
+			}
+			if flags != 1 {
+				t.Errorf("invocation %d has %d -a flags, want exactly 1", i, flags)
+			}
+			if targets != 1 {
+				t.Errorf("invocation %d has %d -p= arguments, want exactly 1", i, targets)
+			}
+		}
+	})
+
+	t.Run("a hundred SIDs are a hundred invocations", func(t *testing.T) {
+		sids := make([]string, 0, 100)
+		for i := 1; i <= 100; i++ {
+			sids = append(sids, fmt.Sprintf("S-1-15-2-%d", i))
+		}
+		invocations, err := buildCheckNetIsolationArgs(sids)
+		if err != nil {
+			t.Fatalf("invocations: %v", err)
+		}
+		if len(invocations) != len(sids) {
+			t.Errorf("invocations = %d, want %d (nothing is batched any more)", len(invocations), len(sids))
+		}
+	})
+
+	t.Run("duplicates collapse in first-seen order", func(t *testing.T) {
+		invocations, err := buildCheckNetIsolationArgs(
+			[]string{"S-1-15-2-9", "S-1-15-2-1", "S-1-15-2-9"})
+		if err != nil {
+			t.Fatalf("invocations: %v", err)
+		}
+		want := [][]string{
+			{"LoopbackExempt", "-a", "-p=S-1-15-2-9"},
+			{"LoopbackExempt", "-a", "-p=S-1-15-2-1"},
+		}
+		if !reflect.DeepEqual(invocations, want) {
+			t.Errorf("invocations = %v, want %v", invocations, want)
+		}
+	})
+
+	t.Run("nothing to do is not an error", func(t *testing.T) {
+		invocations, err := buildCheckNetIsolationArgs(nil)
+		if err != nil {
+			t.Fatalf("invocations: %v", err)
+		}
+		if invocations != nil {
+			t.Errorf("invocations = %v, want nil", invocations)
+		}
+	})
+
+	t.Run("a non container SID is refused", func(t *testing.T) {
+		if _, err := buildCheckNetIsolationArgs([]string{"S-1-5-21-1-2-3-1001"}); err == nil {
+			t.Fatal("a user SID should be refused before any process is started")
+		}
+	})
 }
 
 func TestManagerDefaultsToThePlatformBackend(t *testing.T) {
