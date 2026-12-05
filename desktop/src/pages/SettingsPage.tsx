@@ -11,6 +11,7 @@
  */
 
 import { useEffect, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import type { SettingsView, TakeoverMethod } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
@@ -31,6 +32,13 @@ export function SettingsPage() {
   const [settings, setSettings] = useState<SettingsView | null>(null)
   const [draftPort, setDraftPort] = useState('')
   const [saveError, setSaveError] = useState<string | null>(null)
+  // The two login preferences live in local.json but are read and written here, by
+  // the desktop, not through the core: they are a Windows-only concern and must work
+  // even while an older core (which does not know the fields) is the one running.
+  const [launch, setLaunch] = useState<{ autoStart: boolean; silentStart: boolean }>({
+    autoStart: false,
+    silentStart: false,
+  })
 
   useEffect(() => {
     let live = true
@@ -47,6 +55,19 @@ export function SettingsPage() {
     return () => {
       live = false
     }
+  }, [])
+
+  useEffect(() => {
+    if (!inTauri()) return
+    void invoke<{ autoStart: boolean; silentStart: boolean }>('get_launch_prefs')
+      .then((prefs) => {
+        setLaunch(prefs)
+        // Reconcile the Run entry to the saved preference on every start: it keeps the
+        // command pointing at the installed exe after an upgrade, adds or drops
+        // --silent to match, and removes a stale entry when autostart is off.
+        void invoke('set_autostart', { enabled: prefs.autoStart, silent: prefs.silentStart }).catch(() => {})
+      })
+      .catch(() => {})
   }, [])
 
   if (!settings) {
@@ -115,6 +136,36 @@ export function SettingsPage() {
               TUN 严格 DNS
               <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
                 只允许经代理的 DNS 解析，防止解析泄漏。
+              </span>
+            </span>
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              style={{ marginTop: 2 }}
+              checked={launch.autoStart}
+              onChange={(event) => void toggleAutoStart(event.target.checked)}
+            />
+            <span>
+              开机自动启动
+              <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
+                登录 Windows 时自动启动 Vane（写入 HKCU 启动项）。
+              </span>
+            </span>
+          </label>
+
+          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              style={{ marginTop: 2 }}
+              checked={launch.silentStart}
+              onChange={(event) => void toggleSilentStart(event.target.checked)}
+            />
+            <span>
+              静默启动（启动时最小化到托盘）
+              <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
+                开机自启时直接驻留托盘，不弹出主窗口。
               </span>
             </span>
           </label>
@@ -246,8 +297,60 @@ export function SettingsPage() {
     </div>
   )
 
-  async function saveLocal(patch: Parameters<typeof api.patchLocal>[0], ok: string) {
-    setSaveError(null)
+  /** inTauri guards the shell-only registry command in a plain browser. */
+  function inTauri(): boolean {
+    return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+  }
+
+  /**
+   * writeAutostart mirrors the login preference into HKCU\...\Run through the
+   * desktop shell. The shell owns the registry write; this page owns the local.json
+   * preference. Keeping them apart means the pref still saves if the shell is absent.
+   */
+  async function writeAutostart(enabled: boolean, silent: boolean) {
+    if (!inTauri()) return
+    try {
+      await invoke('set_autostart', { enabled, silent })
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '写入开机启动项失败')
+    }
+  }
+
+  /** saveLaunch persists the two login preferences to local.json. */
+  async function saveLaunch(next: { autoStart: boolean; silentStart: boolean }) {
+    if (!inTauri()) {
+      setLaunch(next)
+      return next
+    }
+    try {
+      const saved = await invoke<{ autoStart: boolean; silentStart: boolean }>('set_launch_prefs', {
+        prefs: next,
+      })
+      setLaunch(saved)
+      return saved
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '保存启动偏好失败')
+      return launch
+    }
+  }
+
+  async function toggleAutoStart(next: boolean) {
+    const saved = await saveLaunch({ autoStart: next, silentStart: launch.silentStart })
+    await writeAutostart(saved.autoStart, saved.silentStart)
+    showToast('ok', next ? '已开启开机自启' : '已关闭开机自启')
+  }
+
+  async function toggleSilentStart(next: boolean) {
+    const saved = await saveLaunch({ autoStart: launch.autoStart, silentStart: next })
+    // The --silent flag is part of the Run command line, so rewrite it now if
+    // autostart is on; otherwise it applies the next time autostart is turned on.
+    if (saved.autoStart) {
+      await writeAutostart(true, next)
+    }
+    showToast('ok', next ? '已开启静默启动' : '已关闭静默启动')
+  }
+
+  async function saveLocal(patch: Parameters<typeof api.patchLocal>[0], ok: string) {    setSaveError(null)
     try {
       const next = await api.patchLocal(patch)
       setSettings(next)

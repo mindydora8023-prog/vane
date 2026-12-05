@@ -252,6 +252,27 @@ impl CoreManager {
             state.child = None;
         }
     }
+
+    /// request_shutdown_fast asks the core to shut down and returns immediately.
+    ///
+    /// This is the session-end path (WM_ENDSESSION). The window procedure answers
+    /// WM_QUERYENDSESSION at once and must not block there, so cleanup runs only when
+    /// the session really is ending, and it only needs the core to receive
+    /// `/v1/shutdown` (which restores WinINet and stops the engine on its own). The
+    /// core is a separate process, so it finishes that work even after the shell exits.
+    /// A short 1.5 s timeout keeps the shutdown itself from being held up.
+    pub fn request_shutdown_fast(&self) {
+        let pair = {
+            let Ok(state) = self.state.lock() else { return };
+            match &state.connection {
+                Some(connection) => Some((connection.endpoint.clone(), connection.token.clone())),
+                None => None,
+            }
+        };
+        if let Some((endpoint, token)) = pair {
+            let _ = http_post(&endpoint, &token, "/v1/shutdown", Duration::from_millis(1500));
+        }
+    }
 }
 
 /// data_dir is where runtime.json lives: %LOCALAPPDATA%\Vane, overridable for a
@@ -484,6 +505,25 @@ mod tests {
         assert!(
             head.contains("Authorization: Bearer owned-token"),
             "the shutdown should carry the token, got {head:?}"
+        );
+    }
+
+    #[test]
+    fn session_end_asks_even_an_external_core_to_restore() {
+        // Unlike the normal quit, a session end must restore the machine's proxy even
+        // for a core this app did not start: after reboot nothing may point WinINet at
+        // a dead port.
+        let (endpoint, receiver) = fake_core();
+        let manager = manager_with(&endpoint, "external-token", false);
+
+        manager.request_shutdown_fast();
+
+        let head = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("session end should still POST a shutdown");
+        assert!(
+            head.starts_with("POST /v1/shutdown"),
+            "expected a shutdown POST, got {head:?}"
         );
     }
 

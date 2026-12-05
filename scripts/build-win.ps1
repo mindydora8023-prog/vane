@@ -105,7 +105,28 @@ $portable = $null
 if ($Release) {
     Write-Host 'assembling the portable release' -ForegroundColor Cyan
     $portable = Join-Path $root 'dist\vane-win-x64'
-    if (Test-Path $portable) { Remove-Item -LiteralPath $portable -Recurse -Force }
+    # A live install may be running from this folder. Deleting it would pull the
+    # executables and resources out from under a running session (and can break the
+    # TUN tunnel), so when it is in use we assemble beside it and leave the live copy
+    # untouched. On a normal build the folder is free and is replaced as usual.
+    if (Test-Path $portable) {
+        $inUse = $false
+        try {
+            $full = (Resolve-Path -LiteralPath $portable).Path
+            $inUse = [bool](Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                    $_.Path -and $_.Path.StartsWith($full, [StringComparison]::OrdinalIgnoreCase)
+                })
+        }
+        catch { $inUse = $true }
+        if ($inUse) {
+            $portable = Join-Path $root 'dist\vane-win-x64.next'
+            if (Test-Path $portable) { Remove-Item -LiteralPath $portable -Recurse -Force -ErrorAction SilentlyContinue }
+            Write-Host ("  live copy in use; assembling to {0}" -f $portable) -ForegroundColor Yellow
+        }
+        else {
+            Remove-Item -LiteralPath $portable -Recurse -Force
+        }
+    }
     New-Item -ItemType Directory -Force -Path $portable | Out-Null
 
     foreach ($path in @($exe, $coreOut, $svcOut, $cliOut)) {

@@ -36,6 +36,13 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# winreg writes the HKCU\...\Run login entry the "start on sign-in" switch needs.
+# It is the same crate the tree already pulls in, so nothing new is fetched.
+winreg = "0.56"
+# windows carries the one Win32 call the shell needs: subclassing the main window to
+# catch WM_QUERYENDSESSION, so a shutdown in system-proxy mode restores WinINet
+# instead of leaving the machine pointed at a dead proxy after reboot.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 # A smaller, faster binary: the app is a window over a local API, and debug info in

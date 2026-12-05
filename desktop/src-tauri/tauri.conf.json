@@ -23,6 +23,7 @@
         "center": true,
         "decorations": true,
         "backgroundColor": "#0B0C0E",
+        "visible": false,
         "url": "index.html"
       },
       {

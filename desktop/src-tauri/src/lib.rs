@@ -9,7 +9,11 @@
 //!   * The popover never takes focus at startup and is never created on demand, so
 //!     the first click shows content rather than a flash of background.
 
+mod autostart;
 mod core_manager;
+mod launch_prefs;
+mod session;
+mod startup;
 mod tray;
 
 use std::sync::Arc;
@@ -65,7 +69,50 @@ pub fn request_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// handle_session_end is the Windows shutdown / sign-out path (WM_QUERYENDSESSION).
+///
+/// The core is asked to stop, which restores WinINet before anything else. This runs
+/// even when the core is external: after a reboot nothing may point the machine's
+/// proxy at a port that is about to disappear.
+pub fn handle_session_end(app: &AppHandle) {
+    if let Some(state) = app.try_state::<MainState>() {
+        state
+            .quitting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        state.core.request_shutdown_fast();
+    }
+}
+
+/// get_autostart reports the current HKCU\...\Run command for Vane, if any.
+#[tauri::command]
+fn get_autostart() -> Result<Option<String>, String> {
+    autostart::current()
+}
+
+/// set_autostart writes or removes the login entry.
+///
+/// It always uses the executable that is running now, so after an upgrade the entry
+/// points at the installed binary. `silent` adds `--silent` to the command line.
+#[tauri::command]
+fn set_autostart(enabled: bool, silent: bool) -> Result<Option<String>, String> {
+    let exe = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    autostart::apply(&exe, enabled, silent)
+}
+
+/// get_launch_prefs reads the two login switches from local.json.
+#[tauri::command]
+fn get_launch_prefs() -> launch_prefs::LaunchPrefs {
+    launch_prefs::read()
+}
+
+/// set_launch_prefs writes them back, editing only those two keys.
+#[tauri::command]
+fn set_launch_prefs(prefs: launch_prefs::LaunchPrefs) -> Result<launch_prefs::LaunchPrefs, String> {
+    launch_prefs::write(prefs)
+}
+
 pub fn run() {
+    let flags = startup::parse(std::env::args().skip(1));
     let core = Arc::new(CoreManager::new());
     let core_for_setup = core.clone();
 
@@ -85,9 +132,26 @@ pub fn run() {
             show_main_window,
             hide_tray_window,
             quit_app,
+            get_autostart,
+            set_autostart,
+            get_launch_prefs,
+            set_launch_prefs,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+
+            // Keep the login entry in step with the saved preference on every launch.
+            // This repairs a Run value that still names an older install path after an
+            // upgrade, adds or drops --silent to match the silent switch, and removes a
+            // stale entry when autostart is off. It runs regardless of which tab the
+            // user opens, so the registry always mirrors local.json.
+            #[cfg(windows)]
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let prefs = launch_prefs::read();
+                    let _ = autostart::apply(&exe, prefs.auto_start, prefs.silent_start);
+                }
+            }
 
             // Discover or start the core off the main thread, so the window paints
             // while the engine boots. The UI's first snapshot comes over the socket.
@@ -120,8 +184,10 @@ pub fn run() {
                 let _ = popover.hide();
             }
 
-            // Closing the main window hides it, unless we are quitting.
+            // Closing the main window hides it, unless we are quitting. The same
+            // window is subclassed so a Windows shutdown/sign-out restores the proxy.
             if let Some(main) = app.get_webview_window("main") {
+                session::install(&handle, &main);
                 let handle = handle.clone();
                 main.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
@@ -137,6 +203,17 @@ pub fn run() {
                         }
                     }
                 });
+            }
+
+            // A silent start (the login entry with --silent) stays in the tray and
+            // never shows the window, so nothing flashes at sign-in. Any other launch
+            // shows it. The window is created hidden in tauri.conf.json, so there is
+            // no visible frame before this point.
+            if !flags.silent {
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
             }
 
             Ok(())
