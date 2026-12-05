@@ -3,29 +3,58 @@ package app
 // Route-group node filters: the preview the editor calls as a user types, the save
 // that follows it, and the one number the two share.
 //
-// The preview is not a second implementation of the mihomo semantics; it compiles
-// the same NodeFilter the compiler writes, so "the preview says 12 nodes" and "the
-// engine kept 12 nodes" are the same statement. A known zero-hit selection is
-// refused here as well as in the UI, because a client is not where a config that
-// empties a group should be stopped.
+// The preview compiles the same NodeFilter the compiler writes, so "the preview
+// says 12 nodes" and "the engine kept 12 nodes" are the same statement. A known
+// zero-hit selection is refused here as well as in the UI, because a client is not
+// where a config that empties a group should be stopped.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/vane-proxy/vane/core/api"
 	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
 	"github.com/vane-proxy/vane/core/routes"
 )
 
+// groupNodePool returns the node names a proxy group currently governs.
+//
+// The source is the group's automatic outbound in the engine's proxy table: for a
+// `use` group its `all` list is exactly the provider nodes that passed the stored
+// filter, with their suffixes. Reading it is more reliable than a per-provider map,
+// whose suffix match can lag a reload, and it needs no live provider query.
+func groupNodePool(proxies engine.Proxies, groupID string) ([]string, bool) {
+	if proxies == nil {
+		return nil, false
+	}
+	auto, ok := proxies[routes.OutboundAuto(groupID)]
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(auto.All))
+	for _, name := range auto.All {
+		if name == "DIRECT" || name == "REJECT" {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
 // matchedNodeCount is how many of a group's pooled nodes its stored filter keeps.
-func matchedNodeCount(g config.RouteGroupSpec, shared config.SharedConfig, nodes map[string][]string) int {
+func matchedNodeCount(g config.RouteGroupSpec, proxies engine.Proxies) int {
 	filter, err := routes.NodeFilterFor(g)
 	if err != nil {
 		return 0
 	}
-	pool, known := routes.ProviderNodePool(shared, nodes, g.ProviderFilter)
+	pool, known := groupNodePool(proxies, g.ID)
 	if !known {
 		return 0
 	}
@@ -40,10 +69,6 @@ func matchedNodeCount(g config.RouteGroupSpec, shared config.SharedConfig, nodes
 
 // PreviewRouteFilter reports what a draft filter would select right now.
 func (a *App) PreviewRouteFilter(req api.RouteFilterPreviewRequest) api.RouteFilterPreview {
-	a.mu.RLock()
-	nodes := a.providerNodes
-	a.mu.RUnlock()
-
 	shared := a.store.Shared()
 	// The legacy region allow list on the group still narrows the include side, so
 	// it is merged in exactly as the compiler does.
@@ -59,7 +84,7 @@ func (a *App) PreviewRouteFilter(req api.RouteFilterPreviewRequest) api.RouteFil
 		return api.RouteFilterPreview{Sample: []string{}, Error: err.Error()}
 	}
 
-	pool, known := routes.ProviderNodePool(shared, nodes, req.ProviderFilter)
+	pool, known := a.previewPool(req.GroupID, req.ProviderFilter)
 	sample := []string{}
 	matched := 0
 	for _, name := range pool {
@@ -76,6 +101,27 @@ func (a *App) PreviewRouteFilter(req api.RouteFilterPreviewRequest) api.RouteFil
 		Sample:  sample,
 		Known:   known,
 	}
+}
+
+// previewPool is the node names a preview measures against: the group's own nodes
+// from the live proxy table, or the cached per-provider map when the engine cannot
+// be read.
+func (a *App) previewPool(groupID string, providerFilter []string) ([]string, bool) {
+	a.mu.RLock()
+	controller := a.controller
+	nodes := a.providerNodes
+	a.mu.RUnlock()
+
+	if controller != nil && groupID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if proxies, err := controller.GetProxies(ctx); err == nil {
+			if pool, known := groupNodePool(proxies, groupID); known {
+				return pool, true
+			}
+		}
+	}
+	return routes.ProviderNodePool(a.store.Shared(), nodes, providerFilter)
 }
 
 // SetRouteFilters saves a group's node filters, refusing a config that would empty

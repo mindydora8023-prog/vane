@@ -460,7 +460,25 @@ func (a *App) refreshProviderNodes(ctx context.Context) {
 	if controller == nil {
 		return
 	}
-	proxies, err := controller.GetProxies(ctx)
+	// A start or a reload leaves the engine briefly busy; reading the proxy table at
+	// that instant can fail, and a single failed read would leave the per-provider
+	// map empty until the next reload. A few short retries close that window without
+	// holding anything else up.
+	var (
+		proxies engine.Proxies
+		err     error
+	)
+	for attempt := 0; attempt < 6; attempt++ {
+		proxies, err = controller.GetProxies(ctx)
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 	if err != nil {
 		return
 	}
@@ -709,7 +727,6 @@ func (a *App) Snapshot() *api.Snapshot {
 	devnetEnv := a.devnetEnv
 	uwpStatus := a.uwpStatus
 	serviceStatus := a.serviceStatus
-	providerNodes := a.providerNodes
 	a.mu.RUnlock()
 
 	shared := a.store.Shared()
@@ -855,7 +872,7 @@ func (a *App) Snapshot() *api.Snapshot {
 		shadowed[g.ID] = routes.FindShadowed(g.Rules)
 	}
 	for _, g := range shared.RouteGroups {
-		snap.Routes = append(snap.Routes, a.routeView(g, proxies, shadowed[g.ID], res, providerNodes))
+		snap.Routes = append(snap.Routes, a.routeView(g, proxies, shadowed[g.ID], res))
 	}
 
 	// Which groups have no working node, for the status light.
@@ -900,7 +917,7 @@ func (a *App) Snapshot() *api.Snapshot {
 
 // routeView builds one route's row.
 func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
-	shadowed map[string]string, res *routes.CompileResult, providerNodes map[string][]string) api.RouteView {
+	shadowed map[string]string, res *routes.CompileResult) api.RouteView {
 
 	view := api.RouteView{
 		ID: g.ID, Name: g.Name, Action: g.Action, Policy: g.Policy,
@@ -924,7 +941,7 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	// the number the editor shows beside its preview; the same count the compiler
 	// uses for its zero-hit guard.
 	if g.Action == config.ActionProxy {
-		view.MatchedNodes = matchedNodeCount(g, a.store.Shared(), providerNodes)
+		view.MatchedNodes = matchedNodeCount(g, proxies)
 	}
 	if res != nil {
 		for _, plan := range res.Groups {

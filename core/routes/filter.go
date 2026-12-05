@@ -143,6 +143,43 @@ func NodeFilterFor(g config.RouteGroupSpec) (*NodeFilter, error) {
 	return BuildNodeFilter(g.RegionFilter, g.IncludeFilter, g.ExcludeFilter, g.FilterRegex)
 }
 
+// ProviderNodePoolFromNames selects, from a flat list of proxy names (e.g. the
+// engine's whole proxy table), the ones that belong to a participating provider.
+//
+// It exists because the engine's proxy table is the authoritative "what nodes are
+// there" answer, and reading it directly avoids depending on a separate per-provider
+// snapshot that can lag a reload. A node belongs to a provider when its name ends
+// with that provider's additional-suffix, which is exactly how the engine labels it.
+func ProviderNodePoolFromNames(shared config.SharedConfig, names []string, providerFilter []string) ([]string, bool) {
+	if len(names) == 0 {
+		return nil, false
+	}
+	var suffixes []string
+	for _, p := range shared.Providers {
+		if !p.Enabled || p.FileName == "" || p.Suffix == "" {
+			continue
+		}
+		name := ProviderNameFor(p.FileName)
+		if len(providerFilter) > 0 && !contains(providerFilter, p.ID) && !contains(providerFilter, name) {
+			continue
+		}
+		suffixes = append(suffixes, p.Suffix)
+	}
+	if len(suffixes) == 0 {
+		return nil, false
+	}
+	var out []string
+	for _, n := range names {
+		for _, s := range suffixes {
+			if len(n) > len(s) && strings.HasSuffix(n, s) {
+				out = append(out, n)
+				break
+			}
+		}
+	}
+	return out, len(out) > 0
+}
+
 // ProviderNodePool returns every node name the enabled providers currently hold,
 // optionally narrowed to the provider ids/names in providerFilter. The bool is
 // false when the engine has reported no nodes yet, which is the "unknown" state
