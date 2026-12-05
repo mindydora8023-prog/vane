@@ -1,356 +1,620 @@
 /**
- * Settings, split where the core splits them.
- *
- * `local.json` is this machine: its port, whether the LAN may use it, how traffic is
- * taken over. `shared.json` is the user: preferences worth carrying to another device.
- * The split is not cosmetic - the first must never sync, because "allow LAN" on a
- * laptop is not a preference a desktop should inherit.
- *
- * Every field saves on change and reverts visibly on failure, because a settings page
- * with a Save button invites the user to lose an edit by switching tabs.
+ * Settings: borderless 184px category rail + OrbStack/macOS grouped row panels.
  */
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import {
+  Bot,
+  Cloud,
+  Keyboard,
+  Monitor,
+  Moon,
+  Network,
+  RefreshCw,
+  Shield,
+  SlidersHorizontal,
+  Sun,
+  X,
+} from 'lucide-react'
 import type { SettingsView, TakeoverMethod } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
-import { Button, Empty, Pill, Section, inputStyle } from '../components/primitives'
+import {
+  Button,
+  Empty,
+  EmptyState,
+  Pill,
+  SegmentedControl,
+  SettingGroup,
+  SettingRow,
+  Switch,
+} from '../components/primitives'
 import { Phase2Cards } from './SettingsPhase2'
 import { MCPPolicyCard, WebDAVSyncCard } from './SettingsPhase2B'
 
-type ThemeChoice = 'system' | 'light' | 'dark'
+interface HotkeyBindings {
+  toggleTakeover: string
+  cycleMode: string
+  toggleWindow: string
+  openCommandPalette: string
+}
 
-/** toThemeChoice narrows whatever is stored into the three values the store accepts. */
+interface HotkeyStatus {
+  bindings: HotkeyBindings
+  errors: Record<string, string>
+}
+
+const DEFAULT_HOTKEYS: HotkeyBindings = {
+  toggleTakeover: '',
+  cycleMode: '',
+  toggleWindow: '',
+  openCommandPalette: '',
+}
+
+const RECOMMENDED_HOTKEYS: HotkeyBindings = {
+  toggleTakeover: 'Ctrl+Alt+T',
+  cycleMode: 'Ctrl+Alt+M',
+  toggleWindow: 'Ctrl+Alt+V',
+  openCommandPalette: 'Ctrl+Alt+K',
+}
+
+function keyFromKeyboardEvent(event: KeyboardEvent): string | null {
+  const mods: string[] = []
+  if (event.ctrlKey) mods.push('Ctrl')
+  if (event.altKey) mods.push('Alt')
+  if (event.shiftKey) mods.push('Shift')
+  if (event.metaKey) mods.push('Win')
+  if (mods.length === 0) return null
+
+  const code = event.code
+  const ignored = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight']
+  if (ignored.includes(code)) return null
+
+  let key = ''
+  if (/^Key([A-Z])$/.test(code)) key = code.slice(3)
+  else if (/^Digit([0-9])$/.test(code)) key = code.slice(5)
+  else if (/^F([1-9]|1[0-2])$/.test(code)) key = code
+  else if (code === 'Space') key = 'Space'
+  else if (code.startsWith('Arrow')) key = code.slice(5)
+  else if (['Tab', 'Enter', 'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash', 'Semicolon', 'Quote', 'Comma', 'Period', 'Slash', 'Backquote'].includes(code)) {
+    key = code
+  }
+  if (!key) return null
+  return [...mods, key].join('+')
+}
+
+type ThemeChoice = 'system' | 'light' | 'dark'
+type SettingsCategory = 'proxy' | 'general' | 'network' | 'sync' | 'mcp'
+
+const CATEGORIES: { value: SettingsCategory; label: string; icon: ReactNode }[] = [
+  { value: 'proxy', label: '代理与接管', icon: <Shield size={15} /> },
+  { value: 'general', label: '常规与外观', icon: <SlidersHorizontal size={15} /> },
+  { value: 'network', label: '网络与系统服务', icon: <Network size={15} /> },
+  { value: 'sync', label: '云同步', icon: <Cloud size={15} /> },
+  { value: 'mcp', label: 'MCP 权限', icon: <Bot size={15} /> },
+]
+
 function toThemeChoice(value: string): ThemeChoice {
   return value === 'light' || value === 'dark' ? value : 'system'
 }
 
 export function SettingsPage() {
   const showToast = useUIStore((state) => state.showToast)
+  const themePreference = useUIStore((state) => state.themePreference)
+  const liveMethod = useSnapshotStore((state) => state.snapshot?.takeover.method)
+  const serviceReady = useSnapshotStore((state) => state.snapshot?.service?.pipeReady ?? false)
+  const serviceInstalled = useSnapshotStore((state) => state.snapshot?.service?.installed ?? false)
+  const pendingMcp = useSnapshotStore((state) => state.snapshot?.mcpApprovals?.length ?? 0)
+  const hasConflict = useSnapshotStore((state) => Boolean(state.snapshot?.sync?.conflict))
 
+  const [category, setCategory] = useState<SettingsCategory>('proxy')
   const [settings, setSettings] = useState<SettingsView | null>(null)
   const [draftPort, setDraftPort] = useState('')
   const [saveError, setSaveError] = useState<string | null>(null)
-  // The two login preferences live in local.json but are read and written here, by
-  // the desktop, not through the core: they are a Windows-only concern and must work
-  // even while an older core (which does not know the fields) is the one running.
+  const [busy, setBusy] = useState<string | null>(null)
   const [launch, setLaunch] = useState<{ autoStart: boolean; silentStart: boolean }>({
     autoStart: false,
     silentStart: false,
   })
+  const [hotkeys, setHotkeys] = useState<HotkeyBindings>(DEFAULT_HOTKEYS)
+  const [hotkeyErrors, setHotkeyErrors] = useState<Record<string, string>>({})
+  const [recordingKey, setRecordingKey] = useState<keyof HotkeyBindings | null>(null)
 
-  useEffect(() => {
-    let live = true
-    void api
-      .settings()
-      .then((view) => {
-        if (!live) return
-        setSettings(view)
-        setDraftPort(String(view.local.mixedPort))
-      })
-      .catch((error: unknown) => {
-        if (live) setSaveError(error instanceof Error ? error.message : '读取设置失败')
-      })
-    return () => {
-      live = false
+  const loadSettings = useCallback(async () => {
+    setSaveError(null)
+    try {
+      const view = await api.settings()
+      setSettings(view)
+      setDraftPort(String(view.local.mixedPort))
+    } catch (error: unknown) {
+      setSaveError(error instanceof Error ? error.message : '读取设置失败')
     }
   }, [])
+
+  useEffect(() => {
+    void loadSettings()
+  }, [loadSettings])
 
   useEffect(() => {
     if (!inTauri()) return
     void invoke<{ autoStart: boolean; silentStart: boolean }>('get_launch_prefs')
-      .then((prefs) => {
-        setLaunch(prefs)
-        // Reconcile the Run entry to the saved preference on every start: it keeps the
-        // command pointing at the installed exe after an upgrade, adds or drops
-        // --silent to match, and removes a stale entry when autostart is off.
-        void invoke('set_autostart', { enabled: prefs.autoStart, silent: prefs.silentStart }).catch(() => {})
-      })
+      .then(setLaunch)
+      .catch(() => {})
+    void invoke<HotkeyBindings>('get_hotkeys')
+      .then(setHotkeys)
       .catch(() => {})
   }, [])
 
+  useEffect(() => {
+    if (!recordingKey) return
+    const onKey = (event: KeyboardEvent) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.key === 'Escape') {
+        setRecordingKey(null)
+        return
+      }
+      if (event.key === 'Backspace' || event.key === 'Delete') {
+        const next = { ...hotkeys, [recordingKey]: '' }
+        setRecordingKey(null)
+        void commitHotkeys(next)
+        return
+      }
+      const combo = keyFromKeyboardEvent(event)
+      if (!combo) return
+      const next = { ...hotkeys, [recordingKey]: combo }
+      setRecordingKey(null)
+      void commitHotkeys(next)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [recordingKey, hotkeys])
+
   if (!settings) {
-    return <Empty>{saveError ?? '正在读取设置…'}</Empty>
+    return saveError ? (
+      <div className="v-surface">
+        <EmptyState
+          icon={<SlidersHorizontal size={18} />}
+          title="读取设置失败"
+          description={saveError}
+          action={
+            <Button small variant="primary" onClick={() => void loadSettings()}>
+              <RefreshCw size={12} />
+              重试
+            </Button>
+          }
+        />
+      </div>
+    ) : (
+      <Empty>正在读取设置…</Empty>
+    )
   }
 
+  const currentLocalTheme = themePreference
+  const currentSharedTheme = toThemeChoice(settings.general.theme)
+  const effectiveMethod = liveMethod ?? settings.local.takeoverMethod
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <Section
-        title="本机设置"
-        right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>local.json · 不参与同步</span>}
-      >
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>混合代理端口</span>
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              <input
-                style={{ ...inputStyle, width: 100 }}
-                className="tnum"
-                value={draftPort}
-                onChange={(event) => setDraftPort(event.target.value.replace(/[^0-9]/g, ''))}
-              />
-              <Button
-                small
-                disabled={Number(draftPort) === settings.local.mixedPort || !Number(draftPort)}
-                onClick={() => {
-                  const port = Number(draftPort)
-                  if (!port || port < 1024 || port > 65535) {
-                    showToast('error', '端口需在 1024-65535 之间')
-                    return
-                  }
-                  void saveLocal({ mixedPort: port }, '已保存端口')
-                }}
-              >
-                应用
-              </Button>
-              <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-                当前 {settings.local.mixedPort}；开发默认 17890，避开 7890/7897
-              </span>
-            </div>
-          </div>
-
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              style={{ marginTop: 2 }}
-              checked={settings.local.allowLan}
-              onChange={(event) => void saveLocal({ allowLan: event.target.checked }, '已保存')}
-            />
-            <span>
-              允许局域网连接
-              <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
-                打开后同网段的设备可以使用这台机器的代理端口。
-              </span>
-            </span>
-          </label>
-
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              style={{ marginTop: 2 }}
-              checked={settings.local.tunStrictDns}
-              onChange={(event) => void saveLocal({ tunStrictDns: event.target.checked }, '已保存')}
-            />
-            <span>
-              TUN 严格 DNS
-              <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
-                只允许经代理的 DNS 解析，防止解析泄漏。
-              </span>
-            </span>
-          </label>
-
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              style={{ marginTop: 2 }}
-              checked={launch.autoStart}
-              onChange={(event) => void toggleAutoStart(event.target.checked)}
-            />
-            <span>
-              开机自动启动
-              <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
-                登录 Windows 时自动启动 Vane（写入 HKCU 启动项）。
-              </span>
-            </span>
-          </label>
-
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              style={{ marginTop: 2 }}
-              checked={launch.silentStart}
-              onChange={(event) => void toggleSilentStart(event.target.checked)}
-            />
-            <span>
-              静默启动（启动时最小化到托盘）
-              <span style={{ display: 'block', fontSize: 10, color: 'var(--text-faint)' }}>
-                开机自启时直接驻留托盘，不弹出主窗口。
-              </span>
-            </span>
-          </label>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>接管方式</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <div style={{ display: 'flex', border: '1px solid var(--border)', borderRadius: 4, overflow: 'hidden' }}>
-                {(
-                  [
-                    { value: 'system-proxy' as TakeoverMethod, label: '系统代理' },
-                    { value: 'tun' as TakeoverMethod, label: 'TUN' },
-                  ]
-                ).map((option) => {
-                  const active = settings.local.takeoverMethod === option.value
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      onClick={() => void changeMethod(option.value)}
-                      style={{
-                        padding: '2px 10px',
-                        fontSize: 11,
-                        cursor: 'pointer',
-                        background: active ? 'var(--accent-soft)' : 'transparent',
-                        color: active ? 'var(--accent)' : 'var(--text-muted)',
-                        border: 'none',
-                        borderRight: option.value === 'tun' ? 'none' : '1px solid var(--border)',
-                        fontWeight: active ? 600 : 400,
-                      }}
-                    >
-                      {option.label}
-                    </button>
-                  )
-                })}
-              </div>
-              <Pill colour="var(--warn)">TUN 需要 Phase 2 服务</Pill>
-            </div>
-            <span style={{ fontSize: 10, color: 'var(--text-faint)', lineHeight: 1.5 }}>
-              只有 TUN 模式能宣称出口锁定全量生效；系统代理模式下应用仍可绕过代理直连。
-            </span>
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>本机主题覆盖</span>
-            <select
-              value={toThemeChoice(settings.local.themeOverride)}
-              onChange={(event) => {
-                const value = event.target.value
-                void saveLocal({ themeOverride: value === 'system' ? '' : value }, '已保存主题')
-                useUIStore.getState().setThemePreference(toThemeChoice(value))
-              }}
-              style={{ ...inputStyle, padding: '3px 6px', maxWidth: 160 }}
+    <div style={{ display: 'grid', gridTemplateColumns: '184px 1fr', gap: 22, alignItems: 'start' }}>
+      {/* Borderless Left Category Rail */}
+      <aside style={{ display: 'flex', flexDirection: 'column', gap: 2, paddingTop: 2 }}>
+        {CATEGORIES.map((item) => {
+          const active = category === item.value
+          const dot =
+            (item.value === 'sync' && hasConflict) ||
+            (item.value === 'mcp' && pendingMcp > 0)
+          return (
+            <button
+              key={item.value}
+              type="button"
+              onClick={() => setCategory(item.value)}
+              className={`v-nav-item ${active ? 'v-nav-item-active' : ''}`}
             >
-              <option value="system">跟随系统</option>
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
-          </div>
-        </div>
+              <span style={{ display: 'inline-flex', opacity: active ? 1 : 0.78 }}>{item.icon}</span>
+              <span style={{ flex: 1 }}>{item.label}</span>
+              {dot ? (
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    background: 'var(--warn)',
+                  }}
+                />
+              ) : null}
+            </button>
+          )
+        })}
+      </aside>
 
+      {/* Right Content Area */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 20, minWidth: 0, maxWidth: 860 }}>
         {saveError ? (
-          <p style={{ margin: '8px 0 0', fontSize: 11, color: 'var(--danger)' }} className="selectable">
+          <div
+            className="selectable"
+            style={{
+              padding: '9px 14px',
+              borderRadius: 10,
+              background: 'var(--danger-soft)',
+              border: '1px solid color-mix(in srgb, var(--danger) 30%, transparent)',
+              color: 'var(--danger)',
+              fontSize: 12.5,
+            }}
+          >
             {saveError}
-          </p>
+          </div>
         ) : null}
-      </Section>
 
-      <Section
-        title="通用偏好"
-        right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>shared.json · 跨设备同步</span>}
-      >
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
-          <NumberField
-            label="测速间隔（秒）"
-            value={settings.general.speedTestIntervalSec}
-            min={5}
-            max={3600}
-            onCommit={(value) => void saveShared({ speedTestIntervalSec: value }, '已保存')}
-          />
-          <NumberField
-            label="测速并发"
-            value={settings.general.speedTestConcurrency}
-            min={1}
-            max={64}
-            onCommit={(value) => void saveShared({ speedTestConcurrency: value }, '已保存')}
-          />
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>日志级别</span>
-            <select
-              value={settings.general.logLevel}
-              onChange={(event) => void saveShared({ logLevel: event.target.value }, '已保存')}
-              style={{ ...inputStyle, padding: '3px 6px' }}
+        {category === 'proxy' ? (
+          <>
+            <SettingGroup
+              title="代理入口与接管"
+              subtitle="控制流量如何接入 Vane（所有选项仅作用于当前设备）"
+              right={<Pill>仅本机</Pill>}
             >
-              {['debug', 'info', 'warning', 'error'].map((level) => (
-                <option key={level} value={level}>
-                  {level}
-                </option>
-              ))}
-            </select>
-          </div>
+              <SettingRow
+                label="本地混合代理端口"
+                hint={`当前监听 127.0.0.1:${settings.local.mixedPort}；默认 17890 以避开常见冲突`}
+              >
+                <input
+                  className="v-input tnum"
+                  style={{ width: 96 }}
+                  value={draftPort}
+                  onChange={(event) => setDraftPort(event.target.value.replace(/[^0-9]/g, ''))}
+                />
+                <Button
+                  small
+                  variant="primary"
+                  loading={busy === 'port'}
+                  disabled={Number(draftPort) === settings.local.mixedPort || !Number(draftPort) || busy !== null}
+                  onClick={() => {
+                    const port = Number(draftPort)
+                    if (!port || port < 1024 || port > 65535) {
+                      showToast('error', '端口需在 1024–65535 之间')
+                      return
+                    }
+                    void saveLocal('port', { mixedPort: port }, '已保存代理端口')
+                  }}
+                >
+                  应用
+                </Button>
+              </SettingRow>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>主题（跨设备）</span>
-            <select
-              value={toThemeChoice(settings.general.theme)}
-              onChange={(event) => {
-                const value = toThemeChoice(event.target.value)
-                void saveShared({ theme: value }, '已保存主题')
-                useUIStore.getState().setThemePreference(value)
-              }}
-              style={{ ...inputStyle, padding: '3px 6px' }}
+              <SettingRow
+                label="流量接管方式"
+                badge={
+                  serviceReady ? (
+                    <Pill colour="var(--ok)">TUN 服务就绪</Pill>
+                  ) : serviceInstalled ? (
+                    <Pill colour="var(--warn)">TUN 服务未运行</Pill>
+                  ) : (
+                    <Pill colour="var(--text-faint)">需安装 TUN 服务</Pill>
+                  )
+                }
+                hint="只有 TUN 模式可强制全局防泄漏；系统代理模式下部分应用可绕过。"
+              >
+                <SegmentedControl
+                  small
+                  value={effectiveMethod}
+                  disabled={busy !== null}
+                  options={[
+                    { value: 'system-proxy', label: '系统代理' },
+                    { value: 'tun', label: 'TUN 虚拟网卡' },
+                  ]}
+                  onChange={(method) => void changeMethod(method)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="允许局域网设备连接"
+                hint="同网段内的其他设备可通过本机 IP 与混合端口使用代理。"
+              >
+                <Switch
+                  checked={settings.local.allowLan}
+                  disabled={busy !== null}
+                  ariaLabel="允许局域网设备连接"
+                  onChange={(next) => void saveLocal('allowLan', { allowLan: next }, '已保存')}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="TUN 严格 DNS"
+                hint="仅允许经代理通道解析 DNS，防止本地 DNS 泄漏。"
+              >
+                <Switch
+                  checked={settings.local.tunStrictDns}
+                  disabled={busy !== null}
+                  ariaLabel="TUN 严格 DNS"
+                  onChange={(next) => void saveLocal('tunStrictDns', { tunStrictDns: next }, '已保存')}
+                />
+              </SettingRow>
+            </SettingGroup>
+
+            <SettingGroup title="启动与托盘" right={<Pill>仅本机</Pill>}>
+              <SettingRow
+                label="开机自动启动"
+                hint="登录 Windows 时自动启动 Vane（写入当前用户启动项）。"
+              >
+                <Switch
+                  checked={launch.autoStart}
+                  disabled={busy !== null}
+                  ariaLabel="开机自动启动"
+                  onChange={(next) => void toggleAutoStart(next)}
+                />
+              </SettingRow>
+
+              <SettingRow
+                label="静默启动到托盘"
+                hint="开机自启时直接驻留系统托盘，不主动弹出主窗口。"
+              >
+                <Switch
+                  checked={launch.silentStart}
+                  disabled={busy !== null}
+                  ariaLabel="静默启动到托盘"
+                  onChange={(next) => void toggleSilentStart(next)}
+                />
+              </SettingRow>
+            </SettingGroup>
+
+            <SettingGroup
+              title="全局系统热键"
+              subtitle="无需切出游戏或 IDE，直接用系统级快捷键开关代理或切模式（默认空置不冲突）"
+              right={
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Button
+                    small
+                    disabled={!inTauri() || busy === 'hotkeys'}
+                    onClick={() => void commitHotkeys(RECOMMENDED_HOTKEYS)}
+                  >
+                    <Keyboard size={12} />
+                    填入推荐快捷键
+                  </Button>
+                </div>
+              }
             >
-              <option value="system">跟随系统</option>
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
-          </div>
-        </div>
-      </Section>
+              {(
+                [
+                  { key: 'toggleTakeover', label: '开关流量接管', hint: '一键开启或停止系统代理 / TUN 接管' },
+                  { key: 'cycleMode', label: '切换代理模式', hint: '按 规则 → 全局 → 直连 顺序循环切换' },
+                  { key: 'toggleWindow', label: '唤起 / 隐藏主窗口', hint: '快速显示或收起到托盘' },
+                  { key: 'openCommandPalette', label: '打开全局命令面板', hint: '直接唤起主窗口并打开 Ctrl+K 面板' },
+                ] as const
+              ).map((item) => {
+                const val = hotkeys[item.key]
+                const rec = recordingKey === item.key
+                const err = hotkeyErrors[item.key]
+                return (
+                  <SettingRow
+                    key={item.key}
+                    label={item.label}
+                    hint={err ? <span style={{ color: 'var(--danger)' }}>{err}</span> : item.hint}
+                  >
+                    <button
+                      type="button"
+                      disabled={!inTauri() || busy === 'hotkeys'}
+                      onClick={() => setRecordingKey(rec ? null : item.key)}
+                      className={`v-btn v-btn-sm mono ${rec ? 'v-btn-primary' : 'v-btn-default'}`}
+                      style={{ minWidth: 146, justifyContent: 'center' }}
+                      title={rec ? '按下组合键（如 Ctrl+Alt+T），Esc 取消' : '点击录制全局快捷键'}
+                    >
+                      {rec ? '请按下组合键…' : val || '未设置（点击录制）'}
+                    </button>
+                    {val ? (
+                      <Button
+                        small
+                        iconOnly
+                        variant="ghost"
+                        title="清除此快捷键"
+                        disabled={busy === 'hotkeys'}
+                        onClick={() => void commitHotkeys({ ...hotkeys, [item.key]: '' })}
+                      >
+                        <X size={13} />
+                      </Button>
+                    ) : null}
+                  </SettingRow>
+                )
+              })}
+            </SettingGroup>
+          </>
+        ) : null}
 
-      {/* The snapshot exchange and the agent policy are separate cards because they are
-          separate permissions: one is where the settings travel, the other is who may
-          change them. Both are live rather than placeholders. */}
-      <WebDAVSyncCard />
-      <MCPPolicyCard />
-      <Phase2Cards />
+        {category === 'general' ? (
+          <>
+            <SettingGroup
+              title="外观主题"
+              subtitle="切换深色或浅色界面（本机偏好优先于跨设备默认主题）"
+              right={<Pill>仅本机覆盖</Pill>}
+            >
+              <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
+                  {[
+                    { value: 'system' as ThemeChoice, label: '跟随系统', desc: '自动匹配 Windows 外观', icon: <Monitor size={15} /> },
+                    { value: 'dark' as ThemeChoice, label: '深色模式', desc: '极夜中性炭黑，适合长时专注', icon: <Moon size={15} /> },
+                    { value: 'light' as ThemeChoice, label: '浅色模式', desc: '极净纸白日间清晰界面', icon: <Sun size={15} /> },
+                  ].map((opt) => {
+                    const active = currentLocalTheme === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => {
+                          useUIStore.getState().setThemePreference(opt.value)
+                          void saveLocal('theme', { themeOverride: opt.value === 'system' ? '' : opt.value }, '已保存本机主题')
+                        }}
+                        className={`v-row ${active ? 'v-row-active' : 'v-hover-raised'}`}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'flex-start',
+                          gap: 5,
+                          padding: '11px 13px',
+                          borderRadius: 10,
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                          border: `1px solid ${active ? 'color-mix(in srgb, var(--accent) 45%, transparent)' : 'var(--border)'}`,
+                        }}
+                      >
+                        <span style={{ color: active ? 'var(--accent)' : 'var(--text-muted)' }}>{opt.icon}</span>
+                        <span style={{ fontSize: 13, fontWeight: 600, color: active ? 'var(--accent)' : 'var(--text)' }}>
+                          {opt.label}
+                        </span>
+                        <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>{opt.desc}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <SettingRow
+                label="跨设备默认主题"
+                hint="新设备首次同步后使用的默认外观"
+              >
+                <SegmentedControl
+                  small
+                  value={currentSharedTheme}
+                  options={[
+                    { value: 'system', label: '跟随系统' },
+                    { value: 'light', label: '浅色' },
+                    { value: 'dark', label: '深色' },
+                  ]}
+                  onChange={(value) => {
+                    void saveShared({ theme: value }, '已保存跨设备主题')
+                    if (!settings.local.themeOverride) {
+                      useUIStore.getState().setThemePreference(value)
+                    }
+                  }}
+                />
+              </SettingRow>
+            </SettingGroup>
+
+            <SettingGroup
+              title="测速与日志偏好"
+              subtitle="这些偏好会随加密同步跟随你的账号"
+              right={<Pill colour="var(--accent)">跨设备同步</Pill>}
+            >
+              <NumberSettingRow
+                label="自动测速间隔（秒）"
+                value={settings.general.speedTestIntervalSec}
+                min={5}
+                max={3600}
+                onCommit={(value) => void saveShared({ speedTestIntervalSec: value }, '已保存测速间隔')}
+              />
+              <NumberSettingRow
+                label="测速并发数"
+                value={settings.general.speedTestConcurrency}
+                min={1}
+                max={64}
+                onCommit={(value) => void saveShared({ speedTestConcurrency: value }, '已保存测速并发')}
+              />
+              <SettingRow label="核心日志级别" hint="问题排查时可临时切换为 debug">
+                <SegmentedControl
+                  small
+                  value={settings.general.logLevel}
+                  options={[
+                    { value: 'debug', label: 'debug' },
+                    { value: 'info', label: 'info' },
+                    { value: 'warning', label: 'warning' },
+                    { value: 'error', label: 'error' },
+                  ]}
+                  onChange={(value) => void saveShared({ logLevel: value }, '已保存日志级别')}
+                />
+              </SettingRow>
+            </SettingGroup>
+          </>
+        ) : null}
+
+        {category === 'network' ? <Phase2Cards /> : null}
+        {category === 'sync' ? <WebDAVSyncCard /> : null}
+        {category === 'mcp' ? <MCPPolicyCard /> : null}
+      </div>
     </div>
   )
 
-  /** inTauri guards the shell-only registry command in a plain browser. */
   function inTauri(): boolean {
     return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
   }
 
-  /**
-   * writeAutostart mirrors the login preference into HKCU\...\Run through the
-   * desktop shell. The shell owns the registry write; this page owns the local.json
-   * preference. Keeping them apart means the pref still saves if the shell is absent.
-   */
-  async function writeAutostart(enabled: boolean, silent: boolean) {
+  async function commitHotkeys(next: HotkeyBindings) {
     if (!inTauri()) return
+    setBusy('hotkeys')
     try {
-      await invoke('set_autostart', { enabled, silent })
+      const status = await invoke<HotkeyStatus>('set_hotkeys', { bindings: next })
+      setHotkeys(status.bindings)
+      setHotkeyErrors(status.errors ?? {})
+      const errCount = Object.keys(status.errors ?? {}).length
+      if (errCount > 0) {
+        showToast('error', `有 ${errCount} 项快捷键注册失败，请更换未被占用的组合`)
+      } else {
+        showToast('ok', '全局系统热键已更新')
+      }
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '写入开机启动项失败')
+      showToast('error', error instanceof Error ? error.message : '保存全局热键失败')
+    } finally {
+      setBusy(null)
     }
   }
 
-  /** saveLaunch persists the two login preferences to local.json. */
-  async function saveLaunch(next: { autoStart: boolean; silentStart: boolean }) {
+  async function writeAutostart(enabled: boolean, silent: boolean): Promise<boolean> {
+    if (!inTauri()) return true
+    try {
+      await invoke('set_autostart', { enabled, silent })
+      return true
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '写入开机启动项失败')
+      return false
+    }
+  }
+
+  async function saveLaunch(next: { autoStart: boolean; silentStart: boolean }): Promise<{ ok: boolean; prefs: { autoStart: boolean; silentStart: boolean } }> {
     if (!inTauri()) {
       setLaunch(next)
-      return next
+      return { ok: true, prefs: next }
     }
     try {
       const saved = await invoke<{ autoStart: boolean; silentStart: boolean }>('set_launch_prefs', {
         prefs: next,
       })
       setLaunch(saved)
-      return saved
+      return { ok: true, prefs: saved }
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '保存启动偏好失败')
-      return launch
+      return { ok: false, prefs: launch }
     }
   }
 
   async function toggleAutoStart(next: boolean) {
-    const saved = await saveLaunch({ autoStart: next, silentStart: launch.silentStart })
-    await writeAutostart(saved.autoStart, saved.silentStart)
-    showToast('ok', next ? '已开启开机自启' : '已关闭开机自启')
+    setBusy('autostart')
+    try {
+      const res = await saveLaunch({ autoStart: next, silentStart: launch.silentStart })
+      if (!res.ok) return
+      const regOk = await writeAutostart(res.prefs.autoStart, res.prefs.silentStart)
+      if (!regOk) return
+      showToast('ok', next ? '已开启开机自启' : '已关闭开机自启')
+    } finally {
+      setBusy(null)
+    }
   }
 
   async function toggleSilentStart(next: boolean) {
-    const saved = await saveLaunch({ autoStart: launch.autoStart, silentStart: next })
-    // The --silent flag is part of the Run command line, so rewrite it now if
-    // autostart is on; otherwise it applies the next time autostart is turned on.
-    if (saved.autoStart) {
-      await writeAutostart(true, next)
+    setBusy('silent')
+    try {
+      const res = await saveLaunch({ autoStart: launch.autoStart, silentStart: next })
+      if (!res.ok) return
+      if (res.prefs.autoStart) {
+        const regOk = await writeAutostart(true, next)
+        if (!regOk) return
+      }
+      showToast('ok', next ? '已开启静默启动' : '已关闭静默启动')
+    } finally {
+      setBusy(null)
     }
-    showToast('ok', next ? '已开启静默启动' : '已关闭静默启动')
   }
 
-  async function saveLocal(patch: Parameters<typeof api.patchLocal>[0], ok: string) {    setSaveError(null)
+  async function saveLocal(key: string, patch: Parameters<typeof api.patchLocal>[0], ok: string) {
+    setSaveError(null)
+    setBusy(key)
     try {
       const next = await api.patchLocal(patch)
       setSettings(next)
@@ -358,38 +622,34 @@ export function SettingsPage() {
       showToast('ok', ok)
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '保存失败')
-      // Re-read, so a failed save leaves the form showing the truth rather than the
-      // edit the user just made and the core rejected.
       try {
         const truth = await api.settings()
         setSettings(truth)
         setDraftPort(String(truth.local.mixedPort))
       } catch {
-        // The read failed too; the error line above is all that can be said.
+        // Ignore secondary read failure.
       }
+    } finally {
+      setBusy(null)
     }
   }
 
   async function saveShared(patch: Parameters<typeof api.patchShared>[0], ok: string) {
     setSaveError(null)
+    setBusy('shared')
     try {
       setSettings(await api.patchShared(patch))
       showToast('ok', ok)
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '保存失败')
+    } finally {
+      setBusy(null)
     }
   }
 
-  /**
-   * changeMethod switches how traffic reaches Vane.
-   *
-   * The method is part of the takeover request, not the local settings patch, so
-   * changing it means re-applying the takeover with the new method. The current
-   * enabled state is preserved: a user changing the method while it is off should
-   * not be silently switched on.
-   */
   async function changeMethod(method: TakeoverMethod) {
     setSaveError(null)
+    setBusy('method')
     const enabled = useSnapshotStore.getState().snapshot?.takeover.enabled ?? false
     try {
       await api.setTakeover(enabled, method)
@@ -397,12 +657,13 @@ export function SettingsPage() {
       showToast('ok', '已切换接管方式')
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '切换接管方式失败')
+    } finally {
+      setBusy(null)
     }
   }
 }
 
-/** NumberField is a number that saves on blur or Enter, not on every keystroke. */
-function NumberField({
+function NumberSettingRow({
   label,
   value,
   min,
@@ -433,11 +694,10 @@ function NumberField({
   }
 
   return (
-    <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{label}</span>
+    <SettingRow label={label} hint={`允许范围 ${min} – ${max}（失焦或回车自动保存）`}>
       <input
-        style={{ ...inputStyle, width: 110 }}
-        className="tnum"
+        className="v-input tnum"
+        style={{ width: 96 }}
         value={draft}
         onChange={(event) => setDraft(event.target.value.replace(/[^0-9]/g, ''))}
         onBlur={commit}
@@ -445,9 +705,6 @@ function NumberField({
           if (event.key === 'Enter') commit()
         }}
       />
-      <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-        {min} – {max}
-      </span>
-    </label>
+    </SettingRow>
   )
 }

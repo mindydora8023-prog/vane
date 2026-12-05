@@ -19,7 +19,7 @@
  */
 
 import { create } from 'zustand'
-import type { Event, RouteView, Snapshot, Tick, TickRoute } from '../api/types'
+import type { Event, ExitProbeResult, RouteView, Snapshot, Tick, TickRoute } from '../api/types'
 import type { CoreConnection } from '../api/client'
 
 /** The ring buffer holds exactly one minute at one sample a second. */
@@ -163,6 +163,14 @@ interface UIState {
   theme: 'light' | 'dark'
   /** False while the window is hidden in the tray. */
   visible: boolean
+  /** Optional route group id to focus when navigating to Overview. */
+  focusRouteId: string | null
+  /** Optional route group id to pre-select when navigating to RoutesPage. */
+  selectedRouteId: string | null
+  /** Whether the global Raycast-style command palette (Ctrl+K) is open. */
+  commandOpen: boolean
+  /** Session cache of measured Cloudflare exit probes keyed by node name. */
+  exitProbes: Record<string, ExitProbeResult>
   /** A one-line message, shown and cleared by the shell. */
   toast: { kind: 'ok' | 'error'; text: string } | null
 
@@ -170,6 +178,11 @@ interface UIState {
   setThemePreference: (preference: 'system' | 'light' | 'dark') => void
   setTheme: (theme: 'light' | 'dark') => void
   setVisible: (visible: boolean) => void
+  setFocusRouteId: (id: string | null) => void
+  setSelectedRouteId: (id: string | null) => void
+  setCommandOpen: (open: boolean) => void
+  recordExitProbe: (result: ExitProbeResult) => void
+  recordExitProbes: (results: ExitProbeResult[]) => void
   showToast: (kind: 'ok' | 'error', text: string) => void
   clearToast: () => void
 }
@@ -179,12 +192,32 @@ export const useUIStore = create<UIState>((set) => ({
   themePreference: 'system',
   theme: 'dark',
   visible: true,
+  focusRouteId: null,
+  selectedRouteId: null,
+  commandOpen: false,
+  exitProbes: {},
   toast: null,
 
   setTab: (tab) => set({ tab }),
   setThemePreference: (themePreference) => set({ themePreference }),
   setTheme: (theme) => set({ theme }),
   setVisible: (visible) => set({ visible }),
+  setFocusRouteId: (focusRouteId) => set({ focusRouteId }),
+  setSelectedRouteId: (selectedRouteId) => set({ selectedRouteId }),
+  setCommandOpen: (commandOpen) => set({ commandOpen }),
+  recordExitProbe: (result) =>
+    set((state) => ({
+      exitProbes: { ...state.exitProbes, [result.node]: result },
+    })),
+  recordExitProbes: (results) =>
+    set((state) => {
+      if (results.length === 0) return {}
+      const next = { ...state.exitProbes }
+      for (const item of results) {
+        if (item.node) next[item.node] = item
+      }
+      return { exitProbes: next }
+    }),
   showToast: (kind, text) => set({ toast: { kind, text } }),
   clearToast: () => set({ toast: null }),
 }))

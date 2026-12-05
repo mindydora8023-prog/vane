@@ -1,30 +1,37 @@
 /**
- * Providers: where nodes come from.
+ * Providers: subscription URLs, inline node lists, and local YAML/TXT imports.
  *
- * One input, because the user has one thing in their clipboard: a subscription URL or
- * a pile of node links. Guessing which is which is the app's job, not a choice to put
- * in a dropdown before the user has pasted anything.
- *
- * Nothing here parses a proxy protocol. The core hands the links to mihomo's
- * `proxy-providers`, so a new protocol mihomo learns works here without a change.
+ * The add form moves into a dedicated Modal so existing providers take center stage,
+ * and deletion uses a themed ConfirmDialog instead of window.confirm().
  */
 
 import { useMemo, useRef, useState } from 'react'
+import {
+  ClipboardPaste,
+  Copy,
+  FileUp,
+  Layers,
+  Plus,
+  RefreshCw,
+  Route,
+  Trash2,
+} from 'lucide-react'
 import type { ProviderView } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import {
   Button,
-  Empty,
+  ConfirmDialog,
+  EmptyState,
+  Field,
+  Modal,
   Pill,
-  Section,
+  Switch,
   formatBytes,
   formatExpiry,
-  inputStyle,
   quotaPercent,
 } from '../components/primitives'
 
-/** The schemes that mean "this is a node, not a URL to fetch". */
 const NODE_SCHEMES = [
   'vmess://',
   'vless://',
@@ -41,13 +48,6 @@ const NODE_SCHEMES = [
   'https://',
 ]
 
-/**
- * looksLikeNodes decides between the two kinds of paste.
- *
- * A single `https://` line is a subscription; anything carrying a node scheme is a
- * node list. `ss://` and `trojan://` also start with a scheme, so the node schemes are
- * checked before the URL shape.
- */
 function looksLikeNodes(text: string): boolean {
   const lines = text
     .split(/\r?\n/)
@@ -58,34 +58,35 @@ function looksLikeNodes(text: string): boolean {
     return lines.every((line) => NODE_SCHEMES.some((scheme) => line.toLowerCase().startsWith(scheme)))
   }
   const only = lines[0]!.toLowerCase()
-  // A lone line is a subscription when it is plain http(s); every other scheme is a
-  // node, because a provider URL that is not http(s) is not fetchable.
-  const isNodeScheme = NODE_SCHEMES.some((scheme) => only.startsWith(scheme) && scheme !== 'http://' && scheme !== 'https://')
-  return isNodeScheme
+  return NODE_SCHEMES.some((scheme) => only.startsWith(scheme) && scheme !== 'http://' && scheme !== 'https://')
 }
 
-/** A quota bar: one number that answers "how much is left". */
 function QuotaBar({ used, total }: { used: number; total: number }) {
   if (total <= 0) {
-    return <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>订阅未报告流量</span>
+    return (
+      <div style={{ fontSize: 11.5, color: 'var(--text-faint)', padding: '2px 0' }}>
+        该订阅源未提供流量配额信息
+      </div>
+    )
   }
   const percent = quotaPercent(used, total)
+  const barColour =
+    percent >= 90
+      ? 'var(--danger)'
+      : percent >= 75
+        ? 'var(--warn)'
+        : 'linear-gradient(90deg, var(--accent), var(--ok))'
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-      <div style={{ height: 4, borderRadius: 2, background: 'var(--surface-hover)', overflow: 'hidden' }}>
-        <div
-          style={{
-            width: `${percent}%`,
-            height: '100%',
-            background: percent >= 90 ? 'var(--danger)' : percent >= 75 ? 'var(--warn)' : 'var(--accent)',
-          }}
-        />
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div style={{ height: 6, borderRadius: 999, background: 'var(--surface-raised)', overflow: 'hidden' }}>
+        <div style={{ width: `${percent}%`, height: '100%', background: barColour, borderRadius: 999 }} />
       </div>
-      <div className="tnum" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--text-faint)' }}>
+      <div className="tnum" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-muted)' }}>
         <span>
-          {formatBytes(used)} / {formatBytes(total)}（{percent}%）
+          已用 {formatBytes(used)} / {formatBytes(total)}（{percent}%）
         </span>
-        <span>剩余 {formatBytes(Math.max(0, total - used))}</span>
+        <span style={{ color: 'var(--text-faint)' }}>剩余 {formatBytes(Math.max(0, total - used))}</span>
       </div>
     </div>
   )
@@ -95,16 +96,40 @@ export function ProvidersPage() {
   const providers = useSnapshotStore((state) => state.snapshot?.providers ?? [])
   const showToast = useUIStore((state) => state.showToast)
 
+  const [addOpen, setAddOpen] = useState(false)
   const [draft, setDraft] = useState('')
   const [name, setName] = useState('')
+  const [dialerProxy, setDialerProxy] = useState('')
   const [adding, setAdding] = useState(false)
+  const [refreshingAll, setRefreshingAll] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
+  const [confirmDelete, setConfirmDelete] = useState<ProviderView | null>(null)
+  const [confirmImported, setConfirmImported] = useState<ProviderView | null>(null)
+  const routes = useSnapshotStore((state) => state.snapshot?.routes ?? [])
+
+  const fileInput = useRef<HTMLInputElement>(null)
 
   const kind = useMemo(() => (looksLikeNodes(draft) ? 'inline' : 'subscription'), [draft])
   const lineCount = useMemo(
     () => draft.split(/\r?\n/).filter((line) => line.trim()).length,
     [draft],
   )
+  const totalNodes = useMemo(
+    () => providers.filter((p) => p.enabled).reduce((sum, p) => sum + p.nodeCount, 0),
+    [providers],
+  )
+  const enabledCount = useMemo(() => providers.filter((p) => p.enabled).length, [providers])
+  const proxyRoutes = useMemo(() => routes.filter((r) => r.action === 'proxy'), [routes])
+
+  const pasteClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (text) setDraft(text)
+      else showToast('error', '剪贴板为空')
+    } catch {
+      showToast('error', '无法读取剪贴板，请手动按 Ctrl+V 粘贴')
+    }
+  }
 
   const add = async () => {
     const text = draft.trim()
@@ -113,14 +138,28 @@ export function ProvidersPage() {
     try {
       const label = name.trim() || (kind === 'subscription' ? '新订阅' : `节点组 ${providers.length + 1}`)
       if (kind === 'subscription') {
-        await api.addProvider({ name: label, kind: 'subscription', url: text, enabled: true })
+        await api.addProvider({
+          name: label,
+          kind: 'subscription',
+          url: text,
+          enabled: true,
+          ...(dialerProxy ? { dialerProxy } : {}),
+        })
       } else {
         const links = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-        await api.addProvider({ name: label, kind: 'inline', links, enabled: true })
+        await api.addProvider({
+          name: label,
+          kind: 'inline',
+          links,
+          enabled: true,
+          ...(dialerProxy ? { dialerProxy } : {}),
+        })
       }
       setDraft('')
       setName('')
-      showToast('ok', '已添加 Provider')
+      setDialerProxy('')
+      setAddOpen(false)
+      showToast('ok', '已添加订阅源')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '添加失败')
     } finally {
@@ -128,9 +167,6 @@ export function ProvidersPage() {
     }
   }
 
-  const fileInput = useRef<HTMLInputElement>(null)
-
-  /** importLocalFile reads a picked file in the webview and hands it to the core. */
   const importLocalFile = async (file: File) => {
     if (file.size > 1 << 20) {
       showToast('error', '文件超过 1 MB 上限')
@@ -143,13 +179,35 @@ export function ProvidersPage() {
     setBusy('import')
     try {
       const content = await file.text()
-      await api.importProvider({ name: name.trim() || file.name, fileName: file.name, content })
-      setName('')
+      await api.importProvider({ name: file.name.replace(/\.(ya?ml|txt)$/i, ''), fileName: file.name, content })
       showToast('ok', '已导入本地节点文件')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '导入失败')
     } finally {
       setBusy(null)
+    }
+  }
+
+  const refreshAll = async () => {
+    const enabled = providers.filter((p) => p.enabled)
+    if (enabled.length === 0) {
+      showToast('error', '没有已启用的订阅源')
+      return
+    }
+    setRefreshingAll(true)
+    let failures = 0
+    try {
+      for (const p of enabled) {
+        try {
+          await api.refreshProvider(p.id)
+        } catch {
+          failures += 1
+        }
+      }
+      if (failures === 0) showToast('ok', `已刷新全部 ${enabled.length} 个订阅源`)
+      else showToast('error', `${failures} 个订阅源刷新失败`)
+    } finally {
+      setRefreshingAll(false)
     }
   }
 
@@ -166,197 +224,452 @@ export function ProvidersPage() {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      <Section
-        title="添加 Provider"
-        right={
-          <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-            {draft.trim() ? (kind === 'subscription' ? '识别为订阅链接' : `识别为 ${lineCount} 个节点`) : '订阅链接或节点链接'}
-          </span>
-        }
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Top Toolbar */}
+      <div
+        className="v-surface"
+        style={{
+          padding: '13px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+        }}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-          <textarea
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            placeholder={'https://example.com/api/v1/client/subscribe?token=…\n或粘贴 vmess:// / vless:// / trojan:// / ss:// 等节点链接，每行一个'}
-            rows={4}
-            spellCheck={false}
-            className="selectable"
-            style={{ ...inputStyle, resize: 'vertical', fontFamily: 'var(--font-mono)', fontSize: 11.5, lineHeight: 1.5 }}
-          />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-            <input
-              style={{ ...inputStyle, flex: '0 1 220px' }}
-              placeholder="名称（可留空）"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-            <Button variant="primary" disabled={!draft.trim() || adding} onClick={() => void add()}>
-              {adding ? '添加中…' : '添加'}
-            </Button>
-            <Button disabled={busy === 'import'} onClick={() => fileInput.current?.click()}>
-              {busy === 'import' ? '导入中…' : '导入本地文件'}
-            </Button>
-            <input
-              ref={fileInput}
-              type="file"
-              accept=".yaml,.yml,.txt"
-              style={{ display: 'none' }}
-              onChange={(event) => {
-                const file = event.target.files?.[0]
-                event.target.value = ''
-                if (file) void importLocalFile(file)
-              }}
-            />
-            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-              支持 .yaml/.yml/.txt（Clash 配置或纯 proxies 文件，≤1 MB）
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <Layers size={17} style={{ color: 'var(--accent)' }} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+            <h1 style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>订阅源与节点来源</h1>
+            <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+              共 {providers.length} 个来源 · 启用节点 {totalNodes} 个
             </span>
           </div>
         </div>
-      </Section>
 
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Button
+            small
+            loading={refreshingAll}
+            disabled={enabledCount === 0}
+            onClick={() => void refreshAll()}
+          >
+            <RefreshCw size={12} />
+            全部刷新
+          </Button>
+          <Button small loading={busy === 'import'} onClick={() => fileInput.current?.click()}>
+            <FileUp size={12} />
+            导入本地文件
+          </Button>
+          <Button small variant="primary" onClick={() => setAddOpen(true)}>
+            <Plus size={13} />
+            添加订阅
+          </Button>
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".yaml,.yml,.txt"
+            style={{ display: 'none' }}
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (file) void importLocalFile(file)
+            }}
+          />
+        </div>
+      </div>
+
+      {/* Providers Grid */}
       {providers.length === 0 ? (
-        <Section title="Provider 列表">
-          <Empty>还没有 Provider。粘贴一个订阅链接开始。</Empty>
-        </Section>
+        <div className="v-surface">
+          <EmptyState
+            icon={<Layers size={20} />}
+            title="还没有订阅源"
+            description="支持机场订阅链接、每行一条的节点分享链接，或本地 Clash YAML / TXT 节点文件。"
+            action={
+              <>
+                <Button variant="primary" onClick={() => setAddOpen(true)}>
+                  <Plus size={13} />
+                  添加订阅
+                </Button>
+                <Button onClick={() => fileInput.current?.click()}>
+                  <FileUp size={13} />
+                  导入本地文件
+                </Button>
+              </>
+            }
+          />
+        </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))',
+            gap: 12,
+          }}
+        >
           {providers.map((provider) => (
             <ProviderCard
               key={provider.id}
               provider={provider}
-              busy={busy === provider.id}
+              proxyRoutes={proxyRoutes}
+              busy={refreshingAll || busy === provider.id}
               onAct={act}
+              onRequestDelete={() => setConfirmDelete(provider)}
+              onRequestImported={() => setConfirmImported(provider)}
             />
           ))}
         </div>
       )}
+
+      {/* Add Subscription / Node Links Modal */}
+      <Modal
+        open={addOpen}
+        onClose={() => {
+          if (adding) return
+          setAddOpen(false)
+          setDraft('')
+          setName('')
+          setDialerProxy('')
+        }}
+        title="添加订阅源"
+        subtitle="自动识别订阅链接或节点分享链接，无需手动选择类型"
+        width={540}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={adding}
+              onClick={() => {
+                setAddOpen(false)
+                setDraft('')
+                setName('')
+                setDialerProxy('')
+              }}
+            >
+              取消
+            </Button>
+            <Button variant="primary" loading={adding} disabled={!draft.trim()} onClick={() => void add()}>
+              确认添加
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <Pill colour={draft.trim() ? 'var(--accent)' : undefined}>
+              {draft.trim()
+                ? kind === 'subscription'
+                  ? '识别为：订阅链接'
+                  : `识别为：${lineCount} 条节点链接`
+                : '等待输入订阅或节点链接'}
+            </Pill>
+            <Button small onClick={() => void pasteClipboard()}>
+              <ClipboardPaste size={12} />
+              从剪贴板粘贴
+            </Button>
+          </div>
+
+          <Field label="订阅链接或节点列表">
+            <textarea
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              placeholder={'https://example.com/api/v1/client/subscribe?token=…\n或粘贴 vmess:// / vless:// / trojan:// / ss:// 等节点链接（每行一条）'}
+              rows={5}
+              spellCheck={false}
+              autoFocus
+              className="v-input mono selectable"
+              style={{ resize: 'vertical', lineHeight: 1.5 }}
+            />
+          </Field>
+
+          <Field label="备注名称（可选）" hint="留空时会自动生成默认名称">
+            <input
+              className="v-input"
+              placeholder="例如：主力机场 / 自建节点"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </Field>
+
+          {proxyRoutes.length > 0 ? (
+            <Field label="链式代理前置中转（可选）" hint="作为干净落地机时，可选择经由某路由组中转拨号">
+              <select
+                className="v-select"
+                value={dialerProxy}
+                onChange={(event) => setDialerProxy(event.target.value)}
+              >
+                <option value="">直连出站（不开启链式代理）</option>
+                {proxyRoutes.map((route) => (
+                  <option key={route.id} value={`group:${route.id}`}>
+                    经「{route.name}」组中转
+                  </option>
+                ))}
+              </select>
+            </Field>
+          ) : null}
+        </div>
+      </Modal>
+
+      {/* Confirm Imported Routing Modal */}
+      <ConfirmDialog
+        open={Boolean(confirmImported)}
+        title="切换为订阅自带路由"
+        message={
+          confirmImported
+            ? `确定使用「${confirmImported.name}」自带的代理组与分流规则吗？启用后将暂停 Vane 内置分流规则。`
+            : ''
+        }
+        confirmLabel="确认套用"
+        danger={false}
+        busy={Boolean(confirmImported && busy === confirmImported.id)}
+        onCancel={() => setConfirmImported(null)}
+        onConfirm={() => {
+          if (!confirmImported) return
+          const target = confirmImported
+          setConfirmImported(null)
+          void act(target.id, () => api.useImportedRouting(target.id), '已套用订阅自带路由')
+        }}
+      />
+
+      {/* Delete Confirmation Modal */}
+      <ConfirmDialog
+        open={Boolean(confirmDelete)}
+        title="删除订阅源"
+        message={
+          confirmDelete
+            ? `确定删除「${confirmDelete.name}」吗？其包含的 ${confirmDelete.nodeCount} 个节点会从所有路由组中移除。`
+            : ''
+        }
+        confirmLabel="删除"
+        busy={Boolean(confirmDelete && busy === confirmDelete.id)}
+        onCancel={() => setConfirmDelete(null)}
+        onConfirm={() => {
+          if (!confirmDelete) return
+          const target = confirmDelete
+          setConfirmDelete(null)
+          void act(target.id, () => api.deleteProvider(target.id), '已删除订阅源')
+        }}
+      />
     </div>
   )
 }
 
 function ProviderCard({
   provider,
+  proxyRoutes,
   busy,
   onAct,
+  onRequestDelete,
+  onRequestImported,
 }: {
   provider: ProviderView
+  proxyRoutes: { id: string; name: string }[]
   busy: boolean
   onAct: (id: string, action: () => Promise<unknown>, ok: string) => Promise<void>
+  onRequestDelete: () => void
+  onRequestImported: () => void
 }) {
   const showToast = useUIStore((state) => state.showToast)
 
+  const dialerLabel = useMemo(() => {
+    if (!provider.dialerProxy) return ''
+    if (provider.dialerProxy.startsWith('group:')) {
+      const gid = provider.dialerProxy.slice('group:'.length)
+      const hit = proxyRoutes.find((r) => r.id === gid)
+      return `经「${hit?.name ?? gid}」中转`
+    }
+    return `经 ${provider.dialerProxy.replace(/^node:/, '')} 中转`
+  }, [provider.dialerProxy, proxyRoutes])
+
+  const copyUrl = async () => {
+    if (!provider.url) return
+    try {
+      await navigator.clipboard.writeText(provider.url)
+      showToast('ok', '已复制订阅地址')
+    } catch {
+      showToast('error', '复制失败')
+    }
+  }
+
   return (
     <div
+      className="v-surface"
       style={{
         display: 'flex',
         flexDirection: 'column',
-        gap: 7,
-        padding: '8px 10px',
-        border: '1px solid var(--border)',
-        borderRadius: 6,
-        background: 'var(--surface)',
+        gap: 12,
+        padding: '16px 18px',
+        opacity: provider.enabled ? 1 : 0.68,
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{provider.name}</span>
-        <Pill>{provider.kind === 'subscription' ? '订阅' : provider.kind === 'file' ? '本地文件' : '节点链接'}</Pill>
-        <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-          {provider.nodeCount} 节点 · 每 {provider.updateHours}h 更新
-        </span>
-        {provider.usage.expireAt > 0 ? (
-          <Pill colour={provider.usage.expireAt - Date.now() < 3 * 86_400_000 ? 'var(--warn)' : undefined}>
-            到期 {formatExpiry(provider.usage.expireAt)}
-          </Pill>
-        ) : null}
-        {!provider.enabled ? <Pill colour="var(--text-faint)">已停用</Pill> : null}
-        <span style={{ flex: '1 1 auto' }} />
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, cursor: 'pointer' }}>
-          <input
-            type="checkbox"
-            checked={provider.enabled}
-            disabled={busy}
-            onChange={(event) =>
-              void onAct(
-                provider.id,
-                () => api.patchProvider(provider.id, { enabled: event.target.checked }),
-                event.target.checked ? '已启用' : '已停用',
-              )
-            }
-          />
-          启用
-        </label>
-        <Button
-          small
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+            <span
+              title={provider.name}
+              style={{
+                fontSize: 14,
+                fontWeight: 650,
+                maxWidth: 220,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {provider.name}
+            </span>
+            <Pill>{provider.kind === 'subscription' ? '订阅链接' : provider.kind === 'file' ? '本地文件' : '节点列表'}</Pill>
+            {dialerLabel ? <Pill colour="var(--accent)">中转→落地 · {dialerLabel}</Pill> : null}
+            {!provider.enabled ? <Pill colour="var(--text-faint)">已停用</Pill> : null}
+          </div>
+          <div className="tnum" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--text-faint)' }}>
+            <span>{provider.nodeCount} 个节点</span>
+            {provider.updateHours > 0 ? <span>· 每 {provider.updateHours}h 自动更新</span> : null}
+            {provider.usage.expireAt > 0 ? (
+              <span
+                style={{
+                  color: provider.usage.expireAt - Date.now() < 3 * 86_400_000 ? 'var(--warn)' : 'var(--text-faint)',
+                }}
+              >
+                · 到期 {formatExpiry(provider.usage.expireAt)}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <Switch
+          tone="ok"
+          checked={provider.enabled}
           disabled={busy}
-          onClick={() => void onAct(provider.id, () => api.refreshProvider(provider.id), '已刷新')}
-        >
-          刷新
-        </Button>
-        {provider.hasImportedRouting ? (
-          <Button
-            small
-            disabled={busy}
-            title="用这个订阅自带的规则替换当前路由"
-            onClick={() =>
-              void onAct(provider.id, () => api.useImportedRouting(provider.id), '已套用订阅自带路由')
-            }
-          >
-            使用自带路由
-          </Button>
-        ) : null}
-        <Button
-          small
-          variant="danger"
-          disabled={busy}
-          onClick={() => {
-            // Deleting a provider removes its nodes from every group that used them,
-            // which is not a thing to do by accident.
-            if (!window.confirm(`删除 Provider「${provider.name}」及其节点？`)) return
-            void onAct(provider.id, () => api.deleteProvider(provider.id), '已删除')
-          }}
-        >
-          删除
-        </Button>
+          ariaLabel={`启用 ${provider.name}`}
+          onChange={(next) =>
+            void onAct(
+              provider.id,
+              () => api.patchProvider(provider.id, { enabled: next }),
+              next ? '已启用订阅源' : '已停用订阅源',
+            )
+          }
+        />
       </div>
 
       <QuotaBar used={provider.usage.used} total={provider.usage.total} />
 
       {provider.url ? (
-        <span
-          className="mono selectable"
+        <div
           style={{
-            fontSize: 10.5,
-            color: 'var(--text-faint)',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '6px 9px',
+            borderRadius: 8,
+            background: 'color-mix(in srgb, var(--bg) 65%, var(--surface))',
+            border: '1px solid var(--border)',
           }}
-          title={provider.url}
         >
-          {provider.url}
-        </span>
+          <span
+            className="mono selectable"
+            style={{
+              flex: 1,
+              fontSize: 11,
+              color: 'var(--text-faint)',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+            title={provider.url}
+          >
+            {provider.url}
+          </span>
+          <button
+            type="button"
+            onClick={() => void copyUrl()}
+            title="复制订阅链接"
+            className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+          >
+            <Copy size={12} />
+          </button>
+        </div>
       ) : null}
 
       {provider.lastError ? (
-        <button
-          type="button"
-          onClick={() => showToast('error', provider.lastError ?? '')}
-          style={{
-            textAlign: 'left',
-            padding: 0,
-            border: 'none',
-            background: 'transparent',
-            fontSize: 10.5,
-            color: 'var(--danger)',
-            cursor: 'pointer',
-          }}
+        <div
           className="selectable"
+          style={{
+            padding: '6px 9px',
+            borderRadius: 6,
+            background: 'var(--danger-soft)',
+            border: '1px solid color-mix(in srgb, var(--danger) 28%, transparent)',
+            fontSize: 11.5,
+            color: 'var(--danger)',
+            lineHeight: 1.45,
+          }}
         >
           上次拉取失败：{provider.lastError}
-        </button>
+        </div>
       ) : null}
+
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          paddingTop: 6,
+          borderTop: '1px solid var(--border)',
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <Button
+            small
+            loading={busy}
+            onClick={() => void onAct(provider.id, () => api.refreshProvider(provider.id), '已刷新订阅源')}
+          >
+            <RefreshCw size={12} />
+            刷新
+          </Button>
+          {proxyRoutes.length > 0 ? (
+            <select
+              className="v-select"
+              disabled={busy}
+              title="设置链式代理（前置中转路由组），用于机场中转落地"
+              value={provider.dialerProxy ?? ''}
+              onChange={(event) => {
+                const next = event.target.value
+                void onAct(
+                  provider.id,
+                  () => api.patchProvider(provider.id, { dialerProxy: next }),
+                  next ? '已更新前置中转设置' : '已取消链式代理',
+                )
+              }}
+              style={{ height: 27, fontSize: 11.5, padding: '0 24px 0 8px' }}
+            >
+              <option value="">出站：直连</option>
+              {proxyRoutes.map((route) => (
+                <option key={route.id} value={`group:${route.id}`}>
+                  中转：{route.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
+          {provider.hasImportedRouting ? (
+            <Button
+              small
+              disabled={busy}
+              title="使用该订阅自带的分流规则替换当前路由配置"
+              onClick={onRequestImported}
+            >
+              <Route size={12} />
+              使用自带路由
+            </Button>
+          ) : null}
+        </div>
+        <Button small variant="danger" disabled={busy} onClick={onRequestDelete}>
+          <Trash2 size={12} />
+          删除
+        </Button>
+      </div>
     </div>
   )
 }

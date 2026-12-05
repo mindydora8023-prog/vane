@@ -11,14 +11,17 @@
 
 mod autostart;
 mod core_manager;
+mod hotkeys;
 mod launch_prefs;
 mod session;
 mod startup;
 mod tray;
+mod window_state;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Theme, WindowEvent};
 use tauri_plugin_single_instance::init as single_instance;
 
 use core_manager::{CoreConnection, CoreManager};
@@ -50,6 +53,69 @@ fn show_main_window(app: AppHandle) {
 #[tauri::command]
 fn hide_tray_window(app: AppHandle) {
     tray::hide_popover(&app);
+}
+
+#[tauri::command]
+fn window_minimize(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.minimize();
+    }
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: AppHandle) -> bool {
+    if let Some(window) = app.get_webview_window("main") {
+        let maximized = window.is_maximized().unwrap_or(false);
+        if maximized {
+            let _ = window.unmaximize();
+        } else {
+            let _ = window.maximize();
+        }
+        return window.is_maximized().unwrap_or(!maximized);
+    }
+    false
+}
+
+#[tauri::command]
+fn window_is_maximized(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|window| window.is_maximized().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_hide_main(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        window_state::capture_and_save(&window);
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command]
+fn set_tray_status(app: AppHandle, health: String, method: String, enabled: bool) {
+    tray::update_status(&app, &health, &method, enabled);
+}
+
+#[tauri::command]
+fn set_window_theme(app: AppHandle, theme: String) {
+    let target = match theme.as_str() {
+        "light" => Some(Theme::Light),
+        _ => Some(Theme::Dark),
+    };
+    let bg = if theme == "light" {
+        tauri::window::Color(247, 248, 250, 255)
+    } else {
+        tauri::window::Color(12, 13, 16, 255)
+    };
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_theme(target);
+        let _ = main.set_background_color(Some(bg));
+    }
+    if let Some(popover) = app.get_webview_window("tray") {
+        let _ = popover.set_theme(target);
+        let _ = popover.set_background_color(Some(bg));
+    }
+    let _ = app.emit("vane://theme-changed", &theme);
 }
 
 /// quit_app is the tray menu's Quit and the popover's own exit button.
@@ -111,6 +177,16 @@ fn set_launch_prefs(prefs: launch_prefs::LaunchPrefs) -> Result<launch_prefs::La
     launch_prefs::write(prefs)
 }
 
+#[tauri::command]
+fn get_hotkeys() -> hotkeys::HotkeyBindings {
+    hotkeys::read()
+}
+
+#[tauri::command]
+fn set_hotkeys(app: AppHandle, bindings: hotkeys::HotkeyBindings) -> Result<hotkeys::HotkeyStatus, String> {
+    hotkeys::apply_and_save(&app, bindings)
+}
+
 pub fn run() {
     let flags = startup::parse(std::env::args().skip(1));
     let core = Arc::new(CoreManager::new());
@@ -131,11 +207,19 @@ pub fn run() {
             get_core_connection,
             show_main_window,
             hide_tray_window,
+            window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_hide_main,
+            set_tray_status,
+            set_window_theme,
             quit_app,
             get_autostart,
             set_autostart,
             get_launch_prefs,
             set_launch_prefs,
+            get_hotkeys,
+            set_hotkeys,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -184,13 +268,19 @@ pub fn run() {
                 let _ = popover.hide();
             }
 
-            // Closing the main window hides it, unless we are quitting. The same
-            // window is subclassed so a Windows shutdown/sign-out restores the proxy.
+            // Restore persisted window geometry before showing, and persist on close/resize/move.
             if let Some(main) = app.get_webview_window("main") {
+                window_state::restore(&handle, &main);
                 session::install(&handle, &main);
+                hotkeys::restore_on_startup();
                 let handle = handle.clone();
-                main.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let last_saved = Mutex::new(None::<Instant>);
+                let last_maximized = Mutex::new(main.is_maximized().unwrap_or(false));
+                main.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            window_state::capture_and_save(&window);
+                        }
                         let quitting = handle
                             .try_state::<MainState>()
                             .map(|state| state.quitting.load(std::sync::atomic::Ordering::SeqCst))
@@ -202,6 +292,38 @@ pub fn run() {
                             }
                         }
                     }
+                    WindowEvent::Focused(false) => {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            window_state::capture_and_save(&window);
+                        }
+                    }
+                    WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let is_max = window.is_maximized().unwrap_or(false);
+                            if let Ok(mut prev) = last_maximized.lock() {
+                                if *prev != is_max {
+                                    *prev = is_max;
+                                    let _ = window.emit("vane://window-maximized", is_max);
+                                }
+                            }
+                            let should_save = last_saved
+                                .lock()
+                                .map(|mut slot| {
+                                    let due = slot
+                                        .map(|t| t.elapsed() >= Duration::from_millis(450))
+                                        .unwrap_or(true);
+                                    if due {
+                                        *slot = Some(Instant::now());
+                                    }
+                                    due
+                                })
+                                .unwrap_or(false);
+                            if should_save {
+                                window_state::capture_and_save(&window);
+                            }
+                        }
+                    }
+                    _ => {}
                 });
             }
 
@@ -223,6 +345,10 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            hotkeys::unregister_all();
+            if let Some(window) = handle.get_webview_window("main") {
+                window_state::capture_and_save(&window);
+            }
             // The one place the core is stopped, and it stops only a core this app
             // started. An external core is left running on purpose.
             if let Some(state) = handle.try_state::<MainState>() {

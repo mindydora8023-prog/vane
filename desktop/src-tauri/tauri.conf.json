@@ -15,14 +15,15 @@
       {
         "label": "main",
         "title": "Vane",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 1040,
-        "minHeight": 680,
+        "width": 1260,
+        "height": 780,
+        "minWidth": 1020,
+        "minHeight": 660,
         "resizable": true,
         "center": true,
-        "decorations": true,
-        "backgroundColor": "#0B0C0E",
+        "decorations": false,
+        "shadow": true,
+        "backgroundColor": "#0C0D10",
         "visible": false,
         "url": "index.html"
       },
@@ -31,15 +32,16 @@
         "title": "Vane Tray",
         "url": "index.html#/tray",
         "width": 360,
-        "height": 480,
+        "height": 500,
         "resizable": false,
         "decorations": false,
+        "shadow": true,
         "transparent": false,
         "skipTaskbar": true,
         "alwaysOnTop": true,
         "visible": false,
         "focus": false,
-        "backgroundColor": "#0B0C0E"
+        "backgroundColor": "#0C0D10"
       }
     ],
     "security": {

@@ -106,6 +106,7 @@ export interface ProviderView {
   lastError?: string
   hasImportedRouting: boolean
   updateHours: number
+  dialerProxy?: string
 }
 
 /** One node as a route group sees it. */
@@ -121,6 +122,8 @@ export interface NodeView {
   httpStatus?: number
   exitCountry?: string
   exitColo?: string
+  exitIp?: string
+  exitWarp?: boolean
   /** "probe", "name" or "unknown": measured or guessed. */
   exitSource?: string
 }
@@ -327,6 +330,19 @@ export interface ExitProbeRequest {
   node: string
 }
 
+/** Asks to verify exit info for a route group or explicit list of nodes. */
+export interface ExitBatchRequest {
+  groupId?: string
+  nodes?: string[]
+  force?: boolean
+}
+
+/** Batch exit verification outcomes. */
+export interface ExitBatchResult {
+  results: ExitProbeResult[]
+  failed: number
+}
+
 /** Sends one program's traffic to one route group. */
 export interface AppRuleRequest {
   groupId: string
@@ -522,6 +538,34 @@ export interface ConnectionsView {
   items: ConnectionItem[]
 }
 
+/** One entry in the rolling connection history ledger. */
+export interface ConnectionHistoryItem {
+  id: string
+  upload: number
+  download: number
+  started: number
+  closedAt?: number
+  durationMs: number
+  active: boolean
+  chains: string[]
+  rule: string
+  rulePayload: string
+  network: string
+  host: string
+  destIp?: string
+  destPort?: string
+  process?: string
+  routeGroup?: string
+  sourceIp?: string
+  error?: string
+  source: string
+}
+
+/** The connection history ledger. */
+export interface ConnectionHistoryView {
+  items: ConnectionHistoryItem[]
+}
+
 /** One engine log line. */
 export interface LogEntry {
   ts: number
@@ -608,6 +652,7 @@ export interface ProviderRequest {
   fileName?: string
   enabled: boolean
   updateHours?: number
+  dialerProxy?: string
 }
 
 /** Changes one provider. */
@@ -615,6 +660,7 @@ export interface ProviderPatch {
   name?: string
   enabled?: boolean
   updateHours?: number
+  dialerProxy?: string
 }
 
 /** Imports a local file as a file provider. Content is the file's UTF-8 text. */
@@ -622,6 +668,7 @@ export interface ProviderImportRequest {
   name?: string
   fileName: string
   content: string
+  dialerProxy?: string
 }
 
 /** Updates one group's node selection. */

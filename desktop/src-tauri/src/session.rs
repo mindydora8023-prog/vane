@@ -24,7 +24,8 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_ENDSESSION, WM_QUERYENDSESSION, WNDPROC,
+    CallWindowProcW, DefWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_ENDSESSION, WM_HOTKEY,
+    WM_QUERYENDSESSION, WNDPROC,
 };
 
 /// The window procedure we replaced, so unhandled messages still reach tao.
@@ -32,9 +33,10 @@ static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 /// The app handle the window procedure reaches for on session end.
 static APP: Mutex<Option<tauri::AppHandle>> = Mutex::new(None);
 
-/// install subclasses the main window so it sees WM_QUERYENDSESSION.
+/// install subclasses the main window so it sees WM_QUERYENDSESSION and WM_HOTKEY.
 pub fn install(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
+        crate::hotkeys::set_hwnd(hwnd.0 as isize);
         if let Ok(mut slot) = APP.lock() {
             *slot = Some(app.clone());
         }
@@ -46,7 +48,7 @@ pub fn install(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     }
 }
 
-/// session_wndproc intercepts the two session-end messages and forwards the rest.
+/// session_wndproc intercepts session-end and global hotkey messages and forwards the rest.
 unsafe extern "system" fn session_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -63,6 +65,13 @@ unsafe extern "system" fn session_wndproc(
         if wparam.0 != 0 {
             notify_session_end();
         }
+    }
+    if msg == WM_HOTKEY {
+        let app = APP.lock().ok().and_then(|slot| slot.clone());
+        if let Some(app) = app {
+            crate::hotkeys::handle_hotkey(&app, wparam.0 as i32);
+        }
+        return LRESULT(0);
     }
 
     let previous = PREV_WNDPROC.load(Ordering::SeqCst);

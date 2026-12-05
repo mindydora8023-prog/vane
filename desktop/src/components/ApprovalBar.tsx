@@ -1,33 +1,20 @@
 /**
- * The approval banner: one MCP tool call waiting for a person.
+ * Pending MCP tool approval strip.
  *
- * It sits directly under the alert strip rather than in a modal, for two reasons. A modal
- * would block the window a user is working in, and this request has a deadline - it will
- * be refused on its own. A strip says "this is waiting" without taking the screen away.
- *
- * Three details that are not decoration:
- *
- *   The countdown is real. The core refuses the request at its deadline, so a banner that
- *   showed nothing would be a button that sometimes fails for no visible reason.
- *
- *   Reject comes first. A person scanning a banner hits the left button; making that the
- *   safe one means a misclick does not change the proxy.
- *
- *   The arguments are already redacted. The core removes the secrets before the request
- *   reaches here, so this component never has a passphrase to accidentally show.
+ * Non-modal so the user keeps full visibility, with Reject placed on the left
+ * so a hasty scan never approves a proxy mutation by accident.
  */
 
 import { useEffect, useState } from 'react'
+import { Bot, Check, Clock, X } from 'lucide-react'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import { Button, Pill } from './primitives'
 
-/** remainingSeconds is how long a request has left, floor'd and never below zero. */
 function remainingSeconds(expiresAt: number, now: number): number {
   return Math.max(0, Math.ceil((expiresAt - now) / 1000))
 }
 
-/** shortArguments renders the redacted call in one line, if there is one. */
 function shortArguments(value: unknown): string {
   if (value === null || value === undefined) return ''
   if (typeof value === 'object') {
@@ -41,11 +28,7 @@ function shortArguments(value: unknown): string {
 export function ApprovalBar() {
   const approvals = useSnapshotStore((state) => state.snapshot?.mcpApprovals)
   const showToast = useUIStore((state) => state.showToast)
-  // Answering in flight, so a second click cannot send a second decision: the core
-  // refuses the second one, and the resulting error would look like a failure.
   const [busy, setBusy] = useState<string | null>(null)
-  // The clock only ticks while there is something to count down. A permanent interval
-  // would be a repaint every second for a component that usually has nothing to show.
   const [now, setNow] = useState(() => Date.now())
 
   const waiting = approvals?.length ?? 0
@@ -63,8 +46,6 @@ export function ApprovalBar() {
       await api.decideMCPApproval(id, approve)
       showToast('ok', approve ? '已允许这次调用' : '已拒绝这次调用')
     } catch (error) {
-      // A request that expired between the paint and the click is normal, and the message
-      // says so rather than looking like a bug.
       showToast('error', error instanceof Error ? error.message : '处理审批失败')
     } finally {
       setBusy(null)
@@ -72,7 +53,7 @@ export function ApprovalBar() {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 'none' }}>
       {approvals.map((approval) => {
         const left = remainingSeconds(approval.expiresAt, now)
         const args = shortArguments(approval.arguments)
@@ -82,25 +63,50 @@ export function ApprovalBar() {
             style={{
               display: 'flex',
               alignItems: 'center',
-              gap: 8,
-              padding: '5px 12px',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '7px 20px',
               background: 'var(--accent-soft)',
-              borderBottom: '1px solid var(--border)',
-              fontSize: 11.5,
+              borderBottom: '1px solid color-mix(in srgb, var(--accent) 22%, transparent)',
+              fontSize: 12.5,
             }}
           >
-            <Pill colour="var(--accent)">MCP</Pill>
-            <span style={{ fontWeight: 600 }}>{approval.summary || approval.tool}</span>
-            <span className="selectable" style={{ color: 'var(--text-faint)', fontSize: 10.5 }}>
+            <Pill colour="var(--accent)" icon={<Bot size={11} />}>
+              MCP 请求
+            </Pill>
+            <span
+              style={{
+                fontWeight: 600,
+                minWidth: 0,
+                maxWidth: 260,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {approval.summary || approval.tool}
+            </span>
+            <span
+              className="mono selectable"
+              style={{
+                color: 'var(--text-muted)',
+                fontSize: 11.5,
+                minWidth: 0,
+                maxWidth: 180,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
               {approval.tool}
             </span>
             {args ? (
               <span
-                className="selectable tnum"
+                className="mono selectable"
                 style={{
-                  color: 'var(--text-muted)',
-                  fontSize: 10.5,
-                  maxWidth: 260,
+                  color: 'var(--text-faint)',
+                  fontSize: 11,
+                  maxWidth: 280,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',
@@ -110,13 +116,19 @@ export function ApprovalBar() {
               </span>
             ) : null}
             <span style={{ flex: 1 }} />
-            <span className="tnum" style={{ color: 'var(--warn)', fontSize: 10.5 }}>
-              {left}s 后自动拒绝
+            <span
+              className="tnum"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--warn)', fontSize: 11.5 }}
+            >
+              <Clock size={12} />
+              {left}s 后拒绝
             </span>
             <Button small disabled={busy === approval.id} onClick={() => void decide(approval.id, false)}>
+              <X size={12} />
               拒绝
             </Button>
-            <Button small disabled={busy === approval.id} onClick={() => void decide(approval.id, true)}>
+            <Button small variant="primary" disabled={busy === approval.id} onClick={() => void decide(approval.id, true)}>
+              <Check size={12} />
               允许
             </Button>
           </div>

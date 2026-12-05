@@ -12,9 +12,12 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
   AppRule,
+  ConnectionHistoryView,
   ConnectionsView,
   DevNetView,
   Event,
+  ExitBatchRequest,
+  ExitBatchResult,
   ExitProbeResult,
   LocalSettingsPatch,
   LogsView,
@@ -214,6 +217,8 @@ export const api = {
   refreshRuleSet: (id: string) => post<RuleSetView>(`/v1/rulesets/${id}/refresh`),
 
   /** Connections and logs. */
+  connectionHistory: () => get<ConnectionHistoryView>('/v1/connections/history'),
+  clearConnectionHistory: () => del<OKResponse>('/v1/connections/history'),
   closeConnection: (id: string) => del<OKResponse>(`/v1/connections/${id}`),
   closeAllConnections: () => del<OKResponse>('/v1/connections'),
 
@@ -227,6 +232,7 @@ export const api = {
   probeSpeed: (groupId?: string) =>
     post<OKResponse>('/v1/probe/speed', groupId ? { groupId } : {}),
   probeExit: (node: string) => post<ExitProbeResult>('/v1/probe/exit', { node }),
+  probeExitBatch: (body: ExitBatchRequest) => post<ExitBatchResult>('/v1/probe/exit/batch', body),
 
   /** The machine's own network. */
   devnet: () => get<DevNetView>('/v1/devnet'),

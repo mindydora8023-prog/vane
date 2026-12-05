@@ -1,77 +1,131 @@
 /**
  * The one entry point, for two windows.
  *
- * `index.html#/tray` is the popover; everything else is the main window. Same bundle,
- * same stores, so a theme change or a node selection in one is already true in the
- * other - the core's socket is what keeps them agreeing, not a message between
- * windows.
- *
- * This file also owns the three things that must happen once, not per page:
- *
- *   * discovering the core, and saying so plainly when there is none;
- *   * resolving the theme, because both windows and the pre-paint colour must agree;
- *   * streaming events, with visibility wired to the stores so a hidden window
- *     stops animating.
+ * `index.html#/tray` is the popover; everything else is the main window.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { AlertCircle, Loader2, RefreshCw, X } from 'lucide-react'
 import { api, connect, openEvents } from './api/client'
 import { applyEvent, useSnapshotStore, useTickStore, useUIStore } from './store/stores'
+import { Button, VaneLogo } from './components/primitives'
 import { MainWindow } from './windows/MainWindow'
 import { TrayPanel } from './windows/TrayPanel'
 
 type Phase = 'connecting' | 'ready' | 'failed'
 
-/** resolvedTheme turns the preference into the theme actually applied. */
 function resolvedTheme(preference: 'system' | 'light' | 'dark'): 'light' | 'dark' {
   if (preference !== 'system') return preference
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
 }
 
-/** The startup screen. A spinner that never explains itself is worse than an error. */
-function BootScreen({ phase, error, onRetry }: { phase: Phase; error: string | null; onRetry: () => void }) {
+/** BootScreen presents connection status clearly inside the frameless window. */
+function BootScreen({
+  phase,
+  error,
+  onRetry,
+  isTray,
+}: {
+  phase: Phase
+  error: string | null
+  onRetry: () => void
+  isTray: boolean
+}) {
+  const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
   return (
     <div
       style={{
         height: '100vh',
         display: 'flex',
         flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'center',
-        gap: 10,
-        padding: 24,
         background: 'var(--bg)',
       }}
     >
-      <span style={{ fontSize: 15, fontWeight: 600, letterSpacing: '0.01em' }}>Vane</span>
-      {phase === 'connecting' ? (
-        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在连接本地核心…</span>
-      ) : (
-        <>
-          <span style={{ fontSize: 12, color: 'var(--danger)', textAlign: 'center', maxWidth: 460 }} className="selectable">
-            {error ?? '无法连接本地核心'}
-          </span>
-          <span style={{ fontSize: 11, color: 'var(--text-faint)', textAlign: 'center', maxWidth: 460 }}>
-            核心未启动时可以手动运行 vane-core，或重新执行 scripts/build-win.ps1。
-          </span>
+      <div
+        data-tauri-drag-region
+        style={{
+          height: 38,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          padding: '0 8px',
+        }}
+      >
+        {inTauri ? (
           <button
             type="button"
-            onClick={onRetry}
-            style={{
-              marginTop: 4,
-              padding: '3px 12px',
-              fontSize: 12,
-              borderRadius: 4,
-              cursor: 'pointer',
-              background: 'var(--surface-raised)',
-              color: 'var(--text)',
-              border: '1px solid var(--border)',
-            }}
+            className="v-titlebar-btn v-titlebar-close"
+            onClick={() => void invoke(isTray ? 'hide_tray_window' : 'window_hide_main')}
+            title="隐藏窗口"
+            aria-label="隐藏窗口"
           >
-            重试连接
+            <X size={14} />
           </button>
-        </>
-      )}
+        ) : null}
+      </div>
+      <div
+        style={{
+          flex: 1,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '0 24px 36px',
+        }}
+      >
+        <div
+          className="v-surface"
+          style={{
+            width: '100%',
+            maxWidth: 400,
+            padding: '28px 24px',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            textAlign: 'center',
+            gap: 13,
+          }}
+        >
+          <VaneLogo size={36} />
+          <div style={{ fontSize: 16.5, fontWeight: 700, letterSpacing: '0.02em' }}>Vane</div>
+
+          {phase === 'connecting' ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--text-muted)' }}>
+              <Loader2 size={14} className="v-spin" style={{ color: 'var(--accent)' }} />
+              <span>正在连接本地核心…</span>
+            </div>
+          ) : (
+            <>
+              <div
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  textAlign: 'left',
+                  padding: '10px 12px',
+                  borderRadius: 9,
+                  background: 'var(--danger-soft)',
+                  border: '1px solid color-mix(in srgb, var(--danger) 30%, transparent)',
+                  color: 'var(--danger)',
+                  fontSize: 12,
+                }}
+              >
+                <AlertCircle size={15} style={{ flex: 'none', marginTop: 2 }} />
+                <span className="selectable">{error ?? '无法连接本地核心'}</span>
+              </div>
+              <p style={{ margin: 0, fontSize: 11.5, color: 'var(--text-faint)', lineHeight: 1.5 }}>
+                核心未启动时可以手动运行 <span className="mono">vane-core</span>，或重新执行构建脚本。
+              </p>
+              <Button variant="primary" onClick={onRetry}>
+                <RefreshCw size={13} />
+                重试连接
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
     </div>
   )
 }
@@ -86,23 +140,52 @@ export function App() {
   const themePreference = useUIStore((state) => state.themePreference)
   const setTheme = useUIStore((state) => state.setTheme)
 
-  // Theme: applied to <html> so every token flips at once, and so the pre-paint
-  // colour in index.html is overridden by the same attribute.
+  const health = useSnapshotStore((state) => state.snapshot?.health ?? 'untaken')
+  const takeoverEnabled = useSnapshotStore((state) => state.snapshot?.takeover.enabled ?? false)
+  const takeoverMethod = useSnapshotStore((state) => state.snapshot?.takeover.method ?? 'system-proxy')
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+    let unlisten: (() => void) | undefined
+    void listen<string>('vane://theme-changed', (event) => {
+      const next = event.payload === 'light' ? 'light' : 'dark'
+      setTheme(next)
+      document.documentElement.dataset.theme = next
+    }).then((fn) => {
+      unlisten = fn
+    })
+    return () => {
+      unlisten?.()
+    }
+  }, [setTheme])
+
   useEffect(() => {
     const apply = () => {
       const theme = resolvedTheme(themePreference)
       setTheme(theme)
       document.documentElement.dataset.theme = theme
+      if (!isTray && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        void invoke('set_window_theme', { theme }).catch(() => {})
+      }
     }
     apply()
     if (themePreference !== 'system') return
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     media.addEventListener('change', apply)
     return () => media.removeEventListener('change', apply)
-  }, [themePreference, setTheme])
+  }, [themePreference, setTheme, isTray])
 
-  // Visibility: a hidden window is a window that should not be animating a
-  // sparkline or polling a connection list.
+  useEffect(() => {
+    if (phase !== 'ready') return
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      void invoke('set_tray_status', {
+        health,
+        method: takeoverMethod,
+        enabled: takeoverEnabled,
+      }).catch(() => {})
+    }
+  }, [phase, health, takeoverMethod, takeoverEnabled])
+
   useEffect(() => {
     const setVisible = useUIStore.getState().setVisible
     const sync = () => setVisible(!document.hidden)
@@ -118,14 +201,10 @@ export function App() {
       const connection = await connect()
       useSnapshotStore.getState().setConnection(connection)
 
-      // The initial read, so the first paint has real state rather than an empty
-      // frame that fills in a second later when the socket's snapshot lands.
       const [snapshot, settings] = await Promise.all([api.snapshot(), api.settings()])
       useSnapshotStore.getState().applySnapshot(snapshot)
       useTickStore.getState().seedFromSnapshot(snapshot)
 
-      // The stored preference is the truth; the UI store only holds the choice. A
-      // theme picked on another device arrives here.
       const stored = settings.local.themeOverride || settings.general.theme
       if (stored === 'system' || stored === 'light' || stored === 'dark') {
         useUIStore.getState().setThemePreference(stored)
@@ -144,8 +223,6 @@ export function App() {
     void start()
   }, [start, attempt])
 
-  // The stream opens only once the core answered, so a failed start does not leave a
-  // socket retrying against a port that was never bound.
   useEffect(() => {
     if (phase !== 'ready') return
     const close = openEvents(applyEvent, (connected) => {
@@ -154,10 +231,8 @@ export function App() {
     return close
   }, [phase])
 
-  // A snapshot that stops arriving is worth saying out loud, but only in the main
-  // window: the popover shows a status light instead.
   if (phase !== 'ready') {
-    return <BootScreen phase={phase} error={error} onRetry={() => setAttempt((n) => n + 1)} />
+    return <BootScreen phase={phase} error={error} isTray={isTray} onRetry={() => setAttempt((n) => n + 1)} />
   }
 
   return isTray ? <TrayPanel /> : <MainWindow />

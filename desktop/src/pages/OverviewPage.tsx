@@ -1,33 +1,61 @@
 /**
- * The overview: what is happening right now, and the two controls a user reaches for.
+ * Overview: compact live telemetry cockpit + route group status cards +
+ * region quick-filter pills + persistent exit verification + flagged node grid.
  *
- * The layout is a fixed top strip and a filling route matrix, because the window is
- * a fixed 1280x800 and a page that scrolls to reach its own controls is a page that
- * hides them.
- *
- * The render budget is the design here. Three components read live ticks - the speed
- * strip, one cell per route - and everything else reads only the snapshot, which
- * changes when the user changes something. That is why the provider strip and the
- * route names do not repaint sixty times a minute.
+ * Tick subscriptions remain strictly isolated inside `LiveTelemetryHero`,
+ * `CountersPanel`, `RouteCardLive`, and `RouteActiveLine`.
  */
 
-import { memo, useMemo, useState } from 'react'
-import type { Action, Policy, ProxyMode, RouteView } from '../api/types'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Activity,
+  ArrowDown,
+  ArrowDownUp,
+  ArrowUp,
+  Check,
+  ChevronRight,
+  Copy,
+  Crosshair,
+  EyeOff,
+  Filter,
+  Globe,
+  Layers,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Unlock,
+  Waypoints,
+  Zap,
+} from 'lucide-react'
+import type { Action, ExitProbeResult, NodeView, Policy, RouteView } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useTickStore, useUIStore } from '../store/stores'
-import { NodePickerDrawer } from '../components/NodePickerDrawer'
+import {
+  RegionFlag,
+  cleanNodeDisplayName,
+  countryName,
+  resolveCountryCode,
+} from '../components/RegionFlag'
 import {
   Button,
-  Empty,
+  DelayBadge,
+  EmptyState,
   Pill,
+  SearchInput,
+  SegmentedControl,
   Sparkline,
-  StatusDot,
-  healthLabel,
   formatBytes,
-  formatRate,
   formatExpiry,
+  formatRate,
   quotaPercent,
 } from '../components/primitives'
+
+const POLICIES: { value: Policy; label: string }[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'fallback', label: '故障转移' },
+  { value: 'fixed', label: '固定' },
+]
 
 const ACTION_LABEL: Record<Action, string> = {
   proxy: '代理',
@@ -35,460 +63,1269 @@ const ACTION_LABEL: Record<Action, string> = {
   reject: '拒绝',
 }
 
-const ACTION_COLOUR: Record<Action, string> = {
-  proxy: 'var(--accent)',
-  direct: 'var(--text-muted)',
-  reject: 'var(--danger)',
-}
-
-const POLICY_LABEL: Record<Policy, string> = {
-  auto: '自动',
-  fallback: '故障转移',
-  fixed: '固定',
-}
-
-const MODES: { value: ProxyMode; label: string }[] = [
-  { value: 'rule', label: '规则' },
-  { value: 'global', label: '全局' },
-  { value: 'direct', label: '直连' },
-]
-
-/**
- * LiveSpeedStrip is the only component in the top strip that reads ticks.
- *
- * It is memoized on the values it renders, so a snapshot change elsewhere re-renders
- * the strip's parent without touching the SVG.
- */
-const LiveSpeedStrip = memo(function LiveSpeedStrip({ paused }: { paused: boolean }) {
+/** Leaf tick subscriber: throughput curve + real-time rates. */
+const LiveTelemetryHero = memo(function LiveTelemetryHero({ paused }: { paused: boolean }) {
   const ring = useTickStore((state) => state.speedRing)
-  const counters = useTickStore((state) => state.counters)
   const last = ring.length > 0 ? ring[ring.length - 1] : undefined
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-        <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>下载 / 上传</span>
-        <span className="tnum" style={{ fontSize: 12 }}>
-          <span style={{ color: 'var(--accent)' }}>↓ {formatRate(last?.downBps ?? 0)}</span>
-          <span style={{ color: 'var(--text-faint)', margin: '0 4px' }}>·</span>
-          <span style={{ color: 'var(--text-muted)' }}>↑ {formatRate(last?.upBps ?? 0)}</span>
-        </span>
+    <div
+      className="v-surface"
+      style={{
+        padding: '14px 16px',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'space-between',
+        gap: 10,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12 }}>
+        <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-muted)' }}>实时吞吐</span>
+        <div className="tnum" style={{ display: 'flex', alignItems: 'center', gap: 14, fontSize: 14, fontWeight: 650 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--accent)' }}>
+            <ArrowDown size={13} />
+            {formatRate(last?.downBps ?? 0)}
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--ok)' }}>
+            <ArrowUp size={13} />
+            {formatRate(last?.upBps ?? 0)}
+          </span>
+        </div>
       </div>
-      {/* A hidden window passes an empty ring, which draws the placeholder rather
-          than an animation the GPU has to keep waking up for. */}
-      <Sparkline points={paused ? [] : ring} width={190} height={30} />
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-        <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>今日 / 连接</span>
-        <span className="tnum" style={{ fontSize: 12 }}>
-          {formatBytes(counters?.downToday ?? 0)}
-          <span style={{ color: 'var(--text-faint)', margin: '0 4px' }}>·</span>
-          {counters?.activeConns ?? 0}
-        </span>
-      </div>
+      <Sparkline points={paused ? [] : ring} width={380} height={62} fullWidth />
     </div>
   )
 })
 
-/** ProviderStrip reads only the snapshot's providers: a tick cannot repaint it. */
-const ProviderStrip = memo(function ProviderStrip({ onOpen }: { onOpen: () => void }) {
+/** Leaf tick subscriber: today's traffic totals + clickable active connections counter. */
+const CountersPanel = memo(function CountersPanel({ onOpenActivity }: { onOpenActivity: () => void }) {
+  const counters = useTickStore((state) => state.counters)
+
+  return (
+    <div
+      className="v-surface"
+      style={{
+        padding: '14px 16px',
+        display: 'grid',
+        gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+        gap: 12,
+      }}
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 6 }}>
+        <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>今日下行</span>
+        <span className="tnum" style={{ fontSize: 19, fontWeight: 700, letterSpacing: '-0.02em' }}>
+          {formatBytes(counters?.downToday ?? 0)}
+        </span>
+        <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
+          本次 {formatBytes(counters?.downRun ?? 0)}
+        </span>
+      </div>
+
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          gap: 6,
+          paddingLeft: 12,
+          borderLeft: '1px solid var(--border)',
+        }}
+      >
+        <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>今日上行</span>
+        <span className="tnum" style={{ fontSize: 19, fontWeight: 700, letterSpacing: '-0.02em' }}>
+          {formatBytes(counters?.upToday ?? 0)}
+        </span>
+        <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
+          本次 {formatBytes(counters?.upRun ?? 0)}
+        </span>
+      </div>
+
+      <button
+        type="button"
+        onClick={onOpenActivity}
+        className="v-row v-hover-transparent"
+        title="点击查看实时连接详情"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          gap: 6,
+          padding: '2px 8px 2px 12px',
+          margin: '-2px -8px -2px 0',
+          borderRadius: 9,
+          border: 'none',
+          borderLeft: '1px solid var(--border)',
+          textAlign: 'left',
+          cursor: 'pointer',
+        }}
+      >
+        <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-faint)' }}>
+          <span>活动连接</span>
+          <Activity size={12} />
+        </span>
+        <span className="tnum" style={{ fontSize: 19, fontWeight: 700, letterSpacing: '-0.02em', color: 'var(--text)' }}>
+          {counters?.activeConns ?? 0}
+        </span>
+        <span style={{ fontSize: 10.5, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+          查看详情 <ChevronRight size={11} />
+        </span>
+      </button>
+    </div>
+  )
+})
+
+/** Snapshot-only subscriber: compact subscription quota summary card. */
+const ProviderMiniCard = memo(function ProviderMiniCard({ onOpen }: { onOpen: () => void }) {
   const providers = useSnapshotStore((state) => state.snapshot?.providers ?? [])
   const enabled = providers.filter((provider) => provider.enabled)
 
   if (enabled.length === 0) {
     return (
       <div
+        className="v-surface"
         style={{
+          padding: '14px 16px',
           display: 'flex',
-          alignItems: 'center',
+          flexDirection: 'column',
           justifyContent: 'space-between',
           gap: 10,
-          padding: '7px 10px',
-          border: '1px solid var(--border)',
-          borderRadius: 6,
-          background: 'var(--surface)',
         }}
       >
-        <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>还没有启用中的 Provider。</span>
-        <Button small onClick={onOpen}>
-          添加订阅
-        </Button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: 'var(--text-muted)' }}>
+          <Layers size={14} />
+          <span>订阅源</span>
+        </div>
+        <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>尚未启用订阅，添加后即可选择节点。</span>
+        <div>
+          <Button small variant="primary" onClick={onOpen}>
+            添加订阅
+          </Button>
+        </div>
       </div>
     )
   }
 
+  const primary = enabled[0]!
+  const percent = quotaPercent(primary.usage.used, primary.usage.total)
+  const barColour = percent >= 90 ? 'var(--danger)' : percent >= 75 ? 'var(--warn)' : 'var(--ok)'
+
   return (
-    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-      {enabled.map((provider) => {
-        const percent = quotaPercent(provider.usage.used, provider.usage.total)
-        return (
-          <div
-            key={provider.id}
-            title={provider.lastError ?? provider.url ?? provider.name}
-            style={{
-              flex: '1 1 190px',
-              minWidth: 170,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 3,
-              padding: '6px 9px',
-              border: '1px solid var(--border)',
-              borderRadius: 6,
-              background: 'var(--surface)',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 6 }}>
-              <span
-                style={{
-                  fontSize: 11.5,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {provider.name}
-              </span>
-              <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)', flex: 'none' }}>
-                {provider.nodeCount} 节点
-              </span>
-            </div>
-            <div style={{ height: 3, borderRadius: 2, background: 'var(--surface-hover)', overflow: 'hidden' }}>
-              <div
-                style={{
-                  width: `${percent}%`,
-                  height: '100%',
-                  background: percent >= 90 ? 'var(--danger)' : percent >= 70 ? 'var(--warn)' : 'var(--accent)',
-                }}
-              />
-            </div>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                gap: 6,
-                fontSize: 10,
-                color: 'var(--text-faint)',
-              }}
-              className="tnum"
-            >
-              <span>
-                {provider.usage.total > 0
-                  ? `${formatBytes(provider.usage.used)} / ${formatBytes(provider.usage.total)}`
-                  : '无流量信息'}
-              </span>
-              <span>{formatExpiry(provider.usage.expireAt)}</span>
-            </div>
-          </div>
-        )
-      })}
+    <button
+      type="button"
+      onClick={onOpen}
+      className="v-surface v-row"
+      title={primary.lastError ?? primary.url ?? primary.name}
+      style={{
+        padding: '14px 16px',
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'space-between',
+        gap: 9,
+        textAlign: 'left',
+        cursor: 'pointer',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+        <span
+          style={{
+            fontSize: 12.5,
+            fontWeight: 600,
+            color: 'var(--text)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {primary.name}
+          {enabled.length > 1 ? ` (+${enabled.length - 1})` : ''}
+        </span>
+        <span
+          className="tnum"
+          style={{ fontSize: 11, color: 'var(--text-faint)', flex: 'none' }}
+          title={`已启用 ${enabled.length} 个订阅共 ${enabled.reduce((acc, item) => acc + item.nodeCount, 0)} 个节点`}
+        >
+          {enabled.length > 1 ? `总计 ` : ''}
+          {enabled.reduce((acc, item) => acc + item.nodeCount, 0)} 节点
+        </span>
+      </div>
+
+      <div style={{ width: '100%', height: 5, borderRadius: 999, background: 'var(--surface-raised)', overflow: 'hidden' }}>
+        <div style={{ width: `${percent}%`, height: '100%', background: barColour, borderRadius: 999 }} />
+      </div>
+
+      <div
+        className="tnum"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          width: '100%',
+          fontSize: 11,
+          color: 'var(--text-faint)',
+        }}
+      >
+        <span>
+          {primary.usage.total > 0
+            ? `${formatBytes(primary.usage.used)} / ${formatBytes(primary.usage.total)}`
+            : '未报告配额'}
+        </span>
+        <span>{formatExpiry(primary.usage.expireAt)}</span>
+      </div>
+    </button>
+  )
+})
+
+/** Leaf tick subscriber inside a compact route status card. */
+const RouteCardLive = memo(function RouteCardLive({
+  route,
+}: {
+  route: RouteView
+}) {
+  const live = useTickStore((state) => state.routeNodes[route.id])
+  const nodeName = live?.node ?? route.currentNode
+  const delay = live?.delay ?? route.currentDelay
+  const matchedNode = route.nodes.find((n) => n.name === nodeName)
+  const code = matchedNode ? resolveCountryCode(matchedNode) : nodeName ? resolveCountryCode({ name: nodeName }) : ''
+
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+        <RegionFlag code={code} size={15} />
+        <span
+          style={{
+            fontSize: 11.5,
+            color: nodeName ? 'var(--text-muted)' : 'var(--text-faint)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {nodeName ? cleanNodeDisplayName(nodeName) : '待选择'}
+        </span>
+      </div>
+      <DelayBadge delay={delay} />
     </div>
   )
 })
 
-/** RouteLiveCell is one route's live node, subscribed to exactly that route. */
-const RouteLiveCell = memo(function RouteLiveCell({
+/** Leaf tick subscriber for the auto/fallback live status strip. */
+const RouteActiveLine = memo(function RouteActiveLine({
   routeId,
   fallbackNode,
   fallbackDelay,
-  fallbackFailed,
+  policy,
 }: {
   routeId: string
   fallbackNode: string
   fallbackDelay: number
-  fallbackFailed: number
+  policy: Policy
 }) {
   const live = useTickStore((state) => state.routeNodes[routeId])
   const node = live?.node ?? fallbackNode
   const delay = live?.delay ?? fallbackDelay
-  const failed = live?.failedNodes ?? fallbackFailed
 
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-      <span
-        style={{
-          fontSize: 11.5,
-          color: node ? 'var(--text)' : 'var(--text-faint)',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-        }}
-        className="selectable"
-      >
-        {node || '未选择'}
-      </span>
-      {delay > 0 ? (
-        <span
-          className="tnum"
-          style={{
-            fontSize: 10.5,
-            color: delay < 200 ? 'var(--ok)' : delay < 500 ? 'var(--warn)' : 'var(--danger)',
-            flex: 'none',
-          }}
-        >
-          {delay}ms
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: 12,
+        padding: '7px 12px',
+        borderRadius: 9,
+        background: 'color-mix(in srgb, var(--accent) 7%, var(--surface))',
+        border: '1px solid color-mix(in srgb, var(--accent) 18%, var(--border))',
+        fontSize: 12,
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        {policy === 'auto' ? (
+          <Zap size={13} style={{ color: 'var(--accent)', flex: 'none' }} />
+        ) : (
+          <ShieldCheck size={13} style={{ color: 'var(--accent)', flex: 'none' }} />
+        )}
+        <span style={{ color: 'var(--text-muted)' }}>
+          {policy === 'auto' ? '自动测速托管' : '故障转移托管'} · 当前出口：
         </span>
-      ) : null}
-      {failed > 0 ? (
-        <Pill colour="var(--danger)" title={`${failed} 个节点不可用`}>
-          {failed}
-        </Pill>
-      ) : null}
+        <span style={{ fontWeight: 600, color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {node ? cleanNodeDisplayName(node) : '待选择'}
+        </span>
+        <DelayBadge delay={delay} />
+      </div>
+      <span style={{ fontSize: 11, color: 'var(--text-faint)', whiteSpace: 'nowrap' }}>
+        点击任意节点卡片即固定切换
+      </span>
     </div>
   )
 })
 
-/** LockPill is the honest version of the exit lock. */
-function LockPill({ route }: { route: RouteView }) {
-  if (!route.locked) return null
-  if (route.lockEffective) {
-    return (
-      <Pill colour="var(--ok)" title="只有 TUN 模式下出口锁定才真正阻止泄漏">
-        已锁定
-      </Pill>
-    )
-  }
-  return (
-    <Pill colour="var(--warn)" title={route.lockWarning}>
-      锁定未生效
-    </Pill>
-  )
-}
-
 export function OverviewPage() {
   const snapshot = useSnapshotStore((state) => state.snapshot)
-  const connected = useSnapshotStore((state) => state.connected)
   const visible = useUIStore((state) => state.visible)
   const tab = useUIStore((state) => state.tab)
   const setTab = useUIStore((state) => state.setTab)
+  const focusRouteId = useUIStore((state) => state.focusRouteId)
+  const setFocusRouteId = useUIStore((state) => state.setFocusRouteId)
+  const setSelectedRouteId = useUIStore((state) => state.setSelectedRouteId)
+  const exitProbes = useUIStore((state) => state.exitProbes)
+  const recordExitProbe = useUIStore((state) => state.recordExitProbe)
+  const recordExitProbes = useUIStore((state) => state.recordExitProbes)
   const showToast = useUIStore((state) => state.showToast)
 
-  const [picking, setPicking] = useState<string | null>(null)
-  const [busy, setBusy] = useState<string | null>(null)
+  const [filter, setFilter] = useState('')
+  const [regionFilter, setRegionFilter] = useState<string>('all')
+  const [sortByDelay, setSortByDelay] = useState(false)
+  const [hideFailed, setHideFailed] = useState(false)
+  const [onlyNonCn, setOnlyNonCn] = useState(false)
+  const [probingGroup, setProbingGroup] = useState(false)
+  const [probingAll, setProbingAll] = useState(false)
+  const [batchProbing, setBatchProbing] = useState(false)
+  const [probingNodes, setProbingNodes] = useState<Set<string>>(() => new Set())
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [locatedNode, setLocatedNode] = useState<string | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; node: NodeView } | null>(null)
 
-  // The one condition that means "do not animate": hidden, or the user is looking at
-  // another page. Both are common, and both are why the app idles at nothing.
+  const nodeRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const paused = !visible || tab !== 'overview'
 
-  const pickingRoute = useMemo(
-    () => snapshot?.routes.find((route) => route.id === picking) ?? null,
-    [snapshot?.routes, picking],
+  const effectiveExit = (node: NodeView) => {
+    const cached: ExitProbeResult | undefined = exitProbes[node.name]
+    const country = cached?.country ?? node.exitCountry
+    const colo = cached?.colo ?? node.exitColo
+    const ip = cached?.ip ?? node.exitIp
+    const warp = cached?.warp ?? node.exitWarp
+    const verified = cached?.source === 'probe' || node.exitSource === 'probe'
+    const resolved = resolveCountryCode({ name: node.name, exitCountry: country })
+    const nameGuess = resolveCountryCode({ name: node.name })
+    const isCN = (country ?? resolved).toUpperCase() === 'CN'
+    const isSpoofed = Boolean(verified && nameGuess && country && nameGuess !== country.toUpperCase())
+    return { country, colo, ip, warp, verified, resolved, nameGuess, isCN, isSpoofed }
+  }
+
+  const proxyRoutes = useMemo<RouteView[]>(
+    () => (snapshot?.routes ?? []).filter((route) => route.action === 'proxy'),
+    [snapshot?.routes],
   )
 
-  if (!snapshot) return <Empty>正在读取核心状态…</Empty>
+  const otherRoutes = useMemo<RouteView[]>(
+    () => (snapshot?.routes ?? []).filter((route) => route.action !== 'proxy'),
+    [snapshot?.routes],
+  )
 
-  const { takeover, entries, mode } = snapshot
+  const activeRoute = useMemo<RouteView | null>(() => {
+    if (proxyRoutes.length === 0) return null
+    if (focusRouteId) {
+      const hit = proxyRoutes.find((route) => route.id === focusRouteId)
+      if (hit) return hit
+    }
+    return proxyRoutes.find((route) => route.id === 'default') ?? proxyRoutes[0] ?? null
+  }, [proxyRoutes, focusRouteId])
 
-  const setTakeover = async (enabled: boolean) => {
-    setBusy('takeover')
+  // Derive region chips dynamically from effective (measured + guessed) countries.
+  const regionChips = useMemo(() => {
+    if (!activeRoute) return []
+    const counts = new Map<string, number>()
+    for (const node of activeRoute.nodes) {
+      const cached = exitProbes[node.name]
+      const code = resolveCountryCode({ name: node.name, exitCountry: cached?.country ?? node.exitCountry }) || 'OTHER'
+      counts.set(code, (counts.get(code) ?? 0) + 1)
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([code, count]) => ({ code, count }))
+  }, [activeRoute, exitProbes])
+
+  const effectiveRegion =
+    regionFilter !== 'all' && !regionChips.some((c) => c.code === regionFilter) ? 'all' : regionFilter
+
+  const filteredNodes = useMemo(() => {
+    if (!activeRoute) return []
+    const needle = filter.trim().toLowerCase()
+    let list = activeRoute.nodes
+    if (effectiveRegion !== 'all') {
+      list = list.filter((node) => {
+        const cached = exitProbes[node.name]
+        const code = resolveCountryCode({ name: node.name, exitCountry: cached?.country ?? node.exitCountry }) || 'OTHER'
+        return code === effectiveRegion
+      })
+    }
+    if (hideFailed) list = list.filter((node) => !node.failed)
+    if (onlyNonCn) {
+      list = list.filter((node) => {
+        const cached = exitProbes[node.name]
+        const country = (cached?.country ?? node.exitCountry ?? '').toUpperCase()
+        const resolved = resolveCountryCode({ name: node.name, exitCountry: country })
+        return (country || resolved).toUpperCase() !== 'CN'
+      })
+    }
+    if (needle) {
+      list = list.filter((node) => {
+        const cached = exitProbes[node.name]
+        const exitCountry = cached?.country ?? node.exitCountry ?? ''
+        return (
+          node.name.toLowerCase().includes(needle) ||
+          (node.provider ?? '').toLowerCase().includes(needle) ||
+          exitCountry.toLowerCase().includes(needle)
+        )
+      })
+    }
+    if (sortByDelay) {
+      list = [...list].sort((a, b) => {
+        const aRank = a.failed ? 2 : a.delay > 0 ? 0 : 1
+        const bRank = b.failed ? 2 : b.delay > 0 ? 0 : 1
+        if (aRank !== bRank) return aRank - bRank
+        if (aRank === 0) return a.delay - b.delay
+        return a.name.localeCompare(b.name)
+      })
+    }
+    return list
+  }, [activeRoute, effectiveRegion, filter, hideFailed, onlyNonCn, sortByDelay, exitProbes])
+
+  // Close context menu on click-away, scroll, blur, or Escape.
+  useEffect(() => {
+    if (!ctxMenu) return
+    const close = () => setCtxMenu(null)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setCtxMenu(null)
+      }
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('blur', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('blur', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [ctxMenu])
+
+  // Clear located pulse after animation finishes.
+  useEffect(() => {
+    if (!locatedNode) return
+    const t = window.setTimeout(() => setLocatedNode(null), 1150)
+    return () => window.clearTimeout(t)
+  }, [locatedNode])
+
+  if (!snapshot) {
+    return (
+      <EmptyState
+        icon={<Waypoints size={18} />}
+        title="正在读取核心状态…"
+        description="如果长时间未响应，请检查 vane-core 是否正常运行。"
+      />
+    )
+  }
+
+  const selectNode = async (routeId: string, nodeName: string) => {
+    setBusyAction(`node:${nodeName}`)
     try {
-      await api.setTakeover(enabled, takeover.method)
-      showToast('ok', enabled ? '已接管流量' : '已释放流量接管')
+      await api.selectNode(routeId, nodeName)
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '切换接管失败')
+      showToast('error', error instanceof Error ? error.message : '切换节点失败')
     } finally {
-      setBusy(null)
+      setBusyAction(null)
     }
   }
 
-  const setMode = async (next: ProxyMode) => {
-    setBusy(`mode:${next}`)
+  const setPolicy = async (route: RouteView, policy: Policy) => {
+    if (policy === route.policy) return
+    setBusyAction(`policy:${route.id}`)
     try {
-      await api.setMode(next)
+      await api.setPolicy(route.id, policy)
     } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '切换模式失败')
+      showToast('error', error instanceof Error ? error.message : '切换策略失败')
     } finally {
-      setBusy(null)
+      setBusyAction(null)
     }
   }
+
+  const toggleLock = async (route: RouteView) => {
+    setBusyAction(`lock:${route.id}`)
+    try {
+      const response = await api.setLock(route.id, !route.locked)
+      if (response.warning) showToast('error', response.warning)
+      else showToast('ok', !route.locked ? '已锁定出口' : '已解除出口锁定')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '修改锁定失败')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const probeCurrent = async () => {
+    if (!activeRoute || probingGroup) return
+    setProbingGroup(true)
+    try {
+      await api.probeSpeed(activeRoute.id)
+      showToast('ok', `${activeRoute.name} 测速完成`)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '测速失败')
+    } finally {
+      setProbingGroup(false)
+    }
+  }
+
+  const probeAll = async () => {
+    if (probingAll) return
+    setProbingAll(true)
+    try {
+      await api.probeSpeed()
+      showToast('ok', '全部路由组测速完成')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '全部测速失败')
+    } finally {
+      setProbingAll(false)
+    }
+  }
+
+  const probeExit = async (nodeName: string) => {
+    setProbingNodes((prev) => new Set(prev).add(nodeName))
+    try {
+      const res = await api.probeExit(nodeName)
+      recordExitProbe(res)
+      const where = res.country
+        ? `${res.country}${res.colo ? ` · ${res.colo}` : ''}${res.ip ? ` · ${res.ip}` : ''}${res.warp ? ' · WARP' : ''}`
+        : '未知'
+      showToast('ok', res.source === 'probe' ? `实测出口：${where}` : `名称推测出口：${where}`)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '出口探测失败')
+    } finally {
+      setProbingNodes((prev) => {
+        const next = new Set(prev)
+        next.delete(nodeName)
+        return next
+      })
+    }
+  }
+
+  const probeBatchVisible = async () => {
+    if (!activeRoute || batchProbing || filteredNodes.length === 0) return
+    const targetNames = filteredNodes.map((n) => n.name)
+    setBatchProbing(true)
+    try {
+      const res = await api.probeExitBatch({
+        groupId: effectiveRegion === 'all' && !filter && !hideFailed && !onlyNonCn ? activeRoute.id : undefined,
+        nodes: effectiveRegion === 'all' && !filter && !hideFailed && !onlyNonCn ? undefined : targetNames,
+      })
+      recordExitProbes(res.results)
+      const verified = res.results.filter((r) => r.source === 'probe')
+      const cnCount = verified.filter((r) => (r.country ?? '').toUpperCase() === 'CN').length
+      if (res.failed > 0 && verified.length === 0) {
+        showToast('error', `批量验真失败（${res.failed} 个超时或不可达）`)
+      } else {
+        showToast(
+          cnCount > 0 ? 'error' : 'ok',
+          `已验真 ${verified.length} 个节点${cnCount > 0 ? `，发现 ${cnCount} 个疑送中 (CN)` : ''}${res.failed > 0 ? `，${res.failed} 个超时` : ''}`,
+        )
+      }
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '批量出口验真失败')
+    } finally {
+      setBatchProbing(false)
+    }
+  }
+
+  const copyNodeName = async (name: string) => {
+    try {
+      await navigator.clipboard.writeText(name)
+      showToast('ok', '已复制节点名称')
+    } catch {
+      showToast('error', '复制失败')
+    }
+  }
+
+  const locateCurrentNode = () => {
+    if (!activeRoute) return
+    const target =
+      activeRoute.nodes.find((n) => n.name === activeRoute.currentNode || n.selected)?.name ??
+      activeRoute.currentNode
+    if (!target) return
+    if (effectiveRegion !== 'all' || filter || hideFailed || onlyNonCn) {
+      setRegionFilter('all')
+      setFilter('')
+      setHideFailed(false)
+      setOnlyNonCn(false)
+    }
+    window.setTimeout(() => {
+      const el = nodeRefs.current.get(target)
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        setLocatedNode(target)
+      }
+    }, 30)
+  }
+
+  // Resolve persistent exit verification info for the currently active node.
+  const activeNodeObj = activeRoute?.nodes.find(
+    (n) => n.name === activeRoute.currentNode || n.selected,
+  )
+  const activeExit = activeNodeObj ? effectiveExit(activeNodeObj) : null
+  const activeExitCountry = activeExit?.country
+  const activeExitColo = activeExit?.colo
+  const activeExitIp = activeExit?.ip
+  const activeExitWarp = activeExit?.warp
+  const activeExitVerified = activeExit?.verified ?? false
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {/* Control strip: takeover, entries, mode, live speed. */}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* Top Cockpit: Smooth Telemetry + Counters + Provider Quota */}
       <div
         style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 14,
-          padding: '8px 12px',
-          border: '1px solid var(--border)',
-          borderRadius: 6,
-          background: 'var(--surface)',
-          flexWrap: 'wrap',
+          display: 'grid',
+          gridTemplateColumns: 'minmax(260px, 1.45fr) minmax(240px, 1.05fr) minmax(200px, 0.85fr)',
+          gap: 12,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <StatusDot health={snapshot.health} pulse={connected} />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>{healthLabel(snapshot.health)}</span>
-            <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-              :{takeover.mixedPort} · {takeover.method === 'tun' ? 'TUN' : '系统代理'}
-            </span>
-          </div>
-          <Button
-            variant={takeover.enabled ? 'default' : 'primary'}
-            small
-            disabled={busy === 'takeover'}
-            onClick={() => void setTakeover(!takeover.enabled)}
-          >
-            {takeover.enabled ? '停止接管' : '开始接管'}
-          </Button>
-        </div>
+        <LiveTelemetryHero paused={paused} />
+        <CountersPanel onOpenActivity={() => setTab('activity')} />
+        <ProviderMiniCard onOpen={() => setTab('providers')} />
+      </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          {entries.map((entry) => (
-            <Pill
-              key={entry.kind}
-              colour={
-                entry.status === 'active'
-                  ? 'var(--ok)'
-                  : entry.status === 'tampered'
-                    ? 'var(--warn)'
-                    : entry.status === 'error'
-                      ? 'var(--danger)'
-                      : undefined
-              }
-              title={entry.detail}
-            >
-              {entry.label}
-            </Pill>
-          ))}
-          {entries.some((entry) => entry.status === 'tampered') ? (
-            <Button
-              small
-              variant="danger"
-              onClick={async () => {
-                try {
-                  await api.repair()
-                  showToast('ok', '已重新接管系统代理')
-                } catch (error) {
-                  showToast('error', error instanceof Error ? error.message : '修复失败')
-                }
+      {/* Main Hero Section: Compact Route Group Status Cards + Region Pills + Flagged Node Grid */}
+      {activeRoute ? (
+        <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {/* Route Group Compact Status Card Strip */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'stretch',
+                gap: 8,
+                overflowX: 'auto',
+                paddingBottom: 2,
+                flex: '1 1 auto',
               }}
             >
-              修复
+              {proxyRoutes.map((route) => {
+                const active = route.id === activeRoute.id
+                return (
+                  <button
+                    key={route.id}
+                    type="button"
+                    onClick={() => {
+                      setFocusRouteId(route.id)
+                      setFilter('')
+                      setRegionFilter('all')
+                    }}
+                    className={`v-route-card ${active ? 'v-route-card-active' : ''}`}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: active ? 650 : 550,
+                          color: active ? 'var(--text)' : 'var(--text-muted)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {route.name}
+                      </span>
+                      {route.locked ? (
+                        <Lock
+                          size={10}
+                          style={{ color: route.lockEffective ? 'var(--ok)' : 'var(--warn)', flex: 'none' }}
+                        />
+                      ) : null}
+                    </div>
+                    <RouteCardLive route={route} />
+                  </button>
+                )
+              })}
+            </div>
+
+            <Button small variant="ghost" onClick={() => setTab('routes')}>
+              配置规则
+              <ChevronRight size={13} />
             </Button>
-          ) : null}
+          </div>
+
+          {/* Policy + Lock + Persistent Exit Verification + Tools Toolbar */}
           <div
             style={{
               display: 'flex',
-              border: '1px solid var(--border)',
-              borderRadius: 4,
-              overflow: 'hidden',
-              marginLeft: 4,
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
             }}
           >
-            {MODES.map((option) => {
-              const active = mode === option.value
-              return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <SegmentedControl
+                small
+                value={activeRoute.policy}
+                options={POLICIES}
+                disabled={busyAction === `policy:${activeRoute.id}`}
+                onChange={(next) => void setPolicy(activeRoute, next)}
+              />
+
+              <button
+                type="button"
+                disabled={busyAction === `lock:${activeRoute.id}`}
+                onClick={() => void toggleLock(activeRoute)}
+                title={
+                  !activeRoute.locked
+                    ? '锁定该组出口，不回退直连'
+                    : activeRoute.lockEffective
+                      ? 'TUN 模式下出口锁定全量生效（点击解除）'
+                      : activeRoute.lockWarning || '锁定未生效：系统代理模式下浏览器仍可能直连'
+                }
+                className={`v-btn v-btn-sm ${
+                  !activeRoute.locked
+                    ? 'v-btn-default'
+                    : activeRoute.lockEffective
+                      ? 'v-btn-ok'
+                      : 'v-btn-danger'
+                }`}
+              >
+                {!activeRoute.locked ? (
+                  <Unlock size={12} />
+                ) : activeRoute.lockEffective ? (
+                  <Lock size={12} />
+                ) : (
+                  <ShieldAlert size={12} />
+                )}
+                {!activeRoute.locked ? '未锁出口' : activeRoute.lockEffective ? '已锁出口' : '锁定告警'}
+              </button>
+
+              {/* Persistent Exit Verification Pill */}
+              {activeNodeObj ? (
                 <button
-                  key={option.value}
                   type="button"
-                  onClick={() => void setMode(option.value)}
-                  disabled={busy === `mode:${option.value}`}
+                  disabled={probingNodes.has(activeNodeObj.name)}
+                  onClick={() => void probeExit(activeNodeObj.name)}
+                  title={
+                    activeExitIp
+                      ? `点击重新实测出口 · 出口 IP：${activeExitIp}`
+                      : '点击通过 Cloudflare 实测当前节点真实出口国家、机房与 IP'
+                  }
+                  className="v-btn v-btn-default v-btn-sm"
                   style={{
-                    padding: '2px 9px',
-                    fontSize: 11,
-                    cursor: 'pointer',
-                    background: active ? 'var(--accent-soft)' : 'transparent',
-                    color: active ? 'var(--accent)' : 'var(--text-muted)',
-                    border: 'none',
-                    borderRight: option.value === 'direct' ? 'none' : '1px solid var(--border)',
-                    fontWeight: active ? 600 : 400,
+                    gap: 6,
+                    maxWidth: 320,
+                    borderColor: activeExitVerified
+                      ? activeExitCountry?.toUpperCase() === 'CN'
+                        ? 'color-mix(in srgb, var(--danger) 42%, var(--border))'
+                        : 'color-mix(in srgb, var(--ok) 36%, var(--border))'
+                      : undefined,
+                    background: activeExitVerified
+                      ? activeExitCountry?.toUpperCase() === 'CN'
+                        ? 'var(--danger-soft)'
+                        : 'color-mix(in srgb, var(--ok) 10%, var(--surface))'
+                      : undefined,
                   }}
                 >
-                  {option.label}
+                  {activeExitCountry ? (
+                    <RegionFlag code={activeExitCountry} size={15} />
+                  ) : (
+                    <Globe size={12} className={probingNodes.has(activeNodeObj.name) ? 'v-spin' : undefined} />
+                  )}
+                  <span
+                    className="tnum"
+                    style={{
+                      fontSize: 11.5,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {activeExitVerified && activeExitCountry
+                      ? `${activeExitCountry}${activeExitColo ? `·${activeExitColo}` : ''}${activeExitIp ? ` · ${activeExitIp}` : ''}`
+                      : activeExitCountry
+                        ? `推测 ${activeExitCountry} · 点击验真`
+                        : '验真当前出口'}
+                  </span>
+                  {activeExitWarp ? <Pill colour="var(--accent)">WARP</Pill> : null}
                 </button>
-              )
-            })}
-          </div>
-        </div>
+              ) : null}
+            </div>
 
-        <LiveSpeedStrip paused={paused} />
-      </div>
-
-      <ProviderStrip onOpen={() => setTab('providers')} />
-
-      {/* Route matrix: the page's body. */}
-      <section style={{ border: '1px solid var(--border)', borderRadius: 6, background: 'var(--surface)', overflow: 'hidden' }}>
-        <header
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '28px 1fr 74px 66px 132px 1fr 68px',
-            gap: 8,
-            alignItems: 'center',
-            padding: '6px 10px',
-            borderBottom: '1px solid var(--border)',
-            fontSize: 10.5,
-            color: 'var(--text-faint)',
-            letterSpacing: '0.03em',
-          }}
-        >
-          <span>#</span>
-          <span>路由组</span>
-          <span>动作</span>
-          <span>策略</span>
-          <span>出口锁定</span>
-          <span>当前节点</span>
-          <span />
-        </header>
-
-        {snapshot.routes.length === 0 ? (
-          <Empty>还没有路由组。</Empty>
-        ) : (
-          snapshot.routes.map((route, index) => (
-            <div
-              key={route.id}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '28px 1fr 74px 66px 132px 1fr 68px',
-                gap: 8,
-                alignItems: 'center',
-                padding: '5px 10px',
-                borderBottom: index === snapshot.routes.length - 1 ? 'none' : '1px solid var(--border)',
-              }}
-            >
-              <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-                {index + 1}
-              </span>
-              <span
-                style={{
-                  fontSize: 12,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {route.name}
-                {route.builtin ? (
-                  <span style={{ marginLeft: 6, fontSize: 10, color: 'var(--text-faint)' }}>内置</span>
-                ) : null}
-              </span>
-              <Pill colour={ACTION_COLOUR[route.action]}>{ACTION_LABEL[route.action]}</Pill>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{POLICY_LABEL[route.policy]}</span>
-              <div>
-                <LockPill route={route} />
-              </div>
-              <RouteLiveCell
-                routeId={route.id}
-                fallbackNode={route.currentNode}
-                fallbackDelay={route.currentDelay}
-                fallbackFailed={route.failedNodes}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <SearchInput
+                compact
+                value={filter}
+                onChange={setFilter}
+                placeholder="筛选当前组节点 ( / )…"
+                style={{ width: 186 }}
               />
+              {activeNodeObj ? (
+                <Button
+                  small
+                  onClick={locateCurrentNode}
+                  title="滚动并高亮当前选中的节点"
+                >
+                  <Crosshair size={12} />
+                  定位
+                </Button>
+              ) : null}
               <Button
                 small
-                variant={route.action === 'proxy' ? 'default' : 'ghost'}
-                disabled={route.action !== 'proxy'}
-                title={route.action === 'proxy' ? '选择出口节点' : '该路由组不经过代理'}
-                onClick={() => setPicking(route.id)}
+                variant={sortByDelay ? 'primary' : 'default'}
+                onClick={() => setSortByDelay((v) => !v)}
+                title="按延迟从低到高排序"
               >
-                切换
+                <ArrowDownUp size={12} />
+                延迟排序
               </Button>
+              <Button
+                small
+                variant={hideFailed ? 'primary' : 'default'}
+                onClick={() => setHideFailed((v) => !v)}
+                title="隐藏测速失败或超时的节点"
+              >
+                <EyeOff size={12} />
+                隐藏超时
+              </Button>
+              <Button
+                small
+                variant={onlyNonCn ? 'ok' : 'default'}
+                onClick={() => setOnlyNonCn((v) => !v)}
+                title="过滤掉实测或识别为中国大陆 (CN) 出口的节点"
+              >
+                <Filter size={12} />
+                仅看非送中
+              </Button>
+              <Button
+                small
+                loading={batchProbing}
+                disabled={filteredNodes.length === 0}
+                onClick={() => void probeBatchVisible()}
+                title="通过独立探针通道并发验真当前可见节点的真实 Cloudflare 出口、WARP 与送中/伪装状态"
+              >
+                <Globe size={12} />
+                {batchProbing ? '验真中…' : '批量验真'}
+              </Button>
+              <Button
+                small
+                variant="primary"
+                loading={probingGroup}
+                onClick={() => void probeCurrent()}
+                disabled={activeRoute.nodes.length === 0}
+              >
+                <RefreshCw size={12} />
+                {probingGroup ? '测速中…' : '测速'}
+              </Button>
+              {proxyRoutes.length > 1 ? (
+                <Button
+                  small
+                  loading={probingAll}
+                  onClick={() => void probeAll()}
+                  title="测试全部代理路由组"
+                >
+                  全部测速
+                </Button>
+              ) : null}
             </div>
-          ))
-        )}
-      </section>
+          </div>
 
-      {pickingRoute ? <NodePickerDrawer route={pickingRoute} onClose={() => setPicking(null)} /> : null}
+          {/* Automatic Region Quick-Filter Pills */}
+          {regionChips.length >= 2 ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => setRegionFilter('all')}
+                className={`v-route-pill ${effectiveRegion === 'all' ? 'v-route-pill-active' : ''}`}
+                style={{ height: 27, padding: '0 10px', fontSize: 11.5 }}
+              >
+                <span>全部</span>
+                <span className="tnum" style={{ color: 'var(--text-faint)', fontSize: 10.5 }}>
+                  {activeRoute.nodes.length}
+                </span>
+              </button>
+              {regionChips.map((chip) => {
+                const active = effectiveRegion === chip.code
+                const flagCode = chip.code === 'OTHER' ? '' : chip.code
+                return (
+                  <button
+                    key={chip.code}
+                    type="button"
+                    onClick={() => setRegionFilter(active ? 'all' : chip.code)}
+                    className={`v-route-pill ${active ? 'v-route-pill-active' : ''}`}
+                    style={{ height: 27, padding: '0 10px', fontSize: 11.5, gap: 6 }}
+                  >
+                    <RegionFlag code={flagCode} size={14} />
+                    <span>{chip.code === 'OTHER' ? '其他' : countryName(chip.code)}</span>
+                    <span className="tnum" style={{ color: 'var(--text-faint)', fontSize: 10.5 }}>
+                      {chip.count}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          ) : null}
+
+          {/* Active Auto/Fallback Banner */}
+          {activeRoute.policy !== 'fixed' ? (
+            <RouteActiveLine
+              routeId={activeRoute.id}
+              fallbackNode={activeRoute.currentNode}
+              fallbackDelay={activeRoute.currentDelay}
+              policy={activeRoute.policy}
+            />
+          ) : null}
+
+          {/* Node Card Grid */}
+          {filteredNodes.length === 0 ? (
+            <div className="v-surface">
+              <EmptyState
+                icon={<Waypoints size={18} />}
+                title={activeRoute.nodes.length === 0 ? '该路由组还没有可用节点' : '没有匹配的节点'}
+                description={
+                  activeRoute.nodes.length === 0
+                    ? '请先在「订阅源」添加节点，或到「路由规则 → 节点池筛选」调整过滤条件。'
+                    : '尝试清空地区/关键词筛选，或关闭「隐藏超时」查看全部节点。'
+                }
+                action={
+                  activeRoute.nodes.length === 0 ? (
+                    <>
+                      <Button small variant="primary" onClick={() => setTab('providers')}>
+                        前往订阅源
+                      </Button>
+                      <Button small onClick={() => setTab('routes')}>
+                        检查节点池筛选
+                      </Button>
+                    </>
+                  ) : (
+                    <Button
+                      small
+                      onClick={() => {
+                        setFilter('')
+                        setRegionFilter('all')
+                        setHideFailed(false)
+                        setOnlyNonCn(false)
+                      }}
+                    >
+                      重置筛选
+                    </Button>
+                  )
+                }
+              />
+            </div>
+          ) : (
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(228px, 1fr))',
+                gap: 10,
+              }}
+            >
+              {filteredNodes.map((node) => {
+                const selected = activeRoute.currentNode === node.name || node.selected
+                const exit = effectiveExit(node)
+                const code = exit.resolved
+                const cleanName = cleanNodeDisplayName(node.name)
+                const probingExit = probingNodes.has(node.name)
+                const switching = busyAction === `node:${node.name}`
+                const exitCountry = exit.country
+                const exitColo = exit.colo
+                const exitVerified = exit.verified
+
+                return (
+                  <div
+                    key={node.name}
+                    ref={(el) => {
+                      if (el) nodeRefs.current.set(node.name, el)
+                      else nodeRefs.current.delete(node.name)
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => void selectNode(activeRoute.id, node.name)}
+                    onContextMenu={(event) => {
+                      event.preventDefault()
+                      const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 216))
+                      const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 168))
+                      setCtxMenu({ x, y, node })
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        void selectNode(activeRoute.id, node.name)
+                      }
+                    }}
+                    title={
+                      exit.ip
+                        ? `${node.name}\n实测出口：${exitCountry ?? ''} ${exitColo ?? ''} · ${exit.ip}${exit.warp ? ' · WARP' : ''}`
+                        : node.name
+                    }
+                    className={[
+                      'v-node-card',
+                      selected ? 'v-node-card-active' : '',
+                      node.failed && !selected ? 'v-node-card-dim' : '',
+                      locatedNode === node.name ? 'v-node-located' : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    {/* Card Top Row: Flag + Clean Node Name + Active Check */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                      <RegionFlag code={code} size={20} />
+                      <span
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: 13,
+                          fontWeight: selected ? 650 : 500,
+                          color: 'var(--text)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {cleanName}
+                      </span>
+                      {switching ? (
+                        <RefreshCw size={13} className="v-spin" style={{ color: 'var(--accent)', flex: 'none' }} />
+                      ) : selected ? (
+                        <span
+                          aria-label="当前节点"
+                          style={{
+                            width: 18,
+                            height: 18,
+                            borderRadius: '50%',
+                            background: 'var(--ok)',
+                            color: '#ffffff',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flex: 'none',
+                          }}
+                        >
+                          <Check size={11} strokeWidth={3} />
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {/* Card Bottom Row: Exit/Spoof/WARP/Provider tag + Hover Probe + Delay */}
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1, overflow: 'hidden' }}>
+                        {exitVerified && exit.isCN ? (
+                          <span
+                            className="tnum"
+                            title="实测 Cloudflare 出口位于中国大陆 (CN)，可能触发 AI 服务拒连"
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              color: 'var(--danger)',
+                              background: 'var(--danger-soft)',
+                              padding: '1px 5px',
+                              borderRadius: 4,
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            送中 CN{exitColo ? `·${exitColo}` : ''}
+                          </span>
+                        ) : exit.isSpoofed ? (
+                          <span
+                            className="mono"
+                            title={`节点名称标称 ${exit.nameGuess}，但实测出口为 ${exitCountry}${exitColo ? `·${exitColo}` : ''}`}
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              color: 'var(--warn)',
+                              background: 'var(--warn-soft)',
+                              padding: '1px 5px',
+                              borderRadius: 4,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            伪装→{exitCountry}
+                          </span>
+                        ) : exitCountry ? (
+                          <span
+                            className="mono"
+                            title={exitVerified ? 'Cloudflare 实测出口' : '按节点名称推测'}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              fontSize: 10.5,
+                              color: exitVerified ? 'var(--ok)' : 'var(--text-faint)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {exitVerified ? (
+                              <span
+                                style={{
+                                  width: 5,
+                                  height: 5,
+                                  borderRadius: '50%',
+                                  background: 'var(--ok)',
+                                  flex: 'none',
+                                }}
+                              />
+                            ) : null}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {exitCountry}
+                              {exitColo ? `·${exitColo}` : ''}
+                            </span>
+                          </span>
+                        ) : node.provider ? (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: 'var(--text-faint)',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {node.provider}
+                          </span>
+                        ) : (
+                          <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>节点</span>
+                        )}
+                        {exit.warp ? (
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 9.5,
+                              fontWeight: 600,
+                              color: 'var(--accent)',
+                              background: 'var(--accent-soft)',
+                              padding: '0 4px',
+                              borderRadius: 4,
+                              flex: 'none',
+                            }}
+                          >
+                            WARP
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 'none' }}>
+                        <button
+                          type="button"
+                          data-busy={probingExit ? 'true' : undefined}
+                          title="通过 Cloudflare 实测该节点出口地区与机房"
+                          disabled={probingExit}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void probeExit(node.name)
+                          }}
+                          className="v-btn v-btn-ghost v-btn-sm v-btn-icon v-node-hover-action"
+                          style={{ width: 20, height: 20, color: 'var(--text-muted)' }}
+                        >
+                          <Globe size={11} className={probingExit ? 'v-spin' : undefined} />
+                        </button>
+                        <DelayBadge
+                          delay={node.delay}
+                          failed={node.failed}
+                          refused={node.refused}
+                          httpStatus={node.httpStatus}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      ) : (
+        <div className="v-surface">
+          <EmptyState
+            icon={<Waypoints size={18} />}
+            title="还没有代理路由组"
+            description="请前往「订阅源」添加订阅，或检查核心路由配置。"
+            action={
+              <Button small variant="primary" onClick={() => setTab('providers')}>
+                前往订阅源
+              </Button>
+            }
+          />
+        </div>
+      )}
+
+      {/* Quiet Non-Proxy Summary Strip */}
+      {otherRoutes.length > 0 ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+            paddingTop: 4,
+          }}
+        >
+          <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>其他分流动作：</span>
+          {otherRoutes.map((route) => (
+            <button
+              key={route.id}
+              type="button"
+              onClick={() => {
+                setSelectedRouteId(route.id)
+                setTab('routes')
+              }}
+              className="v-route-pill"
+              style={{ height: 26, padding: '0 10px', fontSize: 11.5 }}
+            >
+              <span style={{ color: route.action === 'reject' ? 'var(--danger)' : 'var(--text-muted)' }}>
+                {ACTION_LABEL[route.action]}
+              </span>
+              <span>{route.name}</span>
+              <span className="tnum" style={{ color: 'var(--text-faint)', fontSize: 10.5 }}>
+                {route.ruleCount} 规则
+              </span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Right-Click Context Menu for Node Cards */}
+      {ctxMenu && activeRoute ? (
+        <div
+          className="v-context-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="v-context-item"
+            onClick={() => {
+              const target = ctxMenu.node
+              setCtxMenu(null)
+              void selectNode(activeRoute.id, target.name)
+            }}
+          >
+            <Check size={13} style={{ color: 'var(--ok)' }} />
+            设为当前固定节点
+          </button>
+          <button
+            type="button"
+            className="v-context-item"
+            onClick={() => {
+              const target = ctxMenu.node
+              setCtxMenu(null)
+              void probeExit(target.name)
+            }}
+          >
+            <Globe size={13} style={{ color: 'var(--accent)' }} />
+            实测 Cloudflare 出口
+          </button>
+          <button
+            type="button"
+            className="v-context-item"
+            onClick={() => {
+              const target = ctxMenu.node
+              setCtxMenu(null)
+              void copyNodeName(target.name)
+            }}
+          >
+            <Copy size={13} style={{ color: 'var(--text-muted)' }} />
+            复制节点名称
+          </button>
+        </div>
+      ) : null}
     </div>
   )
 }

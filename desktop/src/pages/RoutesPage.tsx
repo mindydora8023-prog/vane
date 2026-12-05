@@ -1,19 +1,54 @@
 /**
- * Routes: the order, the rules, and where an address would go.
+ * Routes: priority ordering, embedded node selection/testing, pool filtering,
+ * custom domain rules, per-app rules, and external rule sets.
  *
- * Two columns, because the two things a user does here are "reorder the groups" and
- * "edit one group". A single scrolling list would hide the second behind the first.
- *
- * The lock control says what it can and cannot do. Under a system proxy an exit lock
- * is a promise the machine cannot keep - an application that ignores the proxy still
- * leaves - so the switch records the intent and the notice says the rest.
+ * The right pane is split into focused sub-tabs so users never have to scroll
+ * through 400 lines of unrelated forms to reach rules or node picks.
  */
 
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
-import type { Action, AppRule, Policy, RouteFilterPreview, RuleTestResult, RouteView } from '../api/types'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowDown,
+  ArrowUp,
+  Compass,
+  ExternalLink,
+  Filter,
+  GripVertical,
+  ListChecks,
+  Lock,
+  Plus,
+  RefreshCw,
+  Sliders,
+  Trash2,
+  Unlock,
+  Waypoints,
+} from 'lucide-react'
+import {
+  type Action,
+  type AppRule,
+  type Policy,
+  type RouteFilterPreview,
+  type RouteView,
+  type RuleTestResult,
+} from '../api/types'
 import { api } from '../api/client'
-import { useSnapshotStore, useUIStore } from '../store/stores'
-import { Button, Empty, Pill, Section, inputStyle } from '../components/primitives'
+import { useSnapshotStore, useTickStore, useUIStore } from '../store/stores'
+import { RegionFlag, cleanNodeDisplayName, resolveCountryCode } from '../components/RegionFlag'
+import {
+  Button,
+  Checkbox,
+  ConfirmDialog,
+  DelayBadge,
+  Empty,
+  Pill,
+  SearchInput,
+  Section,
+  SegmentedControl,
+  Select,
+  Switch,
+} from '../components/primitives'
+
+type RouteSubTab = 'rules' | 'pool' | 'apps'
 
 const ACTION_LABEL: Record<Action, string> = {
   proxy: '代理',
@@ -33,24 +68,54 @@ const POLICY_LABEL: Record<Policy, string> = {
   fixed: '固定',
 }
 
-const POLICIES: Policy[] = ['auto', 'fallback', 'fixed']
+const POLICIES: { value: Policy; label: string }[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'fallback', label: '故障转移' },
+  { value: 'fixed', label: '固定' },
+]
+
+const RULE_PREFIXES = ['DOMAIN-SUFFIX,', 'DOMAIN,', 'DOMAIN-KEYWORD,', 'IP-CIDR,']
+
+/** Leaf tick subscriber showing the active route's live node & delay in the list. */
+function RouteListDelay({ routeId, fallbackDelay }: { routeId: string; fallbackDelay: number }) {
+  const live = useTickStore((state) => state.routeNodes[routeId])
+  const delay = live?.delay ?? fallbackDelay
+  if (delay <= 0) return null
+  return <DelayBadge delay={delay} />
+}
 
 export function RoutesPage() {
   const routes = useSnapshotStore((state) => state.snapshot?.routes ?? [])
   const lockWarning = useSnapshotStore((state) => state.snapshot?.lockWarning ?? '')
+  const setTab = useUIStore((state) => state.setTab)
+  const setFocusRouteId = useUIStore((state) => state.setFocusRouteId)
+  const selectedRouteId = useUIStore((state) => state.selectedRouteId)
+  const setSelectedRouteId = useUIStore((state) => state.setSelectedRouteId)
   const showToast = useUIStore((state) => state.showToast)
 
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(() => selectedRouteId)
+  const ruleInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (selectedRouteId) {
+      setSelectedId(selectedRouteId)
+      setSelectedRouteId(null)
+    }
+  }, [selectedRouteId, setSelectedRouteId])
+  const [subTab, setSubTab] = useState<RouteSubTab>('rules')
   const [host, setHost] = useState('')
   const [result, setResult] = useState<RuleTestResult | null>(null)
   const [testing, setTesting] = useState(false)
+
+  const [ruleSearch, setRuleSearch] = useState('')
   const [ruleDraft, setRuleDraft] = useState('')
   const [setName, setSetName] = useState('')
   const [setUrl, setSetUrl] = useState('')
+  const [confirmDelSet, setConfirmDelSet] = useState<{ id: string; name: string } | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
+  const [dragIdx, setDragIdx] = useState<number | null>(null)
+  const [dropPos, setDropPos] = useState<{ index: number; after: boolean } | null>(null)
 
-  // Per-app rules are local.json's, so they are read from the settings rather than from
-  // the compiled snapshot: they are a fact about this machine, not about the config.
   const [appRules, setAppRules] = useState<AppRule[]>([])
   const [appProcess, setAppProcess] = useState('')
   const [appGroup, setAppGroup] = useState('')
@@ -59,8 +124,7 @@ export function RoutesPage() {
     try {
       setAppRules(await api.appRules())
     } catch {
-      // A read failure leaves the list as it was; the add and delete paths report their
-      // own errors, and an empty table would suggest the rules were lost.
+      // Keep prior list on transient failure.
     }
   }, [])
 
@@ -72,6 +136,12 @@ export function RoutesPage() {
     if (routes.length === 0) return null
     return routes.find((route) => route.id === selectedId) ?? routes[0] ?? null
   }, [routes, selectedId])
+
+  // Ensure non-proxy routes never stay stuck on a proxy-only sub-tab.
+  const effectiveSubTab: RouteSubTab =
+    selected && selected.action !== 'proxy' && subTab === 'pool'
+      ? 'rules'
+      : subTab
 
   const reorder = async (from: number, to: number) => {
     if (to < 0 || to >= routes.length) return
@@ -94,7 +164,6 @@ export function RoutesPage() {
     if (!address) return
     setTesting(true)
     try {
-      // The API wants a host or URL; a bare host is the common case and it accepts one.
       setResult(await api.testAddress(address))
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '测试失败')
@@ -132,7 +201,7 @@ export function RoutesPage() {
     try {
       const response = await api.setLock(route.id, locked)
       if (response.warning) showToast('error', response.warning)
-      else showToast('ok', locked ? '已锁定出口' : '已解除锁定')
+      else showToast('ok', locked ? '已锁定出口' : '已解除出口锁定')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '修改锁定失败')
     } finally {
@@ -140,11 +209,10 @@ export function RoutesPage() {
     }
   }
 
-  /** addAppRule sends one program's traffic to one route group, on this device only. */
   const addAppRule = async () => {
     const process = appProcess.trim()
     if (!process) return
-    const groupId = appGroup || routes[0]?.id
+    const groupId = appGroup || selected?.id || routes[0]?.id
     if (!groupId) {
       showToast('error', '还没有路由组')
       return
@@ -162,7 +230,6 @@ export function RoutesPage() {
     }
   }
 
-  /** removeAppRule deletes one program's rule. */
   const removeAppRule = async (process: string) => {
     setBusy(`app:${process}`)
     try {
@@ -176,141 +243,209 @@ export function RoutesPage() {
     }
   }
 
+  const filteredRules = useMemo(() => {
+    if (!selected) return []
+    const needle = ruleSearch.trim().toLowerCase()
+    if (!needle) return selected.rules
+    return selected.rules.filter(
+      (r) => r.text.toLowerCase().includes(needle) || r.type.toLowerCase().includes(needle),
+    )
+  }, [selected, ruleSearch])
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {/* The address test sits above the workspace: it answers a question about the
-          rules as a whole, not about the selected group. */}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Top Address Rule Tester */}
       <div
+        className="v-surface"
         style={{
+          padding: '10px 14px',
           display: 'flex',
-          alignItems: 'center',
-          gap: 7,
-          padding: '7px 10px',
-          border: '1px solid var(--border)',
-          borderRadius: 6,
-          background: 'var(--surface)',
-          flexWrap: 'wrap',
+          flexDirection: 'column',
+          gap: 8,
         }}
       >
-        <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flex: 'none' }}>测试地址</span>
-        <input
-          style={{ ...inputStyle, flex: '0 1 260px' }}
-          placeholder="例如 www.google.com 或 api.github.com:443"
-          value={host}
-          spellCheck={false}
-          onChange={(event) => setHost(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') void test()
-          }}
-        />
-        <Button small disabled={!host.trim() || testing} onClick={() => void test()}>
-          {testing ? '测试中…' : '测试'}
-        </Button>
-
-        {result ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11 }}>
-            <span style={{ color: 'var(--text-faint)' }}>→</span>
-            {result.matched ? (
-              <>
-                <Pill title={result.matched.source}>{result.matched.rule}</Pill>
-                <span style={{ color: 'var(--text-faint)' }}>来自 {result.matched.source}</span>
-              </>
-            ) : (
-              <Pill colour="var(--warn)">未命中任何规则</Pill>
-            )}
-            <span style={{ color: 'var(--text-faint)' }}>·</span>
-            <Pill colour={ACTION_COLOUR[result.action]}>{ACTION_LABEL[result.action]}</Pill>
-            {result.groupName ? <span>{result.groupName}</span> : null}
-            {result.outbound ? (
-              <span className="mono selectable" style={{ color: 'var(--text-muted)' }}>
-                {result.outbound}
-              </span>
-            ) : null}
-            {result.note ? <span style={{ color: 'var(--text-faint)' }}>{result.note}</span> : null}
-          </div>
-        ) : (
-          <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-            用当前规则判断一个地址会走哪条路由。
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 550, color: 'var(--text-muted)' }}>
+            <Compass size={14} style={{ color: 'var(--accent)' }} />
+            分流诊断
           </span>
-        )}
+          <input
+            className="v-input mono"
+            style={{ flex: '1 1 260px', maxWidth: 380, height: 30 }}
+            placeholder="输入域名或地址验证命中路由，例如 api.github.com:443"
+            value={host}
+            spellCheck={false}
+            onChange={(event) => setHost(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') void test()
+            }}
+          />
+          <Button small variant="primary" loading={testing} disabled={!host.trim()} onClick={() => void test()}>
+            测试归属
+          </Button>
+          {result ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
+              <span style={{ color: 'var(--text-faint)' }}>→</span>
+              {result.matched ? (
+                <>
+                  <Pill title={result.matched.source}>{result.matched.rule}</Pill>
+                  <span style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>来自 {result.matched.source}</span>
+                </>
+              ) : (
+                <Pill colour="var(--warn)">未命中显式规则</Pill>
+              )}
+              <Pill colour={ACTION_COLOUR[result.action]}>{ACTION_LABEL[result.action]}</Pill>
+              {result.groupName ? <span style={{ fontWeight: 600 }}>{result.groupName}</span> : null}
+              {result.outbound ? (
+                <span className="mono selectable" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
+                  ({result.outbound})
+                </span>
+              ) : null}
+              {result.note ? <span style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>{result.note}</span> : null}
+            </div>
+          ) : (
+            <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+              按当前优先级规则树模拟一次地址路由判断
+            </span>
+          )}
+        </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: 10, alignItems: 'start' }}>
-        {/* Left: priority. The list order is the priority. */}
-        <Section title="优先级" bodyStyle={{ padding: 0 }}>
+      {/* Master-Detail Split */}
+      <div style={{ display: 'grid', gridTemplateColumns: '252px 1fr', gap: 14, alignItems: 'start' }}>
+        {/* Left: Priority List (supports drag-and-drop reordering) */}
+        <Section
+          title="匹配优先级"
+          subtitle="拖拽或箭头排序 · 越靠前越优先"
+          icon={<Waypoints size={14} />}
+          noPadding
+        >
           {routes.length === 0 ? (
             <Empty>还没有路由组。</Empty>
           ) : (
             routes.map((route, index) => {
               const active = selected?.id === route.id
+              const dropClass =
+                dropPos?.index === index ? (dropPos.after ? 'v-drop-after' : 'v-drop-before') : ''
               return (
                 <div
                   key={route.id}
+                  draggable={busy !== 'reorder'}
+                  onDragStart={(event) => {
+                    setDragIdx(index)
+                    event.dataTransfer.effectAllowed = 'move'
+                    event.dataTransfer.setData('text/plain', route.id)
+                  }}
+                  onDragOver={(event) => {
+                    if (dragIdx === null || dragIdx === index) return
+                    event.preventDefault()
+                    const rect = event.currentTarget.getBoundingClientRect()
+                    const after = event.clientY - rect.top > rect.height / 2
+                    setDropPos({ index, after })
+                  }}
+                  onDragLeave={(event) => {
+                    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+                    if (dropPos?.index === index) setDropPos(null)
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault()
+                    if (dragIdx !== null && dropPos) {
+                      let to = dropPos.after ? dropPos.index + 1 : dropPos.index
+                      if (dragIdx < to) to -= 1
+                      if (to !== dragIdx) void reorder(dragIdx, to)
+                    }
+                    setDragIdx(null)
+                    setDropPos(null)
+                  }}
+                  onDragEnd={() => {
+                    setDragIdx(null)
+                    setDropPos(null)
+                  }}
                   onClick={() => setSelectedId(route.id)}
+                  className={`v-row ${active ? 'v-row-active' : ''} ${dropClass}`}
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: '18px 1fr 34px',
-                    gap: 5,
+                    gridTemplateColumns: '16px 16px 1fr auto',
+                    gap: 6,
                     alignItems: 'center',
-                    padding: '5px 8px',
+                    padding: '9px 10px',
                     borderBottom: index === routes.length - 1 ? 'none' : '1px solid var(--border)',
-                    background: active ? 'var(--accent-soft)' : 'transparent',
+                    boxShadow: active && !dropClass ? 'inset 3px 0 0 var(--accent)' : undefined,
+                    opacity: dragIdx === index ? 0.5 : 1,
                     cursor: 'pointer',
                   }}
                 >
-                  <span className="tnum" style={{ fontSize: 10, color: 'var(--text-faint)' }}>
+                  <GripVertical size={13} style={{ color: 'var(--text-faint)', cursor: 'grab' }} />
+                  <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
                     {index + 1}
                   </span>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                    <span
-                      style={{
-                        fontSize: 11.5,
-                        color: active ? 'var(--accent)' : 'var(--text)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {route.name}
-                    </span>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                      <span style={{ fontSize: 10, color: ACTION_COLOUR[route.action] }}>
-                        {ACTION_LABEL[route.action]}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: '50%',
+                          background: ACTION_COLOUR[route.action],
+                          flex: 'none',
+                        }}
+                      />
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: active ? 650 : 500,
+                          color: active ? 'var(--accent)' : 'var(--text)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {route.name}
                       </span>
-                      <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-                        {POLICY_LABEL[route.policy]} · {route.ruleCount} 规则
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>
+                        {route.action === 'proxy'
+                          ? `${ACTION_LABEL[route.action]} · ${POLICY_LABEL[route.policy]} · ${route.ruleCount} 规则`
+                          : `${ACTION_LABEL[route.action]} · ${route.ruleCount} 规则`}
                       </span>
-                      {route.locked ? (
-                        <span style={{ fontSize: 10, color: route.lockEffective ? 'var(--ok)' : 'var(--warn)' }}>
-                          {route.lockEffective ? '已锁' : '锁未生效'}
-                        </span>
+                      {route.action === 'proxy' ? (
+                        <RouteListDelay routeId={route.id} fallbackDelay={route.currentDelay} />
                       ) : null}
-                    </span>
+                      {route.locked ? (
+                        <Lock
+                          size={10}
+                          style={{ color: route.lockEffective ? 'var(--ok)' : 'var(--warn)' }}
+                        />
+                      ) : null}
+                    </div>
                   </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                     <button
                       type="button"
-                      title="提高优先级"
+                      title="上移优先级"
                       disabled={index === 0 || busy === 'reorder'}
                       onClick={(event) => {
                         event.stopPropagation()
                         void reorder(index, index - 1)
                       }}
-                      style={arrowStyle(index === 0)}
+                      className="v-btn v-btn-ghost v-btn-sm"
+                      style={{ width: 22, height: 18, padding: 0 }}
                     >
-                      ▲
+                      <ArrowUp size={11} />
                     </button>
                     <button
                       type="button"
-                      title="降低优先级"
+                      title="下移优先级"
                       disabled={index === routes.length - 1 || busy === 'reorder'}
                       onClick={(event) => {
                         event.stopPropagation()
                         void reorder(index, index + 1)
                       }}
-                      style={arrowStyle(index === routes.length - 1)}
+                      className="v-btn v-btn-ghost v-btn-sm"
+                      style={{ width: 22, height: 18, padding: 0 }}
                     >
-                      ▼
+                      <ArrowDown size={11} />
                     </button>
                   </div>
                 </div>
@@ -319,386 +454,528 @@ export function RoutesPage() {
           )}
         </Section>
 
-        {/* Right: the selected group. */}
+        {/* Right: Selected Route Group Workspace */}
         {selected ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <Section
-              title={selected.name}
-              right={
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+            {/* Route Header Card */}
+            <div className="v-surface" style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' }}>
+                  <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>{selected.name}</h2>
                   <Pill colour={ACTION_COLOUR[selected.action]}>{ACTION_LABEL[selected.action]}</Pill>
-                  {selected.builtin ? <Pill>内置</Pill> : null}
-                </div>
-              }
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>策略</span>
-                  <div style={{ display: 'flex', border: '1px solid var(--border)', borderRadius: 4, overflow: 'hidden' }}>
-                    {POLICIES.map((policy) => {
-                      const active = selected.policy === policy
-                      return (
-                        <button
-                          key={policy}
-                          type="button"
-                          onClick={() => void setPolicy(selected, policy)}
-                          disabled={busy === `policy:${selected.id}` || selected.action !== 'proxy'}
-                          style={{
-                            padding: '2px 10px',
-                            fontSize: 11,
-                            cursor: selected.action === 'proxy' ? 'pointer' : 'not-allowed',
-                            background: active ? 'var(--accent-soft)' : 'transparent',
-                            color: active ? 'var(--accent)' : 'var(--text-muted)',
-                            border: 'none',
-                            borderRight: policy === 'fixed' ? 'none' : '1px solid var(--border)',
-                            fontWeight: active ? 600 : 400,
-                            opacity: selected.action === 'proxy' ? 1 : 0.5,
-                          }}
-                        >
-                          {POLICY_LABEL[policy]}
-                        </button>
-                      )
-                    })}
-                  </div>
-
-                  <span style={{ width: 1, height: 14, background: 'var(--border)' }} />
-
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={selected.locked}
-                      disabled={busy === `lock:${selected.id}`}
-                      onChange={(event) => void setLock(selected, event.target.checked)}
-                    />
-                    锁定出口
-                  </label>
-                  {selected.locked ? (
-                    selected.lockEffective ? (
-                      <Pill colour="var(--ok)">已锁定并生效</Pill>
-                    ) : (
-                      <Pill colour="var(--warn)" title={selected.lockWarning}>
-                        锁定未生效
-                      </Pill>
-                    )
-                  ) : null}
-
+                  {selected.builtin ? <Pill>内置分组</Pill> : null}
                   {selected.currentNode ? (
-                    <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-                      当前 {selected.currentNode}
-                      {selected.currentDelay > 0 ? ` · ${selected.currentDelay}ms` : ''}
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 12,
+                        color: 'var(--text-muted)',
+                        minWidth: 0,
+                        maxWidth: 280,
+                      }}
+                    >
+                      <span style={{ flex: 'none' }}>当前：</span>
+                      <RegionFlag code={resolveCountryCode({ name: selected.currentNode })} size={15} />
+                      <strong
+                        title={selected.currentNode}
+                        style={{
+                          color: 'var(--text)',
+                          fontWeight: 550,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {cleanNodeDisplayName(selected.currentNode)}
+                      </strong>
+                      <DelayBadge delay={selected.currentDelay} />
                     </span>
                   ) : null}
                 </div>
 
-                {selected.locked && !selected.lockEffective ? (
-                  <p style={{ margin: 0, fontSize: 10.5, lineHeight: 1.55, color: 'var(--warn)' }}>
-                    {selected.lockWarning ||
-                      lockWarning ||
-                      '系统代理模式下出口锁定无法阻止应用绕过代理直连；只有 TUN 模式才能宣称全量防泄漏。'}
-                  </p>
-                ) : null}
-
-                {selected.services.length > 0 ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>内置服务</span>
-                    {selected.services.map((service) => (
-                      <Pill key={service.id}>{service.name}</Pill>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            </Section>
-
-            {selected.action === 'proxy' ? <NodeSelectionEditor key={selected.id} route={selected} /> : null}
-
-            <Section
-              title={`自定义规则（${selected.rules.length}）`}
-              right={
-                <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-                  按顺序匹配，越靠前越优先
-                </span>
-              }
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {selected.rules.length === 0 ? (
-                  <Empty>还没有自定义规则。</Empty>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                    {selected.rules.map((rule) => (
-                      <div
-                        key={rule.id}
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: '1fr 58px 26px',
-                          gap: 6,
-                          alignItems: 'center',
-                          padding: '3px 0',
-                          borderBottom: '1px solid var(--border)',
-                        }}
-                      >
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                          <span
-                            className="mono selectable"
-                            style={{
-                              fontSize: 11,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                              color: rule.disabled ? 'var(--text-faint)' : 'var(--text)',
-                            }}
-                          >
-                            {rule.text}
-                          </span>
-                          {rule.shadowedReason ? (
-                            <span style={{ fontSize: 10, color: 'var(--warn)' }}>被更靠前的规则覆盖：{rule.shadowedReason}</span>
-                          ) : null}
-                        </div>
-                        <Pill colour={rule.disabled ? 'var(--text-faint)' : undefined}>{rule.type}</Pill>
-                        <button
-                          type="button"
-                          title="删除规则"
-                          onClick={() =>
-                            void act(`rule:${rule.id}`, () => api.deleteRule(selected.id, rule.id), '已删除规则')
-                          }
-                          style={iconButtonStyle}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <input
-                    style={{ ...inputStyle, flex: '1 1 auto', fontFamily: 'var(--font-mono)', fontSize: 11 }}
-                    placeholder="DOMAIN-SUFFIX,example.com 或 DOMAIN,www.example.com"
-                    value={ruleDraft}
-                    spellCheck={false}
-                    onChange={(event) => setRuleDraft(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key !== 'Enter') return
-                      const text = ruleDraft.trim()
-                      if (!text) return
-                      void act(
-                        'rule:add',
-                        async () => {
-                          await api.addRule(selected.id, text)
-                          setRuleDraft('')
-                        },
-                        '已添加规则',
-                      )
-                    }}
-                  />
+                {selected.action === 'proxy' ? (
                   <Button
                     small
-                    disabled={!ruleDraft.trim() || busy === 'rule:add'}
                     onClick={() => {
-                      const text = ruleDraft.trim()
-                      if (!text) return
-                      void act(
-                        'rule:add',
-                        async () => {
-                          await api.addRule(selected.id, text)
-                          setRuleDraft('')
-                        },
-                        '已添加规则',
-                      )
+                      setFocusRouteId(selected.id)
+                      setTab('overview')
                     }}
                   >
-                    添加
+                    <ExternalLink size={12} />
+                    去总览选节点
                   </Button>
-                </div>
+                ) : null}
               </div>
-            </Section>
 
-            <Section
-              title="按进程分流（本机）"
-              right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>local.json · 不参与同步</span>}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {appRules.length === 0 ? (
-                  <Empty>还没有按进程的规则；所有程序都按域名规则走。</Empty>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                    {appRules.map((rule) => (
-                      <div
-                        key={rule.process}
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: '1fr 110px 26px',
-                          gap: 6,
-                          alignItems: 'center',
-                          padding: '3px 0',
-                          borderBottom: '1px solid var(--border)',
-                        }}
-                      >
-                        <span
-                          className="mono selectable"
-                          style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        >
-                          {rule.process}
-                        </span>
-                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {routes.find((route) => route.id === rule.groupId)?.name ?? rule.groupId}
-                        </span>
-                        <button
-                          type="button"
-                          title="删除这条按进程的规则"
-                          onClick={() => void removeAppRule(rule.process)}
-                          style={iconButtonStyle}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    ))}
+              {selected.action === 'proxy' ? (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>选路策略</span>
+                    <SegmentedControl
+                      small
+                      value={selected.policy}
+                      options={POLICIES}
+                      disabled={busy === `policy:${selected.id}`}
+                      onChange={(p) => void setPolicy(selected, p)}
+                    />
                   </div>
-                )}
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <input
-                    style={{ ...inputStyle, flex: '0 1 160px', fontFamily: 'var(--font-mono)' }}
-                    placeholder="cursor.exe"
-                    value={appProcess}
-                    spellCheck={false}
-                    onChange={(event) => setAppProcess(event.target.value)}
-                  />
-                  <select
-                    value={appGroup || routes[0]?.id || ''}
-                    onChange={(event) => setAppGroup(event.target.value)}
-                    style={{ ...inputStyle, padding: '3px 6px', flex: '0 1 140px' }}
-                  >
-                    {routes.map((route) => (
-                      <option key={route.id} value={route.id}>
-                        {route.name}
-                      </option>
-                    ))}
-                  </select>
-                  <Button
-                    small
-                    disabled={!appProcess.trim() || busy === 'app:add'}
-                    onClick={() => void addAppRule()}
-                  >
-                    添加
-                  </Button>
-                  <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-                    进程名匹配的是可执行文件名，Windows 上不区分大小写。
-                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--text-muted)' }}>
+                      {selected.locked ? <Lock size={12} /> : <Unlock size={12} />}
+                      锁定出口
+                    </span>
+                    <Switch
+                      checked={selected.locked}
+                      disabled={busy === `lock:${selected.id}`}
+                      onChange={(next) => void setLock(selected, next)}
+                    />
+                    {selected.locked ? (
+                      selected.lockEffective ? (
+                        <Pill colour="var(--ok)">已锁定并生效</Pill>
+                      ) : (
+                        <Pill colour="var(--warn)" title={selected.lockWarning}>
+                          锁定未生效
+                        </Pill>
+                      )
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            </Section>
+              ) : null}
 
-            <Section
-              title={`外部规则集（${selected.ruleSets.length}）`}
-              right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>拉取后转成 .mrs 落盘</span>}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {selected.ruleSets.length === 0 ? (
-                  <Empty>还没有外部规则集。</Empty>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                    {selected.ruleSets.map((set) => (
-                      <div
-                        key={set.id}
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: '1fr auto auto 26px',
-                          gap: 6,
-                          alignItems: 'center',
-                          padding: '3px 0',
-                          borderBottom: '1px solid var(--border)',
+              {selected.locked && !selected.lockEffective ? (
+                <div
+                  style={{
+                    padding: '7px 10px',
+                    borderRadius: 8,
+                    background: 'var(--warn-soft)',
+                    border: '1px solid color-mix(in srgb, var(--warn) 28%, transparent)',
+                    fontSize: 11.5,
+                    lineHeight: 1.5,
+                    color: 'var(--warn)',
+                  }}
+                >
+                  {selected.lockWarning ||
+                    lockWarning ||
+                    '系统代理模式下出口锁定无法阻止应用绕过代理直连；改为 TUN 模式后才会全量生效。'}
+                </div>
+              ) : null}
+
+              {/* Sub-tab Switcher */}
+              <div style={{ paddingTop: 6, borderTop: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <SegmentedControl
+                  value={effectiveSubTab}
+                  options={
+                    selected.action === 'proxy'
+                      ? [
+                          { value: 'rules', label: `分流规则 (${selected.rules.length})`, icon: <ListChecks size={12} /> },
+                          { value: 'pool', label: `节点池筛选 (${selected.matchedNodes})`, icon: <Filter size={12} /> },
+                          { value: 'apps', label: '进程与规则集', icon: <Sliders size={12} /> },
+                        ]
+                      : [
+                          { value: 'rules', label: `分流规则 (${selected.rules.length})`, icon: <ListChecks size={12} /> },
+                          { value: 'apps', label: '进程与规则集', icon: <Sliders size={12} /> },
+                        ]
+                  }
+                  onChange={setSubTab}
+                />
+              </div>
+            </div>
+
+            {/* Sub-Tab 1: Node Pool Selection Editor */}
+            {effectiveSubTab === 'pool' && selected.action === 'proxy' ? (
+              <NodeSelectionEditor key={selected.id} route={selected} />
+            ) : null}
+
+            {/* Sub-Tab 3: Custom Rules + Builtin Services */}
+            {effectiveSubTab === 'rules' ? (
+              <Section
+                title={`分流规则（${selected.rules.length}）`}
+                subtitle="按列表顺序自上而下匹配，越靠前越优先"
+                right={
+                  <SearchInput
+                    compact
+                    value={ruleSearch}
+                    onChange={setRuleSearch}
+                    placeholder="搜索规则…"
+                    style={{ width: 200 }}
+                  />
+                }
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {selected.services.length > 0 ? (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                        paddingBottom: 8,
+                        borderBottom: '1px solid var(--border)',
+                      }}
+                    >
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>内置服务集合：</span>
+                      {selected.services.map((service) => (
+                        <Pill key={service.id}>{service.name}</Pill>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {filteredRules.length === 0 ? (
+                    <Empty>{selected.rules.length === 0 ? '还没有自定义分流规则。' : '没有匹配的规则。'}</Empty>
+                  ) : (
+                    <div className="v-group-list">
+                      {filteredRules.map((rule, index) => (
+                        <div
+                          key={rule.id}
+                          className="v-row"
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: '1fr auto 28px',
+                            gap: 10,
+                            alignItems: 'center',
+                            padding: '8px 12px',
+                            borderBottom: index === filteredRules.length - 1 ? 'none' : '1px solid var(--border)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                            <span
+                              className="mono selectable"
+                              style={{
+                                fontSize: 12,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                color: rule.disabled ? 'var(--text-faint)' : 'var(--text)',
+                              }}
+                            >
+                              {rule.text}
+                            </span>
+                            {rule.shadowedReason ? (
+                              <span style={{ fontSize: 11, color: 'var(--warn)' }}>
+                                被更靠前的规则覆盖：{rule.shadowedReason}
+                              </span>
+                            ) : null}
+                          </div>
+                          <Pill colour={rule.disabled ? 'var(--text-faint)' : undefined}>{rule.type}</Pill>
+                          <button
+                            type="button"
+                            title="删除规则"
+                            onClick={() =>
+                              void act(`rule:${rule.id}`, () => api.deleteRule(selected.id, rule.id), '已删除规则')
+                            }
+                            className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Add Rule Bar + Prefix Chips */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 4 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>快捷前缀：</span>
+                      {RULE_PREFIXES.map((prefix) => (
+                        <button
+                          key={prefix}
+                          type="button"
+                          onClick={() => {
+                            setRuleDraft((prev) => {
+                              const stripped = prev.replace(/^(DOMAIN-SUFFIX|DOMAIN|DOMAIN-KEYWORD|IP-CIDR),/i, '')
+                              return prefix + stripped
+                            })
+                            ruleInputRef.current?.focus()
+                          }}
+                          className="v-btn v-btn-default v-btn-sm mono"
+                          style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                        >
+                          {prefix.replace(',', '')}
+                        </button>
+                      ))}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <input
+                        ref={ruleInputRef}
+                        className="v-input mono"
+                        style={{ flex: 1 }}
+                        placeholder="DOMAIN-SUFFIX,example.com 或 DOMAIN,www.example.com"
+                        value={ruleDraft}
+                        spellCheck={false}
+                        onChange={(event) => setRuleDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Enter') return
+                          const text = ruleDraft.trim()
+                          if (!text) return
+                          void act(
+                            'rule:add',
+                            async () => {
+                              await api.addRule(selected.id, text)
+                              setRuleDraft('')
+                            },
+                            '已添加规则',
+                          )
+                        }}
+                      />
+                      <Button
+                        variant="primary"
+                        loading={busy === 'rule:add'}
+                        disabled={!ruleDraft.trim()}
+                        onClick={() => {
+                          const text = ruleDraft.trim()
+                          if (!text) return
+                          void act(
+                            'rule:add',
+                            async () => {
+                              await api.addRule(selected.id, text)
+                              setRuleDraft('')
+                            },
+                            '已添加规则',
+                          )
                         }}
                       >
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-                          <span
+                        <Plus size={13} />
+                        添加规则
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </Section>
+            ) : null}
+
+            {/* Sub-Tab 4: Per-App Rules & External Rule Sets */}
+            {effectiveSubTab === 'apps' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <Section
+                  title={`全局按进程分流（${appRules.length}）`}
+                  subtitle="按程序优先级在全局最高位命中（适用于所有路由组）"
+                  right={<Pill>仅本机 · 不参与同步</Pill>}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {appRules.length === 0 ? (
+                      <Empty>还没有按进程分流的规则；所有程序默认按域名规则匹配。</Empty>
+                    ) : (
+                      <div className="v-group-list">
+                        {appRules.map((rule, index) => (
+                          <div
+                            key={rule.process}
+                            className="v-row"
                             style={{
-                              fontSize: 11.5,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
+                              display: 'grid',
+                              gridTemplateColumns: '1fr auto 28px',
+                              gap: 10,
+                              alignItems: 'center',
+                              padding: '8px 12px',
+                              borderBottom: index === appRules.length - 1 ? 'none' : '1px solid var(--border)',
                             }}
                           >
-                            {set.name}
-                            {!set.enabled ? <span style={{ marginLeft: 5, fontSize: 10, color: 'var(--text-faint)' }}>已停用</span> : null}
-                          </span>
-                          <span className="tnum" style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-                            {set.ruleCount} 条规则
-                            {set.skipped > 0 ? ` · 跳过 ${set.skipped}` : ''}
-                          </span>
-                          {set.lastError ? (
-                            <span style={{ fontSize: 10, color: 'var(--danger)' }} className="selectable">
-                              {set.lastError}
+                            <span
+                              title={rule.process}
+                              className="mono selectable"
+                              style={{
+                                fontSize: 12,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {rule.process}
                             </span>
-                          ) : null}
-                        </div>
-                        <Button
-                          small
-                          disabled={busy === `set:${set.id}`}
-                          onClick={() => void act(`set:${set.id}`, () => api.refreshRuleSet(set.id), '已刷新规则集')}
-                        >
-                          刷新
-                        </Button>
-                        <Button
-                          small
-                          variant="danger"
-                          disabled={busy === `set:${set.id}`}
-                          onClick={() => void act(`set:${set.id}`, () => api.deleteRuleSet(set.id), '已删除规则集')}
-                        >
-                          删除
-                        </Button>
-                        <span />
+                            <Pill>{routes.find((r) => r.id === rule.groupId)?.name ?? rule.groupId}</Pill>
+                            <button
+                              type="button"
+                              title="删除进程规则"
+                              onClick={() => void removeAppRule(rule.process)}
+                              className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                )}
+                    )}
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <input
-                    style={{ ...inputStyle, flex: '0 1 150px' }}
-                    placeholder="名称"
-                    value={setName}
-                    onChange={(event) => setSetName(event.target.value)}
-                  />
-                  <input
-                    style={{ ...inputStyle, flex: '1 1 220px' }}
-                    placeholder="规则列表 URL"
-                    value={setUrl}
-                    spellCheck={false}
-                    onChange={(event) => setSetUrl(event.target.value)}
-                  />
-                  <Button
-                    small
-                    disabled={!setName.trim() || !setUrl.trim() || busy === 'set:add'}
-                    onClick={() =>
-                      void act(
-                        'set:add',
-                        async () => {
-                          await api.addRuleSet({
-                            name: setName.trim(),
-                            groupId: selected.id,
-                            url: setUrl.trim(),
-                            enabled: true,
-                          })
-                          setSetName('')
-                          setSetUrl('')
-                        },
-                        '已添加规则集',
-                      )
-                    }
-                  >
-                    添加
-                  </Button>
-                </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <input
+                        className="v-input mono"
+                        style={{ flex: '1 1 180px', maxWidth: 240 }}
+                        placeholder="进程可执行文件名，如 cursor.exe"
+                        value={appProcess}
+                        spellCheck={false}
+                        onChange={(event) => setAppProcess(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' && appProcess.trim()) void addAppRule()
+                        }}
+                      />
+                      <Select
+                        value={appGroup || selected.id}
+                        onChange={(event) => setAppGroup(event.target.value)}
+                        style={{ width: 160 }}
+                      >
+                        {routes.map((route) => (
+                          <option key={route.id} value={route.id}>
+                            {route.name}
+                          </option>
+                        ))}
+                      </Select>
+                      <Button
+                        variant="primary"
+                        loading={busy === 'app:add'}
+                        disabled={!appProcess.trim()}
+                        onClick={() => void addAppRule()}
+                      >
+                        <Plus size={13} />
+                        添加进程规则
+                      </Button>
+                    </div>
+                  </div>
+                </Section>
+
+                <Section
+                  title={`外部规则集（${selected.ruleSets.length}）`}
+                  subtitle="远程规则列表拉取后自动编译为高性能 .mrs 格式"
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    {selected.ruleSets.length === 0 ? (
+                      <Empty>当前路由组还没有外部规则集。</Empty>
+                    ) : (
+                      <div className="v-group-list">
+                        {selected.ruleSets.map((set, index) => (
+                          <div
+                            key={set.id}
+                            className="v-row"
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: '1fr auto auto',
+                              gap: 8,
+                              alignItems: 'center',
+                              padding: '9px 12px',
+                              borderBottom: index === selected.ruleSets.length - 1 ? 'none' : '1px solid var(--border)',
+                            }}
+                          >
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span style={{ fontSize: 12.5, fontWeight: 550 }}>{set.name}</span>
+                                {!set.enabled ? <Pill colour="var(--text-faint)">已停用</Pill> : null}
+                              </div>
+                              <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
+                                {set.ruleCount} 条规则{set.skipped > 0 ? ` · 跳过 ${set.skipped}` : ''}
+                              </span>
+                              {set.lastError ? (
+                                <span className="selectable" style={{ fontSize: 11, color: 'var(--danger)' }}>
+                                  {set.lastError}
+                                </span>
+                              ) : null}
+                            </div>
+                            <Button
+                              small
+                              loading={busy === `set:${set.id}`}
+                              onClick={() => void act(`set:${set.id}`, () => api.refreshRuleSet(set.id), '已刷新规则集')}
+                            >
+                              <RefreshCw size={12} />
+                              刷新
+                            </Button>
+                            <Button
+                              small
+                              variant="danger"
+                              disabled={busy === `set:${set.id}`}
+                              onClick={() => setConfirmDelSet({ id: set.id, name: set.name })}
+                            >
+                              <Trash2 size={12} />
+                              删除
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <input
+                        className="v-input"
+                        style={{ flex: '0 1 160px' }}
+                        placeholder="规则集名称"
+                        value={setName}
+                        onChange={(event) => setSetName(event.target.value)}
+                      />
+                      <input
+                        className="v-input mono"
+                        style={{ flex: '1 1 240px' }}
+                        placeholder="规则列表 URL"
+                        value={setUrl}
+                        spellCheck={false}
+                        onChange={(event) => setSetUrl(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' && setName.trim() && setUrl.trim()) {
+                            void act(
+                              'set:add',
+                              async () => {
+                                await api.addRuleSet({
+                                  name: setName.trim(),
+                                  groupId: selected.id,
+                                  url: setUrl.trim(),
+                                  enabled: true,
+                                })
+                                setSetName('')
+                                setSetUrl('')
+                              },
+                              '已添加规则集',
+                            )
+                          }
+                        }}
+                      />
+                      <Button
+                        variant="primary"
+                        loading={busy === 'set:add'}
+                        disabled={!setName.trim() || !setUrl.trim()}
+                        onClick={() =>
+                          void act(
+                            'set:add',
+                            async () => {
+                              await api.addRuleSet({
+                                name: setName.trim(),
+                                groupId: selected.id,
+                                url: setUrl.trim(),
+                                enabled: true,
+                              })
+                              setSetName('')
+                              setSetUrl('')
+                            },
+                            '已添加规则集',
+                          )
+                        }
+                      >
+                        <Plus size={13} />
+                        添加规则集
+                      </Button>
+                    </div>
+                  </div>
+                </Section>
               </div>
-            </Section>
+            ) : null}
           </div>
         ) : null}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmDelSet)}
+        title="删除外部规则集"
+        message={confirmDelSet ? `确定删除规则集「${confirmDelSet.name}」吗？` : ''}
+        confirmLabel="删除"
+        onCancel={() => setConfirmDelSet(null)}
+        onConfirm={() => {
+          if (!confirmDelSet) return
+          const target = confirmDelSet
+          setConfirmDelSet(null)
+          void act(`set:${target.id}`, () => api.deleteRuleSet(target.id), '已删除规则集')
+        }}
+      />
     </div>
   )
 }
 
-/** splitProviders turns the comma/space list a user typed into an array. */
 function splitProviders(text: string): string[] {
   return text
     .split(/[,\s]+/)
@@ -706,19 +983,9 @@ function splitProviders(text: string): string[] {
     .filter(Boolean)
 }
 
-/**
- * NodeSelectionEditor is the primary way to pick a group's nodes: a mode switch
- * (all / include / exclude) and a real checkbox list of the provider's nodes.
- *
- * The search box only filters the list for quick finding; "select all" and "invert"
- * act on the current search result. The keyword/regex filters are still there, folded
- * into an "advanced" section that stays closed by default. A ticked node a refresh
- * removed is shown greyed as "已失效" with a one-click clear, and include mode with no
- * valid tick refuses to save.
- */
 function NodeSelectionEditor({ route }: { route: RouteView }) {
   const showToast = useUIStore((state) => state.showToast)
-  const [mode, setMode] = useState(route.selectionMode || 'all')
+  const [mode, setMode] = useState<'all' | 'include' | 'exclude'>((route.selectionMode as 'all' | 'include' | 'exclude') || 'all')
   const [selected, setSelected] = useState<string[]>(route.selectedNodes)
   const [search, setSearch] = useState('')
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -728,6 +995,23 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
   const [providers, setProviders] = useState(route.providerFilter.join(', '))
   const [preview, setPreview] = useState<RouteFilterPreview | null>(null)
   const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    setMode((route.selectionMode as 'all' | 'include' | 'exclude') || 'all')
+    setSelected(route.selectedNodes)
+    setInclude(route.includeFilter)
+    setExclude(route.excludeFilter)
+    setRegex(route.filterRegex)
+    setProviders(route.providerFilter.join(', '))
+  }, [
+    route.id,
+    route.selectionMode,
+    route.selectedNodes,
+    route.includeFilter,
+    route.excludeFilter,
+    route.filterRegex,
+    route.providerFilter,
+  ])
 
   const pool = route.poolNodes
   const poolNames = useMemo(() => new Set(pool.map((node) => node.name)), [pool])
@@ -783,7 +1067,7 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
 
   const save = async () => {
     if (blocked) {
-      showToast('error', includeEmpty ? '只选模式请至少勾选一个有效节点' : '当前选择命中 0 个节点，禁止保存')
+      showToast('error', includeEmpty ? '只选模式请至少勾选一个有效节点' : '当前筛选命中 0 个节点，禁止保存')
       return
     }
     setSaving(true)
@@ -796,7 +1080,7 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
         filterRegex: regex,
         providerFilter: splitProviders(providers),
       })
-      showToast('ok', '节点选择已保存')
+      showToast('ok', '节点池筛选已保存')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '保存失败')
     } finally {
@@ -804,185 +1088,207 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
     }
   }
 
-  const modeLabel: Record<string, string> = { all: '全部节点', include: '只选节点', exclude: '排除节点' }
-
   return (
-    <Section
-      title="节点选择"
-      right={<span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>勾选式 · 实时命中预览</span>}
-    >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', border: '1px solid var(--border)', borderRadius: 4, overflow: 'hidden' }}>
-            {(['all', 'include', 'exclude'] as const).map((value) => {
-              const active = mode === value
-              return (
-                <button
-                  key={value}
-                  type="button"
-                  onClick={() => setMode(value)}
-                  style={{
-                    padding: '3px 12px',
-                    fontSize: 11,
-                    border: 'none',
-                    borderRight: value === 'exclude' ? 'none' : '1px solid var(--border)',
-                    background: active ? 'var(--accent-soft)' : 'transparent',
-                    color: active ? 'var(--accent)' : 'var(--text-muted)',
-                    fontWeight: active ? 600 : 400,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {modeLabel[value]}
-                </button>
-              )
-            })}
-          </div>
-          {mode !== 'all' ? (
-            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-              {mode === 'include' ? '仅使用勾选的节点' : '勾选的节点将被排除'}
-              {' · '}已勾选 {validSelected.length}
-            </span>
-          ) : (
-            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>使用所有参与来源的节点</span>
-          )}
+    <Section title="节点池筛选" subtitle="决定哪些订阅节点可以进入这个路由组">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+          <SegmentedControl
+            value={mode}
+            options={[
+              { value: 'all', label: '全部节点' },
+              { value: 'include', label: '只选节点' },
+              { value: 'exclude', label: '排除节点' },
+            ]}
+            onChange={setMode}
+          />
+          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            {mode === 'all'
+              ? '使用所有可用订阅源的节点'
+              : mode === 'include'
+                ? `仅保留勾选的节点 · 已勾选 ${validSelected.length}`
+                : `剔除勾选的节点 · 已排除 ${validSelected.length}`}
+          </span>
         </div>
 
         {mode !== 'all' ? (
           <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <input
-                style={{ ...inputStyle, flex: '0 1 220px' }}
-                placeholder="搜索节点名…"
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <SearchInput
+                compact
                 value={search}
-                spellCheck={false}
-                onChange={(event) => setSearch(event.target.value)}
+                onChange={setSearch}
+                placeholder="搜索节点名…"
+                style={{ flex: '0 1 240px' }}
               />
-              <Button small onClick={selectVisible}>全选当前</Button>
-              <Button small onClick={invertVisible}>反选当前</Button>
+              <Button small onClick={selectVisible}>
+                全选当前
+              </Button>
+              <Button small onClick={invertVisible}>
+                反选当前
+              </Button>
               {stale.length > 0 ? (
                 <Button small variant="danger" onClick={clearStale}>
                   清理 {stale.length} 个已失效
                 </Button>
               ) : null}
-              <span style={{ flex: '1 1 auto' }} />
-              <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-                共 {pool.length} 节点 · 当前显示 {filtered.length}
+              <span style={{ flex: 1 }} />
+              <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                共 {pool.length} · 显示 {filtered.length}
               </span>
             </div>
 
-            <div
-              style={{
-                maxHeight: 220,
-                overflowY: 'auto',
-                border: '1px solid var(--border)',
-                borderRadius: 4,
-              }}
-            >
+            <div className="v-group-list" style={{ maxHeight: 280, overflowY: 'auto' }}>
               {stale.map((name) => (
-                <label
+                <div
                   key={`stale:${name}`}
-                  style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 8px', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}
+                  onClick={() => toggle(name)}
+                  className="v-row"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '6px 10px',
+                    borderBottom: '1px solid var(--border)',
+                    cursor: 'pointer',
+                  }}
                 >
-                  <input type="checkbox" checked onChange={() => toggle(name)} />
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)', textDecoration: 'line-through', flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <Checkbox checked onChange={() => toggle(name)} />
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--text-faint)',
+                      textDecoration: 'line-through',
+                      flex: 1,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
                     {name}
                   </span>
                   <Pill colour="var(--warn)">已失效</Pill>
-                </label>
+                </div>
               ))}
+
               {filtered.length === 0 ? (
-                <div style={{ padding: '8px', fontSize: 11, color: 'var(--text-faint)' }}>
-                  {pool.length === 0 ? '引擎尚未上报节点，稍后刷新。' : '没有匹配的节点'}
+                <div style={{ padding: 14, fontSize: 12, color: 'var(--text-faint)', textAlign: 'center' }}>
+                  {pool.length === 0 ? '引擎尚未上报节点，请先刷新订阅或稍后查看。' : '没有匹配的节点'}
                 </div>
               ) : (
-                filtered.map((node) => (
-                  <label
-                    key={node.name}
-                    style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '3px 8px', borderBottom: '1px solid var(--border)', cursor: 'pointer' }}
-                  >
-                    <input type="checkbox" checked={selected.includes(node.name)} onChange={() => toggle(node.name)} />
-                    <span className="mono" style={{ fontSize: 11, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {node.name}
-                    </span>
-                    {node.failed ? <Pill colour="var(--danger)">失败</Pill> : null}
-                    <span className="tnum" style={{ fontSize: 10, color: node.delay > 0 ? 'var(--ok)' : 'var(--text-faint)' }}>
-                      {node.delay > 0 ? `${node.delay}ms` : '—'}
-                    </span>
-                  </label>
-                ))
+                filtered.map((node, index) => {
+                  const isChecked = selected.includes(node.name)
+                  const code = resolveCountryCode(node)
+                  return (
+                    <div
+                      key={node.name}
+                      onClick={() => toggle(node.name)}
+                      className="v-row"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '6px 10px',
+                        borderBottom: index === filtered.length - 1 ? 'none' : '1px solid var(--border)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Checkbox checked={isChecked} onChange={() => toggle(node.name)} />
+                      <RegionFlag code={code} size={15} />
+                      <span
+                        title={node.name}
+                        className="mono"
+                        style={{
+                          fontSize: 11.5,
+                          flex: 1,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {cleanNodeDisplayName(node.name)}
+                      </span>
+                      <DelayBadge delay={node.delay} failed={node.failed} refused={node.refused} httpStatus={node.httpStatus} />
+                    </div>
+                  )
+                })
               )}
             </div>
           </>
         ) : null}
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', paddingTop: 4 }}>
           {preview?.error ? (
-            <span style={{ fontSize: 11, color: 'var(--danger)' }}>规则无效：{preview.error}</span>
+            <Pill colour="var(--danger)">规则无效：{preview.error}</Pill>
           ) : preview ? (
-            <span style={{ fontSize: 11, color: blocked ? 'var(--danger)' : 'var(--text-muted)' }}>
-              {preview.known
-                ? `命中 ${preview.matched} / ${preview.total} 个节点`
-                : '引擎尚未上报节点，暂无法预览'}
+            <Pill colour={blocked ? 'var(--danger)' : 'var(--ok)'}>
+              {preview.known ? `命中 ${preview.matched} / ${preview.total} 个节点` : '暂未上报节点'}
               {preview.missing.length > 0 ? ` · 失效 ${preview.missing.length}` : ''}
-              {blocked ? (includeEmpty ? ' · 只选 0 个有效节点，禁止保存' : ' · 命中为 0，禁止保存') : ''}
-            </span>
+              {blocked ? (includeEmpty ? ' · 请至少勾选 1 个节点' : ' · 命中为 0 禁止保存') : ''}
+            </Pill>
           ) : (
-            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>勾选后实时预览命中节点</span>
+            <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>实时预览命中节点数量</span>
           )}
-          <span style={{ flex: '1 1 auto' }} />
+          <span style={{ flex: 1 }} />
           <Button small variant="ghost" onClick={() => setAdvancedOpen((open) => !open)}>
-            {advancedOpen ? '收起高级匹配' : '高级匹配'}
+            {advancedOpen ? '收起高级匹配' : '高级关键词/正则'}
           </Button>
-          <Button small disabled={saving || blocked} onClick={() => void save()}>
-            {saving ? '保存中…' : '保存节点选择'}
+          <Button small variant="primary" loading={saving} disabled={blocked} onClick={() => void save()}>
+            保存筛选
           </Button>
         </div>
 
         {advancedOpen ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
-            <span style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>高级匹配（关键词/正则），在勾选结果之上进一步收窄</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>只选</span>
-              <input style={{ ...inputStyle, flex: '1 1 auto' }} placeholder="关键词，空格或逗号分隔" value={include} spellCheck={false} onChange={(event) => setInclude(event.target.value)} />
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>排除</span>
-              <input style={{ ...inputStyle, flex: '1 1 auto' }} placeholder="例如 剩余流量 到期 官网" value={exclude} spellCheck={false} onChange={(event) => setExclude(event.target.value)} />
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <span style={{ fontSize: 11, color: 'var(--text-muted)', flex: '0 0 64px' }}>来源</span>
-              <input style={{ ...inputStyle, flex: '1 1 auto' }} placeholder="限定参与的 Provider（可留空=全部）" value={providers} spellCheck={false} onChange={(event) => setProviders(event.target.value)} />
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer' }}>
-                <input type="checkbox" checked={regex} onChange={(event) => setRegex(event.target.checked)} />
-                正则模式
-              </label>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              padding: 10,
+              borderRadius: 8,
+              background: 'var(--bg)',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+              高级匹配会在上方勾选结果的基础上进一步过滤
+            </span>
+            <div style={{ display: 'grid', gridTemplateColumns: '68px 1fr', gap: 8, alignItems: 'center' }}>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>只选词</span>
+              <input
+                className="v-input"
+                placeholder="关键词，空格或逗号分隔"
+                value={include}
+                spellCheck={false}
+                onChange={(event) => setInclude(event.target.value)}
+              />
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>排除词</span>
+              <input
+                className="v-input"
+                placeholder="例如：剩余流量 到期 官网"
+                value={exclude}
+                spellCheck={false}
+                onChange={(event) => setExclude(event.target.value)}
+              />
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>来源限定</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <input
+                  className="v-input"
+                  style={{ flex: 1 }}
+                  placeholder="限定参与的订阅源名称（留空=全部）"
+                  value={providers}
+                  spellCheck={false}
+                  onChange={(event) => setProviders(event.target.value)}
+                />
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer', whiteSpace: 'nowrap' }}>
+                  <Switch checked={regex} onChange={setRegex} />
+                  正则模式
+                </label>
+              </div>
             </div>
           </div>
         ) : null}
       </div>
     </Section>
   )
-}
-
-/** The two reorder arrows are one style, disabled when the move is impossible. */
-function arrowStyle(disabled: boolean): CSSProperties {
-  return {
-    padding: 0,
-    border: 'none',
-    background: 'transparent',
-    color: disabled ? 'var(--border-strong)' : 'var(--text-muted)',
-    fontSize: 8,
-    lineHeight: 1.1,
-    cursor: disabled ? 'default' : 'pointer',
-  }
-}
-
-const iconButtonStyle: CSSProperties = {
-  border: 'none',
-  background: 'transparent',
-  color: 'var(--text-faint)',
-  cursor: 'pointer',
-  fontSize: 13,
-  lineHeight: 1,
-  padding: 0,
 }

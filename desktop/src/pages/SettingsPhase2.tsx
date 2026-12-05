@@ -1,17 +1,13 @@
 /**
- * The Phase 2A status cards: the elevated service, the machine's own network, and UWP
- * loopback.
- *
- * They are separate from the settings form because they are read-mostly: the numbers come
- * from the snapshot, refreshed by the core on a timer, and the only actions are explicit
- * ones that change the machine. Keeping them here rather than inline in the page is also
- * what keeps the settings form from re-rendering when a peer count changes.
+ * Network & Windows System Services grouped settings:
+ * TUN service, DevNet LAN/Tailscale bypass, and UWP loopback exemption.
  */
 
 import { useState } from 'react'
+import { Copy, RefreshCw, Terminal } from 'lucide-react'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
-import { Button, Pill, Section } from '../components/primitives'
+import { Button, Pill, SettingGroup, SettingRow, quotaPercent } from '../components/primitives'
 
 export function Phase2Cards() {
   const service = useSnapshotStore((state) => state.snapshot?.service)
@@ -27,7 +23,7 @@ export function Phase2Cards() {
     setRefreshing(true)
     try {
       await api.refreshDevNet()
-      showToast('ok', '已重新读取本机网络')
+      showToast('ok', '已刷新本机网络拓扑')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '刷新失败')
     } finally {
@@ -39,8 +35,6 @@ export function Phase2Cards() {
     setExempting(true)
     try {
       const result = await api.exemptUWPLoopback()
-      // Zero is a normal answer, not a failure: it means the machine was already in the
-      // state the button asks for.
       showToast('ok', result.added ? `已豁免 ${result.added} 个应用容器` : '全部应用容器都已豁免')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '豁免失败')
@@ -49,13 +43,25 @@ export function Phase2Cards() {
     }
   }
 
+  const copyInstallCmd = async () => {
+    try {
+      await navigator.clipboard.writeText('vane-service.exe -install')
+      showToast('ok', '已复制服务安装命令')
+    } catch {
+      showToast('error', '复制失败')
+    }
+  }
+
+  const uwpPct = quotaPercent(uwp?.exempted ?? 0, uwp?.total ?? 0)
+
   return (
-    <>
-      <Section
-        title="TUN 服务"
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <SettingGroup
+        title="TUN 提权服务"
+        subtitle="一次安装后，开关 TUN 虚拟网卡无需每次弹管理员授权"
         right={
           service?.pipeReady ? (
-            <Pill colour="var(--ok)">管道就绪</Pill>
+            <Pill colour="var(--ok)">服务就绪</Pill>
           ) : service?.installed ? (
             <Pill colour="var(--warn)">已安装 · 未运行</Pill>
           ) : (
@@ -63,106 +69,127 @@ export function Phase2Cards() {
           )
         }
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-          <span style={{ color: 'var(--text-muted)' }}>
-            {service?.pipeReady
-              ? 'TUN 模式由这个服务运行，因此切换不需要每次弹管理员授权。'
-              : 'TUN 模式需要管理员权限。安装一次这个服务后，开关 TUN 就不再弹授权框。'}
+        <SettingRow
+          label="Windows 服务状态"
+          badge={service?.version ? <Pill>v{service.version}</Pill> : undefined}
+          hint={
+            service?.error ? (
+              <span className="selectable" style={{ color: 'var(--danger)' }}>
+                {service.error}
+              </span>
+            ) : service?.pipeReady ? (
+              'TUN 模式当前由该系统服务托管运行，可安全进行全局流量接管与严格出口锁定。'
+            ) : (
+              '启用 TUN 模式需要管理员权限；使用管理员终端执行安装命令后即可免 UAC 随时切换。'
+            )
+          }
+        >
+          <span style={{ fontSize: 12, color: service?.pipeReady ? 'var(--ok)' : 'var(--text-muted)' }}>
+            {service?.pipeReady ? '运行正常' : service?.installed ? '等待启动' : '尚未安装'}
           </span>
-          {service?.version ? (
-            <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-              版本 {service.version}
-            </span>
-          ) : null}
-          {service?.error ? (
-            <span style={{ fontSize: 10.5, color: 'var(--danger)' }} className="selectable">
-              {service.error}
-            </span>
-          ) : null}
-          <span style={{ fontSize: 10, color: 'var(--text-faint)' }}>
-            安装需要提权：在命令行运行 <span className="mono">vane-service.exe -install</span>。
-          </span>
-        </div>
-      </Section>
+        </SettingRow>
 
-      <Section
-        title="DevNet（局域网 / Tailscale）"
+        <SettingRow
+          label="安装命令"
+          hint={
+            <span className="mono selectable" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <Terminal size={11} />
+              vane-service.exe -install
+            </span>
+          }
+        >
+          <Button small onClick={() => void copyInstallCmd()}>
+            <Copy size={12} />
+            复制命令
+          </Button>
+        </SettingRow>
+      </SettingGroup>
+
+      <SettingGroup
+        title="本机局域网与 Tailscale（DevNet）"
+        subtitle="自动排除局域网和内网覆盖网络，防止本地设备或 SSH 被送进代理隧道"
         right={
-          <Button small disabled={refreshing} onClick={() => void refresh()}>
-            {refreshing ? '读取中…' : '刷新'}
+          <Button small loading={refreshing} onClick={() => void refresh()}>
+            <RefreshCw size={12} />
+            刷新拓扑
           </Button>
         }
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11.5 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <Pill colour={devnet?.enabled ? 'var(--ok)' : 'var(--text-faint)'}>
-              {devnet?.enabled ? '保留直连' : '未启用'}
-            </Pill>
-            <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-              {devnet?.ruleCount ?? 0} 条直连规则 · {devnet?.lanBypassCount ?? 0} 条绕行项
+        <SettingRow
+          label="局域网直连保护"
+          hint={
+            <span className="tnum">
+              {devnet?.ruleCount ?? 0} 条直连规则 · {devnet?.lanBypassCount ?? 0} 条绕行网段
             </span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>Tailscale</span>
-            {devnet?.tailscaleRunning ? (
-              <>
-                <Pill colour="var(--ok)">运行中</Pill>
-                <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-                  {devnet.tailscaleSuffix ?? '无 MagicDNS'} · {devnet.peerCount} 个节点
-                </span>
-              </>
-            ) : (
-              <Pill colour="var(--text-faint)">未运行</Pill>
-            )}
-          </div>
-          <span style={{ fontSize: 10, color: 'var(--text-faint)', lineHeight: 1.55 }}>
-            局域网与 tailnet 会被编译成直连规则并排除出 TUN，否则打印机与 SSH 会话会一起被
-            送进隧道。读取使用 <span className="mono">tailscale status --json</span>，
-            缺失时按「没有 tailnet」处理。
-          </span>
-        </div>
-      </Section>
+          }
+        >
+          <Pill colour={devnet?.enabled ? 'var(--ok)' : 'var(--text-faint)'}>
+            {devnet?.enabled ? '已启用' : '未启用'}
+          </Pill>
+        </SettingRow>
 
-      <Section
-        title="UWP 回环豁免"
+        <SettingRow
+          label="本机 Tailscale"
+          hint={
+            <span className="tnum">
+              {devnet?.tailscaleRunning
+                ? `${devnet.tailscaleSuffix || '无 MagicDNS'} · ${devnet.peerCount} 个节点`
+                : '未检测到运行的 tailscale 客户端'}
+            </span>
+          }
+        >
+          <Pill colour={devnet?.tailscaleRunning ? 'var(--ok)' : 'var(--text-faint)'}>
+            {devnet?.tailscaleRunning ? '运行中' : '未运行'}
+          </Pill>
+        </SettingRow>
+      </SettingGroup>
+
+      <SettingGroup
+        title="Windows UWP 应用回环豁免"
+        subtitle="让 Microsoft Store 应用在系统代理模式下也能连接本地代理端口"
         right={
           <Button
             small
-            disabled={exempting || noSystemProxy || !uwp?.supported || (uwp?.exempted ?? 0) >= (uwp?.total ?? 0)}
+            variant="primary"
+            loading={exempting}
+            disabled={noSystemProxy || !uwp?.supported || (uwp?.exempted ?? 0) >= (uwp?.total ?? 0)}
             title={
               noSystemProxy
                 ? '安全调试模式下禁止修改整机级安全设置'
                 : !uwp?.supported
-                  ? '此平台没有 UWP 应用容器'
+                  ? '当前系统不支持 UWP 应用容器'
                   : undefined
             }
             onClick={() => void exempt()}
           >
-            {exempting ? '处理中…' : '豁免全部'}
+            豁免全部容器
           </Button>
         }
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-          <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
-            <span className="tnum" style={{ fontSize: 14, fontWeight: 600 }}>
-              {uwp?.exempted ?? 0}
+        <div style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }}>
+              <span className="tnum" style={{ fontSize: 18, fontWeight: 700 }}>
+                {uwp?.exempted ?? 0}
+              </span>
+              <span className="tnum" style={{ fontSize: 12, color: 'var(--text-faint)' }}>
+                / {uwp?.total ?? 0} 个应用容器已豁免
+              </span>
+            </div>
+            <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              {uwpPct}%
             </span>
-            <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-              / {uwp?.total ?? 0}
-            </span>
-            <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>个应用容器已豁免</span>
           </div>
-          <span style={{ fontSize: 10, color: 'var(--text-faint)', lineHeight: 1.55 }}>
-            UWP 应用默认无法连接本地回环，因此也连不上本地代理端口。豁免是整机级设置，需要
-            提权；安全调试模式下按钮会被禁用，而不是弹出一个注定失败的授权框。
-          </span>
+          <div style={{ height: 5, borderRadius: 999, background: 'var(--surface-raised)', overflow: 'hidden' }}>
+            <div style={{ width: `${uwpPct}%`, height: '100%', background: 'var(--ok)', borderRadius: 999 }} />
+          </div>
           {uwp?.error ? (
-            <span style={{ fontSize: 10.5, color: 'var(--danger)' }} className="selectable">
+            <span className="selectable" style={{ fontSize: 11.5, color: 'var(--danger)' }}>
               {uwp.error}
             </span>
           ) : null}
         </div>
-      </Section>
-    </>
+      </SettingGroup>
+    </div>
   )
 }
