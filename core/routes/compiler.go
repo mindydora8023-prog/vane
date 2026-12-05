@@ -332,6 +332,11 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		LockWarning:   local.LockWarning(),
 	}
 
+	// The Android shape is decided once, here: the platform string covers a compile that has
+	// no device open yet, and a descriptor covers a caller that supplied the device but no
+	// platform name. Either one means "this config runs on a phone".
+	isAndroid := in.Platform == "android" || in.TUNFileDescriptor > 0
+
 	cfg := runtimeConfig{
 		MixedPort:       local.MixedPort,
 		AllowLan:        local.AllowLan,
@@ -358,9 +363,6 @@ func Compile(in CompileInput) (*CompileResult, error) {
 			Nameserver:     domesticDoH,
 			UseHosts:       true,
 			UseSystemHosts: true,
-			NameServerPolicy: map[string][]string{
-				tailscaleSuffix: {tailscaleMagicDNS},
-			},
 			// No fallback list, on purpose. A fallback exists to ask a foreign resolver
 			// when the domestic answer looks local, and on a machine that needs a proxy
 			// those resolvers are exactly the ones that cannot be reached: the query
@@ -384,11 +386,21 @@ func Compile(in CompileInput) (*CompileResult, error) {
 	// seconds keeps a long-lived connection alive through it. A phone is on a radio, and
 	// the same probe wakes it on a schedule for no traffic at all: there the interval is
 	// disabled rather than tuned, and mihomo already forces that on Android.
-	if in.Platform == "android" || in.TUNFileDescriptor > 0 {
+	if isAndroid {
 		cfg.DisableKeepAlive = true
 	} else {
 		cfg.KeepAliveIdle = 15
 		cfg.KeepAliveInterval = 15
+	}
+
+	// A MagicDNS policy is only correct while a tailnet is answering on 100.100.100.100.
+	// With no tailnet that address answers nothing, and a public Funnel name under *.ts.net
+	// would hang instead of resolving; on a phone the policy is not this machine's business
+	// at all. So it is written only for a desktop with a tailnet actually up.
+	if !isAndroid && in.DevNet.TailscaleRunning {
+		cfg.DNS.NameServerPolicy = map[string][]string{
+			tailscaleSuffix: {tailscaleMagicDNS},
+		}
 	}
 
 	cfg.Sniffer = buildSniffer(in.DevNet)
@@ -458,8 +470,14 @@ func Compile(in CompileInput) (*CompileResult, error) {
 	if len(in.DevNet.FakeIPFilter) > 0 {
 		// The overlay's own entries, plus the tailnet zone: a MagicDNS name that was
 		// assigned a fake address would be unreachable for as long as the fake answer was
-		// cached, and that outlives a Vane restart.
-		cfg.DNS.FakeIPFilter = fakeIPFilterFor(in.DevNet.FakeIPFilter)
+		// cached, and that outlives a Vane restart. The zone is added only while a tailnet
+		// is up, for the same reason the policy above is: with no tailnet, *.ts.net names
+		// are ordinary public names and must resolve like any other.
+		if isAndroid || !in.DevNet.TailscaleRunning {
+			cfg.DNS.FakeIPFilter = uniqueStrings(in.DevNet.FakeIPFilter)
+		} else {
+			cfg.DNS.FakeIPFilter = fakeIPFilterFor(in.DevNet.FakeIPFilter)
+		}
 	}
 
 	// A provider's own routing replaces Vane's, and only one can be in use. If it

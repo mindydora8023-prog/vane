@@ -11,6 +11,7 @@ package routes
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -105,15 +106,25 @@ func TestCompileDNSBootstrapAndMagicDNSIsolation(t *testing.T) {
 	//   2. a domestic DoH whose own names are pinned in hosts, so bootstrap never recurses;
 	//   3. MagicDNS names answered by the tailnet's own resolver, not a domestic one.
 	for _, tc := range []struct {
-		name   string
-		tun    bool
-		locked bool
+		name    string
+		tun     bool
+		android bool
+		tailnet bool
 	}{
-		{name: "system proxy"},
-		{name: "windows tun", tun: true},
+		{name: "system proxy", tailnet: true},
+		{name: "windows tun", tun: true, tailnet: true},
+		{name: "windows without tailscale"},
+		{name: "android ignores tailscale policy", tailnet: true, android: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := tailnetInput(t)
+			if !tc.tailnet {
+				// A machine with no tailnet: the LAN-only overlay.
+				in.DevNet = devnet.Build(devnet.Env{}, devnet.Options{})
+			}
+			if tc.android {
+				in.Platform = "android"
+			}
 			if tc.tun {
 				in.Local.TakeoverEnabled = true
 				in.Local.TakeoverMethod = config.TakeoverTUN
@@ -168,30 +179,47 @@ func TestCompileDNSBootstrapAndMagicDNSIsolation(t *testing.T) {
 				}
 			}
 
-			// 3. MagicDNS goes to the tailnet's own resolver, and nowhere else.
-			policy, ok := dns["nameserver-policy"].(map[string]any)
-			if !ok {
-				t.Fatalf("no nameserver-policy, so *.ts.net queries reach a domestic DoH:\n%s", yamlText)
-			}
-			magic, ok := policy["+.ts.net"]
-			if !ok {
-				t.Fatalf("nameserver-policy has no +.ts.net entry: %v", policy)
-			}
-			magicList := stringList(t, magic)
-			if len(magicList) != 1 || magicList[0] != "100.100.100.100" {
-				t.Errorf("+.ts.net resolves through %v, want only MagicDNS", magicList)
-			}
-			for _, domestic := range magicList {
-				if strings.Contains(domestic, "alidns") || strings.Contains(domestic, "doh.pub") {
-					t.Errorf("a domestic DoH answers MagicDNS: %v", magicList)
+			// 3. MagicDNS goes to the tailnet's own resolver, and nowhere else - but only
+			// when a tailnet is actually up. With none, 100.100.100.100 answers nothing and
+			// a public Funnel name under *.ts.net would hang; on a phone the policy is not
+			// this machine's business at all.
+			policy, hasPolicy := dns["nameserver-policy"].(map[string]any)
+			filters := stringList(t, dns["fake-ip-filter"])
+			if tc.tailnet && !tc.android {
+				if !hasPolicy {
+					t.Fatalf("no nameserver-policy, so *.ts.net queries reach a domestic DoH:\n%s", yamlText)
 				}
-			}
-
-			// A tailnet name must not be handed a fake address either: the fake answer
-			// outlives the read that could notice the tailnet went away.
-			filter := stringList(t, dns["fake-ip-filter"])
-			if !contains(filter, "+.ts.net") {
-				t.Errorf("fake-ip-filter = %v, want it to keep the tailnet out of the fake pool", filter)
+				magic, ok := policy["+.ts.net"]
+				if !ok {
+					t.Fatalf("nameserver-policy has no +.ts.net entry: %v", policy)
+				}
+				magicList := stringList(t, magic)
+				if len(magicList) != 1 || magicList[0] != "100.100.100.100" {
+					t.Errorf("+.ts.net resolves through %v, want only MagicDNS", magicList)
+				}
+				for _, domestic := range magicList {
+					if strings.Contains(domestic, "alidns") || strings.Contains(domestic, "doh.pub") {
+						t.Errorf("a domestic DoH answers MagicDNS: %v", magicList)
+					}
+				}
+				// A tailnet name must not be handed a fake address either: the fake answer
+				// outlives the read that could notice the tailnet went away.
+				if !contains(filters, "+.ts.net") {
+					t.Errorf("fake-ip-filter = %v, want it to keep the tailnet out of the fake pool", filters)
+				}
+			} else {
+				// The inverse is the actual bug this guards: a policy pointing at an
+				// address nothing answers on makes every *.ts.net lookup wait out a
+				// timeout, which on a phone is the Funnel domain a user just opened.
+				if hasPolicy {
+					t.Errorf("a MagicDNS policy was written with no tailnet behind it: %v", policy)
+				}
+				if strings.Contains(yamlText, "100.100.100.100") {
+					t.Errorf("the config still names the tailnet resolver:\n%s", yamlText)
+				}
+				if contains(filters, "+.ts.net") {
+					t.Errorf("fake-ip-filter = %v, want no tailnet zone with no tailnet", filters)
+				}
 			}
 			runMihomoTest(t, in, res)
 		})
@@ -371,15 +399,17 @@ func TestCompileURLTestToleranceAndSubscriptionOnlyExcludeFilter(t *testing.T) {
 	}
 
 	// And the filter is narrow enough to keep a real node: an operator's banner phrases
-	// match, a node name does not.
-	for _, banner := range []string{"剩余流量：120 GB", "套餐到期：2026-12-31"} {
-		if !strings.Contains(banner, "剩余流量") && !strings.Contains(banner, "套餐到期") {
-			t.Fatalf("fixture %q is not a banner line", banner)
+	// match, a node name does not. Asserting the pattern rather than a hard-coded string
+	// is what makes this a test of the expression that ships.
+	filter := regexp.MustCompile(subscriptionExcludeFilter)
+	for _, banner := range []string{"剩余流量：120 GB", "套餐到期：2026-12-31", "Expire: 2026-12-31"} {
+		if !filter.MatchString(banner) {
+			t.Errorf("the exclude-filter does not match the banner line %q", banner)
 		}
 	}
 	for _, node := range []string{"🇺🇸 美国-洛杉矶 04丨1x US", "Traffic-Optimized-US-01"} {
-		if strings.Contains(node, "剩余流量") || strings.Contains(node, "套餐到期") {
-			t.Fatalf("fixture %q would be filtered, which would drop a real node", node)
+		if filter.MatchString(node) {
+			t.Errorf("the exclude-filter drops the real node %q", node)
 		}
 	}
 

@@ -145,6 +145,14 @@ type Overlay struct {
 	TunExclude []string `json:"tunExclude"`
 	// DirectHosts are names that must resolve locally.
 	DirectHosts []string `json:"directHosts,omitempty"`
+	// TailscaleRunning reports whether a tailnet was up when this overlay was built.
+	//
+	// It is part of the overlay rather than left to the caller because the compiler has to
+	// know it: a policy that sends *.ts.net to MagicDNS is only correct while a tailnet is
+	// actually answering there. With no tailnet, 100.100.100.100 answers nothing, and a
+	// public Funnel name would hang instead of resolving. Being part of the struct also
+	// puts it in the fingerprint, so Tailscale coming up or going away reloads the config.
+	TailscaleRunning bool `json:"tailscaleRunning,omitempty"`
 }
 
 // Fingerprint changes when the overlay would change the compiled config.
@@ -245,6 +253,7 @@ func Build(env Env, opts Options) Overlay {
 	// --- 2. the tailnet -------------------------------------------------------
 	ts := env.Tailscale
 	if !off["tailscale"] && ts.Running {
+		overlay.TailscaleRunning = true
 		// MagicDNS names and the tailnet's own addresses. A suffix is only useful when
 		// MagicDNS is on: without it the names do not resolve, and a rule pointing at
 		// them matches nothing.
@@ -375,8 +384,8 @@ func (d Detector) Tailscale() (TailscaleInfo, error) {
 
 // rawTailscale mirrors the parts of `tailscale status --json` that are read.
 type rawTailscale struct {
-	BackendState string   `json:"BackendState"`
-	TailscaleIPs []string `json:"TailscaleIPs"`
+	BackendState   string   `json:"BackendState"`
+	TailscaleIPs   []string `json:"TailscaleIPs"`
 	CurrentTailnet struct {
 		Name            string `json:"Name"`
 		MagicDNSSuffix  string `json:"MagicDNSSuffix"`
