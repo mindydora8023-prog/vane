@@ -14,10 +14,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,6 +36,11 @@ type fakeDAV struct {
 	mkcolExisting int
 	// moveRefused makes MOVE fail with this status (0 means it works).
 	moveRefused int
+	// tempPutRefused makes PUT to a dot-named temp path fail with this status.
+	//
+	// Some servers refuse a leading-dot name, which is why the direct write is a
+	// fallback rather than an impossible case.
+	tempPutRefused int
 	// rateLimitFirst makes the first n requests answer 429.
 	rateLimitFirst int
 	// retryAfter is the Retry-After header sent with a 429.
@@ -96,6 +103,10 @@ func (d *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		if hadTrailingSlash {
 			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		if d.tempPutRefused != 0 && strings.Contains(clean, ".tmp-") {
+			w.WriteHeader(d.tempPutRefused)
 			return
 		}
 		body, err := io.ReadAll(r.Body)
@@ -494,4 +505,190 @@ func TestBackoffIsBounded(t *testing.T) {
 	if got := backoff(1, se); got > 15*time.Second {
 		t.Fatalf("backoff honoured an hour-long Retry-After: %v", got)
 	}
+}
+
+// TestClientFallsBackToProxyOnDirectFailure is the Android case.
+//
+// Vane is excluded from its own tunnel, so its sockets leave the phone directly; a WebDAV
+// server reachable only through the tunnel therefore fails on the direct leg and has to be
+// retried through the mixed port. The body matters more than the status: a PUT that lost
+// its bytes would overwrite a good snapshot with an empty file.
+func TestClientFallsBackToProxyOnDirectFailure(t *testing.T) {
+	dav := newFakeDAV()
+	var proxyHits atomic.Int32
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		dav.ServeHTTP(w, r)
+	}))
+	defer proxyServer.Close()
+
+	// A closed loopback port: the direct leg fails at connect, instantly.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadAddr := ln.Addr().String()
+	ln.Close()
+
+	client, err := NewClient(WebDAVConfig{
+		BaseURL:    "http://" + deadAddr,
+		RemotePath: "/vane/shared.vane.enc",
+		Username:   "user",
+		Password:   "password",
+		ProxyAddr:  strings.TrimPrefix(proxyServer.URL, "http://"),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.Sleep = func(context.Context, time.Duration) error { return nil }
+
+	payload := []byte("vane-sync-v1-envelope-bytes-that-must-survive-the-fallback")
+	if err := client.PutAtomic(context.Background(), payload); err != nil {
+		t.Fatalf("PutAtomic through the proxy fallback: %v", err)
+	}
+	if !client.useProxy {
+		t.Error("useProxy did not latch after the direct leg failed")
+	}
+
+	stored, ok := dav.file("/vane/shared.vane.enc")
+	if !ok {
+		t.Fatal("the snapshot did not land on the remote")
+	}
+	if len(stored) == 0 {
+		t.Fatal("the fallback uploaded a zero-byte snapshot")
+	}
+	if string(stored) != string(payload) {
+		t.Fatalf("stored %d bytes, want %d; the body was not replayed", len(stored), len(payload))
+	}
+
+	// A later call rides the latched leg directly and still reads the same bytes.
+	got, found, err := client.Get(context.Background())
+	if err != nil {
+		t.Fatalf("Get on the latched proxy leg: %v", err)
+	}
+	if !found || string(got) != string(payload) {
+		t.Fatalf("Get found=%v len=%d, want the pushed payload", found, len(got))
+	}
+	if proxyHits.Load() < 2 {
+		t.Errorf("proxy saw %d requests; the fallback did not carry the work", proxyHits.Load())
+	}
+}
+
+// TestClientFallsBackToProxyOnDirectHeaderTimeout covers the slower failure: a direct leg
+// that connects and then stalls. The per-leg header timeout is what makes that survivable
+// rather than a full-minute wait before the proxy is even tried.
+func TestClientFallsBackToProxyOnDirectHeaderTimeout(t *testing.T) {
+	origHeader, origDirect := legResponseHeaderTimeout, directFallbackTimeout
+	legResponseHeaderTimeout = 150 * time.Millisecond
+	directFallbackTimeout = 400 * time.Millisecond
+	t.Cleanup(func() {
+		legResponseHeaderTimeout = origHeader
+		directFallbackTimeout = origDirect
+	})
+
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	defer stalled.Close()
+
+	dav := newFakeDAV()
+	dav.setFile("/vane/shared.vane.enc", []byte("served-through-the-proxy"))
+	proxyServer := httptest.NewServer(dav)
+	defer proxyServer.Close()
+
+	client, err := NewClient(WebDAVConfig{
+		BaseURL:    stalled.URL,
+		RemotePath: "/vane/shared.vane.enc",
+		ProxyAddr:  strings.TrimPrefix(proxyServer.URL, "http://"),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	client.Sleep = func(context.Context, time.Duration) error { return nil }
+
+	body, found, err := client.Get(context.Background())
+	if err != nil {
+		t.Fatalf("Get after a stalled direct leg: %v", err)
+	}
+	if !found || string(body) != "served-through-the-proxy" {
+		t.Fatalf("Get = (%q, %v), want the proxy's copy", body, found)
+	}
+	if !client.useProxy {
+		t.Error("useProxy did not latch after the direct header timeout")
+	}
+}
+
+// TestPutAtomicFallsBackWithIntactBody pins the two repair paths of an upload, and the one
+// refusal that must never take them.
+func TestPutAtomicFallsBackWithIntactBody(t *testing.T) {
+	payload := []byte("sealed-envelope-body-that-must-arrive-whole")
+
+	t.Run("empty body is refused", func(t *testing.T) {
+		dav := newFakeDAV()
+		server := httptest.NewServer(dav)
+		defer server.Close()
+		if err := clientFor(t, server, "/vane/shared.vane.enc").PutAtomic(context.Background(), nil); err == nil {
+			t.Fatal("an empty body should be refused rather than truncating the remote")
+		}
+		if len(dav.log()) != 0 {
+			t.Error("an empty body reached the server")
+		}
+	})
+
+	// Servers that refuse MOVE for a reason other than "not implemented" - a refused
+	// overwrite, a Destination they cannot parse - still get the direct write.
+	for _, code := range []int{
+		http.StatusConflict,
+		http.StatusPreconditionFailed,
+		http.StatusUnprocessableEntity,
+		http.StatusMovedPermanently,
+		http.StatusFound,
+	} {
+		t.Run(fmt.Sprintf("MOVE %d", code), func(t *testing.T) {
+			dav := newFakeDAV()
+			dav.moveRefused = code
+			server := httptest.NewServer(dav)
+			defer server.Close()
+
+			if err := clientFor(t, server, "/vane/shared.vane.enc").PutAtomic(context.Background(), payload); err != nil {
+				t.Fatalf("a refused MOVE (%d) should fall back to a direct PUT: %v", code, err)
+			}
+			got, ok := dav.file("/vane/shared.vane.enc")
+			if !ok || string(got) != string(payload) {
+				t.Fatalf("stored %d bytes, want %d whole", len(got), len(payload))
+			}
+		})
+	}
+
+	t.Run("temp PUT 403", func(t *testing.T) {
+		dav := newFakeDAV()
+		dav.tempPutRefused = http.StatusForbidden
+		server := httptest.NewServer(dav)
+		defer server.Close()
+
+		if err := clientFor(t, server, "/vane/shared.vane.enc").PutAtomic(context.Background(), payload); err != nil {
+			t.Fatalf("a server that refuses a dot-named temp file should still accept the write: %v", err)
+		}
+		got, ok := dav.file("/vane/shared.vane.enc")
+		if !ok || string(got) != string(payload) {
+			t.Fatalf("stored %d bytes, want %d whole", len(got), len(payload))
+		}
+	})
+
+	t.Run("MOVE 401 does not fall back", func(t *testing.T) {
+		dav := newFakeDAV()
+		dav.moveRefused = http.StatusUnauthorized
+		server := httptest.NewServer(dav)
+		defer server.Close()
+
+		if err := clientFor(t, server, "/vane/shared.vane.enc").PutAtomic(context.Background(), payload); err == nil {
+			t.Fatal("a credential failure should be reported, not retried as a direct write")
+		}
+		if _, ok := dav.file("/vane/shared.vane.enc"); ok {
+			t.Error("a 401 was retried and wrote the final path")
+		}
+	})
 }

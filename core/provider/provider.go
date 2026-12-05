@@ -13,6 +13,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -309,7 +310,13 @@ var fallbackProxyTimeout = 9 * time.Second
 // wants the engine's own route uses FetchWithFallback instead; a direct fetch is
 // still the right answer for a desktop that has no engine running.
 func Fetch(rawURL string) ([]byte, Usage, error) {
-	return fetchWithTimeout(rawURL, "", defaultFetchTimeout)
+	return FetchContext(context.Background(), rawURL)
+}
+
+// FetchContext is Fetch bounded by ctx, so a caller that has given up on a subscription
+// can stop waiting for it rather than holding the whole sync hostage.
+func FetchContext(ctx context.Context, rawURL string) ([]byte, Usage, error) {
+	return fetchWithTimeoutContext(ctx, rawURL, "", defaultFetchTimeout)
 }
 
 // FetchWithProxy downloads a subscription, optionally through a local proxy.
@@ -327,15 +334,14 @@ func Fetch(rawURL string) ([]byte, Usage, error) {
 // default, which would honour HTTP_PROXY/HTTPS_PROXY from the environment and
 // reintroduce exactly the ambiguity this function exists to remove.
 func FetchWithProxy(rawURL, proxyAddr string) ([]byte, Usage, error) {
-	return fetchWithTimeout(rawURL, proxyAddr, defaultFetchTimeout)
+	return fetchWithTimeoutContext(context.Background(), rawURL, proxyAddr, defaultFetchTimeout)
 }
 
-// fetchWithTimeout is the one implementation the three exported fetches share.
-//
-// The timeout is a parameter rather than a field of something the caller builds so that
-// "how long may the proxy attempt take" is a decision made in one place, next to the reason
-// for it.
-func fetchWithTimeout(rawURL, proxyAddr string, timeout time.Duration) ([]byte, Usage, error) {
+// fetchWithTimeoutContext is the one implementation the exported fetches share.
+func fetchWithTimeoutContext(ctx context.Context, rawURL, proxyAddr string, timeout time.Duration) ([]byte, Usage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("provider: bad URL: %w", err)
@@ -365,7 +371,7 @@ func fetchWithTimeout(rawURL, proxyAddr string, timeout time.Duration) ([]byte, 
 	}
 
 	client := &http.Client{Timeout: timeout, Transport: transport}
-	req, err := http.NewRequest(http.MethodGet, parsed.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, Usage{}, fmt.Errorf("provider: build request: %w", err)
 	}
@@ -411,16 +417,27 @@ func fetchWithTimeout(rawURL, proxyAddr string, timeout time.Duration) ([]byte, 
 // combined error names both failures, because "the proxy is not up yet" and "the host is
 // unreachable" call for different actions from the user.
 func FetchWithFallback(rawURL, proxyAddr string) ([]byte, Usage, error) {
+	return FetchWithFallbackContext(context.Background(), rawURL, proxyAddr)
+}
+
+// FetchWithFallbackContext is FetchWithFallback bounded by ctx.
+func FetchWithFallbackContext(ctx context.Context, rawURL, proxyAddr string) ([]byte, Usage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(proxyAddr) == "" {
-		return FetchWithProxy(rawURL, "")
+		return fetchWithTimeoutContext(ctx, rawURL, "", defaultFetchTimeout)
 	}
 
-	body, usage, proxyErr := fetchWithTimeout(rawURL, proxyAddr, fallbackProxyTimeout)
+	body, usage, proxyErr := fetchWithTimeoutContext(ctx, rawURL, proxyAddr, fallbackProxyTimeout)
 	if proxyErr == nil {
 		return body, usage, nil
 	}
+	if ctx.Err() != nil {
+		return nil, Usage{}, ctx.Err()
+	}
 
-	body, usage, directErr := fetchWithTimeout(rawURL, "", defaultFetchTimeout)
+	body, usage, directErr := fetchWithTimeoutContext(ctx, rawURL, "", defaultFetchTimeout)
 	if directErr == nil {
 		return body, usage, nil
 	}

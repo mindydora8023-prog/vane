@@ -284,7 +284,9 @@ data class SyncState(
             return SyncState(
                 configured = json.optBoolean("configured", false),
                 status = json.optString("status", "not-configured"),
-                message = json.optString("message", ""),
+                // The core emits "lastMessage"; the older spelling is kept as a fallback so
+                // a page talking to an older build still shows something rather than nothing.
+                message = json.optString("lastMessage", "").ifEmpty { json.optString("message", "") },
                 lastSyncAt = json.optLong("lastSyncAt", 0),
                 canUndo = json.optBoolean("canUndo", false),
                 conflict = conflictJson?.let {

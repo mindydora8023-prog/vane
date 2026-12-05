@@ -49,6 +49,20 @@ class VaneApiClient(endpoint: String, private val token: String) {
         .proxy(java.net.Proxy.NO_PROXY)
         .build()
 
+    /**
+     * The same client with a longer read timeout, for the calls that wait on the network.
+     *
+     * A sync test or a pull reaches a WebDAV server, and a subscription refresh downloads
+     * from one; 20 seconds is a hung loopback core, not a slow cloud disk. `newBuilder`
+     * shares the connection pool and dispatcher, so this is a policy on those calls rather
+     * than a second client: the snapshot, the settings and the tick socket keep the short
+     * timeout, where a slow answer really does mean a wedged core.
+     */
+    private val slowHttp: OkHttpClient = http.newBuilder()
+        .readTimeout(100, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
     private var socket: WebSocket? = null
 
     // --- reads -----------------------------------------------------------------
@@ -85,7 +99,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
     // --- providers -------------------------------------------------------------
 
     fun refreshProvider(id: String) {
-        post("/v1/providers/$id/refresh", JSONObject())
+        post("/v1/providers/$id/refresh", JSONObject(), slowHttp)
     }
 
     /**
@@ -108,7 +122,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
         if (links.isNotEmpty()) {
             body.put("links", org.json.JSONArray(links))
         }
-        post("/v1/providers", body)
+        post("/v1/providers", body, slowHttp)
     }
 
     fun setProviderEnabled(id: String, enabled: Boolean) {
@@ -143,11 +157,11 @@ class VaneApiClient(endpoint: String, private val token: String) {
 
     fun probeSpeed(groupId: String?) {
         val body = if (groupId == null) "" else JSONObject().put("groupId", groupId).toString()
-        post("/v1/probe/speed", body)
+        post("/v1/probe/speed", body, slowHttp)
     }
 
     fun probeExit(node: String) {
-        post("/v1/probe/exit", JSONObject().put("node", node))
+        post("/v1/probe/exit", JSONObject().put("node", node), slowHttp)
     }
 
     // --- connections -----------------------------------------------------------
@@ -194,19 +208,19 @@ class VaneApiClient(endpoint: String, private val token: String) {
     fun testSync() {
         // An empty body tests what is already saved. A "{}" body would be a request to
         // test unsaved fields, which is not what a saved-settings page means by "test".
-        post("/v1/sync/test", "")
+        post("/v1/sync/test", "", slowHttp)
     }
 
     fun syncNow() {
-        post("/v1/sync/now", JSONObject())
+        post("/v1/sync/now", JSONObject(), slowHttp)
     }
 
     fun resolveConflict(choice: String) {
-        post("/v1/sync/resolve", JSONObject().put("choice", choice))
+        post("/v1/sync/resolve", JSONObject().put("choice", choice), slowHttp)
     }
 
     fun undoSync() {
-        post("/v1/sync/undo", JSONObject())
+        post("/v1/sync/undo", JSONObject(), slowHttp)
     }
 
     // --- the event stream ------------------------------------------------------
@@ -296,15 +310,16 @@ class VaneApiClient(endpoint: String, private val token: String) {
         return execute(request)
     }
 
-    private fun post(path: String, body: JSONObject): JSONObject = post(path, body.toString())
+    private fun post(path: String, body: JSONObject, client: OkHttpClient = http): JSONObject =
+        post(path, body.toString(), client)
 
-    private fun post(path: String, body: String): JSONObject {
+    private fun post(path: String, body: String, client: OkHttpClient = http): JSONObject {
         val request = Request.Builder()
             .url(base + path)
             .header("Authorization", "Bearer $token")
             .post(body.toRequestBody(jsonType))
             .build()
-        return execute(request)
+        return execute(request, client)
     }
 
     private fun patch(path: String, body: JSONObject): JSONObject {
@@ -332,8 +347,8 @@ class VaneApiClient(endpoint: String, private val token: String) {
      * a settings page can show next to a field. An empty body is a success: PATCH and DELETE
      * answer with nothing.
      */
-    private fun execute(request: Request): JSONObject {
-        http.newCall(request).execute().use { response ->
+    private fun execute(request: Request, client: OkHttpClient = http): JSONObject {
+        client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val message = try {

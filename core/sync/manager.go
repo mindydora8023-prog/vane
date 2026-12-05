@@ -146,6 +146,33 @@ type Manager struct {
 	secrets secrets
 	// loadErr is why the state could not be read, if it could not.
 	loadErr error
+	// proxyAddr reports a local fallback proxy when one is usable, or "".
+	//
+	// It is a function rather than a value because the answer changes: the engine can
+	// be stopped, start again, or lose its nodes between one sync and the next.
+	proxyAddr func() string
+}
+
+// SetProxyAddrFunc supplies the fallback proxy callback. Passing nil turns fallback off.
+func (m *Manager) SetProxyAddrFunc(fn func() string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.proxyAddr = fn
+}
+
+// resolveProxyAddr reads the fallback proxy address.
+//
+// The callback is invoked with m.mu released. It reaches back into the app for the
+// engine's state, and the app's snapshot path already takes m.mu through View();
+// holding it here would invert that order and deadlock.
+func (m *Manager) resolveProxyAddr() string {
+	m.mu.Lock()
+	fn := m.proxyAddr
+	m.mu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn())
 }
 
 // NewManager opens the sync state for a data directory.
@@ -374,7 +401,7 @@ func (m *Manager) ClearConfig() error {
 }
 
 // client builds a client from the stored state, or explains why it cannot.
-func (m *Manager) client() (*Client, error) {
+func (m *Manager) client(proxyAddr string) (*Client, error) {
 	if m.state.URL == "" {
 		return nil, errors.New("sync: no WebDAV server is configured")
 	}
@@ -383,21 +410,28 @@ func (m *Manager) client() (*Client, error) {
 		RemotePath: m.state.RemotePath,
 		Username:   m.state.Username,
 		Password:   m.secrets.Password,
+		ProxyAddr:  proxyAddr,
 	})
 }
 
 // Test checks the server, the credentials and the collection without changing anything.
+//
+// A request with a URL tests the values on the page, before they are saved - which is what
+// a "test" button next to unsaved fields means. Building that client does not require a
+// stored configuration, so an unconfigured device can test its first server.
 func (m *Manager) Test(ctx context.Context, req *ConfigureRequest) error {
+	proxyAddr := m.resolveProxyAddr()
+
 	m.mu.Lock()
-	client, err := m.client()
-	if err != nil {
-		m.mu.Unlock()
-		return err
-	}
+	var (
+		client *Client
+		err    error
+	)
 	if req != nil && strings.TrimSpace(req.URL) != "" {
-		// A test before saving: the values on the page, not the ones on disk.
 		password := req.Password
 		if password == "" {
+			// An empty field means "keep the stored one", so a page that shows a
+			// masked secret can test without resending it.
 			password = m.secrets.Password
 		}
 		client, err = NewClient(WebDAVConfig{
@@ -405,13 +439,15 @@ func (m *Manager) Test(ctx context.Context, req *ConfigureRequest) error {
 			RemotePath: req.RemotePath,
 			Username:   req.Username,
 			Password:   password,
+			ProxyAddr:  proxyAddr,
 		})
-		if err != nil {
-			m.mu.Unlock()
-			return err
-		}
+	} else {
+		client, err = m.client(proxyAddr)
 	}
 	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
 	if err := client.TestConnection(ctx); err != nil {
 		m.fail(err)
@@ -440,8 +476,10 @@ func (m *Manager) Sync(ctx context.Context) (bool, error) {
 	m.flow.Lock()
 	defer m.flow.Unlock()
 
+	proxyAddr := m.resolveProxyAddr()
+
 	m.mu.Lock()
-	client, err := m.client()
+	client, err := m.client(proxyAddr)
 	if err != nil {
 		m.mu.Unlock()
 		return false, err
@@ -594,9 +632,11 @@ func (m *Manager) Resolve(ctx context.Context, choice string) (bool, error) {
 	m.flow.Lock()
 	defer m.flow.Unlock()
 
+	proxyAddr := m.resolveProxyAddr()
+
 	m.mu.Lock()
 	conflict := m.state.Conflict
-	client, clientErr := m.client()
+	client, clientErr := m.client(proxyAddr)
 	device := m.state.DeviceName
 	passphrase := m.secrets.Passphrase
 	m.mu.Unlock()

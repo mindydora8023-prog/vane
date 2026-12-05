@@ -14,6 +14,7 @@ package ruleset
 // without a conversion step.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -137,6 +138,14 @@ func Encode(lines []string) ([]byte, error) {
 
 // Fetch downloads a rule set with a deadline and a size cap.
 func Fetch(rawURL string) ([]byte, error) {
+	return FetchContext(context.Background(), rawURL)
+}
+
+// FetchContext is Fetch bounded by ctx, so one unreachable list does not hold a sync.
+func FetchContext(ctx context.Context, rawURL string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, fmt.Errorf("ruleset: bad URL: %w", err)
@@ -146,7 +155,7 @@ func Fetch(rawURL string) ([]byte, error) {
 	}
 
 	client := &http.Client{Timeout: 30 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, parsed.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("ruleset: build request: %w", err)
 	}

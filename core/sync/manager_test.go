@@ -568,3 +568,25 @@ func TestViewMasksSecrets(t *testing.T) {
 		}
 	}
 }
+
+// TestManagerTestWorksBeforeSave pins the first sync of a fresh device: the setup form's
+// \"test\" button has to work before anything is stored, because that is the moment a user
+// finds out whether the URL and password are right.
+func TestManagerTestWorksBeforeSave(t *testing.T) {
+	manager, _, _, server := managerFor(t)
+
+	err := manager.Test(context.Background(), &ConfigureRequest{
+		URL:        server.URL,
+		RemotePath: "/vane/shared.vane.enc",
+		Username:   "user",
+		Password:   "password",
+	})
+	if err != nil {
+		t.Fatalf("Test before Configure: %v", err)
+	}
+
+	// And testing with nothing at all still explains itself rather than crashing.
+	if err := manager.Test(context.Background(), nil); err == nil {
+		t.Error("an unconfigured test should explain that no server is configured")
+	}
+}

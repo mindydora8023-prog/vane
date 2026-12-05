@@ -15,6 +15,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -22,8 +24,16 @@ import (
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/mcp"
 	"github.com/vane-proxy/vane/core/platform"
+	"github.com/vane-proxy/vane/core/provider"
+	"github.com/vane-proxy/vane/core/ruleset"
 	vanesync "github.com/vane-proxy/vane/core/sync"
 )
+
+// hydrateItemTimeout bounds one missing subscription or rule-set download after a pull.
+//
+// Per item, not per sync: a blocked host costs this much and no more, and the providers
+// behind it still load. It is a var so a test can shorten it.
+var hydrateItemTimeout = 20 * time.Second
 
 // mcpBroker is the approval gate. It is a field on App so a test can replace it.
 type mcpBroker interface {
@@ -45,6 +55,9 @@ func (a *App) initPhase2B() {
 	}
 	a.secretBox = box
 	a.syncMgr = vanesync.NewManager(a.opts.DataDir, a.store, box)
+	// The fallback route for a WebDAV server that only the proxy can reach. On Android
+	// Vane is excluded from its own tunnel, so its sockets leave the phone directly.
+	a.syncMgr.SetProxyAddrFunc(a.syncProxyAddr)
 	broker := mcp.NewApprovalBroker(a.HasActiveUI)
 	broker.OnChange = a.broadcastSnapshot
 	a.mcpBroker = broker
@@ -228,9 +241,46 @@ func (a *App) UndoSync(ctx context.Context) error {
 	return nil
 }
 
-// afterSyncChange recompiles when shared.json was replaced.
+// syncProxyAddr is the fallback route for sync, or "" when there is none.
+//
+// Empty is the honest answer in three states: the engine is stopped, there is no port, or
+// no enabled provider has nodes yet. Trying the proxy in those states costs a connect
+// timeout per request and cannot succeed, because a mixed port with no nodes answers
+// nothing. A provider that has a staged file but no reported nodes yet - the moment right
+// after a pull - still counts, because the engine is about to have them.
+func (a *App) syncProxyAddr() string {
+	a.mu.RLock()
+	running := a.controller != nil && a.engineErr == ""
+	providerNodes := a.providerNodes
+	a.mu.RUnlock()
+	if !running {
+		return ""
+	}
+	port := a.mixedPort()
+	if port <= 0 {
+		return ""
+	}
+	providersDir := filepath.Join(a.opts.DataDir, "providers")
+	for _, p := range a.store.Shared().Providers {
+		if !p.Enabled {
+			continue
+		}
+		if len(providerNodes[p.ID]) > 0 {
+			return fmt.Sprintf("127.0.0.1:%d", port)
+		}
+		if p.FileName != "" {
+			if _, err := os.Stat(filepath.Join(providersDir, p.FileName)); err == nil {
+				return fmt.Sprintf("127.0.0.1:%d", port)
+			}
+		}
+	}
+	return ""
+}
+
+// afterSyncChange fills in what a pull referenced but did not carry, then recompiles.
 func (a *App) afterSyncChange(ctx context.Context, replaced bool) {
 	if replaced {
+		a.hydrateSyncedAssets(ctx)
 		if err := a.reload(ctx); err != nil {
 			// The settings were applied and the engine did not accept them. Saying so is
 			// the only useful thing: undoing the pull would discard the user's choice.
@@ -238,6 +288,153 @@ func (a *App) afterSyncChange(ctx context.Context, replaced bool) {
 		}
 	}
 	a.broadcastSnapshot()
+}
+
+// hydrateSyncedAssets downloads the providers and rule sets a pulled shared.json names but
+// this device does not have yet.
+//
+// shared.json holds a provider's URL and its file name, never its nodes: the downloaded
+// copy lives in the data directory. A phone that pulls a desktop's configuration therefore
+// has every provider described and none of them staged, and the compiler skips a provider
+// whose file is missing - so the phone would come up with zero nodes and a tunnel that
+// carries nothing. That is what this fills in.
+//
+// Three rules keep it from becoming a liability:
+//
+//	Only a missing file is fetched. A file already here is the user's own copy and is
+//	left alone, so a sync costs no network round trip on a device that has everything.
+//
+//	Each item has its own deadline. A blocked subscription host costs hydrateItemTimeout
+//	and no more, and every provider behind it still loads.
+//
+//	A failure is recorded, never fatal. The configuration the user chose has already been
+//	written; rolling it back because one subscription did not answer would undo their
+//	decision, and refusing to recompile would leave the engine on the old rules.
+func (a *App) hydrateSyncedAssets(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	shared := a.store.Shared()
+	providersDir := filepath.Join(a.opts.DataDir, "providers")
+	rulesetsDir := filepath.Join(a.opts.DataDir, "rulesets")
+
+	proxyAddr := a.syncProxyAddr()
+	metas, _ := provider.LoadMeta(a.opts.DataDir)
+	metaChanged := false
+
+	for _, p := range shared.Providers {
+		if ctx.Err() != nil {
+			return
+		}
+		if !p.Enabled || p.FileName == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(providersDir, p.FileName)); err == nil {
+			continue
+		}
+
+		switch p.Kind {
+		case config.ProviderInline:
+			// Pasted links travel inside shared.json, so this needs no network at all.
+			if len(p.Links) == 0 {
+				continue
+			}
+			wrapped, count, err := provider.WrapLinks(p.Links)
+			if err != nil {
+				a.recordProviderError(&metas, p, err)
+				metaChanged = true
+				a.opts.Log.Printf("sync: inline provider %s: %v", p.Name, err)
+				continue
+			}
+			if err := provider.Save(providersDir, p.FileName, wrapped); err != nil {
+				a.opts.Log.Printf("sync: save inline provider %s: %v", p.Name, err)
+				continue
+			}
+			metas[p.ID] = provider.Meta{ID: p.ID, NodeCount: count, Fetched: time.Now()}
+			metaChanged = true
+
+		case config.ProviderSubscription:
+			rawURL := strings.TrimSpace(p.URL)
+			if rawURL == "" {
+				continue
+			}
+			itemCtx, cancel := context.WithTimeout(ctx, hydrateItemTimeout)
+			var (
+				body  []byte
+				usage provider.Usage
+				err   error
+			)
+			if proxyAddr != "" {
+				body, usage, err = provider.FetchWithFallbackContext(itemCtx, rawURL, proxyAddr)
+			} else {
+				body, usage, err = provider.FetchContext(itemCtx, rawURL)
+			}
+			cancel()
+			if err != nil {
+				a.recordProviderError(&metas, p, err)
+				metaChanged = true
+				a.opts.Log.Printf("sync: fetch provider %s: %v", p.Name, err)
+				continue
+			}
+			inspected, err := provider.Inspect(body)
+			if err != nil {
+				a.recordProviderError(&metas, p, err)
+				metaChanged = true
+				a.opts.Log.Printf("sync: inspect provider %s: %v", p.Name, err)
+				continue
+			}
+			if err := provider.Save(providersDir, p.FileName, body); err != nil {
+				a.opts.Log.Printf("sync: save provider %s: %v", p.Name, err)
+				continue
+			}
+			metas[p.ID] = provider.Meta{
+				ID: p.ID, Usage: usage, Fetched: time.Now(),
+				NodeCount:          inspected.NodeCount,
+				HasImportedRouting: inspected.HasImportedRouting,
+				ImportedGroupNames: inspected.ImportedGroupNames,
+			}
+			metaChanged = true
+		}
+	}
+	if metaChanged {
+		// The row's own error text is where a failed refresh is shown, so it has to land.
+		_ = provider.SaveMeta(a.opts.DataDir, metas)
+	}
+
+	for _, rs := range shared.RuleSets {
+		if ctx.Err() != nil {
+			return
+		}
+		if !rs.Enabled || rs.FileName == "" || strings.TrimSpace(rs.URL) == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(rulesetsDir, rs.FileName)); err == nil {
+			continue
+		}
+		itemCtx, cancel := context.WithTimeout(ctx, hydrateItemTimeout)
+		body, err := ruleset.FetchContext(itemCtx, rs.URL)
+		cancel()
+		if err != nil {
+			a.opts.Log.Printf("sync: fetch rule set %s: %v", rs.Name, err)
+			continue
+		}
+		lines, _, err := ruleset.Parse(body)
+		if err != nil {
+			a.opts.Log.Printf("sync: parse rule set %s: %v", rs.Name, err)
+			continue
+		}
+		if err := ruleset.Save(rulesetsDir, rs.FileName, lines); err != nil {
+			a.opts.Log.Printf("sync: save rule set %s: %v", rs.Name, err)
+		}
+	}
+}
+
+// recordProviderError puts a failed hydration where the provider's row can show it.
+func (a *App) recordProviderError(metas *map[string]provider.Meta, p config.ProviderSpec, err error) {
+	meta := (*metas)[p.ID]
+	meta.ID = p.ID
+	meta.LastError = err.Error()
+	(*metas)[p.ID] = meta
 }
 
 // scheduleAutoSync arms the debounced automatic sync.
