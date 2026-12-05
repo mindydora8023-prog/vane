@@ -11,6 +11,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -18,6 +19,66 @@ import (
 
 // scmBackend is the real SCM backend.
 type scmBackend struct{}
+
+// waitServiceStopped polls until the service reports Stopped or the budget runs out.
+//
+// A delete of a still-running service only marks it for deletion, so the SCM keeps the
+// name until the process ends. Waiting is what makes the next CreateService possible
+// without a name collision that looks like an unrelated error.
+func waitServiceStopped(service *mgr.Service, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err := service.Query()
+		if err == nil && status.State == svc.Stopped {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// waitServiceRunning polls until the service reports Running or the budget runs out.
+//
+// Running is the state that means the named pipe exists. Reporting a successful install
+// before it is reached would hand the caller a service it cannot talk to.
+func waitServiceRunning(service *mgr.Service, timeout time.Duration) (svc.State, bool) {
+	deadline := time.Now().Add(timeout)
+	var last svc.State
+	for {
+		status, err := service.Query()
+		if err == nil {
+			last = status.State
+			if status.State == svc.Running {
+				return status.State, true
+			}
+			if status.State == svc.Stopped {
+				return status.State, false
+			}
+		}
+		if time.Now().After(deadline) {
+			return last, false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// waitServiceGone polls until the name no longer opens, which is how a delete finishes.
+func waitServiceGone(manager *mgr.Mgr, name string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for {
+		service, err := manager.OpenService(name)
+		if err != nil {
+			return
+		}
+		service.Close()
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
 
 // NewSCMBackend returns a backend that talks to the Service Control Manager.
 //
@@ -43,13 +104,20 @@ func (scmBackend) Install(opts InstallOptions) error {
 	}
 	defer manager.Disconnect()
 
-	// An existing registration is reused rather than refused: reinstalling after an
-	// update should replace the path, not fail because the name is taken.
+	// An existing registration is replaced: reinstalling after an update has to replace
+	// the path, and the old service has to be stopped and gone before the name is free.
 	if existing, err := manager.OpenService(ServiceName); err == nil {
-		defer existing.Close()
-		if err := existing.Delete(); err != nil {
-			return fmt.Errorf("service: remove the previous registration: %w", err)
+		if status, queryErr := existing.Query(); queryErr == nil && status.State != svc.Stopped {
+			_, _ = existing.Control(svc.Stop)
+			waitServiceStopped(existing, 5*time.Second)
 		}
+		delErr := existing.Delete()
+		existing.Close()
+		if delErr != nil {
+			return fmt.Errorf("service: remove the previous registration: %w", delErr)
+		}
+		// Delete is asynchronous: the name stays taken until the SCM finishes with it.
+		waitServiceGone(manager, ServiceName, 3*time.Second)
 	}
 
 	service, err := manager.CreateService(
@@ -58,7 +126,9 @@ func (scmBackend) Install(opts InstallOptions) error {
 		mgr.Config{
 			DisplayName: DisplayName,
 			Description: "Runs Vane's TUN engine with the rights a TUN device needs.",
-			StartType:   mgr.StartManual,
+			// Automatic: a TUN client that only started on demand would come back
+			// after a reboot with no pipe, which is a proxy nobody can use.
+			StartType: mgr.StartAutomatic,
 		},
 		// The SID is passed through because the SCM starts the service as LocalSystem.
 		// Without it, the service would resolve its own SID, build the pipe's ACL for
@@ -69,6 +139,19 @@ func (scmBackend) Install(opts InstallOptions) error {
 		return fmt.Errorf("service: create the service: %w", err)
 	}
 	defer service.Close()
+
+	// Started now rather than left to the first TUN request: the install is what the
+	// user approved, and a service that exists but is not running has no pipe to
+	// preflight against.
+	if err := service.Start(); err != nil {
+		return fmt.Errorf("service: start the service: %w", err)
+	}
+	if state, ok := waitServiceRunning(service, 5*time.Second); !ok {
+		if state == svc.Stopped {
+			return errors.New("service: the service stopped immediately after it was started")
+		}
+		return fmt.Errorf("service: the service did not reach the running state (last state %d)", state)
+	}
 
 	_ = opts.Version // The version is in the executable's own banner; the SCM has no field.
 	return nil
@@ -94,6 +177,7 @@ func (scmBackend) Uninstall() error {
 	status, err := service.Query()
 	if err == nil && status.State != svc.Stopped {
 		_, _ = service.Control(svc.Stop)
+		waitServiceStopped(service, 5*time.Second)
 	}
 	if err := service.Delete(); err != nil {
 		return fmt.Errorf("service: delete the service: %w", err)

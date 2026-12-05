@@ -95,6 +95,15 @@ type App struct {
 	mu sync.RWMutex
 	// controller is the running engine's client, nil when it is not running.
 	controller *engine.Controller
+	// activeDriver owns the running engine, or nil when a.driver does. A TUN run is
+	// served by the elevated service and a system-proxy run by a local process, so the
+	// driver in use is a fact about the current engine rather than about the app: a
+	// reload, a restart and a shutdown all have to reach whichever one started it.
+	activeDriver engine.Driver
+	// serviceDriverFactory builds the elevated driver. Nil means the real one, which is
+	// what production wants; a test supplies its own so a driver switch needs no
+	// service installed and no pipe.
+	serviceDriverFactory func() engine.Driver
 	// controllerAddr and controllerSecret are kept here rather than read back from
 	// runtime.json, so a reload can reuse the same handshake and a snapshot is
 	// never built from a file.
@@ -400,8 +409,8 @@ func (a *App) startEngine(ctx context.Context) error {
 	// service and no executable: its driver links mihomo into the process, so there is
 	// nothing to choose between.
 	driver := a.driver
-	if a.opts.Driver == nil && local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN && !a.opts.NoSystemProxy {
-		driver = service.NewServiceDriver(a.opts.Version)
+	if a.useServiceDriver(local) {
+		driver = a.newServiceDriver()
 	}
 
 	info, err := driver.Start(ctx, engine.RunConfig{
@@ -423,6 +432,7 @@ func (a *App) startEngine(ctx context.Context) error {
 	a.controller = engine.NewController(info.ControllerEndpoint, info.ControllerSecret)
 	a.controllerAddr = info.ControllerEndpoint
 	a.controllerSecret = info.ControllerSecret
+	a.activeDriver = driver
 	a.compileResult = res
 	a.engineErr = ""
 	a.mu.Unlock()
@@ -1034,28 +1044,106 @@ func entryDetail(status api.EntryStatus, port int, errText string) string {
 
 // --- mutations --------------------------------------------------------------
 
-// SetTakeover turns takeover on or off.
-func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
-	local := a.store.Local()
-	if method != "" {
-		local.TakeoverMethod = method
+// useServiceDriver reports whether the current settings ask for the elevated service.
+//
+// A caller-supplied driver wins over everything: Android links mihomo into the app, so
+// there is nothing to choose between. A --no-system-proxy run never uses it either, so a
+// development run cannot install a TUN device behind the user's back.
+func (a *App) useServiceDriver(local config.LocalConfig) bool {
+	return a.opts.Driver == nil && !a.isAndroid() &&
+		local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN &&
+		!a.opts.NoSystemProxy
+}
+
+// newServiceDriver builds the elevated driver, through the test seam when there is one.
+func (a *App) newServiceDriver() engine.Driver {
+	if a.serviceDriverFactory != nil {
+		return a.serviceDriverFactory()
 	}
-	if local.TakeoverMethod == "" {
-		local.TakeoverMethod = config.TakeoverSystemProxy
+	return service.NewServiceDriver(a.opts.Version)
+}
+
+// currentDriver is the driver that owns the running engine.
+//
+// Nil activeDriver means the engine has not been started yet, or the local driver started
+// it. Reading it matters after a takeover switch: a reload sent to the driver that is no
+// longer running would either fail or, worse, talk to a dead engine.
+func (a *App) currentDriver() engine.Driver {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.activeDriver != nil {
+		return a.activeDriver
+	}
+	return a.driver
+}
+
+// stopActiveEngine stops whichever driver owns the engine and forgets the handshake.
+func (a *App) stopActiveEngine(ctx context.Context) error {
+	a.mu.RLock()
+	driver := a.activeDriver
+	if driver == nil {
+		driver = a.driver
+	}
+	running := a.controller != nil
+	a.mu.RUnlock()
+
+	if running {
+		if err := driver.Stop(ctx); err != nil && !errors.Is(err, engine.ErrNotRunning) {
+			return err
+		}
+	}
+
+	a.mu.Lock()
+	a.controller = nil
+	a.controllerAddr = ""
+	a.controllerSecret = ""
+	a.activeDriver = nil
+	a.mu.Unlock()
+	return nil
+}
+
+// SetTakeover turns takeover on or off.
+//
+// Switching the method is not a config edit: a system-proxy run and a TUN run are served
+// by different drivers, so the engine is stopped and started again. That is why the order
+// below is the safety property, not an implementation detail:
+//
+//  1. the service is preflighted before anything is stopped, so a machine without it is
+//     refused while its traffic is still flowing;
+//  2. a failed start rolls back to the previous method and restarts the previous driver,
+//     so a TUN attempt that cannot come up leaves the machine where it was;
+//  3. the system proxy is released only after the TUN engine is up, and re-acquired only
+//     when the system proxy is the method being entered.
+func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
+	prevLocal := a.store.Local()
+	targetMethod := method
+	if targetMethod == "" {
+		targetMethod = prevLocal.TakeoverMethod
+	}
+	if targetMethod == "" {
+		targetMethod = config.TakeoverSystemProxy
 	}
 	if a.isAndroid() {
 		// An Android client cannot choose a method: there is one, and it is the VPN.
 		// Coercing here rather than refusing keeps a settings page written against the
 		// shared contract usable on the phone.
-		method = config.TakeoverTUN
-		local.TakeoverMethod = config.TakeoverTUN
+		targetMethod = config.TakeoverTUN
+	}
+
+	nextLocal := prevLocal
+	nextLocal.TakeoverEnabled = enabled
+	nextLocal.TakeoverMethod = targetMethod
+
+	prevUseService := a.useServiceDriver(prevLocal)
+	nextUseService := a.useServiceDriver(nextLocal)
+
+	if prevUseService != nextUseService {
+		return a.switchTakeoverDriver(enabled, prevLocal, nextLocal)
 	}
 
 	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
 		c.TakeoverEnabled = enabled
-		if method != "" {
-			c.TakeoverMethod = method
-		}
+		c.TakeoverMethod = targetMethod
 		return nil
 	}); err != nil {
 		return err
@@ -1068,12 +1156,18 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 		a.syncDevNet(context.Background())
 	}
 
-	if enabled && local.TakeoverMethod == config.TakeoverSystemProxy && !a.opts.NoSystemProxy {
+	holdSystemProxy := enabled && targetMethod == config.TakeoverSystemProxy && !a.opts.NoSystemProxy
+	if holdSystemProxy {
 		if err := a.proxy.Enable(nil); err != nil {
 			return err
 		}
 	}
-	if !enabled && !a.opts.NoSystemProxy {
+	// A TUN run does not need the registry, and leaving it pointed at Vane's mixed port
+	// would add a second interception path nobody asked for. Only a run that was holding
+	// the proxy is released: a machine Vane never held keeps whatever it had.
+	wasHoldingProxy := prevLocal.TakeoverEnabled &&
+		prevLocal.TakeoverMethod == config.TakeoverSystemProxy && !a.opts.NoSystemProxy
+	if (!enabled || (targetMethod == config.TakeoverTUN && wasHoldingProxy)) && !a.opts.NoSystemProxy {
 		if err := a.proxy.Disable(); err != nil {
 			a.opts.Log.Printf("disable system proxy: %v", err)
 		}
@@ -1085,6 +1179,108 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 	}
 	a.broadcastSnapshot()
 	return nil
+}
+
+// switchTakeoverDriver moves the engine between the local process and the elevated service.
+//
+// Both directions are the same three steps in a different order: stop the driver that owns
+// the engine, start the one the new method wants, and only then move the system proxy. The
+// order is what keeps a failure from leaving the machine with no interception at all.
+func (a *App) switchTakeoverDriver(enabled bool, prevLocal, nextLocal config.LocalConfig) error {
+	enteringService := a.useServiceDriver(nextLocal)
+
+	if enteringService {
+		// Preflight before anything is stopped: a machine without the service gets a
+		// clear refusal while its traffic still flows through the old driver.
+		if err := service.Ping(a.serviceCaller); err != nil {
+			return fmt.Errorf("app: the elevated service is not ready for TUN: %w", err)
+		}
+	}
+
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = enabled
+		c.TakeoverMethod = nextLocal.TakeoverMethod
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if enabled {
+		a.syncDevNet(context.Background())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if err := a.stopActiveEngine(ctx); err != nil {
+		a.restoreTakeover(prevLocal)
+		a.broadcastSnapshot()
+		return fmt.Errorf("app: stop the engine before switching takeover: %w", err)
+	}
+
+	if err := a.startEngine(ctx); err != nil {
+		if enteringService {
+			// The TUN engine could not come up. The previous method is restored and its
+			// engine restarted, so the machine ends where it started rather than with no
+			// proxy at all.
+			a.restoreTakeover(prevLocal)
+			rollbackErr := a.startEngine(ctx)
+			if rollbackErr != nil {
+				a.setEngineErr(rollbackErr)
+				a.opts.Log.Printf("rollback engine did not start: %v", rollbackErr)
+			} else {
+				a.setEngineErr(nil)
+			}
+			if prevLocal.TakeoverEnabled && prevLocal.TakeoverMethod == config.TakeoverSystemProxy && !a.opts.NoSystemProxy {
+				if proxyErr := a.proxy.Enable(nil); proxyErr != nil {
+					a.opts.Log.Printf("rollback system proxy: %v", proxyErr)
+				}
+			}
+			a.broadcastSnapshot()
+			return fmt.Errorf("app: start the elevated TUN engine: %w", err)
+		}
+		a.setEngineErr(err)
+		a.broadcastSnapshot()
+		return err
+	}
+
+	if enteringService {
+		// The TUN engine owns the machine's traffic now; the registry entry would be a
+		// second path that Vane no longer needs.
+		if !a.opts.NoSystemProxy {
+			if err := a.proxy.Disable(); err != nil {
+				a.opts.Log.Printf("disable system proxy for a TUN run: %v", err)
+			}
+		}
+		a.broadcastSnapshot()
+		return nil
+	}
+
+	acquireSystemProxy := enabled && nextLocal.TakeoverMethod == config.TakeoverSystemProxy && !a.opts.NoSystemProxy
+	if acquireSystemProxy {
+		if err := a.proxy.Enable(nil); err != nil {
+			a.broadcastSnapshot()
+			return err
+		}
+	}
+	if !enabled && !a.opts.NoSystemProxy {
+		if err := a.proxy.Disable(); err != nil {
+			a.opts.Log.Printf("disable system proxy: %v", err)
+		}
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// restoreTakeover puts the previous method back after a switch failed.
+func (a *App) restoreTakeover(prevLocal config.LocalConfig) {
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = prevLocal.TakeoverEnabled
+		c.TakeoverMethod = prevLocal.TakeoverMethod
+		return nil
+	}); err != nil {
+		a.opts.Log.Printf("restore the takeover settings: %v", err)
+	}
 }
 
 // Repair re-points the system proxy at Vane.
@@ -1389,7 +1585,7 @@ func (a *App) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := a.driver.Reload(ctx, res.ConfigYAML); err != nil {
+	if err := a.currentDriver().Reload(ctx, res.ConfigYAML); err != nil {
 		return err
 	}
 	a.mu.Lock()
@@ -1435,14 +1631,9 @@ func (a *App) RestartEngine(ctx context.Context) error {
 	a.mu.RUnlock()
 
 	if controller != nil {
-		if err := a.driver.Stop(ctx); err != nil && !errors.Is(err, engine.ErrNotRunning) {
+		if err := a.stopActiveEngine(ctx); err != nil {
 			return fmt.Errorf("app: stop the engine for a restart: %w", err)
 		}
-		a.mu.Lock()
-		a.controller = nil
-		a.controllerAddr = ""
-		a.controllerSecret = ""
-		a.mu.Unlock()
 	}
 
 	if err := a.startEngine(ctx); err != nil {
@@ -1511,7 +1702,11 @@ func (a *App) Shutdown(ctx context.Context) error {
 				err = proxyErr
 			}
 		}
-		if stopErr := a.driver.Stop(ctx); stopErr != nil && err == nil {
+		// The driver that owns the engine is the one that has to stop it: a TUN run is
+		// served by the elevated service, and stopping the local driver instead would
+		// leave the TUN engine running with the machine's proxy already restored.
+		stopDriver := a.currentDriver()
+		if stopErr := stopDriver.Stop(ctx); stopErr != nil && err == nil {
 			err = stopErr
 		}
 		if removeErr := runtimeinfo.Remove(a.opts.DataDir); removeErr != nil && err == nil {
@@ -1536,9 +1731,17 @@ func rate(previous, current int64, elapsed time.Duration) int64 {
 	return int64(float64(delta) / elapsed.Seconds())
 }
 
-// engineMode maps a takeover method onto the engine's own mode. A TUN run and a
-// system-proxy run both use rule mode; the distinction lives in the config.
-func engineMode(config.TakeoverMethod) engine.Mode { return engine.ModeSystemProxy }
+// engineMode maps a takeover method onto the engine's own mode.
+//
+// The mode is not cosmetic: the elevated service refuses anything but TUN, and a TUN config
+// handed to a driver that thinks it is a system proxy is a device nobody asked for. So the
+// two are told apart here, once, and every driver reads the answer off the run config.
+func engineMode(method config.TakeoverMethod) engine.Mode {
+	if method == config.TakeoverTUN {
+		return engine.ModeTUN
+	}
+	return engine.ModeSystemProxy
+}
 
 // randomToken is a fresh secret for one run, so a stale runtime.json cannot be
 // reused.

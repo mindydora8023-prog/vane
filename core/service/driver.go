@@ -101,8 +101,16 @@ type ServiceDriver struct {
 
 // NewServiceDriver returns a driver that talks over the pipe.
 func NewServiceDriver(version string) *ServiceDriver {
+	return NewServiceDriverWithCaller(version, PipeCaller{})
+}
+
+// NewServiceDriverWithCaller returns a driver over a caller the caller supplies.
+//
+// The point is the caller, not the version: a test needs the driver's own translation
+// (mode check, request shape, error mapping) without a pipe or a service behind it.
+func NewServiceDriverWithCaller(version string, caller Caller) *ServiceDriver {
 	return &ServiceDriver{
-		Caller:    PipeCaller{},
+		Caller:    caller,
 		Version:   version,
 		callerPID: uint32(osGetpid()),
 	}
