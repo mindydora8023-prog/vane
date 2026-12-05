@@ -164,6 +164,12 @@ func BuildRouteFilter(g config.RouteGroupSpec) (*NodeFilter, error) {
 	switch g.SelectionMode {
 	case config.SelectionInclude:
 		include = anchoredNodeRegex(g.SelectedNodes)
+		if include == "" {
+			// "只选" with nothing ticked means "select nothing", not "select all".
+			// Go's regexp has no lookahead, so this is the one expression that can
+			// never match any node name: a word boundary followed by a non-boundary.
+			include = neverMatchRegex
+		}
 		exclude = advExc
 	case config.SelectionExclude:
 		include = advInc
@@ -190,6 +196,11 @@ func BuildRouteFilter(g config.RouteGroupSpec) (*NodeFilter, error) {
 	}
 	return f, nil
 }
+
+// neverMatchRegex matches no input at all. RE2 (which Go and mihomo both use) has
+// no lookahead, so a boundary immediately followed by a non-boundary is the reliable
+// never-true expression.
+const neverMatchRegex = `\b\B`
 
 // anchoredNodeRegex turns exact node names into `^(A|B)$` with each name escaped,
 // so a name is matched literally and only in full.

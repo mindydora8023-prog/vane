@@ -246,6 +246,41 @@ func TestCompileSelectionExcludeUsesAnchoredExclude(t *testing.T) {
 	runMihomoTest(t, in, res)
 }
 
+func TestSelectionIncludeEmptyMatchesNothing(t *testing.T) {
+	// "只选" with nothing ticked selects nothing - not everything. The expression has
+	// to be one Go/mihomo's RE2 engine accepts and that never matches.
+	f, err := BuildRouteFilter(config.RouteGroupSpec{
+		SelectionMode: config.SelectionInclude,
+	})
+	if err != nil {
+		t.Fatalf("BuildRouteFilter: %v", err)
+	}
+	if f.Include == "" {
+		t.Fatal("an empty include selection produced no filter, so it would select every node")
+	}
+	for _, name := range []string{"HK-01 · filt", "", "x"} {
+		if f.Matches(name) {
+			t.Errorf("empty include selection matched %q", name)
+		}
+	}
+}
+
+func TestCompileEmptyIncludeSelectionStillLoads(t *testing.T) {
+	// With the pool unknown the compiler cannot fall back by counting, so the
+	// never-match filter reaches mihomo itself. It must still be a valid config.
+	in := baseInput(t)
+	for i := range in.Shared.RouteGroups {
+		if in.Shared.RouteGroups[i].ID == config.GroupAI {
+			in.Shared.RouteGroups[i].SelectionMode = config.SelectionInclude
+		}
+	}
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	runMihomoTest(t, in, res)
+}
+
 func TestCompileSelectionAllStaleFallsBack(t *testing.T) {
 	in := providerInputWithNodes(t, []string{"HK-01", "HK-02"})
 	for i := range in.Shared.RouteGroups {
