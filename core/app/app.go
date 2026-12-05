@@ -393,6 +393,7 @@ func (a *App) startEngine(ctx context.Context) error {
 		ProviderNodes:     providerNodes,
 		DevNet:            devnetOverlay,
 		TUNFileDescriptor: a.tunFileDescriptor(),
+		Platform:          a.opts.Platform,
 	})
 	if err != nil {
 		return err
@@ -1581,6 +1582,7 @@ func (a *App) reload(ctx context.Context) error {
 		ProviderNodes:     providerNodes,
 		DevNet:            devnetOverlay,
 		TUNFileDescriptor: a.tunFileDescriptor(),
+		Platform:          a.opts.Platform,
 	})
 	if err != nil {
 		return err

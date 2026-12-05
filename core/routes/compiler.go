@@ -43,6 +43,59 @@ func RuleSetProviderName(id string) string { return "rs-" + id }
 // network that reports no resolvers at all - which is common on a captive-portal wifi.
 var androidNameservers = []string{"system", "223.5.5.5", "119.29.29.29"}
 
+// domesticDoH are the encrypted domestic resolvers Vane resolves through.
+//
+// Both are reachable from inside the country, so a query never depends on the tunnel
+// that is being built. The proxy servers' own names go through the same two for the
+// same reason: resolving them cannot need the proxy it is resolving for.
+var domesticDoH = []string{"https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"}
+
+// domesticBootstrap are the plain-IP resolvers that resolve the DoH hosts themselves.
+//
+// A DoH endpoint's own name is the one query that cannot be answered over DoH, so this
+// list is the floor: pure IPs, no names, nothing to resolve recursively.
+var domesticBootstrap = []string{"223.5.5.5", "119.29.29.29"}
+
+// dohHosts pins the DoH endpoint names to their operators' own addresses.
+//
+// Without this the bootstrap resolver would have to answer for the DoH host, which is
+// the recursion this config exists to avoid: a bootstrap that needs a name lookup is a
+// bootstrap that can fail on the network the proxy is meant to fix.
+var dohHosts = map[string][]string{
+	"dns.alidns.com": {"223.5.5.5", "223.6.6.6"},
+	"doh.pub":        {"1.12.12.12", "120.53.53.53"},
+}
+
+// tailscaleMagicDNS is the address of Tailscale's local resolver.
+//
+// 100.100.100.100 is MagicDNS itself, answered by the client on this machine. A *.ts.net
+// name sent to a domestic DoH would come back NXDOMAIN: only the tailnet knows its own
+// names, so those queries have to bypass every rule and go straight there.
+const tailscaleMagicDNS = "100.100.100.100"
+
+// tailscaleSuffix is the MagicDNS zone every tailnet uses.
+//
+// The bare zone rather than an actual suffix: a tailnet's suffix is per-user, and a
+// policy keyed on "+.ts.net" covers every one of them without a live read.
+const tailscaleSuffix = "+.ts.net"
+
+// subscriptionExcludeFilter matches the information lines a subscription ships beside
+// its nodes: remaining traffic, plan expiry, the provider's own website.
+//
+// It is deliberately narrow. Every pattern is a phrase an operator prints in a banner;
+// nothing here matches a node's name pattern, because excluding a real node would be a
+// silent loss of capacity. Only a subscription carries these lines - a pasted node or a
+// local file is the user's own text, so the filter is never applied to those.
+const subscriptionExcludeFilter = `剩[余餘]流量|流量剩[余餘]|已用流量|[总總]流量|套餐到期|到期[时時][间間]|[过過]期[时時][间間]|有效期|下次重置|重置剩[余餘]|流量重置|官[网網]|官方[网網]站|最新[网網]址|[备備]用[网網]址|[发發][布佈][页頁]|(?i:traffic|expire|remaining)\s*[:：]`
+
+// autoTolerance is how much worse the current node may measure before a url-test group
+// switches away from it, in milliseconds.
+//
+// Zero means "any improvement wins", which on a real network means the group flips
+// between two nodes every test interval and every connection in flight rides a new one.
+// 50ms is above measurement noise and below anything a user would feel.
+const autoTolerance = 50
+
 // CompileInput is everything needed to build a runtime config.
 type CompileInput struct {
 	// Shared is the synced configuration: providers, groups, rules, rule sets.
@@ -84,6 +137,13 @@ type CompileInput struct {
 	// handed, with auto-route and strict-route off because Android owns the routing
 	// table and would reject both. Zero keeps the Windows path unchanged.
 	TUNFileDescriptor int
+	// Platform names the platform this config is for: "windows" or "android".
+	//
+	// It matters because the two have opposite power budgets. A desktop may probe a
+	// connection every 15 seconds to keep a NAT from forgetting it; a phone doing that
+	// wakes the radio on a schedule for no reason the battery can afford. Empty means
+	// desktop, which is what every caller but the Android bridge wants.
+	Platform string
 }
 
 // GroupPlan is what the compiler did for one route group, for the UI to show.
@@ -131,6 +191,10 @@ type outbound struct {
 	// EmptyFallback keeps a group of zero nodes from being an error. DIRECT is
 	// honest when nothing is locked; REJECT when the user asked for a lock.
 	EmptyFallback string `yaml:"empty-fallback,omitempty"`
+	// Tolerance is how much worse the current node may measure before a url-test group
+	// switches away from it, in milliseconds. It is written on url-test groups only:
+	// a selector does not measure anything, and a fallback group's order is the user's.
+	Tolerance int `yaml:"tolerance,omitempty"`
 }
 
 type dnsConfig struct {
@@ -140,7 +204,14 @@ type dnsConfig struct {
 	FakeIPRange   string   `yaml:"fake-ip-range,omitempty"`
 	DefaultServer []string `yaml:"default-nameserver,omitempty"`
 	Nameserver    []string `yaml:"nameserver,omitempty"`
-	Fallback      []string `yaml:"fallback,omitempty"`
+	// UseHosts and UseSystemHosts let the hosts table below answer the DoH endpoints'
+	// own names, which is what keeps bootstrap from becoming a recursive lookup.
+	UseHosts       bool `yaml:"use-hosts,omitempty"`
+	UseSystemHosts bool `yaml:"use-system-hosts,omitempty"`
+	// NameServerPolicy sends a name straight to a chosen resolver regardless of rules.
+	// MagicDNS needs it: a tailnet's names are answered only by the tailnet's own
+	// resolver, and a domestic DoH would answer NXDOMAIN for all of them.
+	NameServerPolicy map[string][]string `yaml:"nameserver-policy,omitempty"`
 	// FakeIPFilter keeps local names out of the fake-IP pool. A printer's name that
 	// resolved to 198.18.x.x would be unreachable, and it is the most common way a
 	// proxy breaks a home network.
@@ -152,6 +223,29 @@ type dnsConfig struct {
 	// respect-rules without it: a rule-based query must not need the tunnel that is
 	// not up yet to find the node that would bring it up.
 	ProxyServerNameserver []string `yaml:"proxy-server-nameserver,omitempty"`
+}
+
+// snifferProtocolConfig is the port list one protocol is sniffed on.
+type snifferProtocolConfig struct {
+	Ports []string `yaml:"ports,omitempty"`
+}
+
+// snifferConfig recovers the real hostname of a connection that arrived as an address.
+//
+// Without it a rule that matches on a domain never fires for a client that resolved the
+// name itself, which is the normal case behind a system proxy: the browser looks up the
+// name, then asks the proxy for the address.
+type snifferConfig struct {
+	Enable          bool `yaml:"enable"`
+	ForceDnsMapping bool `yaml:"force-dns-mapping"`
+	ParsePureIP     bool `yaml:"parse-pure-ip"`
+	// OverrideDest stays off. Rewriting the destination to the sniffed name would send a
+	// request to whatever a middlebox put in the SNI, and it is what makes sniffing
+	// break a connection that was working.
+	OverrideDest   bool                             `yaml:"override-destination"`
+	SkipDomain     []string                         `yaml:"skip-domain,omitempty"`
+	SkipDstAddress []string                         `yaml:"skip-dst-address,omitempty"`
+	Sniff          map[string]snifferProtocolConfig `yaml:"sniff,omitempty"`
 }
 
 type tunConfig struct {
@@ -185,16 +279,25 @@ type runtimeConfig struct {
 	IPv6      bool   `yaml:"ipv6"`
 	// Offline by construction: rule providers are files and the country database
 	// beside the app is the one used, so nothing fetches at startup.
-	GeodataMode     bool       `yaml:"geodata-mode"`
-	GeoAutoUpdate   bool       `yaml:"geo-auto-update"`
-	FindProcessMode string     `yaml:"find-process-mode"`
-	UnifiedDelay    bool       `yaml:"unified-delay"`
-	TCPConcurrent   bool       `yaml:"tcp-concurrent"`
-	ExternalControl string     `yaml:"external-controller"`
-	Secret          string     `yaml:"secret"`
-	Profile         profile    `yaml:"profile"`
-	DNS             dnsConfig  `yaml:"dns"`
-	TUN             *tunConfig `yaml:"tun,omitempty"`
+	GeodataMode     bool   `yaml:"geodata-mode"`
+	GeoAutoUpdate   bool   `yaml:"geo-auto-update"`
+	FindProcessMode string `yaml:"find-process-mode"`
+	UnifiedDelay    bool   `yaml:"unified-delay"`
+	TCPConcurrent   bool   `yaml:"tcp-concurrent"`
+	// Keep-alive is written explicitly for both platforms rather than left to mihomo's
+	// default. A desktop wants a probe inside a NAT's idle window; a phone wants the
+	// radio asleep, so the interval is disabled there instead of being tuned.
+	KeepAliveIdle     int  `yaml:"keep-alive-idle,omitempty"`
+	KeepAliveInterval int  `yaml:"keep-alive-interval,omitempty"`
+	DisableKeepAlive  bool `yaml:"disable-keep-alive"`
+	// Hosts answers for the DoH endpoints' own names, so bootstrap never recurses.
+	Hosts           map[string][]string `yaml:"hosts,omitempty"`
+	Sniffer         *snifferConfig      `yaml:"sniffer,omitempty"`
+	ExternalControl string              `yaml:"external-controller"`
+	Secret          string              `yaml:"secret"`
+	Profile         profile             `yaml:"profile"`
+	DNS             dnsConfig           `yaml:"dns"`
+	TUN             *tunConfig          `yaml:"tun,omitempty"`
 
 	Proxies     []map[string]any `yaml:"proxies,omitempty"`
 	ProxyGroups []outbound       `yaml:"proxy-groups"`
@@ -239,35 +342,56 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		GeoAutoUpdate:   false,
 		FindProcessMode: "always",
 		UnifiedDelay:    true,
-		TCPConcurrent:   false,
+		// Concurrent dialling races the resolved addresses, which turns one unreachable
+		// family into a fast fallback instead of a full timeout before the working one.
+		TCPConcurrent:   true,
+		Hosts:           dohHosts,
 		ExternalControl: in.ControllerAddr,
 		Secret:          in.ControllerSecret,
 		Profile:         profile{StoreSelected: true, StoreFakeIP: true},
 		DNS: dnsConfig{
-			Enable:        true,
-			IPv6:          false,
-			EnhancedMode:  "fake-ip",
-			FakeIPRange:   "198.18.0.1/16",
-			DefaultServer: []string{"223.5.5.5", "119.29.29.29"},
-			Nameserver:    []string{"https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"},
-			Fallback:      []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
-			// A proxy server's own name has to resolve before anything can be
-			// proxied through it, and that lookup cannot use the rules or the
-			// fallback: the rules would send it to the tunnel that is not up yet,
-			// and the fallback (1.1.1.1, 8.8.8.8) is exactly what is unreachable on
-			// a network where a proxy is needed at all. Left unset, mihomo resolves
-			// node hostnames through nameserver-then-fallback, discards the domestic
-			// answer as "not foreign" and dials 1.1.1.1 direct, which times out at
-			// five seconds with nothing in the log but "dns resolve failed".
+			Enable:         true,
+			IPv6:           false,
+			EnhancedMode:   "fake-ip",
+			FakeIPRange:    "198.18.0.1/16",
+			DefaultServer:  domesticBootstrap,
+			Nameserver:     domesticDoH,
+			UseHosts:       true,
+			UseSystemHosts: true,
+			NameServerPolicy: map[string][]string{
+				tailscaleSuffix: {tailscaleMagicDNS},
+			},
+			// No fallback list, on purpose. A fallback exists to ask a foreign resolver
+			// when the domestic answer looks local, and on a machine that needs a proxy
+			// those resolvers are exactly the ones that cannot be reached: the query
+			// waits out a five-second timeout and the log says only "dns resolve
+			// failed". The domestic DoH beside it is reachable without the tunnel, which
+			// is the property that matters.
 			//
-			// So the domestic resolvers are set here, in the base config, for every
-			// mode - not only under TUN, which is where this used to live.
-			ProxyServerNameserver: []string{"223.5.5.5", "119.29.29.29"},
+			// A proxy server's own name has to resolve before anything can be proxied
+			// through it, and that lookup cannot use the rules: they would send it to the
+			// tunnel that is not up yet. Domestic DoH over pure IPs needs no bootstrap at
+			// all, so it is the one list used here for every mode.
+			ProxyServerNameserver: domesticDoH,
 		},
 		ProxyGroups: []outbound{},
 		Rules:       []string{},
 	}
 
+	// Keep-alive is the one setting where the two platforms want opposite things.
+	//
+	// A desktop sits behind a NAT that forgets an idle mapping, and a probe every 15
+	// seconds keeps a long-lived connection alive through it. A phone is on a radio, and
+	// the same probe wakes it on a schedule for no traffic at all: there the interval is
+	// disabled rather than tuned, and mihomo already forces that on Android.
+	if in.Platform == "android" || in.TUNFileDescriptor > 0 {
+		cfg.DisableKeepAlive = true
+	} else {
+		cfg.KeepAliveIdle = 15
+		cfg.KeepAliveInterval = 15
+	}
+
+	cfg.Sniffer = buildSniffer(in.DevNet)
 	// A TUN block on a machine that cannot provide a device makes the whole
 	// config fail to load, so it is written only when TUN is actually in use.
 	//
@@ -326,13 +450,16 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		// resolver, not a remote one: the LAN's own DNS is the only one that knows its
 		// names.
 		cfg.DNS.RespectRules = true
-		// mihomo rejects respect-rules without this, and the reason is sound: a proxy
-		// server's own name has to be resolved before any rule can send traffic to it,
-		// so it must be resolved directly.
-		cfg.DNS.ProxyServerNameserver = []string{"223.5.5.5", "119.29.29.29"}
+		// mihomo rejects respect-rules without a resolver for the proxy servers' own
+		// names, and the reason is sound: that name has to resolve before any rule can
+		// send traffic to it. The base config's domestic DoH is left in place - it is
+		// reachable without the tunnel, which is what a rule-based query cannot promise.
 	}
 	if len(in.DevNet.FakeIPFilter) > 0 {
-		cfg.DNS.FakeIPFilter = in.DevNet.FakeIPFilter
+		// The overlay's own entries, plus the tailnet zone: a MagicDNS name that was
+		// assigned a fake address would be unreachable for as long as the fake answer was
+		// cached, and that outlives a Vane restart.
+		cfg.DNS.FakeIPFilter = fakeIPFilterFor(in.DevNet.FakeIPFilter)
 	}
 
 	// A provider's own routing replaces Vane's, and only one can be in use. If it
@@ -634,6 +761,10 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 
 	auto := common
 	auto.Name, auto.Type = OutboundAuto(g.ID), "url-test"
+	// A group that re-picks on any improvement flips between two nodes on measurement
+	// noise, and every connection in flight rides a node the user did not choose. The
+	// tolerance is what makes "fastest" mean "fastest by enough to matter".
+	auto.Tolerance = autoTolerance
 
 	fb := common
 	fb.Name, fb.Type = OutboundFallback(g.ID), "fallback"
@@ -734,6 +865,14 @@ func enabledProviders(in CompileInput) (map[string]any, []string, error) {
 			// where an interval would have the engine re-read it behind Vane's
 			// back.
 			entry["override"] = map[string]any{"additional-suffix": p.Suffix}
+		}
+		// Only a subscription ships banner lines beside its nodes: remaining traffic,
+		// the plan's expiry date, the operator's own site. Those parse as nodes and
+		// then fail every health check, which is how a group ends up four hundred
+		// milliseconds slower for no reason. A pasted node list or a local file is the
+		// user's own text, so it is never filtered.
+		if p.Kind == config.ProviderSubscription {
+			entry["exclude-filter"] = subscriptionExcludeFilter
 		}
 		out[name] = entry
 		names = append(names, name)
@@ -1061,6 +1200,7 @@ func logLevel(level string) string {
 	return "warning"
 }
 
+// contains reports whether list holds s.
 func contains(list []string, s string) bool {
 	for _, v := range list {
 		if v == s {
@@ -1068,6 +1208,89 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// fakeIPFilterFor is the overlay's filter list plus the tailnet zone, deduplicated.
+//
+// The tailnet is added whether or not one is up: a MagicDNS name that was given a fake
+// address stays wrong for as long as the answer is cached, which outlives the read that
+// could have noticed. The bare zone covers every tailnet's suffix without a live read.
+func fakeIPFilterFor(entries []string) []string {
+	return uniqueStrings(append(append([]string{}, entries...), tailscaleSuffix))
+}
+
+// uniqueStrings sorts and deduplicates, so a list's order is stable across compiles.
+func uniqueStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	sorted := append([]string{}, values...)
+	sort.Strings(sorted)
+	out := make([]string, 0, len(sorted))
+	for i, value := range sorted {
+		if i == 0 || value != sorted[i-1] {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
+// buildSniffer recovers the hostname of a connection that arrived as an address, while
+// staying out of everything that must not be touched.
+//
+// The skips are the whole safety argument. A LAN address or a tailnet peer is read by its
+// own device, not by a TLS handshake a sniffer can parse, and an SNI rewrite there would
+// be a connection to a machine that is not there. The DevNet overlay supplies both lists
+// so one source of truth decides what "the machine's own network" means.
+func buildSniffer(overlay devnet.Overlay) *snifferConfig {
+	skipDomain := []string{
+		tailscaleSuffix,
+		"+.local",
+		"+.lan",
+		"+.home.arpa",
+		"+.mshome.net",
+		"localhost",
+		// An Apple push connection is one long-lived TLS session to a name the
+		// client already knows; sniffing it gains nothing and its hostname is not a
+		// routing decision.
+		"+.push.apple.com",
+		// Xiaomi's device cloud, which resolves through its own names and would be
+		// rewritten to them for no benefit.
+		"Mijia Cloud",
+	}
+	skipDomain = append(skipDomain, overlay.FakeIPFilter...)
+
+	skipDst := []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"100.64.0.0/10",
+		"127.0.0.0/8",
+		"224.0.0.0/4",
+		"::1/128",
+		"fc00::/7",
+		"fe80::/10",
+		"ff00::/8",
+		"fd7a:115c:a1e0::/48",
+	}
+	skipDst = append(skipDst, overlay.TunExclude...)
+
+	return &snifferConfig{
+		Enable:          true,
+		ForceDnsMapping: true,
+		ParsePureIP:     true,
+		SkipDomain:      uniqueStrings(skipDomain),
+		SkipDstAddress:  uniqueStrings(skipDst),
+		Sniff: map[string]snifferProtocolConfig{
+			// Only the ports a TLS handshake or an HTTP request line actually appears
+			// on. A wider list would inspect traffic that carries neither and delay it
+			// for nothing.
+			"HTTP": {Ports: []string{"80", "8080-8880"}},
+			"TLS":  {Ports: []string{"443", "8443"}},
+			"QUIC": {Ports: []string{"443", "8443"}},
+		},
+	}
 }
 
 // copyFile copies src to dst atomically, skipping the copy when dst already has

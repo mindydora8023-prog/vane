@@ -218,9 +218,18 @@ func TestCompileAlwaysSetsProxyServerNameserver(t *testing.T) {
 	if !strings.Contains(yaml, "proxy-server-nameserver:") {
 		t.Fatalf("a system-proxy compile has no proxy-server-nameserver:\n%s", yaml)
 	}
-	for _, resolver := range []string{"223.5.5.5", "119.29.29.29"} {
+	// Domestic DoH over pure IPs: reachable without the tunnel, and no bootstrap step
+	// that could itself need the proxy.
+	for _, resolver := range []string{"https://223.5.5.5/dns-query", "https://120.53.53.53/dns-query"} {
 		if !strings.Contains(yaml, resolver) {
 			t.Errorf("the proxy-server-nameserver list is missing %s:\n%s", resolver, yaml)
+		}
+	}
+	// The unreachable fallback list is gone. A resolver that cannot be reached on the
+	// network that needs a proxy is a five-second stall, not a fallback.
+	for _, unreachable := range []string{"1.1.1.1", "8.8.8.8"} {
+		if strings.Contains(yaml, unreachable) {
+			t.Errorf("the config still names the unreachable resolver %s:\n%s", unreachable, yaml)
 		}
 	}
 	runMihomoTest(t, in, res)
