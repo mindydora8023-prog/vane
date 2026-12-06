@@ -41,10 +41,20 @@ if ($LASTEXITCODE -ne 0) {
     throw 'encoding check failed; fix the files above before building'
 }
 
+Write-Host 'checking version sync' -ForegroundColor Cyan
+& (Join-Path $PSScriptRoot 'version.ps1') -Check
+if ($LASTEXITCODE -ne 0) {
+    throw 'version check failed; run scripts\version.ps1 -Sync'
+}
+$appVersion = (& (Join-Path $PSScriptRoot 'version.ps1') -Print).Trim()
+if (-not $appVersion) {
+    throw 'failed to read version from version.json'
+}
+
 # --- 2. Go: the core and the CLI --------------------------------------------
 # Both are built with CGO off: neither links a C library, and a pure-Go binary is a
 # single file with no redistributable to place beside it.
-Write-Host 'building vane-core, vane-service and vane' -ForegroundColor Cyan
+Write-Host "building vane-core, vane-service and vane ($appVersion)" -ForegroundColor Cyan
 $coreOut = Join-Path $root 'desktop\src-tauri\bin\vane-core.exe'
 $svcOut = Join-Path $root 'desktop\src-tauri\bin\vane-service.exe'
 $cliOut = Join-Path $root 'resources\bin\vane.exe'
@@ -52,13 +62,14 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $coreOut) | Out-Nu
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cliOut) | Out-Null
 
 $env:CGO_ENABLED = '0'
+$goLdFlags = "-X main.version=$appVersion"
 Push-Location (Join-Path $root 'cmd')
 try {
-    & go build -trimpath -o $coreOut ./vane-core
+    & go build -trimpath -ldflags $goLdFlags -o $coreOut ./vane-core
     if ($LASTEXITCODE -ne 0) { throw 'vane-core build failed' }
-    & go build -trimpath -o $svcOut ./vane-service
+    & go build -trimpath -ldflags $goLdFlags -o $svcOut ./vane-service
     if ($LASTEXITCODE -ne 0) { throw 'vane-service build failed' }
-    & go build -trimpath -o $cliOut ./vane
+    & go build -trimpath -ldflags $goLdFlags -o $cliOut ./vane
     if ($LASTEXITCODE -ne 0) { throw 'vane CLI build failed' }
 }
 finally {

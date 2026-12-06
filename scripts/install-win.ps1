@@ -117,15 +117,25 @@ foreach ($item in $plan) {
 # --- write an install manifest (also a record for the SHA-256 check) ----------
 $commit = 'unknown'
 try { $commit = (& git -C $repoRoot rev-parse --short HEAD 2>$null) } catch {}
+$appVersion = 'unknown'
+$versionFile = Join-Path $repoRoot 'version.json'
+if (Test-Path -LiteralPath $versionFile) {
+    try {
+        $vDoc = Get-Content -LiteralPath $versionFile -Raw | ConvertFrom-Json
+        if ($vDoc.version) { $appVersion = [string]$vDoc.version }
+    } catch {}
+}
 $manifestPath = Join-Path $dest 'install-manifest.json'
 $manifestDoc = [ordered]@{
-    product    = 'Vane'
-    commit     = $commit
-    source     = $Source
+    product     = 'Vane'
+    version     = $appVersion
+    commit      = $commit
+    source      = $Source
     installedAt = (Get-Date).ToString('o')
-    files      = $manifest
+    files       = $manifest
 }
-$manifestDoc | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding utf8
+$manifestJson = ($manifestDoc | ConvertTo-Json -Depth 5) + "`n"
+[System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding $false))
 
 # --- VaneService: report only, never elevate ---------------------------------
 $svcSource = Join-Path $Source 'vane-service.exe'

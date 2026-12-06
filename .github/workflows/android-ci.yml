@@ -96,7 +96,43 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
 
+      - name: Gate - version.json matches all manifests
+        id: version
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          manifest = json.load(open("version.json", encoding="utf-8"))
+          ver = manifest["version"]
+          code = int(manifest["androidVersionCode"])
+
+          checks = [
+              ("desktop/package.json", r'^\s*"version"\s*:\s*"([^"]+)"', ver),
+              ("desktop/src-tauri/tauri.conf.json", r'^\s*"version"\s*:\s*"([^"]+)"', ver),
+              ("desktop/src-tauri/Cargo.toml", r'^version\s*=\s*"([^"]+)"', ver),
+              ("android/app/build.gradle.kts", r'^\s*versionName\s*=\s*"([^"]+)"', ver),
+              ("android/app/build.gradle.kts", r'^\s*versionCode\s*=\s*(\d+)', str(code)),
+          ]
+          for path, pattern, expected in checks:
+              text = open(path, encoding="utf-8").read()
+              m = re.search(pattern, text, re.MULTILINE)
+              if not m or m.group(1) != expected:
+                  actual = m.group(1) if m else "<missing>"
+                  print(f"error: {path} has {actual!r}, expected {expected!r}", file=sys.stderr)
+                  sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"app_version={ver}\n")
+          print(f"version ok: {ver} (androidVersionCode={code})")
+          PY
+
       - name: Build the native bridge (arm64-v8a, 16 KB pages)
+        env:
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
         run: |
           set -euo pipefail
           NDK="${ANDROID_HOME}/ndk/27.2.12479018"
@@ -123,7 +159,7 @@ jobs:
             CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
             go build -buildmode=c-shared -trimpath \
               -tags "with_gvisor,cmfa" \
-              -ldflags="-checklinkname=0 -s -w -extldflags=-Wl,-z,max-page-size=16384,--no-undefined,--pack-dyn-relocs=android+relr" \
+              -ldflags="-checklinkname=0 -s -w -X main.Version=${APP_VERSION} -extldflags=-Wl,-z,max-page-size=16384,--no-undefined,--pack-dyn-relocs=android+relr" \
               -o ../../android/app/src/main/jniLibs/arm64-v8a/libvane_bridge.so .
 
           # c-shared emits a header beside the library. It is a build artifact, and one that
