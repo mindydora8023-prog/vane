@@ -312,7 +312,7 @@ private fun Page(
         )
         VaneTab.Routes -> RoutesScreen(
             state = state,
-            tickFlow = viewModel.tickFlow,
+            tickFlow = tickFlow,
             layoutMode = layoutMode,
             onOpen = viewModel::selectRoute,
             onReorder = viewModel::reorderRoutes,
