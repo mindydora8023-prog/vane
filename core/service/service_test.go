@@ -245,6 +245,7 @@ type fakeDriver struct {
 	starts  int
 	configs [][]byte
 	binary  string
+	workDir string
 	stopped int
 	// startErr makes Start fail, for the refusal tests.
 	startErr error
@@ -261,6 +262,7 @@ func (f *fakeDriver) Start(_ context.Context, cfg engine.RunConfig) (engine.Runn
 	f.starts++
 	f.configs = append(f.configs, cfg.ConfigBytes)
 	f.binary = cfg.BinaryPath
+	f.workDir = cfg.WorkDir
 	f.running = true
 	return engine.RunningInfo{
 		ControllerEndpoint: "127.0.0.1:4321",
@@ -774,6 +776,138 @@ func TestServeAnswersOverAConnection(t *testing.T) {
 
 	client.Close()
 	cancel()
+}
+
+func TestBuildWorkDirSDDLRestrictsToSystemAndAdmins(t *testing.T) {
+	sddl := BuildWorkDirSDDL()
+	if !strings.HasPrefix(sddl, "D:P") {
+		t.Fatalf("work dir SDDL must be protected, got %q", sddl)
+	}
+	for _, want := range []string{"(A;OICI;GA;;;SY)", "(A;OICI;GA;;;BA)"} {
+		if !strings.Contains(sddl, want) {
+			t.Errorf("work dir SDDL missing %q: %s", want, sddl)
+		}
+	}
+	for _, forbid := range []string{"BU", "WD", "AU", "IU"} {
+		if strings.Contains(sddl, forbid) {
+			t.Errorf("work dir SDDL must not grant access to %q: %s", forbid, sddl)
+		}
+	}
+}
+
+func TestSupervisorUsesServiceWorkDirAndStagesAssets(t *testing.T) {
+	svc, driver, _ := newTestSupervisor(t)
+	callerAssets := t.TempDir()
+	for _, dir := range []string{"providers", "rules", "rulesets"} {
+		if err := os.MkdirAll(filepath.Join(callerAssets, dir), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(callerAssets, "geoip.metadb"), []byte("geo"), 0o644); err != nil {
+		t.Fatalf("write geoip: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(callerAssets, "providers", "p1.yaml"), []byte("v1"), 0o644); err != nil {
+		t.Fatalf("write provider: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(callerAssets, "rules", "r1.mrs"), []byte("mrs"), 0o644); err != nil {
+		t.Fatalf("write rule: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(callerAssets, "rulesets", "rs1.txt"), []byte("rs"), 0o644); err != nil {
+		t.Fatalf("write ruleset: %v", err)
+	}
+	// Disallowed executable inside providers must not be staged.
+	if err := os.WriteFile(filepath.Join(callerAssets, "providers", "evil.exe"), []byte("mz"), 0o644); err != nil {
+		t.Fatalf("write evil.exe: %v", err)
+	}
+
+	req := tunStartRequest(1234)
+	req.WorkDir = callerAssets
+	resp := svc.Handle(context.Background(), req)
+	if !resp.OK {
+		t.Fatalf("start refused: %+v", resp)
+	}
+
+	wantWorkDir, err := ServiceWorkDir(svc.cfg.ServiceDir)
+	if err != nil {
+		t.Fatalf("ServiceWorkDir: %v", err)
+	}
+	driver.mu.Lock()
+	gotWorkDir := driver.workDir
+	driver.mu.Unlock()
+	if !strings.EqualFold(gotWorkDir, wantWorkDir) {
+		t.Fatalf("driver workDir = %q, want service-owned %q (not caller %q)", gotWorkDir, wantWorkDir, callerAssets)
+	}
+
+	if body, err := os.ReadFile(filepath.Join(wantWorkDir, "providers", "p1.yaml")); err != nil || string(body) != "v1" {
+		t.Fatalf("staged provider = %q, %v", body, err)
+	}
+	if _, err := os.Stat(filepath.Join(wantWorkDir, "providers", "evil.exe")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("evil.exe should not have been staged, err=%v", err)
+	}
+
+	// Reload refreshes staged assets from the validated source directory.
+	if err := os.WriteFile(filepath.Join(callerAssets, "providers", "p1.yaml"), []byte("v2"), 0o644); err != nil {
+		t.Fatalf("update provider: %v", err)
+	}
+	if resp := svc.Handle(context.Background(), Request{Op: OpReload, ConfigBytes: []byte("mixed-port: 17892\n")}); !resp.OK {
+		t.Fatalf("reload failed: %+v", resp)
+	}
+	if body, err := os.ReadFile(filepath.Join(wantWorkDir, "providers", "p1.yaml")); err != nil || string(body) != "v2" {
+		t.Fatalf("re-staged provider = %q, %v", body, err)
+	}
+}
+
+func TestSupervisorRefusesUnsafeWorkDir(t *testing.T) {
+	svc, driver, _ := newTestSupervisor(t)
+	cases := []string{
+		`relative\path`,
+		filepath.Join(t.TempDir(), "does-not-exist"),
+	}
+	if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+		cases = append(cases, sysRoot)
+	}
+	for _, bad := range cases {
+		req := tunStartRequest(1234)
+		req.WorkDir = bad
+		if resp := svc.Handle(context.Background(), req); resp.OK {
+			t.Fatalf("unsafe WorkDir %q should have been refused", bad)
+		}
+	}
+	if starts, _ := driver.snapshot(); starts != 0 {
+		t.Fatalf("driver started %d times for unsafe WorkDir", starts)
+	}
+}
+
+func TestServeExitsWhenContextCancelledWhileAccepting(t *testing.T) {
+	server, client := netPipe(t)
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, &singleListener{conn: server, closed: make(chan struct{})}, func(_ context.Context, req Request) Response {
+			return Response{OK: true}
+		})
+	}()
+
+	// Trigger one connection so Serve advances to the second blocking Accept(), then cancel.
+	if err := writeMessage(client, Request{Op: OpPing}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	var resp Response
+	if err := readMessage(newReader(client), &resp); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Serve stayed blocked in Accept after context cancellation")
+	}
 }
 
 // singleListener hands out one connection and then blocks until it is closed, which is

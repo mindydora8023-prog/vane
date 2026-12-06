@@ -40,6 +40,10 @@ foreach ($d in @($bin, $data)) {
 New-Item -ItemType Directory -Path $bin, $data -Force | Out-Null
 
 Step 'build'
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+    $envScript = Join-Path $RepoRoot 'scripts\env.ps1'
+    if (Test-Path $envScript) { . $envScript }
+}
 Push-Location (Join-Path $RepoRoot 'cmd')
 try {
     $env:CGO_ENABLED = '0'
@@ -144,7 +148,9 @@ if ($lockExit -ne 0) { Fail 'route lock failed' }
 $lockText = ($lockOut | Out-String)
 # Under a system proxy the lock is written but cannot be kept, so a warning is the
 # correct answer, and the absence of one would be a lie.
-if ($lockText -notmatch '接管|系统代理|TUN|VPN') {
+# Use \uXXXX escapes so Windows PowerShell 5.1 (which parses BOM-less .ps1 files
+# using the system ANSI code page) still builds the exact UTF-16 regex.
+if ($lockText -notmatch '\u63a5\u7ba1|\u7cfb\u7edf\u4ee3\u7406|TUN|VPN') {
     Fail "a lock that cannot be kept produced no warning: $lockText"
 }
 $routesAfter = (& $vane --data-dir $data --json routes) | ConvertFrom-Json

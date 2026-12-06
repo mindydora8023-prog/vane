@@ -17,6 +17,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,7 +59,8 @@ type Config struct {
 type Supervisor struct {
 	cfg Config
 
-	mu sync.Mutex
+	opMu sync.Mutex
+	mu   sync.Mutex
 	// running is the engine's current state, or nil.
 	running *engine.RunningInfo
 	// binarySHA256 is what was actually started.
@@ -68,6 +71,10 @@ type Supervisor struct {
 	stopWatch context.CancelFunc
 	// startedAt is when the current engine came up.
 	startedAt time.Time
+	// assetSourceDir is the validated read-only source directory for staged assets.
+	assetSourceDir string
+	// gen identifies each started engine instance to prevent stale caller-watch stops.
+	gen uint64
 }
 
 // NewSupervisor builds a supervisor and its defaults.
@@ -145,15 +152,55 @@ func (s *Supervisor) start(ctx context.Context, req Request) Response {
 		return Response{OK: false, Error: err.Error()}
 	}
 
+	workDir, err := ServiceWorkDir(s.cfg.ServiceDir)
+	if err != nil {
+		return Response{OK: false, Error: err.Error()}
+	}
+
+	s.opMu.Lock()
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		s.opMu.Unlock()
+		return Response{OK: false, Error: fmt.Sprintf("service: create work dir: %v", err)}
+	}
+	if reparse, err := isReparsePoint(workDir); err != nil {
+		s.opMu.Unlock()
+		return Response{OK: false, Error: fmt.Sprintf("service: inspect work dir: %v", err)}
+	} else if reparse {
+		s.opMu.Unlock()
+		return Response{OK: false, Error: "service: work directory must not be a symlink or reparse point"}
+	}
+
+	srcDir := ""
+	if strings.TrimSpace(req.WorkDir) != "" {
+		validated, err := ValidateAssetSourceDir(req.WorkDir, workDir)
+		if err != nil {
+			s.opMu.Unlock()
+			return Response{OK: false, Error: err.Error()}
+		}
+		if err := syncServiceAssets(validated, workDir); err != nil {
+			s.opMu.Unlock()
+			return Response{OK: false, Error: err.Error()}
+		}
+		srcDir = validated
+	}
+
+	if s.isRunning() {
+		if stopResp := s.stopLocked(ctx); !stopResp.OK {
+			s.opMu.Unlock()
+			return stopResp
+		}
+	}
+
 	info, err := s.cfg.Driver.Start(ctx, engine.RunConfig{
 		ConfigBytes:      req.ConfigBytes,
-		WorkDir:          req.WorkDir,
+		WorkDir:          workDir,
 		ControllerAddr:   req.ControllerAddr,
 		ControllerSecret: req.ControllerSecret,
 		Mode:             engine.ModeTUN,
 		BinaryPath:       binaryPath,
 	})
 	if err != nil {
+		s.opMu.Unlock()
 		s.setLastError(err.Error())
 		return Response{OK: false, Error: "service: engine did not start: " + err.Error()}
 	}
@@ -161,18 +208,22 @@ func (s *Supervisor) start(ctx context.Context, req Request) Response {
 	s.mu.Lock()
 	// A previous engine, if any, must not be left running beside this one.
 	previous := s.stopWatch
+	s.gen++
+	gen := s.gen
 	s.running = &info
 	s.binarySHA256 = digest
 	s.lastError = ""
 	s.startedAt = info.StartedAt
+	s.assetSourceDir = srcDir
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	s.stopWatch = cancelWatch
 	s.mu.Unlock()
+	s.opMu.Unlock()
 
 	if previous != nil {
 		previous()
 	}
-	s.watchCaller(watchCtx, req.CallerPID)
+	s.watchCaller(watchCtx, req.CallerPID, gen)
 	s.cfg.Log("service: engine started pid=%d mode=%s digest=%s", info.PID, info.Mode, shortHash(digest))
 
 	return Response{
@@ -208,7 +259,7 @@ func (s *Supervisor) resolveEngine() (binaryPath, digest string, err error) {
 //
 // The watch is tied to a context so a new engine or an explicit stop cancels it: a stale
 // watch firing on a later engine would stop something nobody asked to stop.
-func (s *Supervisor) watchCaller(ctx context.Context, callerPID uint32) {
+func (s *Supervisor) watchCaller(ctx context.Context, callerPID uint32, gen uint64) {
 	if callerPID == 0 {
 		// No caller to watch. The job object still guarantees the engine dies with this
 		// service, which is the stronger bound.
@@ -219,7 +270,9 @@ func (s *Supervisor) watchCaller(ctx context.Context, callerPID uint32) {
 		// A caller already gone is not a failure: the engine simply has no one to
 		// outlive, so it is stopped now.
 		s.cfg.Log("service: cannot watch caller %d (%v); stopping the engine", callerPID, err)
-		_ = s.stopNow(context.Background())
+		if ctx.Err() == nil {
+			_ = s.stopIfCurrent(context.Background(), gen)
+		}
 		return
 	}
 
@@ -227,7 +280,7 @@ func (s *Supervisor) watchCaller(ctx context.Context, callerPID uint32) {
 		select {
 		case <-exited:
 			s.cfg.Log("service: caller %d exited; stopping the engine", callerPID)
-			_ = s.stopNow(context.Background())
+			_ = s.stopIfCurrent(context.Background(), gen)
 		case <-ctx.Done():
 			// Superseded by a newer engine or an explicit stop.
 		}
@@ -239,8 +292,32 @@ func (s *Supervisor) reload(ctx context.Context, req Request) Response {
 	if len(req.ConfigBytes) == 0 {
 		return Response{OK: false, Error: "service: no config to reload"}
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if !s.isRunning() {
 		return Response{OK: false, Error: "service: no engine is running"}
+	}
+	s.mu.Lock()
+	srcDir := s.assetSourceDir
+	s.mu.Unlock()
+	if strings.TrimSpace(req.WorkDir) != "" {
+		srcDir = req.WorkDir
+	}
+	if srcDir != "" {
+		workDir, err := ServiceWorkDir(s.cfg.ServiceDir)
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		validated, err := ValidateAssetSourceDir(srcDir, workDir)
+		if err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		if err := syncServiceAssets(validated, workDir); err != nil {
+			return Response{OK: false, Error: err.Error()}
+		}
+		s.mu.Lock()
+		s.assetSourceDir = validated
+		s.mu.Unlock()
 	}
 	if err := s.cfg.Driver.Reload(ctx, req.ConfigBytes); err != nil {
 		return Response{OK: false, Error: "service: reload failed: " + err.Error()}
@@ -260,6 +337,12 @@ func (s *Supervisor) reload(ctx context.Context, req Request) Response {
 
 // stop ends the engine. It is not an error to stop an engine that is not running.
 func (s *Supervisor) stop(ctx context.Context) Response {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.stopLocked(ctx)
+}
+
+func (s *Supervisor) stopLocked(ctx context.Context) Response {
 	s.mu.Lock()
 	wasRunning := s.running != nil
 	cancel := s.stopWatch
@@ -279,6 +362,23 @@ func (s *Supervisor) stop(ctx context.Context) Response {
 	}
 	s.cfg.Log("service: engine stopped")
 	return Response{OK: true, Running: false, Version: s.cfg.Version}
+}
+
+// stopIfCurrent stops the engine only if gen is still the active generation.
+func (s *Supervisor) stopIfCurrent(ctx context.Context, gen uint64) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	current := s.gen == gen && s.running != nil
+	s.mu.Unlock()
+	if !current {
+		return nil
+	}
+	resp := s.stopLocked(ctx)
+	if !resp.OK {
+		return errors.New(resp.Error)
+	}
+	return nil
 }
 
 // stopNow stops the engine from a goroutine that has no caller to answer.

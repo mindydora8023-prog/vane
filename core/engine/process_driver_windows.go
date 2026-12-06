@@ -34,6 +34,7 @@ import (
 
 // ProcessDriver runs mihomo as a child process on Windows.
 type ProcessDriver struct {
+	opMu     sync.Mutex
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	job      windows.Handle
@@ -61,6 +62,9 @@ func (d *ProcessDriver) Start(ctx context.Context, cfg RunConfig) (RunningInfo, 
 	if cfg.ControllerAddr == "" || cfg.ControllerSecret == "" {
 		return RunningInfo{}, errors.New("engine: a controller address and secret are required")
 	}
+
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
 
 	d.mu.Lock()
 	if d.cmd != nil {
@@ -123,13 +127,15 @@ func (d *ProcessDriver) Start(ctx context.Context, cfg RunConfig) (RunningInfo, 
 	// create it kills the child rather than leaving it uncontrolled.
 	job, err := newKillOnCloseJob()
 	if err != nil {
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		logFile.Close()
 		return RunningInfo{}, err
 	}
 	if err := assignToJob(job, cmd); err != nil {
 		windows.CloseHandle(job)
-		cmd.Process.Kill()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		logFile.Close()
 		return RunningInfo{}, err
 	}
@@ -171,6 +177,9 @@ func (d *ProcessDriver) Start(ctx context.Context, cfg RunConfig) (RunningInfo, 
 // Reload writes the new config and asks the engine to read it, without
 // restarting it, so open connections survive.
 func (d *ProcessDriver) Reload(ctx context.Context, configBytes []byte) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
 	d.mu.Lock()
 	cfg, endpoint, secret, running := d.config, d.endpoint, d.secret, d.cmd != nil
 	d.mu.Unlock()
@@ -197,6 +206,9 @@ func (d *ProcessDriver) Reload(ctx context.Context, configBytes []byte) error {
 // Stop ends the engine and waits for it to go. Closing the job object is what
 // guarantees the child is gone even if it ignored the kill.
 func (d *ProcessDriver) Stop(ctx context.Context) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
 	d.mu.Lock()
 	cmd, job, logFile := d.cmd, d.job, d.logFile
 	d.cmd, d.job, d.logFile = nil, 0, nil

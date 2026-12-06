@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/vane-proxy/vane/core/service"
 )
@@ -145,6 +146,22 @@ func serve(ctx context.Context, opts serveOptions) error {
 		opts.Log.Printf("WARNING: the engine digest is not verified; this must not be a release run")
 	}
 
+	workDir, err := service.ServiceWorkDir(opts.ServiceDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return fmt.Errorf("create service work dir: %w", err)
+	}
+	if service.Elevated() {
+		if err := service.DefaultACLSetter().LockDir(workDir, service.BuildWorkDirSDDL()); err != nil {
+			if opts.VerifyDigest {
+				return fmt.Errorf("lock service work dir: %w", err)
+			}
+			opts.Log.Printf("WARNING: could not lock work dir: %v", err)
+		}
+	}
+
 	supervisor := service.NewSupervisor(service.Config{
 		ServiceDir:     opts.ServiceDir,
 		ExpectedSHA256: expected,
@@ -160,7 +177,14 @@ func serve(ctx context.Context, opts serveOptions) error {
 	defer listener.Close()
 	opts.Log.Printf("serving on %s", opts.PipeName)
 
-	return service.Serve(ctx, listener, supervisor.Handle)
+	serveErr := service.Serve(ctx, listener, supervisor.Handle)
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelStop()
+	if resp := supervisor.Handle(stopCtx, service.Request{Op: service.OpStop}); !resp.OK {
+		opts.Log.Printf("stop engine on shutdown: %s", resp.Error)
+	}
+	return serveErr
 }
 
 // runInstall stages the portable folder into ProgramData and registers the service.

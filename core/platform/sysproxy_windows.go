@@ -72,19 +72,21 @@ func (WinINetBackend) Write(state SysProxyState) error {
 	}
 	defer key.Close()
 
-	var enable uint32
 	if state.Enabled {
-		enable = 1
-	}
-	if err := key.SetDWordValue("ProxyEnable", enable); err != nil {
-		return fmt.Errorf("platform: set ProxyEnable: %w", err)
-	}
-	if state.Enabled {
+		// Write ProxyServer and ProxyOverride before ProxyEnable=1 so WinINet never
+		// observes ProxyEnable=1 paired with a stale or empty ProxyServer.
 		if err := key.SetStringValue("ProxyServer", state.Server); err != nil {
 			return fmt.Errorf("platform: set ProxyServer: %w", err)
 		}
 		if err := key.SetStringValue("ProxyOverride", state.Bypass); err != nil {
 			return fmt.Errorf("platform: set ProxyOverride: %w", err)
+		}
+		if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
+			return fmt.Errorf("platform: set ProxyEnable: %w", err)
+		}
+	} else {
+		if err := key.SetDWordValue("ProxyEnable", 0); err != nil {
+			return fmt.Errorf("platform: set ProxyEnable: %w", err)
 		}
 	}
 	// A change to this key is otherwise only noticed by programs that re-read it

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -415,7 +416,7 @@ func cmdRoute(c *client, args []string, asJSON bool) error {
 		if len(args) != 3 {
 			return usagef("usage: vane route use <group> <node|auto|fallback>")
 		}
-		body, err := c.post("/v1/routes/"+args[1]+"/select", map[string]string{"node": args[2]})
+		body, err := c.post("/v1/routes/"+url.PathEscape(args[1])+"/select", map[string]string{"node": args[2]})
 		if err != nil {
 			return err
 		}
@@ -429,8 +430,16 @@ func cmdRoute(c *client, args []string, asJSON bool) error {
 		if len(args) != 3 {
 			return usagef("usage: vane route lock <group> <on|off>")
 		}
-		locked := args[2] == "on"
-		body, err := c.post("/v1/routes/"+args[1]+"/lock", map[string]bool{"locked": locked})
+		var locked bool
+		switch args[2] {
+		case "on":
+			locked = true
+		case "off":
+			locked = false
+		default:
+			return usagef("usage: vane route lock <group> <on|off>")
+		}
+		body, err := c.post("/v1/routes/"+url.PathEscape(args[1])+"/lock", map[string]bool{"locked": locked})
 		if err != nil {
 			return err
 		}
@@ -518,7 +527,7 @@ func cmdProviders(c *client, args []string, asJSON bool) error {
 		if len(args) != 2 {
 			return usagef("usage: vane providers refresh <id>")
 		}
-		body, err := c.post("/v1/providers/"+args[1]+"/refresh", map[string]any{})
+		body, err := c.post("/v1/providers/"+url.PathEscape(args[1])+"/refresh", map[string]any{})
 		if err != nil {
 			return err
 		}
@@ -541,7 +550,7 @@ func cmdProviders(c *client, args []string, asJSON bool) error {
 		if len(args) != 2 {
 			return usagef("usage: vane providers remove <id>")
 		}
-		body, err := c.do("DELETE", "/v1/providers/"+args[1], nil)
+		body, err := c.do("DELETE", "/v1/providers/"+url.PathEscape(args[1]), nil)
 		if err != nil {
 			return err
 		}
@@ -661,7 +670,7 @@ func cmdConns(c *client, asJSON bool) error {
 func cmdLogs(c *client, level string, asJSON bool) error {
 	path := "/v1/logs"
 	if level != "" {
-		path += "?level=" + level
+		path += "?level=" + url.QueryEscape(level)
 	}
 	body, err := c.do("GET", path, nil)
 	if err != nil {

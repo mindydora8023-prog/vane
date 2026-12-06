@@ -170,18 +170,23 @@ func (scmBackend) Uninstall() error {
 		// Already absent: the goal is "not installed".
 		return nil
 	}
-	defer service.Close()
 
 	// A running service is stopped before it is deleted, because a delete of a running
 	// service leaves it marked for deletion until the process ends.
 	status, err := service.Query()
 	if err == nil && status.State != svc.Stopped {
 		_, _ = service.Control(svc.Stop)
-		waitServiceStopped(service, 5*time.Second)
+		if !waitServiceStopped(service, 15*time.Second) {
+			service.Close()
+			return errors.New("service: existing service did not stop before uninstall")
+		}
 	}
-	if err := service.Delete(); err != nil {
-		return fmt.Errorf("service: delete the service: %w", err)
+	delErr := service.Delete()
+	service.Close()
+	if delErr != nil {
+		return fmt.Errorf("service: delete the service: %w", delErr)
 	}
+	waitServiceGone(manager, ServiceName, 5*time.Second)
 	return nil
 }
 

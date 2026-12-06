@@ -430,6 +430,57 @@ func TestParseServerPort(t *testing.T) {
 	}
 }
 
+func TestProxyManagerSetPortUpdatesActiveProxyAndPreservesBefore(t *testing.T) {
+	before := SysProxyState{Enabled: true, Server: "127.0.0.1:8888", Bypass: "localhost"}
+	backend := newMock(before)
+	mgr := NewProxyManager(backend, t.TempDir(), 17890)
+
+	if err := mgr.Enable(nil); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	if err := mgr.SetPort(17899); err != nil {
+		t.Fatalf("SetPort: %v", err)
+	}
+	cur, err := backend.Read()
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if cur.Server != "127.0.0.1:17899" {
+		t.Fatalf("backend Server = %q, want 127.0.0.1:17899", cur.Server)
+	}
+	if got := mgr.Check(); got != EntryActive {
+		t.Fatalf("Check() = %q, want active", got)
+	}
+	if err := mgr.Disable(); err != nil {
+		t.Fatalf("Disable: %v", err)
+	}
+	restored, err := backend.Read()
+	if err != nil {
+		t.Fatalf("Read after Disable: %v", err)
+	}
+	if !restored.Same(before) {
+		t.Fatalf("Disable restored %+v, want %+v", restored, before)
+	}
+}
+
+func TestServerPointsToLoopbackPortRejectsPrefixAndNonLoopback(t *testing.T) {
+	if !serverPointsToLoopbackPort("127.0.0.1:17890", 17890) {
+		t.Error("expected 127.0.0.1:17890 to match 17890")
+	}
+	if !serverPointsToLoopbackPort("http=localhost:17890;https=localhost:17890", 17890) {
+		t.Error("expected scheme-prefixed localhost:17890 to match 17890")
+	}
+	if serverPointsToLoopbackPort("127.0.0.1:178900", 17890) {
+		t.Error("127.0.0.1:178900 must not match 17890")
+	}
+	if serverPointsToLoopbackPort("127.0.0.1:1789", 17890) {
+		t.Error("127.0.0.1:1789 must not match 17890")
+	}
+	if serverPointsToLoopbackPort("proxy.corp:17890", 17890) {
+		t.Error("non-loopback proxy.corp:17890 must not match")
+	}
+}
+
 // itoa avoids importing strconv in the test for one call.
 func itoa(n int) string {
 	if n == 0 {

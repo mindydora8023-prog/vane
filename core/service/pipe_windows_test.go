@@ -11,7 +11,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +89,83 @@ func TestDialReportsAMissingService(t *testing.T) {
 		// A timeout waiting for a busy-name pipe is also possible on a loaded machine;
 		// both mean "no service answered".
 		t.Logf("dial error was %v", err)
+	}
+}
+
+func TestServeNamedPipeExitsOnContextCancel(t *testing.T) {
+	name := fmt.Sprintf(`\\.\pipe\vane-test-cancel-%d-%d`, time.Now().UnixNano(), testJitter())
+	sid, err := CurrentUserSID()
+	if err != nil {
+		t.Skipf("cannot look up this account's SID: %v", err)
+	}
+	sddl, err := BuildPipeSDDL(sid)
+	if err != nil {
+		t.Fatalf("build SDDL: %v", err)
+	}
+	listener, err := Listen(name, sddl)
+	if err != nil {
+		t.Skipf("cannot create a test pipe: %v", err)
+	}
+	defer listener.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, listener, func(_ context.Context, _ Request) Response {
+			return Response{OK: true}
+		})
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve on real named pipe deadlocked after context cancellation")
+	}
+}
+
+func TestPipeConnSetDeadlineTimesOutIdleRead(t *testing.T) {
+	name := fmt.Sprintf(`\\.\pipe\vane-test-dl-%d-%d`, time.Now().UnixNano(), testJitter())
+	sid, err := CurrentUserSID()
+	if err != nil {
+		t.Skipf("cannot look up this account's SID: %v", err)
+	}
+	sddl, err := BuildPipeSDDL(sid)
+	if err != nil {
+		t.Fatalf("build SDDL: %v", err)
+	}
+	listener, err := Listen(name, sddl)
+	if err != nil {
+		t.Skipf("cannot create a test pipe: %v", err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan Conn, 1)
+	go func() {
+		if c, err := listener.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	client, err := Dial(name, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	server := <-accepted
+	defer server.Close()
+
+	_ = client.SetDeadline(time.Now().Add(80 * time.Millisecond))
+	buf := make([]byte, 16)
+	_, readErr := client.Read(buf)
+	if !errors.Is(readErr, os.ErrDeadlineExceeded) {
+		t.Fatalf("idle Read error = %v, want os.ErrDeadlineExceeded", readErr)
 	}
 }
 

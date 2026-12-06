@@ -140,6 +140,45 @@ $newCorePath = if ($newPid) { (Get-CimInstance Win32_Process -Filter "ProcessId=
 if (-not $ok) {
     Warn "installed core did not become ready in ${ReadyTimeoutSec}s; rolling back to the old dist core to keep TUN up"
     Get-Process vane-desktop -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+    $shutdownSent = $false
+    if (Test-Path -LiteralPath $runtimePath) {
+        try {
+            $rt = Get-Content -LiteralPath $runtimePath -Raw | ConvertFrom-Json
+            if ($rt.apiEndpoint -and $rt.apiToken) {
+                Invoke-WebRequest -Method Post -Uri ("http://" + $rt.apiEndpoint + "/v1/shutdown") `
+                    -Headers @{ Authorization = "Bearer " + $rt.apiToken } -UseBasicParsing -TimeoutSec 2 | Out-Null
+                $shutdownSent = $true
+            }
+        }
+        catch { }
+    }
+    if ($shutdownSent) {
+        $graceEnd = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $graceEnd) {
+            $alive = @(CoreProcs | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) })
+            if ($alive.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    CoreProcs |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $waitEnd = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $waitEnd -and (@(MihomoProcs).Count -gt 0)) {
+        Start-Sleep -Milliseconds 200
+    }
+    $serviceBinDir = Join-Path $env:ProgramData 'Vane'
+    MihomoProcs |
+        Where-Object {
+            $_.ExecutablePath -and (
+                $_.ExecutablePath.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $_.ExecutablePath.StartsWith($serviceBinDir, [System.StringComparison]::OrdinalIgnoreCase)
+            )
+        } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $runtimePath) {
+        Remove-Item -LiteralPath $runtimePath -Force -ErrorAction SilentlyContinue
+    }
     $oldCoreExe = Join-Path $DistDir 'vane-core.exe'
     if (Test-Path -LiteralPath $oldCoreExe) {
         Start-Process -FilePath $oldCoreExe -ArgumentList '--data-dir', $dataDir, '--assets-dir', (Join-Path $DistDir 'resources') -WindowStyle Hidden

@@ -159,12 +159,45 @@ func StageAndInstall(opts StageInstallOptions) (string, error) {
 		return "", fmt.Errorf("service: portable engine: %w", err)
 	}
 
-	// 2. The folder, then its ACL, then the files.
+	// 2. Stop an existing service before replacing its binaries, then lock the folder.
+	if st, stErr := opts.Backend.Status(); stErr == nil && st.Installed {
+		if err := opts.Backend.Uninstall(); err != nil {
+			return "", fmt.Errorf("service: stop existing service: %w", err)
+		}
+	}
+	for cur := filepath.Clean(targetDir); ; {
+		if reparse, err := isReparsePoint(cur); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("service: inspect %s: %w", cur, err)
+			}
+		} else if reparse {
+			return "", fmt.Errorf("service: %s must not be a symlink or reparse point", cur)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return "", fmt.Errorf("service: create %s: %w", targetDir, err)
 	}
 	if err := acl.LockDir(targetDir, BuildInstallDirSDDL()); err != nil {
 		return "", fmt.Errorf("service: lock %s: %w", targetDir, err)
+	}
+	workDir := filepath.Join(targetDir, "work")
+	if reparse, err := isReparsePoint(workDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("service: inspect %s: %w", workDir, err)
+		}
+	} else if reparse {
+		return "", fmt.Errorf("service: %s must not be a symlink or reparse point", workDir)
+	}
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return "", fmt.Errorf("service: create %s: %w", workDir, err)
+	}
+	if err := acl.LockDir(workDir, BuildWorkDirSDDL()); err != nil {
+		return "", fmt.Errorf("service: lock %s: %w", workDir, err)
 	}
 
 	stagedEngine := filepath.Join(targetDir, StagedEngineName)

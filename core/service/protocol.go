@@ -62,8 +62,9 @@ type Request struct {
 	Op Operation `json:"op"`
 	// ConfigBytes is the compiled YAML, base64 through JSON's own encoding.
 	ConfigBytes []byte `json:"configBytes,omitempty"`
-	// WorkDir is where the engine may write. The service checks it is inside its own
-	// data area before using it.
+	// WorkDir is the caller's optional read-only asset source directory (providers,
+	// rules, rulesets, geoip.metadb). The service validates it and copies allowlisted
+	// assets into its own locked work directory; the elevated engine never writes here.
 	WorkDir string `json:"workDir,omitempty"`
 	// ControllerAddr and ControllerSecret are the addresses the config already names.
 	ControllerAddr   string `json:"controllerAddr,omitempty"`

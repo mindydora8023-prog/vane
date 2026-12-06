@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ const ID_TOGGLE_WINDOW: i32 = 3;
 const ID_COMMAND_PALETTE: i32 = 4;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyBindings {
@@ -60,9 +61,13 @@ pub fn write_to(path: &Path, bindings: &HotkeyBindings) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("create data dir: {err}"))?;
     let body = serde_json::to_vec_pretty(bindings)
         .map_err(|err| format!("encode hotkeys: {err}"))?;
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, &body).map_err(|err| format!("write temp hotkeys: {err}"))?;
-    std::fs::rename(&tmp, path).map_err(|err| format!("replace hotkeys: {err}"))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("replace hotkeys: {err}"));
+    }
     Ok(())
 }
 

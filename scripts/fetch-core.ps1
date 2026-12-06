@@ -113,7 +113,11 @@ if (Test-Path $manifestPath) {
 Write-Host "mihomo $MihomoVersion"
 $mihomoExe = Join-Path $binDir 'mihomo.exe'
 $zipUrl = "https://github.com/MetaCubeX/mihomo/releases/download/$MihomoVersion/mihomo-windows-amd64-$MihomoVersion.zip"
-if ($Force -or -not (Test-Path $mihomoExe) -or $null -eq $script:Existing['mihomo.exe']) {
+$mihomoRec = $script:Existing['mihomo.exe']
+$mihomoValid = (-not $Force) -and (Test-Path $mihomoExe) -and ($null -ne $mihomoRec) -and
+    ((Get-Item $mihomoExe).Length -eq $mihomoRec.size) -and
+    ((Get-Hash $mihomoExe) -eq $mihomoRec.sha256)
+if (-not $mihomoValid) {
     $zip = Join-Path $env:TEMP "vane-mihomo-$MihomoVersion.zip"
     Write-Host "  downloading $zipUrl"
     Invoke-WebRequest -Uri $zipUrl -OutFile $zip -UseBasicParsing -TimeoutSec 600

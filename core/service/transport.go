@@ -39,6 +39,16 @@ type Conn interface {
 // its answer, so there is nothing to gain from multiplexing and a slow client is
 // isolated by its own deadline.
 func Serve(ctx context.Context, listener Listener, handle func(context.Context, Request) Response) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = listener.Close()
+		case <-done:
+		}
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -48,8 +58,8 @@ func Serve(ctx context.Context, listener Listener, handle func(context.Context, 
 
 		conn, err := listener.Accept()
 		if err != nil {
-			// A closed listener is a normal shutdown, not a failure to report.
-			if errors.Is(err, io.EOF) {
+			// A closed listener or cancelled context is a normal shutdown.
+			if errors.Is(err, io.EOF) || ctx.Err() != nil {
 				return nil
 			}
 			return fmt.Errorf("service: accept: %w", err)

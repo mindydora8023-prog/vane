@@ -17,10 +17,12 @@ package platform
 // None of this runs during a test: `go test` never launches CheckNetIsolation.
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -146,13 +148,15 @@ func (windowsLoopback) Exempt(sids []string) error {
 	tool := filepath.Join(systemDir, "CheckNetIsolation.exe")
 
 	for _, args := range invocations {
-		cmd := exec.Command(tool, args...)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cmd := exec.CommandContext(ctx, tool, args...)
 		cmd.SysProcAttr = &windows.SysProcAttr{
 			// A window is never wanted: this runs from a Tauri command, and a console
 			// flashing behind the window is the kind of thing that reads as a fault.
 			CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 		}
 		output, err := cmd.CombinedOutput()
+		cancel()
 		if err != nil {
 			message := strings.TrimSpace(string(output))
 			if message == "" {

@@ -53,6 +53,7 @@ pub struct CoreManager {
 struct State {
     connection: Option<CoreConnection>,
     child: Option<Child>,
+    shutdown_requested: bool,
     /// Why the last discovery attempt failed, if it did. The UI shows this instead
     /// of waiting forever on a poll that will never be satisfied.
     startup_error: Option<String>,
@@ -64,6 +65,7 @@ impl CoreManager {
             state: Mutex::new(State {
                 connection: None,
                 child: None,
+                shutdown_requested: false,
                 startup_error: None,
             }),
         }
@@ -153,9 +155,24 @@ impl CoreManager {
             command.creation_flags(0x0800_0000);
         }
 
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|err| format!("could not start {}: {err}", exe.display()))?;
+
+        // Track the child immediately so quitting during the 20s startup wait still
+        // terminates the spawned core instead of stranding an orphan process.
+        {
+            if let Ok(mut state) = self.state.lock() {
+                if state.shutdown_requested {
+                    drop(state);
+                    let mut c = child;
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    return Err("application is shutting down".to_string());
+                }
+                state.child = Some(child);
+            }
+        }
 
         // Wait for runtime.json and a healthy controller. A fresh core takes about a
         // second to compile its config and start the engine; 20 s is generous, and
@@ -163,11 +180,18 @@ impl CoreManager {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut last_error = String::from("runtime.json never appeared");
         while Instant::now() < deadline {
-            // A core that has already exited will never write runtime.json. Noticing
-            // that turns a 20 s hang into an immediate, accurate message - which is
-            // the difference between "the engine is stuck" and "the engine is broken".
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("vane-core exited before it was ready ({status})"));
+            if let Ok(mut state) = self.state.lock() {
+                if state.shutdown_requested {
+                    return Err("application is shutting down".to_string());
+                }
+                if let Some(child) = state.child.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        state.child = None;
+                        return Err(format!("vane-core exited before it was ready ({status})"));
+                    }
+                } else {
+                    return Err("vane-core was stopped before becoming ready".to_string());
+                }
             }
             if let Some(connection) = read_running_core() {
                 if probe(&connection.endpoint, &connection.token, Duration::from_millis(1200)) {
@@ -175,8 +199,17 @@ impl CoreManager {
                         managed: true,
                         ..connection
                     };
-                    self.set_connection(owned.clone());
-                    self.state_for_child(child);
+                    if !self.set_connection_if_active(owned.clone()) {
+                        if let Ok(mut state) = self.state.lock() {
+                            if let Some(mut child) = state.child.take() {
+                                drop(state);
+                                let _ = http_post(&owned.endpoint, &owned.token, "/v1/shutdown", Duration::from_secs(2));
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                        }
+                        return Err("application is shutting down".to_string());
+                    }
                     return Ok(owned);
                 }
                 last_error = "the core started but its API did not answer".to_string();
@@ -185,16 +218,13 @@ impl CoreManager {
         }
 
         // A core that never came up must not be left running.
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(format!("vane-core did not become ready: {last_error}"))
-    }
-
-    /// state_for_child records the child handle so shutdown can end it.
-    fn state_for_child(&self, child: Child) {
         if let Ok(mut state) = self.state.lock() {
-            state.child = Some(child);
+            if let Some(mut child) = state.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
+        Err(format!("vane-core did not become ready: {last_error}"))
     }
 
     fn set_connection(&self, connection: CoreConnection) {
@@ -203,53 +233,67 @@ impl CoreManager {
         }
     }
 
+    fn set_connection_if_active(&self, connection: CoreConnection) -> bool {
+        if let Ok(mut state) = self.state.lock() {
+            if state.shutdown_requested {
+                return false;
+            }
+            state.connection = Some(connection);
+            return true;
+        }
+        false
+    }
+
     /// shutdown_if_managed stops the core, and only if this app started it.
     ///
     /// An external core is left alone on purpose: a user who started `vane-core` by
     /// hand, or another UI attached to it, did not ask for it to end when this window
     /// closes.
     pub fn shutdown_if_managed(&self) {
-        let (managed, endpoint, token) = {
-            let Ok(state) = self.state.lock() else { return };
-            match &state.connection {
+        let (managed, endpoint, token, child_opt) = {
+            let Ok(mut state) = self.state.lock() else { return };
+            state.shutdown_requested = true;
+            let pair = match &state.connection {
                 Some(connection) if connection.managed => (
                     true,
                     connection.endpoint.clone(),
                     connection.token.clone(),
                 ),
                 _ => (false, String::new(), String::new()),
-            }
+            };
+            (pair.0, pair.1, pair.2, state.child.take())
         };
-        if !managed {
-            return;
+        let mut shutdown_sent = false;
+        if managed {
+            // Ask politely first, so the core restores the machine's proxy and stops its
+            // engine in order.
+            shutdown_sent =
+                http_post(&endpoint, &token, "/v1/shutdown", Duration::from_secs(3)).is_some();
+        } else if child_opt.is_some() {
+            if let Some(rt) = read_running_core() {
+                shutdown_sent =
+                    http_post(&rt.endpoint, &rt.token, "/v1/shutdown", Duration::from_secs(2))
+                        .is_some();
+            }
         }
 
-        // Ask politely first, so the core restores the machine's proxy and stops its
-        // engine in order.
-        let _ = http_post(&endpoint, &token, "/v1/shutdown", Duration::from_secs(3));
-
-        // Then wait for the process, and end it if it is still there. The core has
-        // its own timeout for a wedged engine, so this is the backstop rather than
-        // the normal path.
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(child) = state.child.as_mut() {
-                let deadline = Instant::now() + Duration::from_secs(8);
+        // Stop any spawned child handle held by CoreManager without holding state mutex.
+        if let Some(mut child) = child_opt {
+            if shutdown_sent {
+                let wait_secs = if managed { 8 } else { 2 };
+                let deadline = Instant::now() + Duration::from_secs(wait_secs);
                 loop {
                     match child.try_wait() {
-                        Ok(Some(_)) => break,
+                        Ok(Some(_)) => return,
                         Ok(None) if Instant::now() < deadline => {
                             std::thread::sleep(Duration::from_millis(100));
                         }
-                        Ok(None) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
-                        Err(_) => break,
+                        Ok(None) | Err(_) => break,
                     }
                 }
             }
-            state.child = None;
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -282,14 +326,23 @@ impl CoreManager {
             (conn.endpoint.clone(), conn.token.clone())
         };
         let mut stream = connect(&endpoint, timeout)?;
+        // HTTP/1.0 suppresses chunked transfer encoding from Go net/http.
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.0\r\nHost: {endpoint}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(request.as_bytes()).ok()?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).ok()?;
         let text = String::from_utf8_lossy(&raw);
-        let (_, body) = text.split_once("\r\n\r\n")?;
+        let (head, body) = text.split_once("\r\n\r\n")?;
+        let status_line = head.lines().next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())?;
+        if !(200..300).contains(&status_code) {
+            return None;
+        }
         serde_json::from_str(body).ok()
     }
 

@@ -48,18 +48,24 @@ const (
 )
 
 var (
-	modkernel32      = windows.NewLazySystemDLL("kernel32.dll")
-	procCreatePipe   = modkernel32.NewProc("CreateNamedPipeW")
-	procConnectPipe  = modkernel32.NewProc("ConnectNamedPipe")
-	procWaitNamed    = modkernel32.NewProc("WaitNamedPipeW")
-	procDisconnectEx = modkernel32.NewProc("DisconnectNamedPipe")
+	modkernel32             = windows.NewLazySystemDLL("kernel32.dll")
+	procCreatePipe          = modkernel32.NewProc("CreateNamedPipeW")
+	procConnectPipe         = modkernel32.NewProc("ConnectNamedPipe")
+	procWaitNamed           = modkernel32.NewProc("WaitNamedPipeW")
+	procDisconnectEx        = modkernel32.NewProc("DisconnectNamedPipe")
+	procGetPipeClientProcID = modkernel32.NewProc("GetNamedPipeClientProcessId")
 )
 
 // pipeListener accepts connections on one named pipe.
 type pipeListener struct {
 	name string
-	// handle is the listening instance, replaced after each accept.
+	// handle is the listening instance waiting for the next Accept call.
 	handle windows.Handle
+	// closeEvent is a manual-reset event signalled by Close to wake an Accept blocked
+	// in ConnectNamedPipe so Accept cancels and closes its exclusively owned handle.
+	closeEvent windows.Handle
+	// accepting counts goroutines currently inside connectNamedPipe using closeEvent.
+	accepting int
 	// sddl is kept so a new instance is created with the same ACL.
 	sddl string
 	mu   sync.Mutex
@@ -79,13 +85,21 @@ func Listen(name, sddl string) (Listener, error) {
 		return nil, errors.New("service: no pipe security descriptor")
 	}
 
-	listener := &pipeListener{name: name, sddl: sddl}
+	closeEvent, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return nil, fmt.Errorf("service: create pipe close event: %w", err)
+	}
 	handle, err := createPipeInstance(name, sddl, true)
 	if err != nil {
+		_ = windows.CloseHandle(closeEvent)
 		return nil, err
 	}
-	listener.handle = handle
-	return listener, nil
+	return &pipeListener{
+		name:       name,
+		handle:     handle,
+		closeEvent: closeEvent,
+		sddl:       sddl,
+	}, nil
 }
 
 // createPipeInstance makes one pipe instance with the given ACL.
@@ -104,7 +118,7 @@ func createPipeInstance(name, sddl string, firstInstance bool) (windows.Handle, 
 		return windows.InvalidHandle, fmt.Errorf("service: pipe name: %w", err)
 	}
 
-	openMode := uint32(pipeAccessDuplex)
+	openMode := uint32(pipeAccessDuplex | windows.FILE_FLAG_OVERLAPPED)
 	if firstInstance {
 		openMode |= fileFlagFirstPipeInstance
 	}
@@ -129,67 +143,106 @@ func createPipeInstance(name, sddl string, firstInstance bool) (windows.Handle, 
 // Accept waits for a client, then makes a fresh instance ready for the next one.
 func (l *pipeListener) Accept() (Conn, error) {
 	l.mu.Lock()
-	if l.closed {
+	if l.closed || l.handle == windows.InvalidHandle || l.handle == 0 || l.closeEvent == 0 {
 		l.mu.Unlock()
 		return nil, io.EOF
 	}
+	// Accept owns the current handle while blocked in ConnectNamedPipe so Close never
+	// double-closes or cancels a stale handle.
 	handle := l.handle
+	l.handle = windows.InvalidHandle
+	closeEv := l.closeEvent
+	l.accepting++
 	l.mu.Unlock()
 
-	// A blocking connect on the listening instance.
-	if err := connectNamedPipe(handle); err != nil {
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+	err := connectNamedPipe(handle, closeEv)
+
+	l.mu.Lock()
+	l.accepting--
+	closing := l.closed
+	if closing && l.accepting == 0 && l.closeEvent != 0 {
+		_ = windows.CloseHandle(l.closeEvent)
+		l.closeEvent = 0
+	}
+	l.mu.Unlock()
+
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		if closing || errors.Is(err, io.EOF) || errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
 			return nil, io.EOF
 		}
 		return nil, err
 	}
 
-	// Close may have happened while this accept was blocked. Reporting EOF here is what
-	// lets the caller's accept loop exit instead of looping on a dead listener.
-	l.mu.Lock()
-	closing := l.closed
-	l.mu.Unlock()
+	// Close may have happened while this accept was completing.
 	if closing {
 		_ = windows.CloseHandle(handle)
 		return nil, io.EOF
 	}
 
 	// The handle now belongs to this connection; the next one needs a new instance.
-	if next, err := createPipeInstance(l.name, l.sddl, false); err == nil {
-		l.mu.Lock()
-		l.handle = next
-		l.mu.Unlock()
+	next, err := createPipeInstance(l.name, l.sddl, false)
+	if err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
 	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = windows.CloseHandle(next)
+		_ = windows.CloseHandle(handle)
+		return nil, io.EOF
+	}
+	l.handle = next
+	l.mu.Unlock()
 	return &pipeConn{handle: handle}, nil
 }
 
-// connectNamedPipe waits for a client on an instance.
-func connectNamedPipe(handle windows.Handle) error {
-	result, _, callErr := procConnectPipe.Call(uintptr(handle), 0, 0, 0)
+// connectNamedPipe waits for a client on an overlapped pipe instance or closeEvent.
+func connectNamedPipe(handle, closeEvent windows.Handle) error {
+	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(event)
+
+	var ov windows.Overlapped
+	ov.HEvent = event
+	result, _, callErr := procConnectPipe.Call(uintptr(handle), uintptr(unsafe.Pointer(&ov)))
 	if result != 0 {
 		return nil
 	}
-	// ERROR_PIPE_CONNECTED (535) means a client connected in the window between create
-	// and connect, which is success. ERROR_IO_PENDING is not expected on a blocking
-	// handle, but a spurious one is not a reason to fail: the client is there.
-	if errors.Is(callErr, windows.ERROR_PIPE_CONNECTED) || errors.Is(callErr, windows.ERROR_IO_PENDING) {
+	if errors.Is(callErr, windows.ERROR_PIPE_CONNECTED) || errors.Is(callErr, windows.ERROR_NO_DATA) {
 		return nil
 	}
-	// ERROR_NO_DATA means the client connected and left before we got here; the next
-	// accept will find a new one.
-	if errors.Is(callErr, windows.ERROR_NO_DATA) {
-		return nil
+	if !errors.Is(callErr, windows.ERROR_IO_PENDING) {
+		return callErr
 	}
-	return callErr
+	handles := []windows.Handle{event, closeEvent}
+	res, waitErr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
+	if res != windows.WAIT_OBJECT_0 {
+		_ = windows.CancelIoEx(handle, &ov)
+		var unused uint32
+		_ = windows.GetOverlappedResult(handle, &ov, &unused, true)
+		if res == windows.WAIT_OBJECT_0+1 {
+			return io.EOF
+		}
+		if waitErr != nil {
+			return waitErr
+		}
+		return io.EOF
+	}
+	var unused uint32
+	if err := windows.GetOverlappedResult(handle, &ov, &unused, true); err != nil {
+		if errors.Is(err, windows.ERROR_PIPE_CONNECTED) || errors.Is(err, windows.ERROR_NO_DATA) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
-// Close stops accepting and closes the listening instance.
-//
-// A blocked ConnectNamedPipe cannot be interrupted through the handle it is waiting on -
-// CancelIoEx does not abort a synchronous wait - so the accept is woken by connecting to
-// the pipe once and closing that connection immediately. Accept then sees `closed` and
-// returns EOF. Without this, a test that closes a listener would hang until its process
-// exited.
+// Close stops accepting and signals any pending Accept to cancel cleanly.
 func (l *pipeListener) Close() error {
 	l.mu.Lock()
 	if l.closed {
@@ -198,60 +251,156 @@ func (l *pipeListener) Close() error {
 	}
 	l.closed = true
 	handle := l.handle
-	l.mu.Unlock()
-
-	// Wake the pending accept.
-	if namePtr, err := windows.UTF16PtrFromString(l.name); err == nil {
-		woke, _, _ := procWaitNamed.Call(uintptr(unsafe.Pointer(namePtr)), 50)
-		if woke != 0 {
-			if woken, err := windows.CreateFile(
-				namePtr,
-				windows.GENERIC_READ|windows.GENERIC_WRITE,
-				0, nil, windows.OPEN_EXISTING, 0, 0,
-			); err == nil {
-				_ = windows.CloseHandle(woken)
-			}
+	l.handle = windows.InvalidHandle
+	if l.closeEvent != 0 {
+		_ = windows.SetEvent(l.closeEvent)
+		if l.accepting == 0 {
+			_ = windows.CloseHandle(l.closeEvent)
+			l.closeEvent = 0
 		}
 	}
+	l.mu.Unlock()
 
-	if handle == windows.InvalidHandle || handle == 0 {
-		return nil
-	}
-	err := windows.CloseHandle(handle)
-	if err != nil {
-		return fmt.Errorf("service: close pipe: %w", err)
+	if handle != windows.InvalidHandle && handle != 0 {
+		if err := windows.CloseHandle(handle); err != nil {
+			return fmt.Errorf("service: close pipe: %w", err)
+		}
 	}
 	return nil
 }
 
 // pipeConn is one accepted connection.
 type pipeConn struct {
-	handle windows.Handle
+	handle   windows.Handle
+	mu       sync.Mutex
+	deadline time.Time
 }
 
-// Read reads from the pipe.
+// ClientPID returns the connected client's Windows process ID via GetNamedPipeClientProcessId.
+func (c *pipeConn) ClientPID() (uint32, error) {
+	c.mu.Lock()
+	h := c.handle
+	c.mu.Unlock()
+	if h == windows.InvalidHandle || h == 0 {
+		return 0, os.ErrClosed
+	}
+	var pid uint32
+	r, _, callErr := procGetPipeClientProcID.Call(uintptr(h), uintptr(unsafe.Pointer(&pid)))
+	if r == 0 {
+		return 0, callErr
+	}
+	return pid, nil
+}
+
+func (c *pipeConn) currentDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline
+}
+
+// SetDeadline bounds subsequent read/write operations on this pipe connection.
+func (c *pipeConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+// Read reads from the pipe with overlapped I/O and honours SetDeadline.
 func (c *pipeConn) Read(p []byte) (int, error) {
-	var read uint32
-	if err := windows.ReadFile(c.handle, p, &read, nil); err != nil {
-		// ERROR_BROKEN_PIPE and ERROR_PIPE_NOT_CONNECTED both mean the client left.
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
-			return int(read), os.ErrClosed
-		}
-		return int(read), err
+	if len(p) == 0 {
+		return 0, nil
 	}
-	return int(read), nil
+	n, err := c.overlappedIO(true, p)
+	return n, mapPipeReadErr(err)
 }
 
-// Write writes to the pipe.
+// Write writes to the pipe with overlapped I/O and honours SetDeadline.
 func (c *pipeConn) Write(p []byte) (int, error) {
-	var wrote uint32
-	if err := windows.WriteFile(c.handle, p, &wrote, nil); err != nil {
-		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_NO_DATA) {
-			return int(wrote), os.ErrClosed
-		}
-		return int(wrote), err
+	if len(p) == 0 {
+		return 0, nil
 	}
-	return int(wrote), nil
+	n, err := c.overlappedIO(false, p)
+	return n, mapPipeWriteErr(err)
+}
+
+func (c *pipeConn) overlappedIO(isRead bool, p []byte) (int, error) {
+	event, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(event)
+
+	var ov windows.Overlapped
+	ov.HEvent = event
+	var immediate uint32
+	if isRead {
+		err = windows.ReadFile(c.handle, p, &immediate, &ov)
+	} else {
+		err = windows.WriteFile(c.handle, p, &immediate, &ov)
+	}
+	if err == nil {
+		var n uint32
+		if gErr := windows.GetOverlappedResult(c.handle, &ov, &n, false); gErr == nil {
+			return int(n), nil
+		}
+		return int(immediate), nil
+	}
+	if !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return 0, err
+	}
+
+	waitMs := uint32(windows.INFINITE)
+	if dl := c.currentDeadline(); !dl.IsZero() {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			waitMs = 0
+		} else {
+			waitMs = uint32(rem.Milliseconds())
+		}
+	}
+
+	res, waitErr := windows.WaitForSingleObject(event, waitMs)
+	if res == windows.WAIT_OBJECT_0 {
+		var n uint32
+		gErr := windows.GetOverlappedResult(c.handle, &ov, &n, true)
+		return int(n), gErr
+	}
+
+	// Cancel before returning so the kernel never writes to stack-allocated ov afterwards.
+	_ = windows.CancelIoEx(c.handle, &ov)
+	var n uint32
+	gErr := windows.GetOverlappedResult(c.handle, &ov, &n, true)
+	if gErr == nil && n > 0 {
+		return int(n), nil
+	}
+	if res == uint32(windows.WAIT_TIMEOUT) {
+		return int(n), os.ErrDeadlineExceeded
+	}
+	if waitErr != nil {
+		return int(n), waitErr
+	}
+	return int(n), gErr
+}
+
+func mapPipeReadErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
+		return os.ErrClosed
+	}
+	return err
+}
+
+func mapPipeWriteErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_NO_DATA) {
+		return os.ErrClosed
+	}
+	return err
 }
 
 // Close closes the connection and disconnects the instance.
@@ -265,14 +414,6 @@ func (c *pipeConn) Close() error {
 	c.handle = windows.InvalidHandle
 	return err
 }
-
-// SetDeadline is a no-op on a named pipe.
-//
-// A pipe has no SetDeadline; the equivalent needs overlapped IO, and every read and
-// write here is to a local service that answers promptly. Reporting success rather than
-// an error keeps the shared read loop free of a platform branch, and the loop's own
-// timeout is what actually bounds a hung client.
-func (c *pipeConn) SetDeadline(time.Time) error { return nil }
 
 // Dial connects to the service's pipe.
 //
@@ -305,7 +446,7 @@ func Dial(name string, timeout time.Duration) (Conn, error) {
 		0,
 		nil,
 		windows.OPEN_EXISTING,
-		0,
+		windows.FILE_FLAG_OVERLAPPED,
 		0,
 	)
 	if err != nil {

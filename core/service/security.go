@@ -46,6 +46,258 @@ func BuildInstallDirSDDL() string {
 	return "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;BU)"
 }
 
+// BuildWorkDirSDDL produces the security descriptor for the service's own work directory.
+//
+// Unlike the install folder, Builtin Users get no access here: the work directory holds
+// the engine's runtime config, staged providers, and logs written as SYSTEM.
+func BuildWorkDirSDDL() string {
+	return "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
+}
+
+// ServiceWorkDir resolves the service-owned work directory (<serviceDir>\work) and
+// refuses if the target is a symlink or reparse point.
+func ServiceWorkDir(serviceDir string) (string, error) {
+	if strings.TrimSpace(serviceDir) == "" {
+		return "", errors.New("service: no service directory")
+	}
+	root, err := filepath.Abs(filepath.Clean(serviceDir))
+	if err != nil {
+		return "", fmt.Errorf("service: resolve service directory: %w", err)
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = root
+	}
+	workDir := filepath.Join(realRoot, "work")
+	if reparse, err := isReparsePoint(workDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("service: inspect work directory: %w", err)
+		}
+	} else if reparse {
+		return "", errors.New("service: work directory must not be a symlink or reparse point")
+	}
+	if !isWithin(workDir, realRoot) {
+		return "", errors.New("service: work directory escapes service directory")
+	}
+	return workDir, nil
+}
+
+// ValidateAssetSourceDir checks that a caller-supplied read-only asset source directory
+// is an existing absolute directory free of symlinks/reparse points and outside
+// forbidden or OS system roots.
+func ValidateAssetSourceDir(candidate, forbiddenRoot string) (string, error) {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return "", errors.New("service: asset source directory must be an absolute path")
+	}
+	abs := filepath.Clean(trimmed)
+	for cur := abs; ; {
+		if reparse, err := isReparsePoint(cur); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("service: inspect asset source path: %w", err)
+			}
+		} else if reparse {
+			return "", errors.New("service: asset source path contains a symlink or reparse point")
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("service: asset source directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", errors.New("service: asset source path is not a directory")
+	}
+	realSrc, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("service: resolve asset source directory: %w", err)
+	}
+	if forbiddenRoot != "" {
+		realForbidden, err := filepath.EvalSymlinks(forbiddenRoot)
+		if err != nil {
+			realForbidden, _ = filepath.Abs(filepath.Clean(forbiddenRoot))
+		}
+		if realForbidden != "" && (isWithin(realSrc, realForbidden) || isWithin(realForbidden, realSrc)) {
+			return "", errors.New("service: asset source directory must not overlap service work directory")
+		}
+	}
+	for _, envName := range []string{"SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"} {
+		sysDir := strings.TrimSpace(os.Getenv(envName))
+		if sysDir == "" {
+			continue
+		}
+		realSys, err := filepath.EvalSymlinks(sysDir)
+		if err != nil {
+			realSys, _ = filepath.Abs(filepath.Clean(sysDir))
+		}
+		if realSys != "" && isWithin(realSrc, realSys) {
+			return "", errors.New("service: asset source directory must not point into a system directory")
+		}
+	}
+	return realSrc, nil
+}
+
+// syncServiceAssets copies allowlisted read-only engine assets from srcDir into the
+// service-owned dstWorkDir without following symlinks or reparse points.
+func syncServiceAssets(srcDir, dstWorkDir string) error {
+	if err := os.MkdirAll(dstWorkDir, 0o700); err != nil {
+		return fmt.Errorf("service: create work dir: %w", err)
+	}
+	if reparse, err := isReparsePoint(dstWorkDir); err != nil {
+		return fmt.Errorf("service: inspect work directory: %w", err)
+	} else if reparse {
+		return errors.New("service: work directory must not be a symlink or reparse point")
+	}
+
+	const (
+		maxGeoIPBytes = 64 << 20
+		maxAssetBytes = 32 << 20
+	)
+	srcGeo := filepath.Join(srcDir, "geoip.metadb")
+	if _, err := os.Lstat(srcGeo); err == nil {
+		if err := copyRegularFileBounded(srcGeo, filepath.Join(dstWorkDir, "geoip.metadb"), maxGeoIPBytes); err != nil {
+			return err
+		}
+	}
+
+	allowedExts := map[string]map[string]bool{
+		"providers": {".yaml": true, ".yml": true, ".txt": true, ".list": true},
+		"rules":     {".mrs": true},
+		"rulesets":  {".yaml": true, ".yml": true, ".txt": true, ".list": true, ".mrs": true},
+	}
+	for _, sub := range []string{"providers", "rules", "rulesets"} {
+		srcSub := filepath.Join(srcDir, sub)
+		dstSub := filepath.Join(dstWorkDir, sub)
+
+		srcInfo, statErr := os.Lstat(srcSub)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				if err := pruneAssetSubdir(dstSub, nil); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("service: inspect %s: %w", sub, statErr)
+		}
+		if reparse, err := isReparsePoint(srcSub); err != nil {
+			return fmt.Errorf("service: inspect %s: %w", sub, err)
+		} else if reparse {
+			return fmt.Errorf("service: %s must not be a symlink or reparse point", sub)
+		}
+		if !srcInfo.IsDir() {
+			return fmt.Errorf("service: %s is not a directory", sub)
+		}
+
+		if err := os.MkdirAll(dstSub, 0o700); err != nil {
+			return fmt.Errorf("service: create %s: %w", sub, err)
+		}
+		if reparse, err := isReparsePoint(dstSub); err != nil {
+			return fmt.Errorf("service: inspect target %s: %w", sub, err)
+		} else if reparse {
+			return fmt.Errorf("service: target %s must not be a symlink or reparse point", sub)
+		}
+
+		entries, err := os.ReadDir(srcSub)
+		if err != nil {
+			return fmt.Errorf("service: read %s: %w", sub, err)
+		}
+		exts := allowedExts[sub]
+		synced := map[string]bool{}
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || filepath.Base(name) != name {
+				continue
+			}
+			srcFile := filepath.Join(srcSub, name)
+			if reparse, err := isReparsePoint(srcFile); err != nil {
+				return fmt.Errorf("service: inspect %s/%s: %w", sub, name, err)
+			} else if reparse {
+				return fmt.Errorf("service: %s/%s must not be a symlink or reparse point", sub, name)
+			}
+			if !exts[strings.ToLower(filepath.Ext(name))] {
+				continue
+			}
+			if err := copyRegularFileBounded(srcFile, filepath.Join(dstSub, name), maxAssetBytes); err != nil {
+				return err
+			}
+			synced[name] = true
+		}
+		if err := pruneAssetSubdir(dstSub, synced); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func pruneAssetSubdir(dstSub string, keep map[string]bool) error {
+	entries, err := os.ReadDir(dstSub)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("service: list %s: %w", filepath.Base(dstSub), err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || keep[entry.Name()] {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dstSub, entry.Name()))
+	}
+	return nil
+}
+
+func copyRegularFileBounded(src, dst string, maxBytes int64) error {
+	if reparse, err := isReparsePoint(src); err != nil {
+		return fmt.Errorf("service: inspect %s: %w", filepath.Base(src), err)
+	} else if reparse {
+		return fmt.Errorf("service: %s must not be a symlink or reparse point", filepath.Base(src))
+	}
+	info, err := os.Lstat(src)
+	if err != nil {
+		return fmt.Errorf("service: stat %s: %w", filepath.Base(src), err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("service: %s is not a regular file", filepath.Base(src))
+	}
+	if info.Size() > maxBytes {
+		return fmt.Errorf("service: %s exceeds %d bytes limit", filepath.Base(src), maxBytes)
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("service: open %s: %w", filepath.Base(src), err)
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*")
+	if err != nil {
+		return fmt.Errorf("service: temp file for %s: %w", filepath.Base(dst), err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	written, err := io.Copy(tmp, io.LimitReader(in, maxBytes+1))
+	if err != nil {
+		tmp.Close()
+		return fmt.Errorf("service: copy %s: %w", filepath.Base(dst), err)
+	}
+	if written > maxBytes {
+		tmp.Close()
+		return fmt.Errorf("service: %s exceeds %d bytes limit", filepath.Base(src), maxBytes)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("service: close %s: %w", filepath.Base(dst), err)
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return fmt.Errorf("service: stage %s: %w", filepath.Base(dst), err)
+	}
+	return nil
+}
+
 // ResolveServiceAssets locates the engine and manifest for a service directory.
 //
 // Two layouts are supported, and only two:

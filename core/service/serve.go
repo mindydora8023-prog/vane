@@ -18,6 +18,10 @@ import (
 // any request here and short enough that a crash cleans up.
 const connReadTimeout = 2 * time.Minute
 
+type peerPIDProvider interface {
+	ClientPID() (uint32, error)
+}
+
 // serveConn reads requests until the client closes or fails, one answer each.
 func serveConn(ctx context.Context, conn Conn, handle func(context.Context, Request) Response) {
 	defer conn.Close()
@@ -43,6 +47,13 @@ func serveConn(ctx context.Context, conn Conn, handle func(context.Context, Requ
 				_ = writeMessage(conn, Response{OK: false, Error: err.Error()})
 			}
 			return
+		}
+		if req.Op == OpStart && req.CallerPID == 0 {
+			if p, ok := conn.(peerPIDProvider); ok {
+				if pid, err := p.ClientPID(); err == nil && pid != 0 {
+					req.CallerPID = pid
+				}
+			}
 		}
 
 		// An explicit deadline for the answer as well: the request may have been cheap

@@ -97,10 +97,24 @@ func run() error {
 		return err
 	}
 
+	var srv *api.Server
+	cleanupOnBootErr := true
+	defer func() {
+		if !cleanupOnBootErr {
+			return
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if srv != nil {
+			_ = srv.Close(shutdownCtx)
+		}
+		_ = a.Shutdown(shutdownCtx)
+	}()
+
 	// The server is built with a token and bound before runtime.json is written, so
 	// the published address is the one that is really listening.
 	token := app.NewToken()
-	srv, err := api.NewServer(a, a.Monitor(), token)
+	srv, err = api.NewServer(a, a.Monitor(), token)
 	if err != nil {
 		return err
 	}
@@ -110,6 +124,7 @@ func run() error {
 	if err := a.PublishRuntime(srv.Addr(), token); err != nil {
 		return err
 	}
+	cleanupOnBootErr = false
 	logger.Printf("api:    http://%s (token in runtime.json)", srv.Addr())
 	logger.Printf("proxy:  127.0.0.1:%d", a.MixedPort())
 

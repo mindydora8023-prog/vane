@@ -6,6 +6,8 @@ package service
 
 import (
 	"fmt"
+	"io/fs"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
@@ -35,14 +37,42 @@ func (windowsACL) LockDir(dir, sddl string) error {
 		// of what this function is for.
 		return fmt.Errorf("service: the security descriptor has no DACL")
 	}
-	// A nil owner and group leave those entries as they are; only the DACL is replaced.
-	if err := windows.SetNamedSecurityInfo(
-		dir,
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil, nil, dacl, nil,
-	); err != nil {
-		return fmt.Errorf("service: set the DACL on %s: %w", dir, err)
+	// Walk dir without following reparse points and reset DACLs recursively so any
+	// pre-existing child file/folder cannot keep looser inherited or explicit ACEs.
+	return filepath.WalkDir(dir, func(p string, _ fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return fmt.Errorf("service: inspect %s: %w", p, walkErr)
+		}
+		reparse, err := isReparsePoint(p)
+		if err != nil {
+			return fmt.Errorf("service: inspect %s: %w", p, err)
+		}
+		if reparse {
+			return fmt.Errorf("service: %s must not be a symlink or reparse point", p)
+		}
+		// A nil owner and group leave those entries as they are; only the DACL is replaced.
+		if err := windows.SetNamedSecurityInfo(
+			p,
+			windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+			nil, nil, dacl, nil,
+		); err != nil {
+			return fmt.Errorf("service: set the DACL on %s: %w", p, err)
+		}
+		return nil
+	})
+}
+
+// isReparsePoint reports whether path has the Windows reparse-point attribute
+// (symlink, junction, or mount point).
+func isReparsePoint(path string) (bool, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
 	}
-	return nil
+	attrs, err := windows.GetFileAttributes(ptr)
+	if err != nil {
+		return false, err
+	}
+	return (attrs & windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0, nil
 }

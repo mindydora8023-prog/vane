@@ -283,6 +283,30 @@ func TestStageAndInstallDefaultsTheResourcesDirectory(t *testing.T) {
 	}
 }
 
+func TestStageAndInstallStopsExistingServiceBeforeReplacingBinaries(t *testing.T) {
+	_, exePath, resources := portableTree(t)
+	target := filepath.Join(t.TempDir(), "Vane", "bin")
+	backend := &mockSCM{status: SCMStatus{Installed: true, Running: true}}
+
+	if _, err := StageAndInstall(StageInstallOptions{
+		SourceExe:          exePath,
+		SourceResourcesDir: resources,
+		TargetDir:          target,
+		UserSID:            testSID,
+		Backend:            backend,
+		ACL:                &fakeACL{},
+	}); err != nil {
+		t.Fatalf("StageAndInstall upgrade: %v", err)
+	}
+	backend.mu.Lock()
+	removed := backend.removed
+	installed := len(backend.installed)
+	backend.mu.Unlock()
+	if removed != 1 || installed != 1 {
+		t.Fatalf("removed=%d installed=%d, want 1 and 1", removed, installed)
+	}
+}
+
 // --- the two layouts --------------------------------------------------------
 
 func TestResolveServiceAssetsPrefersTheFlatLayout(t *testing.T) {

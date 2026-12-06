@@ -11,8 +11,11 @@
 //! double-writer race entirely.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// FILE_NAME is the desktop-only preferences file inside the data directory.
 pub const FILE_NAME: &str = "desktop-prefs.json";
@@ -62,9 +65,13 @@ pub fn write_to(path: &Path, prefs: LaunchPrefs) -> Result<LaunchPrefs, String> 
     std::fs::create_dir_all(dir).map_err(|err| format!("create data dir: {err}"))?;
 
     let body = serde_json::to_vec_pretty(&prefs).map_err(|err| format!("encode desktop-prefs: {err}"))?;
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, &body).map_err(|err| format!("write temp desktop-prefs: {err}"))?;
-    std::fs::rename(&tmp, path).map_err(|err| format!("replace desktop-prefs: {err}"))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("replace desktop-prefs: {err}"));
+    }
     Ok(prefs)
 }
 

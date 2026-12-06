@@ -4,9 +4,12 @@
 //! or overwrites it and WebDAV sync never carries screen geometry across machines.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, LogicalSize, PhysicalPosition, Position, Size, WebviewWindow};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const FILE_NAME: &str = "window-state.json";
 const MIN_WIDTH: u32 = 1020;
@@ -42,9 +45,13 @@ pub fn write_to(path: &Path, state: WindowState) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("create data dir: {err}"))?;
 
     let body = serde_json::to_vec_pretty(&state).map_err(|err| format!("encode window-state: {err}"))?;
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
     std::fs::write(&tmp, &body).map_err(|err| format!("write temp window-state: {err}"))?;
-    std::fs::rename(&tmp, path).map_err(|err| format!("replace window-state: {err}"))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("replace window-state: {err}"));
+    }
     Ok(())
 }
 

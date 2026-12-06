@@ -291,6 +291,28 @@ func (m *ProxyManager) SetExtraBypass(entries []string) error {
 	return nil
 }
 
+// SetPort updates Vane's expected local proxy port and refreshes the OS setting if
+// Vane currently holds the system proxy, leaving sysproxy-before.json untouched.
+func (m *ProxyManager) SetPort(port int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if port <= 0 || m.port == port {
+		return nil
+	}
+	m.port = port
+	if m.ours == nil {
+		return nil
+	}
+	target := m.targetLocked(nil)
+	if err := m.backend.Write(target); err != nil {
+		m.status, m.lastErr = EntryError, err.Error()
+		return fmt.Errorf("platform: update system proxy port: %w", err)
+	}
+	m.ours = &target
+	m.status, m.lastErr = EntryActive, ""
+	return nil
+}
+
 // NewProxyManager returns a manager for one machine.
 //
 // backend may be nil, in which case the machine's real backend is used on
@@ -482,9 +504,9 @@ func (m *ProxyManager) RestoreOnStart() (restored bool, err error) {
 	if readErr != nil {
 		return false, fmt.Errorf("platform: read system proxy: %w", readErr)
 	}
-	// Only a setting that still points at Vane's port is put back. Anything else
+	// Only a setting that still points at Vane's port on loopback is put back. Anything else
 	// is someone's deliberate change.
-	if current.Enabled && strings.Contains(current.Server, fmt.Sprintf(":%d", m.port)) {
+	if current.Enabled && serverPointsToLoopbackPort(current.Server, m.port) {
 		if err := m.backend.Write(before); err != nil {
 			return false, fmt.Errorf("platform: restore system proxy: %w", err)
 		}
@@ -561,4 +583,34 @@ func parseServerPort(server string) int {
 		return 0
 	}
 	return port
+}
+
+// serverPointsToLoopbackPort reports whether a WinINet ProxyServer value contains
+// an entry targeting loopback (127.0.0.1 / localhost / ::1) at the exact wantPort.
+func serverPointsToLoopbackPort(server string, wantPort int) bool {
+	if wantPort <= 0 {
+		return false
+	}
+	for _, part := range strings.Split(server, ";") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if _, rhs, ok := strings.Cut(entry, "="); ok {
+			entry = strings.TrimSpace(rhs)
+		}
+		host, portStr, err := net.SplitHostPort(entry)
+		if err != nil {
+			continue
+		}
+		port, err := strconv.Atoi(strings.TrimSpace(portStr))
+		if err != nil || port != wantPort {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(host)) {
+		case "127.0.0.1", "localhost", "::1":
+			return true
+		}
+	}
+	return false
 }
