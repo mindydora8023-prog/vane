@@ -51,6 +51,8 @@ import type {
   SyncRestoreMode,
   SyncRestorePreview,
   SyncRestoreRequest,
+  SyncRestoreResponse,
+  SyncRunResponse,
   WarningResponse,
 } from './types'
 
@@ -63,6 +65,7 @@ export interface CoreConnection {
 }
 
 let connection: CoreConnection | null = null
+let inflightConnect: Promise<CoreConnection> | null = null
 
 /** How long the webview waits for the shell to find or start a core. */
 const CONNECT_TIMEOUT_MS = 22_000
@@ -99,37 +102,48 @@ function asMessage(error: unknown): string {
  */
 export async function connect(): Promise<CoreConnection> {
   if (connection) return connection
+  if (inflightConnect) return inflightConnect
 
-  if (!inTauri()) {
-    connection = { endpoint: '127.0.0.1:17890', token: '', managed: false }
-    return connection
-  }
-
-  const deadline = Date.now() + CONNECT_TIMEOUT_MS
-  while (Date.now() < deadline) {
-    let found: CoreConnection | null
-    try {
-      found = await invoke<CoreConnection | null>('get_core_connection')
-    } catch (error) {
-      throw new Error(asMessage(error))
-    }
-    if (found) {
-      connection = found
+  inflightConnect = (async () => {
+    if (!inTauri()) {
+      connection = { endpoint: '127.0.0.1:17890', token: '', managed: false }
       return connection
     }
-    await sleep(CONNECT_POLL_MS)
+
+    const deadline = Date.now() + CONNECT_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      let found: CoreConnection | null
+      try {
+        found = await invoke<CoreConnection | null>('get_core_connection')
+      } catch (error) {
+        throw new Error(asMessage(error))
+      }
+      if (found) {
+        connection = found
+        return connection
+      }
+      await sleep(CONNECT_POLL_MS)
+    }
+    throw new Error('等待本地核心启动超时；请检查 vane-core 是否被拦截。')
+  })()
+
+  try {
+    return await inflightConnect
+  } finally {
+    inflightConnect = null
   }
-  throw new Error('等待本地核心启动超时；请检查 vane-core 是否被拦截。')
+}
+
+/** resetConnection clears cached connection details so the next connect() re-reads Tauri state. */
+export function resetConnection(): void {
+  connection = null
+  inflightConnect = null
 }
 
 /** getConnection returns the resolved connection, or throws if connect was skipped. */
 export function getConnection(): CoreConnection {
   if (!connection) throw new Error('client: connect() has not finished')
   return connection
-}
-
-function base(): string {
-  return `http://${getConnection().endpoint}`
 }
 
 /**
@@ -140,18 +154,19 @@ function base(): string {
  * the token was rejected, which is a different problem from a bad request.
  */
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const { token } = getConnection()
+  const conn = connection ?? (await connect())
   const headers: Record<string, string> = {}
-  if (token) headers.Authorization = `Bearer ${token}`
+  if (conn.token) headers.Authorization = `Bearer ${conn.token}`
   if (body !== undefined) headers['Content-Type'] = 'application/json'
 
-  const response = await fetch(base() + path, {
+  const response = await fetch(`http://${conn.endpoint}${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   })
 
   if (response.status === 401) {
+    resetConnection()
     throw new Error('本地 API 拒绝了访问令牌；核心可能已重启。')
   }
   if (!response.ok) {
@@ -192,37 +207,39 @@ export const api = {
   /** Providers. */
   addProvider: (body: ProviderRequest) => post<ProviderView>('/v1/providers', body),
   importProvider: (body: ProviderImportRequest) => post<ProviderView>('/v1/providers/import', body),
-  patchProvider: (id: string, body: ProviderPatch) => patch<OKResponse>(`/v1/providers/${id}`, body),
-  deleteProvider: (id: string) => del<OKResponse>(`/v1/providers/${id}`),
-  refreshProvider: (id: string) => post<ProviderView>(`/v1/providers/${id}/refresh`),
-  useImportedRouting: (id: string) => post<OKResponse>(`/v1/providers/${id}/use-imported`),
+  patchProvider: (id: string, body: ProviderPatch) =>
+    patch<OKResponse>(`/v1/providers/${encodeURIComponent(id)}`, body),
+  deleteProvider: (id: string) => del<OKResponse>(`/v1/providers/${encodeURIComponent(id)}`),
+  refreshProvider: (id: string) => post<ProviderView>(`/v1/providers/${encodeURIComponent(id)}/refresh`),
+  useImportedRouting: (id: string) => post<OKResponse>(`/v1/providers/${encodeURIComponent(id)}/use-imported`),
 
   /** Routes: order, node, policy, lock. */
   reorder: (ids: string[]) => post<OKResponse>('/v1/routes/reorder', { ids } satisfies ReorderRequest),
   selectNode: (groupId: string, node: string) =>
-    post<OKResponse>(`/v1/routes/${groupId}/select`, { node } satisfies SelectNodeRequest),
+    post<OKResponse>(`/v1/routes/${encodeURIComponent(groupId)}/select`, { node } satisfies SelectNodeRequest),
   setPolicy: (groupId: string, policy: PolicyRequest['policy']) =>
-    post<OKResponse>(`/v1/routes/${groupId}/policy`, { policy } satisfies PolicyRequest),
+    post<OKResponse>(`/v1/routes/${encodeURIComponent(groupId)}/policy`, { policy } satisfies PolicyRequest),
   setLock: (groupId: string, locked: boolean) =>
-    post<WarningResponse>(`/v1/routes/${groupId}/lock`, { locked }),
+    post<WarningResponse>(`/v1/routes/${encodeURIComponent(groupId)}/lock`, { locked }),
   previewRouteFilter: (body: RouteFilterPreviewRequest) =>
     post<RouteFilterPreview>('/v1/routes/filter-preview', body),
   setRouteFilters: (groupId: string, body: RouteFilterRequest) =>
-    post<OKResponse>(`/v1/routes/${groupId}/filters`, body),
+    post<OKResponse>(`/v1/routes/${encodeURIComponent(groupId)}/filters`, body),
 
   /** Rules and rule sets. */
   addRule: (groupId: string, text: string) =>
     post<RuleView>('/v1/rules', { groupId, text } satisfies RuleRequest),
-  deleteRule: (groupId: string, ruleId: string) => del<OKResponse>(`/v1/rules/${groupId}/${ruleId}`),
+  deleteRule: (groupId: string, ruleId: string) =>
+    del<OKResponse>(`/v1/rules/${encodeURIComponent(groupId)}/${encodeURIComponent(ruleId)}`),
   testAddress: (host: string) => post<RuleTestResult>('/v1/rules/test', { host }),
   addRuleSet: (body: RuleSetRequest) => post<RuleSetView>('/v1/rulesets', body),
-  deleteRuleSet: (id: string) => del<OKResponse>(`/v1/rulesets/${id}`),
-  refreshRuleSet: (id: string) => post<RuleSetView>(`/v1/rulesets/${id}/refresh`),
+  deleteRuleSet: (id: string) => del<OKResponse>(`/v1/rulesets/${encodeURIComponent(id)}`),
+  refreshRuleSet: (id: string) => post<RuleSetView>(`/v1/rulesets/${encodeURIComponent(id)}/refresh`),
 
   /** Connections and logs. */
   connectionHistory: () => get<ConnectionHistoryView>('/v1/connections/history'),
   clearConnectionHistory: () => del<OKResponse>('/v1/connections/history'),
-  closeConnection: (id: string) => del<OKResponse>(`/v1/connections/${id}`),
+  closeConnection: (id: string) => del<OKResponse>(`/v1/connections/${encodeURIComponent(id)}`),
   closeAllConnections: () => del<OKResponse>('/v1/connections'),
 
   /**
@@ -265,13 +282,13 @@ export const api = {
   saveSyncConfig: (body: SyncConfigRequest) => put<SyncConfigView>('/v1/sync/config', body),
   clearSyncConfig: () => del<OKResponse>('/v1/sync/config'),
   testSync: (body?: SyncConfigRequest) => post<OKResponse>('/v1/sync/test', body ?? {}),
-  syncNow: () => post<SyncRunReply>('/v1/sync/now'),
+  syncNow: () => post<SyncRunResponse>('/v1/sync/now'),
   syncBackup: () => post<OKResponse>('/v1/sync/backup'),
   syncPreview: () => get<SyncRestorePreview>('/v1/sync/preview'),
   syncRestore: (mode: SyncRestoreMode) =>
-    post<SyncRestoreReply>('/v1/sync/restore', { mode } satisfies SyncRestoreRequest),
+    post<SyncRestoreResponse>('/v1/sync/restore', { mode } satisfies SyncRestoreRequest),
   resolveSync: (choice: SyncResolveRequest['choice']) =>
-    post<SyncRunReply>('/v1/sync/resolve', { choice } satisfies SyncResolveRequest),
+    post<SyncRunResponse>('/v1/sync/resolve', { choice } satisfies SyncResolveRequest),
   undoSync: () => post<OKResponse>('/v1/sync/undo'),
 
   /** The MCP policy table, and answering one approval request. */
@@ -287,18 +304,6 @@ export const api = {
   shutdown: () => post<OKResponse>('/v1/shutdown'),
 }
 
-/** The reply from a sync exchange, which says whether this device was replaced. */
-interface SyncRunReply {
-  ok: boolean
-  pulled: boolean
-}
-
-/** The reply from a WebDAV restore operation. */
-interface SyncRestoreReply {
-  ok: boolean
-  applied: boolean
-}
-
 /**
  * openEvents streams snapshots and ticks.
  *
@@ -309,17 +314,23 @@ interface SyncRestoreReply {
 export function openEvents(
   onEvent: (event: Event) => void,
   onStatus: (connected: boolean) => void,
+  onConnection?: (conn: CoreConnection) => void,
 ): () => void {
   let socket: WebSocket | null = null
   let closed = false
   let attempt = 0
   let retryTimer: number | undefined
 
-  const open = () => {
+  const open = async () => {
     if (closed) return
-    const { endpoint, token } = getConnection()
     try {
-      socket = new WebSocket(`ws://${endpoint}/v1/events?token=${encodeURIComponent(token)}`)
+      if (attempt > 0 && inTauri()) {
+        resetConnection()
+      }
+      const conn = connection ?? (await connect())
+      if (closed) return
+      onConnection?.(conn)
+      socket = new WebSocket(`ws://${conn.endpoint}/v1/events?token=${encodeURIComponent(conn.token)}`)
     } catch {
       scheduleRetry()
       return
@@ -352,10 +363,12 @@ export function openEvents(
     // core that is gone should not be hammered.
     const delay = Math.min(5000, 250 * 2 ** attempt)
     attempt += 1
-    retryTimer = window.setTimeout(open, delay)
+    retryTimer = window.setTimeout(() => {
+      void open()
+    }, delay)
   }
 
-  open()
+  void open()
   return () => {
     closed = true
     if (retryTimer !== undefined) window.clearTimeout(retryTimer)

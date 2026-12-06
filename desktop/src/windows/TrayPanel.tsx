@@ -110,7 +110,7 @@ export function TrayPanel() {
   const clearToast = useUIStore((state) => state.clearToast)
   const showToast = useUIStore((state) => state.showToast)
 
-  const [busy, setBusy] = useState<string | null>(null)
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set())
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [filter, setFilter] = useState('')
@@ -153,14 +153,19 @@ export function TrayPanel() {
   }, [group, filter])
 
   const act = async (key: string, action: () => Promise<unknown>, ok?: string) => {
-    setBusy(key)
+    if (busyKeys.has(key)) return
+    setBusyKeys((prev) => new Set(prev).add(key))
     try {
       await action()
       if (ok) showToast('ok', ok)
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '操作失败')
     } finally {
-      setBusy(null)
+      setBusyKeys((prev) => {
+        const next = new Set(prev)
+        next.delete(key)
+        return next
+      })
     }
   }
 
@@ -239,11 +244,15 @@ export function TrayPanel() {
           background: 'var(--surface)',
         }}
       >
-        <StatusDot health={health} size={8} pulse={connected} />
+        <StatusDot health={connected ? health : 'degraded'} size={8} pulse={connected} />
         <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-          <span style={{ fontSize: 13, fontWeight: 650, lineHeight: 1.2 }}>{healthLabel(health)}</span>
+          <span style={{ fontSize: 13, fontWeight: 650, lineHeight: 1.2, color: connected ? undefined : 'var(--warn)' }}>
+            {connected ? healthLabel(health) : '核心连接中断'}
+          </span>
           <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-            :{takeover.mixedPort} · {takeover.method === 'tun' ? 'TUN 虚拟网卡' : '系统代理'}
+            {!connected
+              ? '正在重连…'
+              : `:${takeover.mixedPort} · ${takeover.method === 'tun' ? 'TUN 虚拟网卡' : '系统代理'}`}
           </span>
         </div>
         {takeover.noSystemProxy ? (
@@ -255,7 +264,7 @@ export function TrayPanel() {
         <Switch
           tone="ok"
           checked={takeover.enabled}
-          disabled={busy === 'takeover'}
+          disabled={busyKeys.has('takeover')}
           ariaLabel="切换流量接管"
           onChange={(next) =>
             void act('takeover', () => api.setTakeover(next, takeover.method))
@@ -283,7 +292,7 @@ export function TrayPanel() {
             small
             value={takeover.method}
             options={METHODS}
-            disabled={busy === 'method'}
+            disabled={busyKeys.has('method')}
             onChange={(next) =>
               void act('method', () => api.setTakeover(takeover.enabled, next))
             }
@@ -293,7 +302,7 @@ export function TrayPanel() {
             small
             value={mode}
             options={MODES}
-            disabled={busy?.startsWith('mode:') ?? false}
+            disabled={[...busyKeys].some((k) => k.startsWith('mode:'))}
             onChange={(next) => void act(`mode:${next}`, () => api.setMode(next))}
           />
         </div>
@@ -397,7 +406,7 @@ export function TrayPanel() {
                     <button
                       key={item.target}
                       type="button"
-                      disabled={busy === item.target}
+                      disabled={busyKeys.has(item.target)}
                       onClick={() => void act(item.target, () => api.selectNode(group.id, item.target))}
                       className={`v-row ${active ? 'v-row-active' : 'v-hover-surface'}`}
                       style={{
@@ -428,7 +437,7 @@ export function TrayPanel() {
                   <button
                     key={node.name}
                     type="button"
-                    disabled={busy === node.name}
+                    disabled={busyKeys.has(node.name)}
                     onClick={() => void act(node.name, () => api.selectNode(group.id, node.name))}
                     className={`v-row ${active ? 'v-row-active' : 'v-hover-transparent'}`}
                     style={{

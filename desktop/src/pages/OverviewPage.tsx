@@ -6,7 +6,7 @@
  * `CountersPanel`, `RouteCardLive`, and `RouteActiveLine`.
  */
 
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDown,
@@ -45,9 +45,11 @@ import {
   SearchInput,
   SegmentedControl,
   Sparkline,
+  SplitButton,
   formatBytes,
   formatExpiry,
   formatRate,
+  hasOpenModal,
   quotaPercent,
 } from '../components/primitives'
 
@@ -384,9 +386,18 @@ export function OverviewPage() {
   const [probingNodes, setProbingNodes] = useState<Set<string>>(() => new Set())
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [locatedNode, setLocatedNode] = useState<string | null>(null)
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; node: NodeView } | null>(null)
+  const [regionsExpanded, setRegionsExpanded] = useState(false)
+  const [stripFade, setStripFade] = useState<{ left: boolean; right: boolean }>({ left: false, right: false })
+  const [ctxMenu, setCtxMenu] = useState<{ clientX: number; clientY: number; node: NodeView } | null>(null)
+  const [ctxPos, setCtxPos] = useState<{ left: number; top: number; origin: string }>({
+    left: 0,
+    top: 0,
+    origin: 'top left',
+  })
 
   const nodeRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const stripRef = useRef<HTMLDivElement>(null)
+  const ctxMenuRef = useRef<HTMLDivElement>(null)
   const paused = !visible || tab !== 'overview'
 
   const effectiveExit = (node: NodeView) => {
@@ -439,6 +450,64 @@ export function OverviewPage() {
   const effectiveRegion =
     regionFilter !== 'all' && !regionChips.some((c) => c.code === regionFilter) ? 'all' : regionFilter
 
+  const visibleRegionChips = useMemo(() => {
+    const LIMIT = 8
+    if (regionsExpanded || regionChips.length <= LIMIT) {
+      return { shown: regionChips, hidden: [] as typeof regionChips }
+    }
+    const base = regionChips.slice(0, LIMIT)
+    const rest = regionChips.slice(LIMIT)
+    if (effectiveRegion !== 'all' && !base.some((c) => c.code === effectiveRegion)) {
+      const activeChip = rest.find((c) => c.code === effectiveRegion)
+      if (activeChip) {
+        const swapped = [...base.slice(0, LIMIT - 1), activeChip]
+        const remaining = regionChips.filter((c) => !swapped.some((s) => s.code === c.code))
+        return { shown: swapped, hidden: remaining }
+      }
+    }
+    return { shown: base, hidden: rest }
+  }, [regionChips, regionsExpanded, effectiveRegion])
+
+  useEffect(() => {
+    setRegionsExpanded(false)
+  }, [activeRoute?.id])
+
+  const updateStripFade = useCallback(() => {
+    const el = stripRef.current
+    if (!el) return
+    const left = el.scrollLeft > 4
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4
+    setStripFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }))
+  }, [])
+
+  useEffect(() => {
+    updateStripFade()
+    const el = stripRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const obs = new ResizeObserver(updateStripFade)
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [updateStripFade, proxyRoutes.length])
+
+  useLayoutEffect(() => {
+    if (!ctxMenu || !ctxMenuRef.current) return
+    const menuW = ctxMenuRef.current.offsetWidth || 196
+    const menuH = ctxMenuRef.current.offsetHeight || 120
+    const flipX = ctxMenu.clientX + menuW + 8 > window.innerWidth
+    const flipY = ctxMenu.clientY + menuH + 8 > window.innerHeight
+    const left = flipX
+      ? Math.max(8, ctxMenu.clientX - menuW)
+      : Math.min(window.innerWidth - menuW - 8, Math.max(8, ctxMenu.clientX))
+    const top = flipY
+      ? Math.max(8, ctxMenu.clientY - menuH)
+      : Math.min(window.innerHeight - menuH - 8, Math.max(8, ctxMenu.clientY))
+    setCtxPos({
+      left,
+      top,
+      origin: `${flipY ? 'bottom' : 'top'} ${flipX ? 'right' : 'left'}`,
+    })
+  }, [ctxMenu])
+
   const filteredNodes = useMemo(() => {
     if (!activeRoute) return []
     const needle = filter.trim().toLowerCase()
@@ -487,7 +556,7 @@ export function OverviewPage() {
     if (!ctxMenu) return
     const close = () => setCtxMenu(null)
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !useUIStore.getState().commandOpen && !hasOpenModal()) {
         e.stopPropagation()
         setCtxMenu(null)
       }
@@ -533,7 +602,6 @@ export function OverviewPage() {
   }
 
   const setPolicy = async (route: RouteView, policy: Policy) => {
-    if (policy === route.policy) return
     setBusyAction(`policy:${route.id}`)
     try {
       await api.setPolicy(route.id, policy)
@@ -692,6 +760,11 @@ export function OverviewPage() {
           {/* Route Group Compact Status Card Strip */}
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
             <div
+              ref={stripRef}
+              onScroll={updateStripFade}
+              className="v-edge-fade"
+              data-fade-left={stripFade.left ? 'true' : undefined}
+              data-fade-right={stripFade.right ? 'true' : undefined}
               style={{
                 display: 'flex',
                 alignItems: 'stretch',
@@ -864,63 +937,64 @@ export function OverviewPage() {
                   定位
                 </Button>
               ) : null}
-              <Button
-                small
-                variant={sortByDelay ? 'primary' : 'default'}
+              <button
+                type="button"
                 onClick={() => setSortByDelay((v) => !v)}
                 title="按延迟从低到高排序"
+                className={`v-btn v-btn-sm v-toggle-pill ${sortByDelay ? 'v-toggle-pill-active' : ''}`}
               >
                 <ArrowDownUp size={12} />
                 延迟排序
-              </Button>
-              <Button
-                small
-                variant={hideFailed ? 'primary' : 'default'}
+              </button>
+              <button
+                type="button"
                 onClick={() => setHideFailed((v) => !v)}
                 title="隐藏测速失败或超时的节点"
+                className={`v-btn v-btn-sm v-toggle-pill ${hideFailed ? 'v-toggle-pill-active' : ''}`}
               >
                 <EyeOff size={12} />
                 隐藏超时
-              </Button>
-              <Button
-                small
-                variant={onlyNonCn ? 'ok' : 'default'}
+              </button>
+              <button
+                type="button"
                 onClick={() => setOnlyNonCn((v) => !v)}
                 title="过滤掉实测或识别为中国大陆 (CN) 出口的节点"
+                className={`v-btn v-btn-sm v-toggle-pill ${onlyNonCn ? 'v-toggle-pill-ok' : ''}`}
               >
                 <Filter size={12} />
                 仅看非送中
-              </Button>
-              <Button
-                small
-                loading={batchProbing}
-                disabled={filteredNodes.length === 0}
-                onClick={() => void probeBatchVisible()}
-                title="通过独立探针通道并发验真当前可见节点的真实 Cloudflare 出口、WARP 与送中/伪装状态"
-              >
-                <Globe size={12} />
-                {batchProbing ? '验真中…' : '批量验真'}
-              </Button>
-              <Button
+              </button>
+              <SplitButton
                 small
                 variant="primary"
+                label="测速"
+                icon={<RefreshCw size={12} />}
                 loading={probingGroup}
-                onClick={() => void probeCurrent()}
                 disabled={activeRoute.nodes.length === 0}
-              >
-                <RefreshCw size={12} />
-                {probingGroup ? '测速中…' : '测速'}
-              </Button>
-              {proxyRoutes.length > 1 ? (
-                <Button
-                  small
-                  loading={probingAll}
-                  onClick={() => void probeAll()}
-                  title="测试全部代理路由组"
-                >
-                  全部测速
-                </Button>
-              ) : null}
+                title="测速当前路由组节点（展开可全部测速或批量验真）"
+                onClick={() => void probeCurrent()}
+                items={[
+                  ...(proxyRoutes.length > 1
+                    ? [
+                        {
+                          id: 'probe-all',
+                          label: '全部路由组测速',
+                          icon: <RefreshCw size={13} />,
+                          loading: probingAll,
+                          onClick: () => void probeAll(),
+                        },
+                      ]
+                    : []),
+                  {
+                    id: 'probe-exit-batch',
+                    label: '批量验真当前可见',
+                    icon: <Globe size={13} />,
+                    disabled: filteredNodes.length === 0,
+                    loading: batchProbing,
+                    onClick: () => void probeBatchVisible(),
+                  },
+                ]}
+              />
             </div>
           </div>
 
@@ -938,7 +1012,7 @@ export function OverviewPage() {
                   {activeRoute.nodes.length}
                 </span>
               </button>
-              {regionChips.map((chip) => {
+              {visibleRegionChips.shown.map((chip) => {
                 const active = effectiveRegion === chip.code
                 const flagCode = chip.code === 'OTHER' ? '' : chip.code
                 return (
@@ -957,6 +1031,23 @@ export function OverviewPage() {
                   </button>
                 )
               })}
+              {regionChips.length > 8 ? (
+                <button
+                  type="button"
+                  onClick={() => setRegionsExpanded((v) => !v)}
+                  title={
+                    regionsExpanded
+                      ? '收起地区列表'
+                      : visibleRegionChips.hidden
+                          .map((c) => `${c.code === 'OTHER' ? '其他' : countryName(c.code)} (${c.count})`)
+                          .join(' · ')
+                  }
+                  className="v-route-pill"
+                  style={{ height: 27, padding: '0 10px', fontSize: 11.5 }}
+                >
+                  {regionsExpanded ? '收起' : `+${visibleRegionChips.hidden.length} 个地区`}
+                </button>
+              ) : null}
             </div>
           ) : null}
 
@@ -1038,9 +1129,7 @@ export function OverviewPage() {
                     onClick={() => void selectNode(activeRoute.id, node.name)}
                     onContextMenu={(event) => {
                       event.preventDefault()
-                      const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 216))
-                      const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 168))
-                      setCtxMenu({ x, y, node })
+                      setCtxMenu({ clientX: event.clientX, clientY: event.clientY, node })
                     }}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' || event.key === ' ') {
@@ -1284,8 +1373,9 @@ export function OverviewPage() {
       {/* Right-Click Context Menu for Node Cards */}
       {ctxMenu && activeRoute ? (
         <div
+          ref={ctxMenuRef}
           className="v-context-menu"
-          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          style={{ left: ctxPos.left, top: ctxPos.top, transformOrigin: ctxPos.origin }}
           onClick={(event) => event.stopPropagation()}
         >
           <button

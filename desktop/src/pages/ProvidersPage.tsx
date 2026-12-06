@@ -22,6 +22,7 @@ import { useSnapshotStore, useUIStore } from '../store/stores'
 import {
   Button,
   ConfirmDialog,
+  Dropzone,
   EmptyState,
   Field,
   Modal,
@@ -287,16 +288,18 @@ export function ProvidersPage() {
             title="还没有订阅源"
             description="支持机场订阅链接、每行一条的节点分享链接，或本地 Clash YAML / TXT 节点文件。"
             action={
-              <>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: 320, maxWidth: '100%' }}>
                 <Button variant="primary" onClick={() => setAddOpen(true)}>
                   <Plus size={13} />
                   添加订阅
                 </Button>
-                <Button onClick={() => fileInput.current?.click()}>
-                  <FileUp size={13} />
-                  导入本地文件
-                </Button>
-              </>
+                <Dropzone
+                  accept=".yaml,.yml,.txt"
+                  hint="或拖拽 / 点击导入本地 .yaml / .yml / .txt 节点文件（≤ 1 MB）"
+                  busy={busy === 'import'}
+                  onFile={(file) => void importLocalFile(file)}
+                />
+              </div>
             }
           />
         </div>
@@ -304,7 +307,7 @@ export function ProvidersPage() {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(min(420px, 100%), 1fr))',
             gap: 12,
           }}
         >
@@ -383,31 +386,54 @@ export function ProvidersPage() {
             />
           </Field>
 
-          <Field label="备注名称（可选）" hint="留空时会自动生成默认名称">
-            <input
-              className="v-input"
-              placeholder="例如：主力机场 / 自建节点"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </Field>
-
           {proxyRoutes.length > 0 ? (
-            <Field label="链式代理前置中转（可选）" hint="作为干净落地机时，可选择经由某路由组中转拨号">
-              <select
-                className="v-select"
-                value={dialerProxy}
-                onChange={(event) => setDialerProxy(event.target.value)}
-              >
-                <option value="">直连出站（不开启链式代理）</option>
-                {proxyRoutes.map((route) => (
-                  <option key={route.id} value={`group:${route.id}`}>
-                    经「{route.name}」组中转
-                  </option>
-                ))}
-              </select>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.15fr', gap: 10 }}>
+              <Field label="备注名称（可选）" hint="留空时自动生成">
+                <input
+                  className="v-input"
+                  placeholder="主力机场 / 自建节点"
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                />
+              </Field>
+              <Field label="前置中转（可选）" hint="作为落地机时经由组拨号">
+                <select
+                  className="v-select"
+                  value={dialerProxy}
+                  onChange={(event) => setDialerProxy(event.target.value)}
+                >
+                  <option value="">直连出站（无中转）</option>
+                  {proxyRoutes.map((route) => (
+                    <option key={route.id} value={`group:${route.id}`}>
+                      经「{route.name}」组中转
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+          ) : (
+            <Field label="备注名称（可选）" hint="留空时会自动生成默认名称">
+              <input
+                className="v-input"
+                placeholder="例如：主力机场 / 自建节点"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+              />
             </Field>
-          ) : null}
+          )}
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
+            <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>或者直接导入本地节点配置</span>
+            <Dropzone
+              accept=".yaml,.yml,.txt"
+              hint="拖拽或点击选择 .yaml / .yml / .txt 节点文件（最大 1 MB）"
+              busy={busy === 'import'}
+              onFile={(file) => {
+                setAddOpen(false)
+                void importLocalFile(file)
+              }}
+            />
+          </div>
         </div>
       </Modal>
 

@@ -40,6 +40,7 @@ import {
   ConfirmDialog,
   DelayBadge,
   Empty,
+  MiddleTruncate,
   Pill,
   SearchInput,
   Section,
@@ -175,6 +176,7 @@ export function RoutesPage() {
   const [busy, setBusy] = useState<string | null>(null)
   const [dragIdx, setDragIdx] = useState<number | null>(null)
   const [dropPos, setDropPos] = useState<{ index: number; after: boolean } | null>(null)
+  const [servicesExpanded, setServicesExpanded] = useState(false)
 
   const [appRules, setAppRules] = useState<AppRule[]>([])
   const [appProcess, setAppProcess] = useState('')
@@ -196,6 +198,10 @@ export function RoutesPage() {
     if (routes.length === 0) return null
     return routes.find((route) => route.id === selectedId) ?? routes[0] ?? null
   }, [routes, selectedId])
+
+  useEffect(() => {
+    setServicesExpanded(false)
+  }, [selected?.id])
 
   // Ensure non-proxy routes never stay stuck on a proxy-only sub-tab.
   const effectiveSubTab: RouteSubTab =
@@ -290,12 +296,23 @@ export function RoutesPage() {
     }
   }
 
-  const removeAppRule = async (process: string) => {
-    setBusy(`app:${process}`)
+  const removeAppRule = async (rule: AppRule) => {
+    setBusy(`app:${rule.process}`)
     try {
-      await api.deleteAppRule(process)
+      await api.deleteAppRule(rule.process)
       await reloadAppRules()
-      showToast('ok', `已删除 ${process} 的规则`)
+      showToast('ok', `已删除 ${rule.process} 的规则`, {
+        label: '撤销',
+        onClick: async () => {
+          try {
+            await api.addAppRule(rule.groupId, rule.process)
+            await reloadAppRules()
+            showToast('ok', `已恢复 ${rule.process} 的规则`)
+          } catch (error) {
+            showToast('error', error instanceof Error ? error.message : '恢复规则失败')
+          }
+        },
+      })
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '删除失败')
     } finally {
@@ -422,7 +439,9 @@ export function RoutesPage() {
                     setDropPos(null)
                   }}
                   onClick={() => setSelectedId(route.id)}
-                  className={`v-row ${active ? 'v-row-active' : ''} ${dropClass}`}
+                  className={`v-row ${active ? 'v-row-active' : ''} ${dropClass} ${
+                    dragIdx !== null ? (dragIdx === index ? 'v-drag-origin' : 'v-drag-dim') : ''
+                  }`}
                   style={{
                     display: 'grid',
                     gridTemplateColumns: '16px 16px 1fr auto',
@@ -431,7 +450,6 @@ export function RoutesPage() {
                     padding: '9px 10px',
                     borderBottom: index === routes.length - 1 ? 'none' : '1px solid var(--border)',
                     boxShadow: active && !dropClass ? 'inset 3px 0 0 var(--accent)' : undefined,
-                    opacity: dragIdx === index ? 0.5 : 1,
                     cursor: 'pointer',
                   }}
                 >
@@ -647,9 +665,27 @@ export function RoutesPage() {
                       }}
                     >
                       <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>内置服务集合：</span>
-                      {selected.services.map((service) => (
+                      {(servicesExpanded ? selected.services : selected.services.slice(0, 5)).map((service) => (
                         <Pill key={service.id}>{service.name}</Pill>
                       ))}
+                      {selected.services.length > 5 ? (
+                        <button
+                          type="button"
+                          onClick={() => setServicesExpanded((v) => !v)}
+                          title={
+                            servicesExpanded
+                              ? '收起内置服务集合'
+                              : selected.services
+                                  .slice(5)
+                                  .map((s) => s.name)
+                                  .join(' · ')
+                          }
+                          className="v-btn v-btn-default v-btn-sm"
+                          style={{ height: 22, padding: '0 8px', fontSize: 11, borderRadius: 999 }}
+                        >
+                          {servicesExpanded ? '收起' : `+${selected.services.length - 5}`}
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
 
@@ -671,18 +707,15 @@ export function RoutesPage() {
                           }}
                         >
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                            <span
+                            <MiddleTruncate
+                              text={rule.text}
+                              tailChars={16}
                               className="mono selectable"
                               style={{
                                 fontSize: 12,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
                                 color: rule.disabled ? 'var(--text-faint)' : 'var(--text)',
                               }}
-                            >
-                              {rule.text}
-                            </span>
+                            />
                             {rule.shadowedReason ? (
                               <span style={{ fontSize: 11, color: 'var(--warn)' }}>
                                 被更靠前的规则覆盖：{rule.shadowedReason}
@@ -694,7 +727,20 @@ export function RoutesPage() {
                             type="button"
                             title="删除规则"
                             onClick={() =>
-                              void act(`rule:${rule.id}`, () => api.deleteRule(selected.id, rule.id), '已删除规则')
+                              void act(`rule:${rule.id}`, async () => {
+                                await api.deleteRule(selected.id, rule.id)
+                                showToast('ok', '已删除规则', {
+                                  label: '撤销',
+                                  onClick: async () => {
+                                    try {
+                                      await api.addRule(selected.id, rule.text)
+                                      showToast('ok', '已恢复规则')
+                                    } catch (error) {
+                                      showToast('error', error instanceof Error ? error.message : '恢复规则失败')
+                                    }
+                                  },
+                                })
+                              })
                             }
                             className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
                           >
@@ -802,23 +848,18 @@ export function RoutesPage() {
                               borderBottom: index === appRules.length - 1 ? 'none' : '1px solid var(--border)',
                             }}
                           >
-                            <span
+                            <MiddleTruncate
+                              text={rule.process}
+                              tailChars={14}
                               title={rule.process}
                               className="mono selectable"
-                              style={{
-                                fontSize: 12,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {rule.process}
-                            </span>
+                              style={{ fontSize: 12 }}
+                            />
                             <Pill>{routes.find((r) => r.id === rule.groupId)?.name ?? rule.groupId}</Pill>
                             <button
                               type="button"
                               title="删除进程规则"
-                              onClick={() => void removeAppRule(rule.process)}
+                              onClick={() => void removeAppRule(rule)}
                               className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
                             >
                               <Trash2 size={13} />
@@ -1025,23 +1066,6 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
   const [providers, setProviders] = useState(route.providerFilter.join(', '))
   const [preview, setPreview] = useState<RouteFilterPreview | null>(null)
   const [saving, setSaving] = useState(false)
-
-  useEffect(() => {
-    setMode((route.selectionMode as 'all' | 'include' | 'exclude') || 'all')
-    setSelected(route.selectedNodes)
-    setInclude(route.includeFilter)
-    setExclude(route.excludeFilter)
-    setRegex(route.filterRegex)
-    setProviders(route.providerFilter.join(', '))
-  }, [
-    route.id,
-    route.selectionMode,
-    route.selectedNodes,
-    route.includeFilter,
-    route.excludeFilter,
-    route.filterRegex,
-    route.providerFilter,
-  ])
 
   const pool = route.poolNodes
   const poolNames = useMemo(() => new Set(pool.map((node) => node.name)), [pool])

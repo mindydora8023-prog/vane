@@ -10,13 +10,15 @@ import {
   memo,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
+  type InputHTMLAttributes,
   type ReactNode,
   type SelectHTMLAttributes,
 } from 'react'
-import { AlertCircle, Check, CheckCircle2, ChevronDown, Loader2, Search, X } from 'lucide-react'
+import { AlertCircle, Check, CheckCircle2, ChevronDown, Eye, EyeOff, FileUp, Loader2, Search, X } from 'lucide-react'
 import type { HealthState } from '../api/types'
 
 let modalSeq = 0
@@ -249,6 +251,7 @@ export const Sparkline = memo(function Sparkline({
   const gradId = useId()
   const hostRef = useRef<HTMLDivElement>(null)
   const [measuredW, setMeasuredW] = useState(width)
+  const hasChart = points.length >= 2
 
   useEffect(() => {
     if (!fullWidth || !hostRef.current || typeof ResizeObserver === 'undefined') return
@@ -261,9 +264,9 @@ export const Sparkline = memo(function Sparkline({
     const obs = new ResizeObserver(update)
     obs.observe(el)
     return () => obs.disconnect()
-  }, [fullWidth])
+  }, [fullWidth, hasChart])
 
-  if (points.length < 2) {
+  if (!hasChart) {
     return (
       <div
         ref={hostRef}
@@ -398,14 +401,24 @@ export function Button({
     `v-btn-${variant}`,
     small ? 'v-btn-sm' : '',
     iconOnly ? 'v-btn-icon' : '',
+    loading ? 'v-btn-loading' : '',
   ]
     .filter(Boolean)
     .join(' ')
 
   return (
     <button type={type} onClick={onClick} disabled={disabled || loading} title={title} className={classes} style={style}>
-      {loading ? <Loader2 size={13} className="v-spin" /> : null}
-      {children}
+      <span
+        className={loading ? 'v-btn-content-hidden' : undefined}
+        style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: small ? 5 : 6 }}
+      >
+        {children}
+      </span>
+      {loading ? (
+        <span className="v-btn-spinner" aria-hidden>
+          <Loader2 size={13} className="v-spin" />
+        </span>
+      ) : null}
     </button>
   )
 }
@@ -617,11 +630,13 @@ export function Field({
   label,
   children,
   hint,
+  error,
   badge,
 }: {
   label: string
   children: ReactNode
   hint?: string
+  error?: string
   badge?: ReactNode
 }) {
   return (
@@ -631,8 +646,377 @@ export function Field({
         {badge}
       </span>
       {children}
-      {hint ? <span style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.45 }}>{hint}</span> : null}
+      {error ? (
+        <span style={{ fontSize: 11, color: 'var(--danger)', lineHeight: 1.45 }}>{error}</span>
+      ) : hint ? (
+        <span style={{ fontSize: 11, color: 'var(--text-faint)', lineHeight: 1.45 }}>{hint}</span>
+      ) : null}
     </label>
+  )
+}
+
+/** Input with fixed muted prefix/suffix slots and inline error state. */
+export const AffixedInput = forwardRef<
+  HTMLInputElement,
+  {
+    prefix?: ReactNode
+    suffix?: ReactNode
+    error?: boolean
+    containerStyle?: CSSProperties
+    inputClassName?: string
+  } & Omit<InputHTMLAttributes<HTMLInputElement>, 'prefix'>
+>(function AffixedInput(
+  { prefix, suffix, error = false, containerStyle, inputClassName, className, disabled, ...props },
+  ref,
+) {
+  return (
+    <div
+      className={`v-affix-wrap ${error ? 'v-input-error' : ''} ${className ?? ''}`}
+      data-disabled={disabled ? 'true' : undefined}
+      style={containerStyle}
+    >
+      {prefix ? <span className="v-affix-slot v-affix-prefix mono">{prefix}</span> : null}
+      <input
+        ref={ref}
+        disabled={disabled}
+        {...props}
+        className={[
+          'v-affix-input',
+          prefix ? 'v-affix-input-has-prefix' : '',
+          suffix ? 'v-affix-input-has-suffix' : '',
+          inputClassName ?? '',
+        ]
+          .filter(Boolean)
+          .join(' ')}
+      />
+      {suffix ? <span className="v-affix-slot v-affix-suffix">{suffix}</span> : null}
+    </div>
+  )
+})
+
+/** Masked secret input with inline reveal toggle. */
+export function SecretInput({
+  containerStyle,
+  inputClassName,
+  ...props
+}: {
+  containerStyle?: CSSProperties
+  inputClassName?: string
+  error?: boolean
+} & Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>) {
+  const [revealed, setRevealed] = useState(false)
+  return (
+    <AffixedInput
+      {...props}
+      type={revealed ? 'text' : 'password'}
+      containerStyle={containerStyle}
+      inputClassName={inputClassName}
+      suffix={
+        <button
+          type="button"
+          className="v-affix-icon-btn"
+          aria-label={revealed ? '隐藏内容' : '显示内容'}
+          title={revealed ? '隐藏' : '显示'}
+          onClick={() => setRevealed((v) => !v)}
+        >
+          {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
+        </button>
+      }
+    />
+  )
+}
+
+export interface SplitButtonItem {
+  id: string
+  label: string
+  icon?: ReactNode
+  disabled?: boolean
+  loading?: boolean
+  onClick: () => void
+}
+
+/** Primary action paired with a viewport-aware secondary dropdown menu. */
+export function SplitButton({
+  label,
+  icon,
+  loading = false,
+  disabled = false,
+  small = false,
+  variant = 'primary',
+  title,
+  onClick,
+  items,
+}: {
+  label: string
+  icon?: ReactNode
+  loading?: boolean
+  disabled?: boolean
+  small?: boolean
+  variant?: 'primary' | 'default'
+  title?: string
+  onClick: () => void
+  items: SplitButtonItem[]
+}) {
+  const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<{ left: number; top: number; origin: string }>({
+    left: 0,
+    top: 0,
+    origin: 'top right',
+  })
+  const triggerRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const close = () => setOpen(false)
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !hasOpenModal()) {
+        event.stopPropagation()
+        setOpen(false)
+      }
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('blur', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('blur', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || !menuRef.current) return
+    const rect = triggerRef.current.getBoundingClientRect()
+    const menuW = menuRef.current.offsetWidth || 180
+    const menuH = menuRef.current.offsetHeight || 88
+    const flipX = rect.right - menuW < 8
+    const left = flipX
+      ? Math.min(window.innerWidth - menuW - 8, Math.max(8, rect.left))
+      : Math.max(8, rect.right - menuW)
+    const flipY = rect.bottom + 6 + menuH > window.innerHeight - 8 && rect.top - 6 - menuH >= 8
+    const top = flipY ? rect.top - menuH - 6 : Math.min(window.innerHeight - menuH - 8, rect.bottom + 6)
+    setPos({
+      left,
+      top,
+      origin: `${flipY ? 'bottom' : 'top'} ${flipX ? 'left' : 'right'}`,
+    })
+  }, [open])
+
+  const anyItemBusy = items.some((it) => it.loading)
+
+  return (
+    <div ref={triggerRef} className="v-split-group" onClick={(e) => e.stopPropagation()}>
+      <Button
+        small={small}
+        variant={variant}
+        loading={loading}
+        disabled={disabled}
+        title={title}
+        onClick={() => {
+          setOpen(false)
+          onClick()
+        }}
+        style={{ borderTopRightRadius: 0, borderBottomRightRadius: 0 }}
+      >
+        {icon}
+        {label}
+      </Button>
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="更多操作"
+        title="更多操作"
+        disabled={items.every((it) => it.disabled)}
+        onClick={() => setOpen((v) => !v)}
+        className={`v-btn v-btn-${variant} ${small ? 'v-btn-sm' : ''} v-split-caret`}
+      >
+        {anyItemBusy ? <Loader2 size={11} className="v-spin" /> : <ChevronDown size={12} />}
+      </button>
+      {open ? (
+        <div
+          ref={menuRef}
+          role="menu"
+          className="v-popover-menu"
+          style={{
+            left: pos.left,
+            top: pos.top,
+            transformOrigin: pos.origin,
+          }}
+        >
+          {items.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              role="menuitem"
+              disabled={item.disabled || item.loading}
+              onClick={() => {
+                setOpen(false)
+                item.onClick()
+              }}
+              className="v-context-item"
+              style={item.disabled || item.loading ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+            >
+              {item.loading ? <Loader2 size={13} className="v-spin" /> : item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** Middle-truncates long hostnames, paths, or rules so start and tail stay readable. */
+export function MiddleTruncate({
+  text,
+  tailChars = 14,
+  className,
+  style,
+  title,
+}: {
+  text: string
+  tailChars?: number
+  className?: string
+  style?: CSSProperties
+  title?: string
+}) {
+  if (text.length <= tailChars + 6) {
+    return (
+      <span
+        className={className}
+        style={{
+          display: 'inline-block',
+          maxWidth: '100%',
+          minWidth: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          verticalAlign: 'bottom',
+          ...style,
+        }}
+        title={title ?? text}
+      >
+        {text}
+      </span>
+    )
+  }
+  const head = text.slice(0, text.length - tailChars)
+  const tail = text.slice(-tailChars)
+  return (
+    <span
+      className={className}
+      title={title ?? text}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'baseline',
+        minWidth: 0,
+        maxWidth: '100%',
+        ...style,
+      }}
+    >
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: '0 1 auto', minWidth: 0 }}>
+        {head}
+      </span>
+      <span style={{ flex: '0 0 auto', whiteSpace: 'nowrap' }}>{tail}</span>
+    </span>
+  )
+}
+
+/** Styled inline code pill for commands, tool names, and key=value params. */
+export function InlineCode({ children, title }: { children: ReactNode; title?: string }) {
+  return (
+    <code className="v-inline-code selectable" title={title}>
+      {children}
+    </code>
+  )
+}
+
+/** Two-column aligned key-value row without inline colons. */
+export function KeyValueRow({
+  label,
+  value,
+  labelWidth = 84,
+}: {
+  label: string
+  value: ReactNode
+  labelWidth?: number
+}) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12, padding: '4px 0' }}>
+      <span style={{ width: labelWidth, flex: 'none', fontSize: 11.5, color: 'var(--text-faint)' }}>{label}</span>
+      <div style={{ flex: '1 1 auto', minWidth: 0, textAlign: 'right', fontSize: 12, color: 'var(--text)' }}>
+        {value}
+      </div>
+    </div>
+  )
+}
+
+/** Dashed drag-and-drop file target clarifying supported formats and size limits. */
+export function Dropzone({
+  accept,
+  hint,
+  busy = false,
+  onFile,
+}: {
+  accept: string
+  hint: string
+  busy?: boolean
+  onFile: (file: File) => void
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [dragging, setDragging] = useState(false)
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => !busy && inputRef.current?.click()}
+      onKeyDown={(e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !busy) {
+          e.preventDefault()
+          inputRef.current?.click()
+        }
+      }}
+      onDragEnter={(e) => {
+        e.preventDefault()
+        setDragging(true)
+      }}
+      onDragOver={(e) => {
+        e.preventDefault()
+        if (!dragging) setDragging(true)
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+        setDragging(false)
+      }}
+      onDrop={(e) => {
+        e.preventDefault()
+        setDragging(false)
+        if (busy) return
+        const file = e.dataTransfer.files?.[0]
+        if (file) onFile(file)
+      }}
+      className={`v-dropzone ${dragging ? 'v-dropzone-active' : ''}`}
+      style={busy ? { opacity: 0.65, cursor: 'wait' } : undefined}
+    >
+      <input
+        ref={inputRef}
+        type="file"
+        accept={accept}
+        style={{ display: 'none' }}
+        onChange={(event) => {
+          const file = event.target.files?.[0]
+          event.target.value = ''
+          if (file) onFile(file)
+        }}
+      />
+      {busy ? <Loader2 size={16} className="v-spin" /> : <FileUp size={16} />}
+      <span style={{ fontSize: 11.5, lineHeight: 1.45 }}>{hint}</span>
+    </div>
   )
 }
 
@@ -1018,6 +1402,23 @@ export function formatExpiry(expireAt: number): string {
   return `${hours} 小时`
 }
 
+/** formatRelativeTime formats a past epoch ms timestamp for human-scannable feeds. */
+export function formatRelativeTime(ts: number, now = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '—'
+  const sec = Math.max(0, Math.floor((now - ts) / 1000))
+  if (sec < 10) return '刚刚'
+  if (sec < 60) return `${sec}秒前`
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min}分钟前`
+  const hour = Math.floor(min / 60)
+  if (hour < 24) return `${hour}小时前`
+  const day = Math.floor(hour / 24)
+  if (day < 30) return `${day}天前`
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 /** quotaPercent computes clamped usage percentage. */
 export function quotaPercent(used: number, total: number): number {
   if (total <= 0) return 0
@@ -1030,13 +1431,13 @@ export function ToastBanner({
   onClear,
   compact = false,
 }: {
-  toast: { kind: 'ok' | 'error'; text: string } | null
+  toast: { kind: 'ok' | 'error'; text: string; action?: { label: string; onClick: () => void | Promise<void> } } | null
   onClear: () => void
   compact?: boolean
 }) {
   useEffect(() => {
     if (!toast) return
-    const timer = window.setTimeout(onClear, 3200)
+    const timer = window.setTimeout(onClear, toast.action ? 5200 : 3200)
     return () => window.clearTimeout(timer)
   }, [toast, onClear])
 
@@ -1055,7 +1456,7 @@ export function ToastBanner({
         left: compact ? 10 : undefined,
         bottom: compact ? 48 : 20,
         zIndex: 95,
-        maxWidth: compact ? undefined : 420,
+        maxWidth: compact ? undefined : 460,
         display: 'flex',
         alignItems: 'center',
         gap: 8,
@@ -1074,7 +1475,22 @@ export function ToastBanner({
       ) : (
         <AlertCircle size={14} style={{ color: colour, flex: 'none' }} />
       )}
-      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{toast.text}</span>
+      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', flex: '1 1 auto' }}>{toast.text}</span>
+      {toast.action ? (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation()
+            const act = toast.action!
+            onClear()
+            void Promise.resolve(act.onClick()).catch(() => {})
+          }}
+          className="v-btn v-btn-sm v-toggle-pill-active"
+          style={{ height: 23, padding: '0 8px', fontSize: 11, flex: 'none' }}
+        >
+          {toast.action.label}
+        </button>
+      ) : null}
     </div>
   )
 }

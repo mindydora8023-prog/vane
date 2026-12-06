@@ -6,30 +6,29 @@
  */
 
 import { useEffect, useState } from 'react'
-import { Bot, Check, Clock, X } from 'lucide-react'
+import { Bot, Check, ChevronLeft, ChevronRight, Clock, X } from 'lucide-react'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
-import { Button, Pill } from './primitives'
+import { Button, InlineCode, Pill } from './primitives'
 
 function remainingSeconds(expiresAt: number, now: number): number {
   return Math.max(0, Math.ceil((expiresAt - now) / 1000))
 }
 
-function shortArguments(value: unknown): string {
-  if (value === null || value === undefined) return ''
-  if (typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-    if (entries.length === 0) return ''
-    return entries.map(([key, item]) => `${key}=${String(item)}`).join(' ')
+function argumentEntries(value: unknown): [string, string][] {
+  if (value === null || value === undefined) return []
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    return Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, String(v)])
   }
-  return String(value)
+  return [['arg', String(value)]]
 }
 
 export function ApprovalBar() {
   const approvals = useSnapshotStore((state) => state.snapshot?.mcpApprovals)
   const showToast = useUIStore((state) => state.showToast)
-  const [busy, setBusy] = useState<string | null>(null)
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set())
   const [now, setNow] = useState(() => Date.now())
+  const [activeId, setActiveId] = useState<string | null>(null)
 
   const waiting = approvals?.length ?? 0
   useEffect(() => {
@@ -40,100 +39,162 @@ export function ApprovalBar() {
 
   if (!approvals || approvals.length === 0) return null
 
+  const foundIdx = activeId ? approvals.findIndex((item) => item.id === activeId) : -1
+  const safeIdx = foundIdx >= 0 ? foundIdx : 0
+  const approval = approvals[safeIdx]!
+  const isBusy = busyIds.has(approval.id)
+  const left = remainingSeconds(approval.expiresAt, now)
+  const entries = argumentEntries(approval.arguments)
+  const shownEntries = entries.slice(0, 3)
+  const hiddenCount = entries.length - shownEntries.length
+  const fullArgsTitle = entries.map(([k, v]) => `${k}=${v}`).join(' ')
+
   async function decide(id: string, approve: boolean) {
-    setBusy(id)
+    if (busyIds.has(id)) return
+    setBusyIds((prev) => new Set(prev).add(id))
     try {
       await api.decideMCPApproval(id, approve)
       showToast('ok', approve ? '已允许这次调用' : '已拒绝这次调用')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '处理审批失败')
     } finally {
-      setBusy(null)
+      setBusyIds((prev) => {
+        const next = new Set(prev)
+        next.delete(id)
+        return next
+      })
     }
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 'none' }}>
-      {approvals.map((approval) => {
-        const left = remainingSeconds(approval.expiresAt, now)
-        const args = shortArguments(approval.arguments)
-        return (
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 'none', position: 'relative' }}>
+      <div
+        key={approval.id}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          flexWrap: 'wrap',
+          padding: '8px 20px',
+          background: 'var(--accent-soft)',
+          borderBottom: '1px solid color-mix(in srgb, var(--accent) 22%, transparent)',
+          fontSize: 12.5,
+          position: 'relative',
+          zIndex: 2,
+        }}
+      >
+        <Pill colour="var(--accent)" icon={<Bot size={11} />}>
+          MCP 审批
+        </Pill>
+
+        {approvals.length > 1 ? (
           <div
-            key={approval.id}
+            className="tnum"
             style={{
-              display: 'flex',
+              display: 'inline-flex',
               alignItems: 'center',
-              gap: 10,
-              flexWrap: 'wrap',
-              padding: '7px 20px',
-              background: 'var(--accent-soft)',
-              borderBottom: '1px solid color-mix(in srgb, var(--accent) 22%, transparent)',
-              fontSize: 12.5,
+              gap: 2,
+              fontSize: 11,
+              color: 'var(--text-muted)',
+              background: 'var(--surface)',
+              border: '1px solid var(--border)',
+              borderRadius: 999,
+              padding: '1px 4px',
             }}
           >
-            <Pill colour="var(--accent)" icon={<Bot size={11} />}>
-              MCP 请求
-            </Pill>
-            <span
-              style={{
-                fontWeight: 600,
-                minWidth: 0,
-                maxWidth: 260,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
+            <button
+              type="button"
+              aria-label="上一条请求"
+              disabled={safeIdx === 0}
+              onClick={() => {
+                const prev = approvals[Math.max(0, safeIdx - 1)]
+                if (prev) setActiveId(prev.id)
               }}
+              className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+              style={{ width: 18, height: 18 }}
             >
-              {approval.summary || approval.tool}
+              <ChevronLeft size={11} />
+            </button>
+            <span style={{ padding: '0 3px' }}>
+              {safeIdx + 1}/{approvals.length}
             </span>
-            <span
-              className="mono selectable"
-              style={{
-                color: 'var(--text-muted)',
-                fontSize: 11.5,
-                minWidth: 0,
-                maxWidth: 180,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
+            <button
+              type="button"
+              aria-label="下一条请求"
+              disabled={safeIdx >= approvals.length - 1}
+              onClick={() => {
+                const next = approvals[Math.min(approvals.length - 1, safeIdx + 1)]
+                if (next) setActiveId(next.id)
               }}
+              className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+              style={{ width: 18, height: 18 }}
             >
-              {approval.tool}
-            </span>
-            {args ? (
-              <span
-                className="mono selectable"
-                style={{
-                  color: 'var(--text-faint)',
-                  fontSize: 11,
-                  maxWidth: 280,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {args}
-              </span>
-            ) : null}
-            <span style={{ flex: 1 }} />
-            <span
-              className="tnum"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--warn)', fontSize: 11.5 }}
-            >
-              <Clock size={12} />
-              {left}s 后拒绝
-            </span>
-            <Button small disabled={busy === approval.id} onClick={() => void decide(approval.id, false)}>
-              <X size={12} />
-              拒绝
-            </Button>
-            <Button small variant="primary" disabled={busy === approval.id} onClick={() => void decide(approval.id, true)}>
-              <Check size={12} />
-              允许
-            </Button>
+              <ChevronRight size={11} />
+            </button>
           </div>
-        )
-      })}
+        ) : null}
+
+        <span
+          style={{
+            fontWeight: 600,
+            minWidth: 0,
+            maxWidth: 260,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {approval.summary || approval.tool}
+        </span>
+
+        <InlineCode>{approval.tool}</InlineCode>
+
+        {shownEntries.map(([key, item]) => (
+          <InlineCode key={key} title={`${key}=${item}`}>
+            {key}={item.length > 26 ? `${item.slice(0, 24)}…` : item}
+          </InlineCode>
+        ))}
+
+        {hiddenCount > 0 ? <Pill title={fullArgsTitle}>+{hiddenCount}</Pill> : null}
+
+        <span style={{ flex: 1 }} />
+
+        <span
+          className="tnum"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--warn)', fontSize: 11.5 }}
+        >
+          <Clock size={12} />
+          {left}s 后拒绝
+        </span>
+        <Button small disabled={isBusy} onClick={() => void decide(approval.id, false)}>
+          <X size={12} />
+          拒绝
+        </Button>
+        <Button
+          small
+          variant="primary"
+          loading={isBusy}
+          onClick={() => void decide(approval.id, true)}
+        >
+          <Check size={12} />
+          允许
+        </Button>
+      </div>
+
+      {/* Card Stack depth cue when multiple MCP approvals are queued */}
+      {approvals.length > 1 ? (
+        <div
+          aria-hidden
+          style={{
+            height: 4,
+            margin: '0 14px',
+            background: 'color-mix(in srgb, var(--accent) 8%, var(--surface))',
+            borderBottom: '1px solid color-mix(in srgb, var(--accent) 18%, transparent)',
+            borderBottomLeftRadius: 6,
+            borderBottomRightRadius: 6,
+          }}
+        />
+      ) : null}
     </div>
   )
 }

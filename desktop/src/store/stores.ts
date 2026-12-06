@@ -156,6 +156,17 @@ export const useTickStore = create<TickState>((set) => ({
 
 export type Tab = 'overview' | 'activity' | 'providers' | 'routes' | 'settings'
 
+export interface ToastAction {
+  label: string
+  onClick: () => void | Promise<void>
+}
+
+export interface ToastState {
+  kind: 'ok' | 'error'
+  text: string
+  action?: ToastAction
+}
+
 interface UIState {
   tab: Tab
   /** "system" follows the OS and is resolved into `theme`. */
@@ -172,7 +183,7 @@ interface UIState {
   /** Session cache of measured Cloudflare exit probes keyed by node name. */
   exitProbes: Record<string, ExitProbeResult>
   /** A one-line message, shown and cleared by the shell. */
-  toast: { kind: 'ok' | 'error'; text: string } | null
+  toast: ToastState | null
 
   setTab: (tab: Tab) => void
   setThemePreference: (preference: 'system' | 'light' | 'dark') => void
@@ -183,7 +194,7 @@ interface UIState {
   setCommandOpen: (open: boolean) => void
   recordExitProbe: (result: ExitProbeResult) => void
   recordExitProbes: (results: ExitProbeResult[]) => void
-  showToast: (kind: 'ok' | 'error', text: string) => void
+  showToast: (kind: 'ok' | 'error', text: string, action?: ToastAction) => void
   clearToast: () => void
 }
 
@@ -218,7 +229,7 @@ export const useUIStore = create<UIState>((set) => ({
       }
       return { exitProbes: next }
     }),
-  showToast: (kind, text) => set({ toast: { kind, text } }),
+  showToast: (kind, text, action) => set({ toast: { kind, text, action } }),
   clearToast: () => set({ toast: null }),
 }))
 

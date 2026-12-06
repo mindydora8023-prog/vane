@@ -15,10 +15,12 @@ import {
   Modal,
   Pill,
   SearchInput,
+  SecretInput,
   SegmentedControl,
   SettingGroup,
   SettingRow,
   Switch,
+  formatRelativeTime,
 } from '../components/primitives'
 
 const POLICY_LABELS: { value: string; label: string; colour: string }[] = [
@@ -64,6 +66,13 @@ export function WebDAVSyncCard() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
   const [restorePreview, setRestorePreview] = useState<SyncRestorePreview | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!sync?.lastSyncAt) return
+    const timer = window.setInterval(() => setNowTick(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [sync?.lastSyncAt])
 
   const loadConfig = useCallback(async () => {
     setLoadError(null)
@@ -142,9 +151,31 @@ export function WebDAVSyncCard() {
       setRestorePreview(null)
       showToast(
         'ok',
-        mode === 'merge' ? '已按兼容模式合并恢复云端配置（可随时撤销）' : '已用云端备份覆盖本机配置（可随时撤销）',
+        mode === 'merge' ? '已按兼容模式合并恢复云端配置' : '已用云端备份覆盖本机配置',
+        { label: '撤销', onClick: () => void undo() },
       )
     })
+
+  const toggleAutoSync = async (next: boolean) => {
+    const prev = config?.autoSync ?? autoSync
+    setAutoSync(next)
+    if (!config?.configured) return
+    await run('自动同步', async () => {
+      try {
+        const view = await api.saveSyncConfig({
+          url: config.url ?? url.trim(),
+          remotePath: config.remotePath ?? remotePath.trim(),
+          username: config.username ?? username.trim(),
+          autoSync: next,
+        })
+        setConfig(view)
+        showToast('ok', next ? '已开启自动同步' : '已关闭自动同步')
+      } catch (error) {
+        setAutoSync(prev)
+        throw error
+      }
+    })
+  }
 
   const resolve = (choice: 'local' | 'remote') =>
     run('解决冲突', async () => {
@@ -248,10 +279,8 @@ export function WebDAVSyncCard() {
           label="登录密码"
           badge={config.hasPassword ? <Pill colour="var(--ok)">已存储 · 留空不改</Pill> : undefined}
         >
-          <input
-            className="v-input"
-            style={{ width: 240 }}
-            type="password"
+          <SecretInput
+            containerStyle={{ width: 252 }}
             autoComplete="off"
             placeholder={config.hasPassword ? '••••••••' : '输入 WebDAV 密码'}
             value={credential}
@@ -264,10 +293,8 @@ export function WebDAVSyncCard() {
           badge={config.hasPassphrase ? <Pill colour="var(--ok)">已存储 · 留空不改</Pill> : undefined}
           hint="所有设备需填写相同口令以加解密配置"
         >
-          <input
-            className="v-input"
-            style={{ width: 240 }}
-            type="password"
+          <SecretInput
+            containerStyle={{ width: 252 }}
             autoComplete="off"
             placeholder={config.hasPassphrase ? '••••••••' : '用于加密配置快照'}
             value={passphrase}
@@ -275,8 +302,15 @@ export function WebDAVSyncCard() {
           />
         </SettingRow>
 
-        <SettingRow label="自动同步" hint="改动后静默 30 秒自动上传">
-          <Switch checked={autoSync} onChange={setAutoSync} ariaLabel="自动同步" />
+        <SettingRow
+          label="自动同步"
+          hint={
+            config.configured
+              ? '改动后静默 30 秒自动上传（切换立即生效）'
+              : '保存同步设置后生效（改动后静默 30 秒自动上传）'
+          }
+        >
+          <Switch checked={autoSync} disabled={busy !== null} onChange={(next) => void toggleAutoSync(next)} ariaLabel="自动同步" />
         </SettingRow>
       </SettingGroup>
 
@@ -284,8 +318,12 @@ export function WebDAVSyncCard() {
         title="备份与恢复"
         right={
           sync?.lastSyncAt ? (
-            <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-              上次操作：{new Date(sync.lastSyncAt).toLocaleString('zh-CN')}
+            <span
+              className="tnum"
+              title={new Date(sync.lastSyncAt).toLocaleString('zh-CN')}
+              style={{ fontSize: 11.5, color: 'var(--text-faint)' }}
+            >
+              上次操作：{formatRelativeTime(sync.lastSyncAt, nowTick)}
             </span>
           ) : undefined
         }
@@ -298,7 +336,7 @@ export function WebDAVSyncCard() {
             <Button small disabled={!url.trim() || busy !== null} loading={busy === '保存'} onClick={() => void save()}>
               保存设置
             </Button>
-            <Button small disabled={(!config.configured && !url.trim()) || busy !== null} loading={busy === '测试连接'} onClick={() => void test()}>
+            <Button small disabled={!url.trim() || busy !== null} loading={busy === '测试连接'} onClick={() => void test()}>
               测试连接
             </Button>
             <Button small variant="primary" disabled={!config.configured || busy !== null} loading={busy === '备份'} onClick={() => void backup()}>

@@ -27,11 +27,16 @@ import {
   Button,
   ConfirmDialog,
   EmptyState,
+  InlineCode,
+  KeyValueRow,
+  MiddleTruncate,
   Pill,
   SearchInput,
   SegmentedControl,
   Select,
   formatBytes,
+  formatRelativeTime,
+  hasOpenModal,
 } from '../components/primitives'
 
 type SubTab = 'connections' | 'history' | 'logs'
@@ -153,9 +158,13 @@ export function ActivityPage() {
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [level, setLevel] = useState<(typeof LOG_LEVELS)[number]>('all')
   const [autoScroll, setAutoScroll] = useState(true)
+  const [listScrolled, setListScrolled] = useState(false)
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const [error, setError] = useState<string | null>(null)
 
-  const logScrollRef = useRef<HTMLDivElement>(null)
+  const listScrollRef = useRef<HTMLDivElement>(null)
+  const activeSubTabRef = useRef<SubTab>(subTab)
+  activeSubTabRef.current = subTab
   const connInFlightRef = useRef(false)
   const histInFlightRef = useRef(false)
   const logSeqRef = useRef(0)
@@ -166,11 +175,13 @@ export function ActivityPage() {
     connInFlightRef.current = true
     try {
       const view = await api.connections()
+      if (activeSubTabRef.current !== 'connections') return
       setConnections(view.items)
       setUpTotal(view.upTotal)
       setDownTotal(view.downTotal)
       setError(null)
     } catch (failure) {
+      if (activeSubTabRef.current !== 'connections') return
       setError(failure instanceof Error ? failure.message : '读取连接失败')
     } finally {
       connInFlightRef.current = false
@@ -182,9 +193,11 @@ export function ActivityPage() {
     histInFlightRef.current = true
     try {
       const view = await api.connectionHistory()
+      if (activeSubTabRef.current !== 'history') return
       setHistory(view.items)
       setError(null)
     } catch (failure) {
+      if (activeSubTabRef.current !== 'history') return
       setError(failure instanceof Error ? failure.message : '读取请求历史失败')
     } finally {
       histInFlightRef.current = false
@@ -195,11 +208,11 @@ export function ActivityPage() {
     const seq = ++logSeqRef.current
     try {
       const view = await api.logs(level === 'all' ? undefined : level)
-      if (seq !== logSeqRef.current) return
+      if (seq !== logSeqRef.current || activeSubTabRef.current !== 'logs') return
       setLogs(view.items.slice(-500))
       setError(null)
     } catch (failure) {
-      if (seq !== logSeqRef.current) return
+      if (seq !== logSeqRef.current || activeSubTabRef.current !== 'logs') return
       setError(failure instanceof Error ? failure.message : '读取日志失败')
     }
   }, [level])
@@ -234,9 +247,21 @@ export function ActivityPage() {
   }, [polling, subTab, refreshConnections, refreshHistory, refreshLogs])
 
   useEffect(() => {
+    if (!visible || paused) return
+    const timer = window.setInterval(() => setNowTick(Date.now()), 10_000)
+    return () => window.clearInterval(timer)
+  }, [visible, paused])
+
+  useEffect(() => {
+    setError(null)
+    setListScrolled(false)
+    if (listScrollRef.current) listScrollRef.current.scrollTop = 0
+  }, [subTab, connView])
+
+  useEffect(() => {
     if (!selected) return
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !useUIStore.getState().commandOpen && !hasOpenModal()) {
         event.stopPropagation()
         setSelected(null)
       }
@@ -246,8 +271,8 @@ export function ActivityPage() {
   }, [selected])
 
   useEffect(() => {
-    if (subTab === 'logs' && autoScroll && logScrollRef.current) {
-      logScrollRef.current.scrollTop = logScrollRef.current.scrollHeight
+    if (subTab === 'logs' && autoScroll && listScrollRef.current) {
+      listScrollRef.current.scrollTop = listScrollRef.current.scrollHeight
     }
   }, [logs, subTab, autoScroll])
 
@@ -556,8 +581,8 @@ export function ActivityPage() {
             onClick={() => {
               const next = !autoScroll
               setAutoScroll(next)
-              if (next && logScrollRef.current) {
-                logScrollRef.current.scrollTop = logScrollRef.current.scrollHeight
+              if (next && listScrollRef.current) {
+                listScrollRef.current.scrollTop = listScrollRef.current.scrollHeight
               }
             }}
           >
@@ -587,24 +612,25 @@ export function ActivityPage() {
         </div>
       ) : null}
 
-      {/* Main List Surface (clipped container preserves rounded specular top edge) */}
-      <div
-        className="v-surface"
-        style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
-      >
+      {/* Main List + Side Inspector Drawer */}
+      <div style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', gap: 12 }}>
         <div
-          ref={subTab === 'logs' ? logScrollRef : undefined}
-          onScroll={
-            subTab === 'logs'
-              ? (event) => {
-                  const el = event.currentTarget
-                  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 28
-                  if (!atBottom && autoScroll) setAutoScroll(false)
-                }
-              : undefined
-          }
-          style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto' }}
+          className="v-surface"
+          style={{ flex: '1 1 auto', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
         >
+          <div
+            ref={listScrollRef}
+            onScroll={(event) => {
+              const el = event.currentTarget
+              const scrolled = el.scrollTop > 2
+              setListScrolled((prev) => (prev === scrolled ? prev : scrolled))
+              if (subTab === 'logs') {
+                const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 28
+                if (!atBottom && autoScroll) setAutoScroll(false)
+              }
+            }}
+            style={{ flex: '1 1 auto', minHeight: 0, overflow: 'auto' }}
+          >
         {subTab === 'connections' ? (
           filtered.length === 0 ? (
             <EmptyState
@@ -613,8 +639,10 @@ export function ActivityPage() {
               description="通过代理或 TUN 的实时会话会出现在这里，点击任意行可检查或快速添加分流规则。"
             />
           ) : connView === 'process' ? (
-            <>
+            <div style={{ minWidth: 580 }}>
               <div
+                className="v-sticky-header"
+                data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
                   gridTemplateColumns: 'minmax(130px, 1.2fr) 62px minmax(100px, 1fr) 116px 210px',
@@ -624,10 +652,6 @@ export function ActivityPage() {
                   fontSize: 11,
                   fontWeight: 500,
                   color: 'var(--text-faint)',
-                  position: 'sticky',
-                  top: 0,
-                  background: 'var(--surface)',
-                  zIndex: 1,
                 }}
               >
                 <span>进程名（点击查看明细）</span>
@@ -729,23 +753,21 @@ export function ActivityPage() {
                   </div>
                 )
               })}
-            </>
+            </div>
           ) : (
-            <>
+            <div style={{ minWidth: 660 }}>
               <div
+                className="v-sticky-header"
+                data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'minmax(140px, 1.5fr) minmax(84px, 0.8fr) minmax(100px, 1fr) minmax(90px, 0.9fr) 78px 60px 26px',
+                  gridTemplateColumns: 'minmax(140px, 1.5fr) minmax(84px, 0.8fr) minmax(100px, 1fr) minmax(90px, 0.9fr) 78px 66px 26px',
                   gap: 8,
                   padding: '8px 14px',
                   borderBottom: '1px solid var(--border)',
                   fontSize: 11,
                   fontWeight: 500,
                   color: 'var(--text-faint)',
-                  position: 'sticky',
-                  top: 0,
-                  background: 'var(--surface)',
-                  zIndex: 1,
                 }}
               >
                 <span>目标主机</span>
@@ -762,6 +784,8 @@ export function ActivityPage() {
                 const kind = classifyChain(item)
                 const kindColor = kind === 'reject' ? 'var(--danger)' : kind === 'direct' ? 'var(--text-muted)' : 'var(--accent)'
                 const targetHost = item.host || item.destIp || '未知目标'
+                const hostWithPort = `${targetHost}${item.destPort ? `:${item.destPort}` : ''}`
+                const ruleText = `${item.rule}${item.rulePayload ? `,${item.rulePayload}` : ''}`
                 return (
                   <div
                     key={item.id}
@@ -769,7 +793,7 @@ export function ActivityPage() {
                     className={`v-row ${isSelected ? 'v-row-active' : ''}`}
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'minmax(140px, 1.5fr) minmax(84px, 0.8fr) minmax(100px, 1fr) minmax(90px, 0.9fr) 78px 60px 26px',
+                      gridTemplateColumns: 'minmax(140px, 1.5fr) minmax(84px, 0.8fr) minmax(100px, 1fr) minmax(90px, 0.9fr) 78px 66px 26px',
                       gap: 8,
                       alignItems: 'center',
                       padding: '8px 14px',
@@ -778,14 +802,13 @@ export function ActivityPage() {
                       cursor: 'pointer',
                     }}
                   >
-                    <span
+                    <MiddleTruncate
+                      text={hostWithPort}
+                      tailChars={14}
                       className="tnum selectable"
-                      style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                      title={`${targetHost}${item.destPort ? `:${item.destPort}` : ''} (${item.network})`}
-                    >
-                      {targetHost}
-                      {item.destPort ? `:${item.destPort}` : ''}
-                    </span>
+                      style={{ fontSize: 12, fontWeight: 500 }}
+                      title={`${hostWithPort} (${item.network})`}
+                    />
                     <span
                       style={{
                         fontSize: 11.5,
@@ -810,27 +833,24 @@ export function ActivityPage() {
                     >
                       {item.routeGroup ?? (item.chains.slice(0, 2).join(' → ') || '—')}
                     </span>
-                    <span
+                    <MiddleTruncate
+                      text={ruleText}
+                      tailChars={14}
                       className="selectable"
-                      style={{
-                        fontSize: 11,
-                        color: 'var(--text-faint)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
+                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
                       title={`${item.rule} ${item.rulePayload}`.trim()}
-                    >
-                      {item.rule}
-                      {item.rulePayload ? `,${item.rulePayload}` : ''}
-                    </span>
+                    />
                     <span className="tnum" style={{ fontSize: 11, textAlign: 'right', color: 'var(--text-muted)', lineHeight: 1.35 }}>
                       {formatBytes(item.download)} ↓
                       <br />
                       <span style={{ color: 'var(--text-faint)' }}>{formatBytes(item.upload)} ↑</span>
                     </span>
-                    <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-                      {shortTime(item.started)}
+                    <span
+                      className="tnum"
+                      title={new Date(item.started).toLocaleString('zh-CN')}
+                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
+                    >
+                      {formatRelativeTime(item.started, nowTick)}
                     </span>
                     <button
                       type="button"
@@ -846,7 +866,7 @@ export function ActivityPage() {
                   </div>
                 )
               })}
-            </>
+            </div>
           )
         ) : subTab === 'history' ? (
           filteredHistory.length === 0 ? (
@@ -856,21 +876,19 @@ export function ActivityPage() {
               description="所有经由 Vane 的长连接、200ms 短连接及拨号失败记录都会保留在这里（最多 500 条），便于事后溯源与排错。"
             />
           ) : (
-            <>
+            <div style={{ minWidth: 680 }}>
               <div
+                className="v-sticky-header"
+                data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: '64px minmax(140px, 1.5fr) 74px minmax(100px, 1fr) minmax(95px, 0.9fr) 68px 60px',
+                  gridTemplateColumns: '64px minmax(140px, 1.5fr) 74px minmax(100px, 1fr) minmax(95px, 0.9fr) 68px 66px',
                   gap: 8,
                   padding: '8px 14px',
                   borderBottom: '1px solid var(--border)',
                   fontSize: 11,
                   fontWeight: 500,
                   color: 'var(--text-faint)',
-                  position: 'sticky',
-                  top: 0,
-                  background: 'var(--surface)',
-                  zIndex: 1,
                 }}
               >
                 <span>状态</span>
@@ -892,6 +910,8 @@ export function ActivityPage() {
                       ? 'var(--text-muted)'
                       : 'var(--accent)'
                 const targetHost = item.host || item.destIp || '未知目标'
+                const hostWithPort = `${targetHost}${item.destPort ? `:${item.destPort}` : ''}`
+                const ruleText = `${item.rule || '—'}${item.rulePayload ? `,${item.rulePayload}` : ''}`
                 return (
                   <div
                     key={item.id}
@@ -899,7 +919,7 @@ export function ActivityPage() {
                     className={`v-row ${isSelected ? 'v-row-active' : ''}`}
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '64px minmax(140px, 1.5fr) 74px minmax(100px, 1fr) minmax(95px, 0.9fr) 68px 60px',
+                      gridTemplateColumns: '64px minmax(140px, 1.5fr) 74px minmax(100px, 1fr) minmax(95px, 0.9fr) 68px 66px',
                       gap: 8,
                       alignItems: 'center',
                       padding: '8px 14px',
@@ -924,14 +944,13 @@ export function ActivityPage() {
                       )}
                     </span>
                     <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                      <span
+                      <MiddleTruncate
+                        text={hostWithPort}
+                        tailChars={14}
                         className="tnum selectable"
-                        style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                        title={`${targetHost}${item.destPort ? `:${item.destPort}` : ''} (${item.network})`}
-                      >
-                        {targetHost}
-                        {item.destPort ? `:${item.destPort}` : ''}
-                      </span>
+                        style={{ fontSize: 12, fontWeight: 500 }}
+                        title={`${hostWithPort} (${item.network})`}
+                      />
                       {item.destIp && item.host && item.destIp !== item.host ? (
                         <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-faint)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           IP {item.destIp}
@@ -966,20 +985,13 @@ export function ActivityPage() {
                     >
                       {item.routeGroup || item.chains.slice(0, 2).join(' → ') || '—'}
                     </span>
-                    <span
+                    <MiddleTruncate
+                      text={ruleText}
+                      tailChars={14}
                       className="selectable"
-                      style={{
-                        fontSize: 11,
-                        color: 'var(--text-faint)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
+                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
                       title={`${item.rule} ${item.rulePayload}`.trim()}
-                    >
-                      {item.rule || '—'}
-                      {item.rulePayload ? `,${item.rulePayload}` : ''}
-                    </span>
+                    />
                     <span className="tnum" style={{ fontSize: 11, textAlign: 'right', color: 'var(--text-muted)', lineHeight: 1.35 }}>
                       {item.durationMs > 0 ? formatDuration(item.durationMs) : item.source === 'log' ? '瞬时' : '—'}
                       {item.download + item.upload > 0 ? (
@@ -989,13 +1001,17 @@ export function ActivityPage() {
                         </>
                       ) : null}
                     </span>
-                    <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-                      {shortTime(item.started)}
+                    <span
+                      className="tnum"
+                      title={new Date(item.started).toLocaleString('zh-CN')}
+                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
+                    >
+                      {formatRelativeTime(item.started, nowTick)}
                     </span>
                   </div>
                 )
               })}
-            </>
+            </div>
           )
         ) : filteredLogs.length === 0 ? (
           <EmptyState
@@ -1038,57 +1054,184 @@ export function ActivityPage() {
             ))}
           </div>
         )}
+          </div>
         </div>
-      </div>
 
-      {/* Persistent Connection Inspector Bar */}
-      {(subTab === 'connections' || subTab === 'history') && inspectorItem ? (
-        <div
-          className="v-surface"
-          style={{
-            flex: 'none',
-            padding: '12px 16px',
-            borderColor: 'var(--border-strong)',
-            background: 'var(--surface)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 9,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
-              <span
-                className="mono selectable"
-                style={{
-                  fontSize: 13,
-                  fontWeight: 650,
-                  maxWidth: 320,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {inspectorItem.host || inspectorItem.destIp}
-                {inspectorItem.destPort ? `:${inspectorItem.destPort}` : ''}
-              </span>
-              <Pill>{inspectorItem.network.toUpperCase()}</Pill>
-              {inspectorItem.process ? <Pill>{inspectorItem.process}</Pill> : null}
+        {/* Non-blocking Right-Side Connection Inspector Drawer */}
+        {(subTab === 'connections' || subTab === 'history') && inspectorItem ? (
+          <aside
+            aria-label="连接详情"
+            className="v-surface v-side-drawer"
+            style={{
+              width: 340,
+              flex: 'none',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }}
+          >
+            <header
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '11px 14px',
+                borderBottom: '1px solid var(--border)',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: 1 }}>
+                <MiddleTruncate
+                  text={`${inspectorItem.host || inspectorItem.destIp}${inspectorItem.destPort ? `:${inspectorItem.destPort}` : ''}`}
+                  tailChars={14}
+                  className="mono selectable"
+                  style={{ fontSize: 13, fontWeight: 650 }}
+                />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                  <Pill>{inspectorItem.network.toUpperCase()}</Pill>
+                  {inspectorItem.error ? (
+                    <Pill colour="var(--danger)">拨号失败</Pill>
+                  ) : inspectorClosed ? (
+                    <Pill colour="var(--text-faint)">
+                      {inspectorItem.source === 'log' ? '瞬时短连接' : '连接已结束'}
+                    </Pill>
+                  ) : (
+                    <Pill colour="var(--ok)">活动中</Pill>
+                  )}
+                </div>
+              </div>
+              <Button small iconOnly variant="ghost" onClick={() => setSelected(null)} title="关闭检查抽屉 (Esc)">
+                <X size={14} />
+              </Button>
+            </header>
+
+            <div style={{ flex: '1 1 auto', overflowY: 'auto', padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div>
+                <KeyValueRow
+                  label="目标主机"
+                  value={
+                    <span className="mono selectable" style={{ wordBreak: 'break-all' }}>
+                      {inspectorItem.host || '—'}
+                      {inspectorItem.destPort ? `:${inspectorItem.destPort}` : ''}
+                    </span>
+                  }
+                />
+                <KeyValueRow
+                  label="落地 IP"
+                  value={<span className="mono selectable">{inspectorItem.destIp || '—'}</span>}
+                />
+                <KeyValueRow
+                  label="所属进程"
+                  value={<span className="mono selectable">{inspectorItem.process || '—'}</span>}
+                />
+                <KeyValueRow
+                  label="路由链路"
+                  value={<span className="mono selectable" style={{ wordBreak: 'break-word' }}>{inspectorItem.chains.join(' → ') || '—'}</span>}
+                />
+                <KeyValueRow
+                  label="命中规则"
+                  value={
+                    inspectorItem.rule ? (
+                      <InlineCode>
+                        {inspectorItem.rule}
+                        {inspectorItem.rulePayload ? `,${inspectorItem.rulePayload}` : ''}
+                      </InlineCode>
+                    ) : (
+                      '—'
+                    )
+                  }
+                />
+                <KeyValueRow
+                  label="流量统计"
+                  value={
+                    <span className="tnum">
+                      ↓ {formatBytes(inspectorItem.download)} / ↑ {formatBytes(inspectorItem.upload)}
+                    </span>
+                  }
+                />
+                <KeyValueRow
+                  label="耗时 / 发生"
+                  value={
+                    <span className="tnum" title={new Date(inspectorItem.started).toLocaleString('zh-CN')}>
+                      {inspectorItem.durationMs ? `${formatDuration(inspectorItem.durationMs)} · ` : ''}
+                      {formatRelativeTime(inspectorItem.started, nowTick)}
+                    </span>
+                  }
+                />
+              </div>
+
               {inspectorItem.error ? (
-                <Pill colour="var(--danger)">拨号失败</Pill>
-              ) : inspectorClosed ? (
-                <Pill colour="var(--text-faint)">
-                  {inspectorItem.source === 'log' ? '瞬时短连接' : '连接已结束'}
-                  {inspectorItem.durationMs ? ` · ${formatDuration(inspectorItem.durationMs)}` : ''}
-                </Pill>
-              ) : (
-                <Pill colour="var(--ok)">活动中</Pill>
-              )}
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-                {inspectorItem.chains.join(' → ')}
-              </span>
+                <div
+                  className="mono selectable"
+                  style={{
+                    padding: '7px 10px',
+                    borderRadius: 8,
+                    background: 'var(--danger-soft)',
+                    border: '1px solid color-mix(in srgb, var(--danger) 28%, transparent)',
+                    color: 'var(--danger)',
+                    fontSize: 11.5,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {inspectorItem.error}
+                </div>
+              ) : null}
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-muted)' }}>快速添加分流规则</span>
+                {isIPAddress(inspectorItem.host || inspectorItem.destIp || '') ? (
+                  <InlineCode>{`IP-CIDR,${inspectorItem.host || inspectorItem.destIp}`}</InlineCode>
+                ) : (
+                  <SegmentedControl
+                    small
+                    fullWidth
+                    value={ruleKind}
+                    options={[
+                      {
+                        value: 'DOMAIN',
+                        label: `精确`,
+                        title: inspectorItem.host || inspectorItem.destIp || '',
+                      },
+                      {
+                        value: 'DOMAIN-SUFFIX',
+                        label: `*.${suggestSuffix(inspectorItem.host || inspectorItem.destIp || '').slice(0, 18)}`,
+                        title: `DOMAIN-SUFFIX,${suggestSuffix(inspectorItem.host || inspectorItem.destIp || '')}`,
+                      },
+                    ]}
+                    onChange={setRuleKind}
+                  />
+                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Select
+                    value={targetGroup || routes.find((r) => r.action === 'proxy')?.id || routes[0]?.id || ''}
+                    onChange={(e) => setTargetGroup(e.target.value)}
+                    style={{ flex: 1, minWidth: 0 }}
+                  >
+                    {routes.map((route) => (
+                      <option key={route.id} value={route.id}>
+                        {route.name}
+                      </option>
+                    ))}
+                  </Select>
+                  <Button small variant="primary" loading={addingRule} onClick={() => void routeTo()}>
+                    <Plus size={12} />
+                    添加
+                  </Button>
+                </div>
+              </div>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <footer
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '10px 14px',
+                borderTop: '1px solid var(--border)',
+                background: 'var(--bg)',
+              }}
+            >
               <Button small onClick={() => void copyText(inspectorItem.host || inspectorItem.destIp || '', '目标地址')}>
                 <Copy size={12} />
                 复制目标
@@ -1098,69 +1241,10 @@ export function ActivityPage() {
                   断开连接
                 </Button>
               ) : null}
-              <Button small iconOnly variant="ghost" onClick={() => setSelected(null)} title="关闭检查面板 (Esc)">
-                <X size={14} />
-              </Button>
-            </div>
-          </div>
-
-          {inspectorItem.error ? (
-            <div
-              className="mono selectable"
-              style={{
-                padding: '6px 10px',
-                borderRadius: 7,
-                background: 'var(--danger-soft)',
-                color: 'var(--danger)',
-                fontSize: 11.5,
-              }}
-            >
-              错误详情：{inspectorItem.error}
-            </div>
-          ) : null}
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 4, borderTop: '1px solid var(--border)' }}>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>快速添加分流规则：</span>
-            {isIPAddress(inspectorItem.host || inspectorItem.destIp || '') ? (
-              <Pill colour="var(--accent)">
-                {`IP-CIDR (${inspectorItem.host || inspectorItem.destIp})`}
-              </Pill>
-            ) : (
-              <SegmentedControl
-                small
-                value={ruleKind}
-                options={[
-                  {
-                    value: 'DOMAIN',
-                    label: `精确 (${(inspectorItem.host || inspectorItem.destIp || '').slice(0, 28)}${(inspectorItem.host || inspectorItem.destIp || '').length > 28 ? '…' : ''})`,
-                  },
-                  {
-                    value: 'DOMAIN-SUFFIX',
-                    label: `后缀 (*.${suggestSuffix(inspectorItem.host || inspectorItem.destIp || '').slice(0, 24)})`,
-                  },
-                ]}
-                onChange={setRuleKind}
-              />
-            )}
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>→</span>
-            <Select
-              value={targetGroup || routes.find((r) => r.action === 'proxy')?.id || routes[0]?.id || ''}
-              onChange={(e) => setTargetGroup(e.target.value)}
-              style={{ width: 150 }}
-            >
-              {routes.map((route) => (
-                <option key={route.id} value={route.id}>
-                  {route.name}
-                </option>
-              ))}
-            </Select>
-            <Button small variant="primary" loading={addingRule} onClick={() => void routeTo()}>
-              <Plus size={12} />
-              添加规则
-            </Button>
-          </div>
-        </div>
-      ) : null}
+            </footer>
+          </aside>
+        ) : null}
+      </div>
 
       <ConfirmDialog
         open={confirmCloseAll}

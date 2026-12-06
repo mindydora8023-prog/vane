@@ -798,6 +798,19 @@ export interface SharedSettingsPatch {
   speedTestConcurrency?: number
   logLevel?: string
   theme?: string
+  language?: string
+}
+
+/** Reply from sync exchange / conflict resolution. */
+export interface SyncRunResponse {
+  ok: boolean
+  pulled: boolean
+}
+
+/** Reply from restoring a WebDAV backup. */
+export interface SyncRestoreResponse {
+  ok: boolean
+  applied: boolean
 }
 
 /** What a failed request returns. */

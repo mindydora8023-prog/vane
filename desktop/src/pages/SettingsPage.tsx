@@ -21,6 +21,7 @@ import type { SettingsView, TakeoverMethod } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import {
+  AffixedInput,
   Button,
   Empty,
   EmptyState,
@@ -194,6 +195,13 @@ export function SettingsPage() {
   const currentLocalTheme = themePreference
   const currentSharedTheme = toThemeChoice(settings.general.theme)
   const effectiveMethod = liveMethod ?? settings.local.takeoverMethod
+  const parsedPort = Number(draftPort)
+  const portError =
+    draftPort.trim() === ''
+      ? '请输入代理端口（1024–65535）'
+      : !Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535
+        ? '端口需在 1024–65535 之间'
+        : null
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: '184px 1fr', gap: 22, alignItems: 'start' }}>
@@ -255,11 +263,19 @@ export function SettingsPage() {
             >
               <SettingRow
                 label="本地混合代理端口"
-                hint={`当前监听 127.0.0.1:${settings.local.mixedPort}；默认 17890 以避开常见冲突`}
+                hint={
+                  portError ? (
+                    <span style={{ color: 'var(--danger)' }}>{portError}</span>
+                  ) : (
+                    `默认 17890 以避开常见端口冲突`
+                  )
+                }
               >
-                <input
-                  className="v-input tnum"
-                  style={{ width: 96 }}
+                <AffixedInput
+                  prefix="127.0.0.1:"
+                  containerStyle={{ width: 162 }}
+                  inputClassName="tnum"
+                  error={Boolean(portError)}
                   value={draftPort}
                   onChange={(event) => setDraftPort(event.target.value.replace(/[^0-9]/g, ''))}
                 />
@@ -267,13 +283,10 @@ export function SettingsPage() {
                   small
                   variant="primary"
                   loading={busy === 'port'}
-                  disabled={Number(draftPort) === settings.local.mixedPort || !Number(draftPort) || busy !== null}
+                  disabled={Boolean(portError) || Number(draftPort) === settings.local.mixedPort || !Number(draftPort) || busy !== null}
                   onClick={() => {
                     const port = Number(draftPort)
-                    if (!port || port < 1024 || port > 65535) {
-                      showToast('error', '端口需在 1024–65535 之间')
-                      return
-                    }
+                    if (!port || port < 1024 || port > 65535) return
                     void saveLocal('port', { mixedPort: port }, '已保存代理端口')
                   }}
                 >
@@ -440,8 +453,15 @@ export function SettingsPage() {
                         type="button"
                         disabled={busy !== null}
                         onClick={() => {
+                          const prevTheme = themePreference
                           useUIStore.getState().setThemePreference(opt.value)
-                          void saveLocal('theme', { themeOverride: opt.value === 'system' ? '' : opt.value }, '已保存本机主题')
+                          void saveLocal(
+                            'theme',
+                            { themeOverride: opt.value === 'system' ? '' : opt.value },
+                            '已保存本机主题',
+                          ).then((ok) => {
+                            if (!ok) useUIStore.getState().setThemePreference(prevTheme)
+                          })
                         }}
                         className={`v-row ${active ? 'v-row-active' : 'v-hover-raised'}`}
                         style={{
@@ -480,10 +500,16 @@ export function SettingsPage() {
                     { value: 'dark', label: '深色' },
                   ]}
                   onChange={(value) => {
-                    void saveShared({ theme: value }, '已保存跨设备主题')
-                    if (!settings.local.themeOverride) {
+                    const prevTheme = themePreference
+                    const applyLocally = !settings.local.themeOverride
+                    if (applyLocally) {
                       useUIStore.getState().setThemePreference(value)
                     }
+                    void saveShared({ theme: value }, '已保存跨设备主题').then((ok) => {
+                      if (!ok && applyLocally) {
+                        useUIStore.getState().setThemePreference(prevTheme)
+                      }
+                    })
                   }}
                 />
               </SettingRow>
@@ -495,18 +521,20 @@ export function SettingsPage() {
               right={<Pill colour="var(--accent)">跨设备同步</Pill>}
             >
               <NumberSettingRow
-                label="自动测速间隔（秒）"
+                label="自动测速间隔"
+                suffix="秒"
                 value={settings.general.speedTestIntervalSec}
                 min={5}
                 max={3600}
-                onCommit={(value) => void saveShared({ speedTestIntervalSec: value }, '已保存测速间隔')}
+                onCommit={(value) => saveShared({ speedTestIntervalSec: value }, '已保存测速间隔')}
               />
               <NumberSettingRow
                 label="测速并发数"
+                suffix="并发"
                 value={settings.general.speedTestConcurrency}
                 min={1}
                 max={64}
-                onCommit={(value) => void saveShared({ speedTestConcurrency: value }, '已保存测速并发')}
+                onCommit={(value) => saveShared({ speedTestConcurrency: value }, '已保存测速并发')}
               />
               <SettingRow label="核心日志级别" hint="问题排查时可临时切换为 debug">
                 <SegmentedControl
@@ -612,7 +640,7 @@ export function SettingsPage() {
     }
   }
 
-  async function saveLocal(key: string, patch: Parameters<typeof api.patchLocal>[0], ok: string) {
+  async function saveLocal(key: string, patch: Parameters<typeof api.patchLocal>[0], ok: string): Promise<boolean> {
     setSaveError(null)
     setBusy(key)
     try {
@@ -620,28 +648,33 @@ export function SettingsPage() {
       setSettings(next)
       setDraftPort(String(next.local.mixedPort))
       showToast('ok', ok)
+      return true
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '保存失败')
       try {
         const truth = await api.settings()
         setSettings(truth)
         setDraftPort(String(truth.local.mixedPort))
+        useUIStore.getState().setThemePreference(toThemeChoice(truth.local.themeOverride || truth.general.theme))
       } catch {
         // Ignore secondary read failure.
       }
+      return false
     } finally {
       setBusy(null)
     }
   }
 
-  async function saveShared(patch: Parameters<typeof api.patchShared>[0], ok: string) {
+  async function saveShared(patch: Parameters<typeof api.patchShared>[0], ok: string): Promise<boolean> {
     setSaveError(null)
     setBusy('shared')
     try {
       setSettings(await api.patchShared(patch))
       showToast('ok', ok)
+      return true
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '保存失败')
+      return false
     } finally {
       setBusy(null)
     }
@@ -665,16 +698,18 @@ export function SettingsPage() {
 
 function NumberSettingRow({
   label,
+  suffix,
   value,
   min,
   max,
   onCommit,
 }: {
   label: string
+  suffix?: string
   value: number
   min: number
   max: number
-  onCommit: (value: number) => void
+  onCommit: (value: number) => Promise<boolean> | boolean
 }) {
   const [draft, setDraft] = useState(String(value))
 
@@ -682,22 +717,39 @@ function NumberSettingRow({
     setDraft(String(value))
   }, [value])
 
+  const parsed = Number(draft)
+  const invalid = draft.trim() === '' || !Number.isFinite(parsed) || parsed < min || parsed > max
+
   const commit = () => {
-    const parsed = Number(draft)
-    if (!Number.isFinite(parsed)) {
+    if (!Number.isFinite(parsed) || draft.trim() === '') {
       setDraft(String(value))
       return
     }
     const clamped = Math.min(max, Math.max(min, Math.round(parsed)))
     setDraft(String(clamped))
-    if (clamped !== value) onCommit(clamped)
+    if (clamped !== value) {
+      void Promise.resolve(onCommit(clamped)).then((ok) => {
+        if (ok === false) setDraft(String(value))
+      })
+    }
   }
 
   return (
-    <SettingRow label={label} hint={`允许范围 ${min} – ${max}（失焦或回车自动保存）`}>
-      <input
-        className="v-input tnum"
-        style={{ width: 96 }}
+    <SettingRow
+      label={label}
+      hint={
+        invalid ? (
+          <span style={{ color: 'var(--danger)' }}>请输入 {min} – {max} 之间的整数</span>
+        ) : (
+          `允许范围 ${min} – ${max}（失焦或回车自动保存）`
+        )
+      }
+    >
+      <AffixedInput
+        suffix={suffix}
+        error={invalid}
+        containerStyle={{ width: suffix ? 114 : 96 }}
+        inputClassName="tnum"
         value={draft}
         onChange={(event) => setDraft(event.target.value.replace(/[^0-9]/g, ''))}
         onBlur={commit}

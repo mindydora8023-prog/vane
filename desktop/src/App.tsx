@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { AlertCircle, Loader2, RefreshCw, X } from 'lucide-react'
-import { api, connect, openEvents } from './api/client'
+import { api, connect, openEvents, resetConnection } from './api/client'
 import { applyEvent, useSnapshotStore, useTickStore, useUIStore } from './store/stores'
 import { Button, VaneLogo } from './components/primitives'
 import { MainWindow } from './windows/MainWindow'
@@ -146,15 +146,21 @@ export function App() {
 
   useEffect(() => {
     if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return
+    let disposed = false
     let unlisten: (() => void) | undefined
     void listen<string>('vane://theme-changed', (event) => {
       const next = event.payload === 'light' ? 'light' : 'dark'
       setTheme(next)
       document.documentElement.dataset.theme = next
     }).then((fn) => {
-      unlisten = fn
+      if (disposed) {
+        fn()
+      } else {
+        unlisten = fn
+      }
     })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [setTheme])
@@ -197,6 +203,7 @@ export function App() {
   const start = useCallback(async () => {
     setPhase('connecting')
     setError(null)
+    resetConnection()
     try {
       const connection = await connect()
       useSnapshotStore.getState().setConnection(connection)
@@ -225,9 +232,15 @@ export function App() {
 
   useEffect(() => {
     if (phase !== 'ready') return
-    const close = openEvents(applyEvent, (connected) => {
-      useSnapshotStore.getState().setConnected(connected)
-    })
+    const close = openEvents(
+      applyEvent,
+      (connected) => {
+        useSnapshotStore.getState().setConnected(connected)
+      },
+      (conn) => {
+        useSnapshotStore.getState().setConnection(conn)
+      },
+    )
     return close
   }, [phase])
 

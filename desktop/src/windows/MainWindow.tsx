@@ -83,6 +83,7 @@ function NavActivityBadge() {
   return (
     <span
       className="tnum"
+      title={`${count} 条活动连接`}
       style={{
         fontSize: 10.5,
         padding: '1px 6px',
@@ -92,7 +93,7 @@ function NavActivityBadge() {
         color: 'var(--text-muted)',
       }}
     >
-      {count}
+      {count > 999 ? '999+' : count}
     </span>
   )
 }
@@ -180,7 +181,7 @@ function SidebarLiveDock() {
       }
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !useUIStore.getState().commandOpen && !hasOpenModal()) {
         event.stopPropagation()
         setProxyMenuOpen(false)
       }
@@ -320,13 +321,17 @@ function SidebarLiveDock() {
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0, flex: 1 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <StatusDot health={health} size={6} pulse={connected} />
-            <span style={{ fontSize: 12.5, fontWeight: 650, color: 'var(--text)' }}>
-              {healthLabel(health)}
+            <StatusDot health={connected ? health : 'degraded'} size={6} pulse={connected} />
+            <span style={{ fontSize: 12.5, fontWeight: 650, color: connected ? 'var(--text)' : 'var(--warn)' }}>
+              {connected ? healthLabel(health) : '核心连接中断'}
             </span>
           </div>
           <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-            {takeover ? `:${takeover.mixedPort} · ${takeover.engineRunning ? '内核就绪' : '核心未起'}` : '读取中…'}
+            {!connected
+              ? '正在重连…'
+              : takeover
+                ? `:${takeover.mixedPort} · ${takeover.engineRunning ? '内核就绪' : '核心未起'}`
+                : '读取中…'}
           </span>
         </div>
       </button>
@@ -443,13 +448,16 @@ function WindowTitlebar({ tab }: { tab: Tab }) {
     void invoke<boolean>('window_is_maximized')
       .then(setMaximized)
       .catch(() => {})
+    let disposed = false
     let unlistenMax: (() => void) | undefined
     void listen<boolean>('vane://window-maximized', (event) => {
       setMaximized(Boolean(event.payload))
     }).then((fn) => {
-      unlistenMax = fn
+      if (disposed) fn()
+      else unlistenMax = fn
     })
     return () => {
+      disposed = true
       unlistenMax?.()
     }
   }, [])
@@ -638,13 +646,16 @@ export function MainWindow() {
 
   useEffect(() => {
     if (!inTauri()) return
+    let disposed = false
     let unlisten: (() => void) | undefined
     void listen('vane://open-command-palette', () => {
       setCommandOpen(true)
     }).then((fn) => {
-      unlisten = fn
+      if (disposed) fn()
+      else unlisten = fn
     })
     return () => {
+      disposed = true
       unlisten?.()
     }
   }, [setCommandOpen])

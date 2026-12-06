@@ -73,6 +73,7 @@ export function CommandPalette() {
   const pointerMovedRef = useRef(false)
 
   useEffect(() => {
+    setExecuting(false)
     if (!open) return
     setQuery('')
     setActiveIndex(0)
@@ -196,8 +197,10 @@ export function CommandPalette() {
         icon: <Zap size={15} />,
         run: async () => {
           setOpen(false)
-          await api.probeSpeed()
-          showToast('ok', '全部路由组测速完成')
+          void api
+            .probeSpeed()
+            .then(() => showToast('ok', '全部路由组测速完成'))
+            .catch((error) => showToast('error', error instanceof Error ? error.message : '测速失败'))
         },
       },
       {
@@ -212,16 +215,18 @@ export function CommandPalette() {
             showToast('error', '没有已启用的订阅源')
             return
           }
-          let failures = 0
-          for (const p of enabled) {
-            try {
-              await api.refreshProvider(p.id)
-            } catch {
-              failures += 1
+          void (async () => {
+            let failures = 0
+            for (const p of enabled) {
+              try {
+                await api.refreshProvider(p.id)
+              } catch {
+                failures += 1
+              }
             }
-          }
-          if (failures === 0) showToast('ok', `已刷新 ${enabled.length} 个订阅源`)
-          else showToast('error', `已刷新 ${enabled.length - failures} 个，${failures} 个失败`)
+            if (failures === 0) showToast('ok', `已刷新 ${enabled.length} 个订阅源`)
+            else showToast('error', `已刷新 ${enabled.length - failures} 个，${failures} 个失败`)
+          })()
         },
       },
       {
@@ -398,6 +403,7 @@ export function CommandPalette() {
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
+        event.stopImmediatePropagation()
         setOpen(false)
       } else if (event.key === 'ArrowDown') {
         event.preventDefault()
@@ -415,8 +421,8 @@ export function CommandPalette() {
         }
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
   }, [open, items, safeIndex, setOpen, executing])
 
   useEffect(() => {
