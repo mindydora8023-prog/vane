@@ -323,6 +323,17 @@ func (a *App) Start(ctx context.Context) error {
 		// show why and let the user fix it.
 		a.setEngineErr(err)
 		a.opts.Log.Printf("engine did not start: %v", err)
+	} else {
+		// RestoreOnStart undid any crash-leftover proxy setting before the engine
+		// started; if the user persisted system-proxy takeover, re-apply it once
+		// the local mixed port is actually listening.
+		local := a.store.Local()
+		if !a.isAndroid() && !a.opts.NoSystemProxy &&
+			local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverSystemProxy {
+			if err := a.proxy.Enable(nil); err != nil {
+				a.opts.Log.Printf("enable system proxy on start: %v", err)
+			}
+		}
 	}
 
 	// runtime.json is written by PublishRuntime, once the API server has bound its
@@ -684,6 +695,32 @@ type routeStat struct {
 	failed int
 }
 
+// resolveCurrentNode follows nested proxy groups (selector -> url-test/fallback)
+// down to the active leaf proxy and reads its latest measured delay.
+func resolveCurrentNode(proxies engine.Proxies, start string) (node string, delay int, failed bool) {
+	cur := start
+	if cur == "" || proxies == nil {
+		return cur, 0, false
+	}
+	seen := map[string]bool{}
+	for step := 0; step < 8; step++ {
+		if seen[cur] {
+			break
+		}
+		seen[cur] = true
+		p, ok := proxies[cur]
+		if !ok || p.Now == "" || p.Now == cur {
+			break
+		}
+		cur = p.Now
+	}
+	if p, ok := proxies[cur]; ok && len(p.History) > 0 {
+		d := p.History[len(p.History)-1].Delay
+		return cur, d, d <= 0
+	}
+	return cur, 0, false
+}
+
 func (a *App) routeStats(proxies engine.Proxies) map[string]routeStat {
 	out := map[string]routeStat{}
 	shared := a.store.Shared()
@@ -695,19 +732,10 @@ func (a *App) routeStats(proxies engine.Proxies) map[string]routeStat {
 		if !ok {
 			continue
 		}
-		stat := routeStat{node: selector.Now}
-		// The delay is whatever the engine last measured for that node.
-		if now, ok := proxies[selector.Now]; ok {
-			if len(now.History) > 0 {
-				stat.delay = now.History[len(now.History)-1].Delay
-				if stat.delay <= 0 {
-					stat.failed = 1
-				}
-			}
-			// A failing node is one whose last test had no delay.
-			if len(now.History) > 0 && now.History[len(now.History)-1].Delay <= 0 {
-				stat.failed = 1
-			}
+		node, delay, failed := resolveCurrentNode(proxies, selector.Now)
+		stat := routeStat{node: node, delay: delay}
+		if failed {
+			stat.failed = 1
 		}
 		out[g.ID] = stat
 	}
@@ -1079,10 +1107,9 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	// The nodes it can choose from, and the one in use.
 	if proxies != nil && g.Action == config.ActionProxy {
 		if selector, ok := proxies[routes.OutboundSelector(g.ID)]; ok {
-			view.CurrentNode = selector.Now
-			if current, ok := proxies[selector.Now]; ok && len(current.History) > 0 {
-				view.CurrentDelay = current.History[len(current.History)-1].Delay
-			}
+			currentNode, currentDelay, _ := resolveCurrentNode(proxies, selector.Now)
+			view.CurrentNode = currentNode
+			view.CurrentDelay = currentDelay
 			// The selector's members are the automatic groups; the nodes come from
 			// those groups' own lists.
 			seen := map[string]bool{}
@@ -1102,7 +1129,7 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 						continue
 					}
 					seen[name] = true
-					node := api.NodeView{Name: name, Selected: name == selector.Now}
+					node := api.NodeView{Name: name, Selected: name == currentNode}
 					if p, ok := proxies[name]; ok && len(p.History) > 0 {
 						node.Delay = p.History[len(p.History)-1].Delay
 						node.Failed = node.Delay <= 0

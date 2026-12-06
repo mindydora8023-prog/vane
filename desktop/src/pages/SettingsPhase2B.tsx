@@ -3,15 +3,16 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, Bot, Cloud, Lock, RefreshCw, Trash2, Undo2 } from 'lucide-react'
+import { AlertTriangle, Bot, Cloud, Download, Lock, RefreshCw, Trash2, Undo2, Upload } from 'lucide-react'
 import { api } from '../api/client'
-import type { MCPPolicyView, SyncConfigView } from '../api/types'
+import type { MCPPolicyView, SyncConfigView, SyncRestoreMode, SyncRestorePreview } from '../api/types'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import {
   Button,
   ConfirmDialog,
   Empty,
   EmptyState,
+  Modal,
   Pill,
   SearchInput,
   SegmentedControl,
@@ -34,6 +35,20 @@ function policyLabel(policy: string): string {
   return POLICY_LABELS.find((entry) => entry.value === policy)?.label ?? policy
 }
 
+const DIFF_SECTION_LABEL: Record<string, string> = {
+  provider: '订阅源',
+  route: '路由组',
+  ruleset: '规则集',
+  routing_mode: '路由模式',
+  general: '通用偏好',
+}
+
+const DIFF_KIND_META: Record<string, { label: string; colour: string }> = {
+  added: { label: '云端新增', colour: 'var(--ok)' },
+  changed: { label: '差异', colour: 'var(--warn)' },
+  removed: { label: '仅本机有', colour: 'var(--danger)' },
+}
+
 export function WebDAVSyncCard() {
   const sync = useSnapshotStore((state) => state.snapshot?.sync)
   const showToast = useUIStore((state) => state.showToast)
@@ -48,6 +63,7 @@ export function WebDAVSyncCard() {
   const [busy, setBusy] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
+  const [restorePreview, setRestorePreview] = useState<SyncRestorePreview | null>(null)
 
   const loadConfig = useCallback(async () => {
     setLoadError(null)
@@ -108,10 +124,26 @@ export function WebDAVSyncCard() {
       showToast('ok', 'WebDAV 连接测试通过')
     })
 
-  const now = () =>
-    run('同步', async () => {
-      const reply = await api.syncNow()
-      showToast('ok', reply.pulled ? '已拉取远端配置（如有误可随时撤销）' : '同步完成')
+  const backup = () =>
+    run('备份', async () => {
+      await api.syncBackup()
+      showToast('ok', '已将本机配置加密备份到云端')
+    })
+
+  const openRestore = () =>
+    run('检查云端差异', async () => {
+      const preview = await api.syncPreview()
+      setRestorePreview(preview)
+    })
+
+  const restore = (mode: SyncRestoreMode) =>
+    run(mode === 'merge' ? '兼容恢复' : '覆盖恢复', async () => {
+      await api.syncRestore(mode)
+      setRestorePreview(null)
+      showToast(
+        'ok',
+        mode === 'merge' ? '已按兼容模式合并恢复云端配置（可随时撤销）' : '已用云端备份覆盖本机配置（可随时撤销）',
+      )
     })
 
   const resolve = (choice: 'local' | 'remote') =>
@@ -249,18 +281,18 @@ export function WebDAVSyncCard() {
       </SettingGroup>
 
       <SettingGroup
-        title="同步操作与状态"
+        title="备份与恢复"
         right={
           sync?.lastSyncAt ? (
             <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-              上次同步：{new Date(sync.lastSyncAt).toLocaleString('zh-CN')}
+              上次操作：{new Date(sync.lastSyncAt).toLocaleString('zh-CN')}
             </span>
           ) : undefined
         }
       >
         <SettingRow
           label={config.configured ? (sync?.status ?? '已配置') : '未配置'}
-          hint={sync?.lastMessage || '保存配置后可先测试连接，再手动或自动同步'}
+          hint={sync?.lastMessage || '备份仅上传本机配置；恢复前可先对比云端与本机的差异'}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
             <Button small disabled={!url.trim() || busy !== null} loading={busy === '保存'} onClick={() => void save()}>
@@ -269,14 +301,18 @@ export function WebDAVSyncCard() {
             <Button small disabled={(!config.configured && !url.trim()) || busy !== null} loading={busy === '测试连接'} onClick={() => void test()}>
               测试连接
             </Button>
-            <Button small variant="primary" disabled={!config.configured || busy !== null} loading={busy === '同步'} onClick={() => void now()}>
-              <RefreshCw size={12} />
-              立即同步
+            <Button small variant="primary" disabled={!config.configured || busy !== null} loading={busy === '备份'} onClick={() => void backup()}>
+              <Upload size={12} />
+              备份到云端
+            </Button>
+            <Button small disabled={!config.configured || busy !== null} loading={busy === '检查云端差异'} onClick={() => void openRestore()}>
+              <Download size={12} />
+              从云端恢复
             </Button>
             {sync?.canUndo ? (
               <Button small disabled={busy !== null} onClick={() => void undo()}>
                 <Undo2 size={12} />
-                撤销上次
+                撤销上次恢复
               </Button>
             ) : null}
             {config.configured ? (
@@ -318,6 +354,123 @@ export function WebDAVSyncCard() {
           </div>
         </div>
       ) : null}
+
+      <Modal
+        open={restorePreview !== null}
+        onClose={() => {
+          if (busy === null) setRestorePreview(null)
+        }}
+        title="从云端备份恢复"
+        width={620}
+        footer={
+          restorePreview?.found ? (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 8, flexWrap: 'wrap' }}>
+              <Button small disabled={busy !== null} onClick={() => setRestorePreview(null)}>
+                取消
+              </Button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Button
+                  small
+                  variant="danger"
+                  disabled={busy !== null}
+                  loading={busy === '覆盖恢复'}
+                  onClick={() => void restore('overwrite')}
+                >
+                  覆盖恢复
+                </Button>
+                <Button
+                  small
+                  variant="primary"
+                  disabled={busy !== null}
+                  loading={busy === '兼容恢复'}
+                  onClick={() => void restore('merge')}
+                >
+                  兼容恢复（合并）
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button small onClick={() => setRestorePreview(null)}>
+              关闭
+            </Button>
+          )
+        }
+      >
+        {restorePreview ? (
+          !restorePreview.found ? (
+            <Empty>云端尚无备份文件，请先点击「备份到云端」。</Empty>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <span className="tnum" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  备份来源：{restorePreview.remoteDevice || '未知设备'}
+                  {restorePreview.remoteTime ? ` · ${new Date(restorePreview.remoteTime).toLocaleString('zh-CN')}` : ''}
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  {restorePreview.same ? (
+                    <Pill colour="var(--ok)">与本机当前配置完全一致</Pill>
+                  ) : (
+                    <>
+                      {restorePreview.summary.added > 0 ? <Pill colour="var(--ok)">+{restorePreview.summary.added} 云端新增</Pill> : null}
+                      {restorePreview.summary.changed > 0 ? <Pill colour="var(--warn)">~{restorePreview.summary.changed} 差异</Pill> : null}
+                      {restorePreview.summary.removed > 0 ? <Pill colour="var(--danger)">-{restorePreview.summary.removed} 仅本机有</Pill> : null}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: 'var(--text-muted)',
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--surface-raised)',
+                  border: '1px solid var(--border)',
+                  lineHeight: 1.55,
+                }}
+              >
+                <div><strong>兼容恢复（合并）</strong>：保留本机独有的订阅源、分组与规则，将云端新增与差异规则合入本机。</div>
+                <div><strong>覆盖恢复</strong>：用云端备份完整替换本机共享配置（仍可通过「撤销上次恢复」回退）。</div>
+              </div>
+
+              {restorePreview.items.length > 0 ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7, maxHeight: 300, overflowY: 'auto', paddingRight: 2 }}>
+                  {restorePreview.items.map((item, idx) => {
+                    const meta = DIFF_KIND_META[item.kind] ?? { label: item.kind, colour: 'var(--text-muted)' }
+                    return (
+                      <div
+                        key={`${item.section}:${item.name}:${idx}`}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border)',
+                          background: 'var(--bg)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <Pill>{DIFF_SECTION_LABEL[item.section] ?? item.section}</Pill>
+                          <Pill colour={meta.colour}>{meta.label}</Pill>
+                          <strong style={{ fontSize: 12.5, color: 'var(--text)' }}>{item.name}</strong>
+                        </div>
+                        {item.localSummary ? (
+                          <div style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>本机：{item.localSummary}</div>
+                        ) : null}
+                        {item.remoteSummary ? (
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>云端：{item.remoteSummary}</div>
+                        ) : null}
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : null}
+            </div>
+          )
+        ) : null}
+      </Modal>
 
       <ConfirmDialog
         open={confirmClear}

@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +77,7 @@ import dev.vane.data.RouteFilterPreview
 import dev.vane.data.Rule
 import dev.vane.data.RuleSetItem
 import dev.vane.data.RuleTest
+import dev.vane.data.VaneTickState
 import dev.vane.state.VaneUiState
 import dev.vane.ui.theme.DelayBadge
 import dev.vane.ui.theme.FoldLayoutMode
@@ -99,7 +101,9 @@ import dev.vane.ui.theme.VaneSubtitle
 import dev.vane.ui.theme.cleanNodeDisplayName
 import dev.vane.ui.theme.formatBytes
 import dev.vane.ui.theme.formatExpiry
+import dev.vane.ui.theme.resolveCountryCode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 private val NODE_SCHEMES = listOf(
     "vmess://", "vless://", "trojan://", "ss://", "ssr://",
@@ -657,6 +661,7 @@ private fun AddProviderDialog(
 @Composable
 fun RoutesScreen(
     state: VaneUiState,
+    tickFlow: StateFlow<VaneTickState>,
     layoutMode: FoldLayoutMode,
     onOpen: (String?) -> Unit,
     onReorder: (List<String>) -> Unit,
@@ -695,6 +700,7 @@ fun RoutesScreen(
         Row(modifier.fillMaxSize()) {
             RouteList(
                 routes = state.snapshot.routes,
+                tickFlow = tickFlow,
                 exitProbes = state.exitProbes,
                 selectedId = selected?.id,
                 onOpen = onOpen,
@@ -711,6 +717,7 @@ fun RoutesScreen(
             } else {
                 RouteDetail(
                     route = selected,
+                    tickFlow = tickFlow,
                     appRules = state.settings.local.appRules.filter { it.groupId == selected.id },
                     exitProbes = state.exitProbes,
                     probingNodes = state.probingNodes,
@@ -739,6 +746,7 @@ fun RoutesScreen(
     } else if (selected == null) {
         RouteList(
             routes = state.snapshot.routes,
+            tickFlow = tickFlow,
             exitProbes = state.exitProbes,
             selectedId = null,
             onOpen = onOpen,
@@ -748,6 +756,7 @@ fun RoutesScreen(
     } else {
         RouteDetail(
             route = selected,
+            tickFlow = tickFlow,
             appRules = state.settings.local.appRules.filter { it.groupId == selected.id },
             exitProbes = state.exitProbes,
             probingNodes = state.probingNodes,
@@ -778,6 +787,7 @@ fun RoutesScreen(
 @Composable
 private fun RouteList(
     routes: List<Route>,
+    tickFlow: StateFlow<VaneTickState>,
     exitProbes: Map<String, ExitProbeResult>,
     selectedId: String?,
     onOpen: (String?) -> Unit,
@@ -785,6 +795,7 @@ private fun RouteList(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
     LazyColumn(
         modifier,
         contentPadding = PaddingValues(10.dp),
@@ -793,8 +804,18 @@ private fun RouteList(
         itemsIndexed(routes, key = { _, r -> r.id }) { index, route ->
             val active = route.id == selectedId
             val shape = RoundedCornerShape(10.dp)
-            val currentObj = route.nodes.firstOrNull { it.name == route.currentNode || it.selected }
+            val live = tick.routeNodes[route.id]
+            val liveNode = live?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
+            val liveDelay = live?.delay ?: route.currentDelay
+            val currentObj = route.nodes.firstOrNull { it.name == liveNode || (liveNode.isEmpty() && it.selected) }
             val eff = currentObj?.let { effectiveExitOf(it, exitProbes) }
+            val flagCode = eff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
+            val policyText = when (route.policy) {
+                "auto" -> "自动"
+                "fallback" -> "故障转移"
+                "fixed" -> "固定"
+                else -> route.policy
+            }
 
             Row(
                 Modifier
@@ -806,8 +827,8 @@ private fun RouteList(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (route.isProxy && eff != null) {
-                    RegionFlag(code = eff.flagCode, width = 18.dp)
+                if (route.isProxy && flagCode.isNotEmpty()) {
+                    RegionFlag(code = flagCode, width = 18.dp)
                     Spacer(Modifier.width(9.dp))
                 }
                 Column(Modifier.weight(1f)) {
@@ -821,14 +842,24 @@ private fun RouteList(
                             modifier = Modifier.weight(1f),
                         )
                         if (route.isProxy) {
-                            DelayBadge(route.currentDelay)
+                            DelayBadge(liveDelay)
                         }
                     }
-                    Spacer(Modifier.height(3.dp))
+                    if (route.isProxy) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" }),
+                            style = VaneCaption.copy(fontSize = 11.5.sp),
+                            color = if (liveNode.isNotEmpty()) colors.textMuted else colors.textFaint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
                     Text(
-                        "${route.action.uppercase()} · ${route.ruleCount} 规则" +
+                        (if (route.isProxy) "$policyText · ${route.ruleCount} 规则" else "${route.action.uppercase()} · ${route.ruleCount} 规则") +
                             if (route.failedNodes > 0) " · ${route.failedNodes} 失效" else "",
-                        style = VaneMono.copy(fontSize = 10.5.sp),
+                        style = VaneMono.copy(fontSize = 10.sp),
                         color = if (route.failedNodes > 0) colors.warn else colors.textFaint,
                         maxLines = 1,
                     )
@@ -870,6 +901,7 @@ private fun RouteList(
 @Composable
 private fun RouteDetail(
     route: Route,
+    tickFlow: StateFlow<VaneTickState>,
     appRules: List<AppRule>,
     exitProbes: Map<String, ExitProbeResult>,
     probingNodes: Set<String>,
@@ -960,8 +992,13 @@ private fun RouteDetail(
             VaneRule()
         }
 
-        val currentObj = route.nodes.firstOrNull { it.name == route.currentNode || it.selected }
+        val tick by tickFlow.collectAsState()
+        val live = tick.routeNodes[route.id]
+        val liveNode = live?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
+        val liveDelay = live?.delay ?: route.currentDelay
+        val currentObj = route.nodes.firstOrNull { it.name == liveNode || (liveNode.isEmpty() && it.selected) }
         val currentEff = currentObj?.let { effectiveExitOf(it, exitProbes) }
+        val headerFlag = currentEff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -972,15 +1009,15 @@ private fun RouteDetail(
                 VaneCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (route.isProxy && currentEff != null) {
-                                RegionFlag(code = currentEff.flagCode, width = 20.dp)
+                            if (route.isProxy && headerFlag.isNotEmpty()) {
+                                RegionFlag(code = headerFlag, width = 20.dp)
                                 Spacer(Modifier.width(9.dp))
                             }
                             Column(Modifier.weight(1f)) {
                                 Text(route.name, style = VaneSubtitle, color = colors.text)
                                 Text(
                                     if (route.isProxy) {
-                                        cleanNodeDisplayName(route.currentNode.ifEmpty { "未选择节点" })
+                                        cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" })
                                     } else {
                                         route.outbound.ifEmpty { route.action }
                                     },
@@ -991,7 +1028,7 @@ private fun RouteDetail(
                                 )
                             }
                             if (route.isProxy) {
-                                DelayBadge(route.currentDelay)
+                                DelayBadge(liveDelay)
                                 Spacer(Modifier.width(6.dp))
                                 VaneButton(
                                     text = "测速",

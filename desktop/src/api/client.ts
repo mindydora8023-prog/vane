@@ -48,6 +48,9 @@ import type {
   SyncConfigRequest,
   SyncConfigView,
   SyncResolveRequest,
+  SyncRestoreMode,
+  SyncRestorePreview,
+  SyncRestoreRequest,
   WarningResponse,
 } from './types'
 
@@ -263,6 +266,10 @@ export const api = {
   clearSyncConfig: () => del<OKResponse>('/v1/sync/config'),
   testSync: (body?: SyncConfigRequest) => post<OKResponse>('/v1/sync/test', body ?? {}),
   syncNow: () => post<SyncRunReply>('/v1/sync/now'),
+  syncBackup: () => post<OKResponse>('/v1/sync/backup'),
+  syncPreview: () => get<SyncRestorePreview>('/v1/sync/preview'),
+  syncRestore: (mode: SyncRestoreMode) =>
+    post<SyncRestoreReply>('/v1/sync/restore', { mode } satisfies SyncRestoreRequest),
   resolveSync: (choice: SyncResolveRequest['choice']) =>
     post<SyncRunReply>('/v1/sync/resolve', { choice } satisfies SyncResolveRequest),
   undoSync: () => post<OKResponse>('/v1/sync/undo'),
@@ -284,6 +291,12 @@ export const api = {
 interface SyncRunReply {
   ok: boolean
   pulled: boolean
+}
+
+/** The reply from a WebDAV restore operation. */
+interface SyncRestoreReply {
+  ok: boolean
+  applied: boolean
 }
 
 /**

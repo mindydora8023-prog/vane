@@ -398,6 +398,41 @@ export interface SyncResolveRequest {
   choice: string
 }
 
+/** One difference between the local config and the cloud backup. */
+export interface SyncDiffItem {
+  section: string
+  kind: string
+  name: string
+  localSummary?: string
+  remoteSummary?: string
+}
+
+/** Counts of diff items by change kind. */
+export interface SyncDiffSummary {
+  added: number
+  changed: number
+  removed: number
+}
+
+/** Remote backup metadata and diff against local shared configuration. */
+export interface SyncRestorePreview {
+  found: boolean
+  same: boolean
+  remoteDevice?: string
+  remoteTime?: number
+  localHash?: string
+  remoteHash?: string
+  summary: SyncDiffSummary
+  items: SyncDiffItem[]
+}
+
+export type SyncRestoreMode = 'merge' | 'overwrite'
+
+/** Chooses how to restore a remote backup ("merge" or "overwrite"). */
+export interface SyncRestoreRequest {
+  mode: string
+}
+
 /** One MCP tool call waiting for a person. */
 export interface MCPApprovalView {
   id: string

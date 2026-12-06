@@ -49,6 +49,40 @@ type SyncResolveRequest struct {
 	Choice string `json:"choice"`
 }
 
+// SyncDiffItem describes one difference between the local config and the cloud backup.
+type SyncDiffItem struct {
+	Section       string `json:"section"`
+	Kind          string `json:"kind"`
+	Name          string `json:"name"`
+	LocalSummary  string `json:"localSummary,omitempty"`
+	RemoteSummary string `json:"remoteSummary,omitempty"`
+}
+
+// SyncDiffSummary counts diff items by kind.
+type SyncDiffSummary struct {
+	Added   int `json:"added"`
+	Changed int `json:"changed"`
+	Removed int `json:"removed"`
+}
+
+// SyncRestorePreview describes the remote backup and its differences from local.
+type SyncRestorePreview struct {
+	Found        bool            `json:"found"`
+	Same         bool            `json:"same"`
+	RemoteDevice string          `json:"remoteDevice,omitempty"`
+	RemoteTime   int64           `json:"remoteTime,omitempty"`
+	LocalHash    string          `json:"localHash,omitempty"`
+	RemoteHash   string          `json:"remoteHash,omitempty"`
+	Summary      SyncDiffSummary `json:"summary"`
+	Items        []SyncDiffItem  `json:"items"`
+}
+
+// SyncRestoreRequest chooses how to restore a remote backup.
+type SyncRestoreRequest struct {
+	// Mode is "merge" or "overwrite".
+	Mode string `json:"mode"`
+}
+
 // MCPApprovalView is one request waiting for a person.
 type MCPApprovalView struct {
 	ID      string `json:"id"`

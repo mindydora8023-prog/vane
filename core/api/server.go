@@ -110,6 +110,12 @@ type App interface {
 	ResolveSync(ctx context.Context, choice string) (bool, error)
 	// UndoSync restores the configuration a pull replaced.
 	UndoSync(ctx context.Context) error
+	// BackupSync encrypts and uploads local shared config to WebDAV.
+	BackupSync(ctx context.Context) error
+	// PreviewRestoreSync fetches remote backup and returns diff against local.
+	PreviewRestoreSync(ctx context.Context) (SyncRestorePreview, error)
+	// RestoreSync applies remote backup in "merge" or "overwrite" mode.
+	RestoreSync(ctx context.Context, mode string) (bool, error)
 
 	// MCPPolicyView is the tool policy table.
 	MCPPolicyView() MCPPolicyView
@@ -235,6 +241,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/sync/config", s.auth(s.handleSyncConfig))
 	mux.HandleFunc("/v1/sync/test", s.auth(s.handleSyncTest))
 	mux.HandleFunc("/v1/sync/now", s.auth(s.handleSyncNow))
+	mux.HandleFunc("/v1/sync/backup", s.auth(s.handleSyncBackup))
+	mux.HandleFunc("/v1/sync/preview", s.auth(s.handleSyncPreview))
+	mux.HandleFunc("/v1/sync/restore", s.auth(s.handleSyncRestore))
 	mux.HandleFunc("/v1/sync/resolve", s.auth(s.handleSyncResolve))
 	mux.HandleFunc("/v1/sync/undo", s.auth(s.handleSyncUndo))
 	mux.HandleFunc("/v1/mcp/policy", s.auth(s.handleMCPPolicy))

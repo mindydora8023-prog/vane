@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +32,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
@@ -38,6 +40,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.vane.data.InstalledApp
 import dev.vane.data.SyncConfig
+import dev.vane.data.SyncDiffItem
 import dev.vane.state.SettingsSection
 import dev.vane.state.VaneUiState
 import dev.vane.ui.theme.FoldLayoutMode
@@ -105,7 +109,10 @@ fun SettingsScreen(
     onRefreshApps: () -> Unit,
     onSaveSync: (JSONObject, String) -> Unit,
     onClearSync: () -> Unit,
-    onSyncNow: () -> Unit,
+    onBackupSync: () -> Unit,
+    onOpenRestorePreview: () -> Unit,
+    onDismissRestorePreview: () -> Unit,
+    onRestoreSync: (String) -> Unit,
     onTestSync: (JSONObject?) -> Unit,
     onResolveConflict: (String) -> Unit,
     onUndoSync: () -> Unit,
@@ -176,7 +183,10 @@ fun SettingsScreen(
                 onRefreshApps = onRefreshApps,
                 onSaveSync = onSaveSync,
                 onClearSync = onClearSync,
-                onSyncNow = onSyncNow,
+                onBackupSync = onBackupSync,
+                onOpenRestorePreview = onOpenRestorePreview,
+                onDismissRestorePreview = onDismissRestorePreview,
+                onRestoreSync = onRestoreSync,
                 onTestSync = onTestSync,
                 onResolveConflict = onResolveConflict,
                 onUndoSync = onUndoSync,
@@ -245,7 +255,10 @@ fun SettingsScreen(
                 onRefreshApps = onRefreshApps,
                 onSaveSync = onSaveSync,
                 onClearSync = onClearSync,
-                onSyncNow = onSyncNow,
+                onBackupSync = onBackupSync,
+                onOpenRestorePreview = onOpenRestorePreview,
+                onDismissRestorePreview = onDismissRestorePreview,
+                onRestoreSync = onRestoreSync,
                 onTestSync = onTestSync,
                 onResolveConflict = onResolveConflict,
                 onUndoSync = onUndoSync,
@@ -272,7 +285,10 @@ private fun SectionBody(
     onRefreshApps: () -> Unit,
     onSaveSync: (JSONObject, String) -> Unit,
     onClearSync: () -> Unit,
-    onSyncNow: () -> Unit,
+    onBackupSync: () -> Unit,
+    onOpenRestorePreview: () -> Unit,
+    onDismissRestorePreview: () -> Unit,
+    onRestoreSync: (String) -> Unit,
     onTestSync: (JSONObject?) -> Unit,
     onResolveConflict: (String) -> Unit,
     onUndoSync: () -> Unit,
@@ -316,7 +332,10 @@ private fun SectionBody(
                 state = state,
                 onSave = onSaveSync,
                 onClear = onClearSync,
-                onSyncNow = onSyncNow,
+                onBackup = onBackupSync,
+                onOpenRestore = onOpenRestorePreview,
+                onDismissRestore = onDismissRestorePreview,
+                onRestore = onRestoreSync,
                 onTest = onTestSync,
                 onResolve = onResolveConflict,
                 onUndo = onUndoSync,
@@ -530,14 +549,27 @@ private fun SplitTunnelSection(
     var showSystem by remember { mutableStateOf(false) }
     val self = "dev.vane.android"
 
-    val visible = remember(state.installedApps, showSystem, query) {
-        state.installedApps
-            .filter { showSystem || !it.system }
+    // Cluster apps based on the saved set for this mode so rows do not jump mid-tap,
+    // and re-cluster cleanly on screen open, mode switch, and right after saving.
+    val savedAppsForMode = remember(mode, state.settings.local.includedApps, state.settings.local.excludedApps) {
+        (if (mode == "include") state.settings.local.includedApps else state.settings.local.excludedApps).toSet()
+    }
+
+    val (checkedApps, uncheckedApps) = remember(state.installedApps, savedAppsForMode, showSystem, query) {
+        val filtered = state.installedApps
+            .filter { showSystem || !it.system || (it.packageName in savedAppsForMode) }
             .filter {
                 query.isBlank() ||
                     it.label.contains(query, ignoreCase = true) ||
                     it.packageName.contains(query, ignoreCase = true)
             }
+        val checked = filtered
+            .filter { it.packageName in savedAppsForMode }
+            .sortedBy { it.label.lowercase() }
+        val unchecked = filtered
+            .filter { it.packageName !in savedAppsForMode }
+            .sortedBy { it.label.lowercase() }
+        checked to unchecked
     }
 
     Column(modifier.fillMaxSize()) {
@@ -629,20 +661,51 @@ private fun SplitTunnelSection(
                 item(key = "apps_empty") {
                     Text("未获取到应用列表，请授予读取应用权限后点“刷新列表”", style = VaneCaption, color = colors.warn)
                 }
-            } else if (visible.isEmpty()) {
+            } else if (checkedApps.isEmpty() && uncheckedApps.isEmpty()) {
                 item(key = "apps_nomatch") {
                     Text("没有匹配的应用", style = VaneCaption, color = colors.textFaint)
                 }
             } else {
-                items(visible, key = { it.packageName }) { app ->
-                    VaneCard(Modifier.fillMaxWidth()) {
-                        AppRow(
-                            app = app,
-                            checked = app.packageName in selected,
-                            onToggle = { checked ->
-                                selected = if (checked) selected + app.packageName else selected - app.packageName
-                            },
+                if (checkedApps.isNotEmpty()) {
+                    item(key = "apps_checked_header") {
+                        Text(
+                            "已勾选 (${checkedApps.size})",
+                            style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
                         )
+                    }
+                    items(checkedApps, key = { it.packageName }) { app ->
+                        VaneCard(Modifier.fillMaxWidth()) {
+                            AppRow(
+                                app = app,
+                                checked = app.packageName in selected,
+                                onToggle = { checked ->
+                                    selected = if (checked) selected + app.packageName else selected - app.packageName
+                                },
+                            )
+                        }
+                    }
+                }
+                if (uncheckedApps.isNotEmpty()) {
+                    item(key = "apps_unchecked_header") {
+                        Text(
+                            "未勾选 (${uncheckedApps.size})",
+                            style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.textMuted,
+                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                        )
+                    }
+                    items(uncheckedApps, key = { it.packageName }) { app ->
+                        VaneCard(Modifier.fillMaxWidth()) {
+                            AppRow(
+                                app = app,
+                                checked = app.packageName in selected,
+                                onToggle = { checked ->
+                                    selected = if (checked) selected + app.packageName else selected - app.packageName
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -713,7 +776,10 @@ private fun SyncSection(
     state: VaneUiState,
     onSave: (JSONObject, String) -> Unit,
     onClear: () -> Unit,
-    onSyncNow: () -> Unit,
+    onBackup: () -> Unit,
+    onOpenRestore: () -> Unit,
+    onDismissRestore: () -> Unit,
+    onRestore: (String) -> Unit,
     onTest: (JSONObject?) -> Unit,
     onResolve: (String) -> Unit,
     onUndo: () -> Unit,
@@ -824,11 +890,20 @@ private fun SyncSection(
                     enabled = config.configured || url.isNotBlank(),
                     onClick = { onTest(if (dirty && url.isNotBlank()) buildPayload() else null) },
                 )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 VaneButton(
-                    text = "立即同步",
+                    text = "备份到云端",
                     variant = VaneButtonVariant.Primary,
-                    enabled = config.configured,
-                    onClick = onSyncNow,
+                    enabled = config.configured && state.busy == null,
+                    onClick = onBackup,
+                )
+                VaneButton(
+                    text = "从云端恢复",
+                    variant = VaneButtonVariant.Secondary,
+                    enabled = config.configured && state.busy == null,
+                    onClick = onOpenRestore,
                 )
             }
 
@@ -836,7 +911,7 @@ private fun SyncSection(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (state.snapshot.sync.canUndo) {
                         VaneButton(
-                            text = "撤销上次拉取",
+                            text = "撤销上次恢复",
                             variant = VaneButtonVariant.Danger,
                             onClick = onUndo,
                         )
@@ -874,6 +949,16 @@ private fun SyncSection(
         }
     }
 
+    if (state.restorePreviewOpen) {
+        SyncRestoreDiffDialog(
+            loading = state.restorePreviewLoading,
+            error = state.restorePreviewError,
+            preview = state.restorePreview,
+            onDismiss = onDismissRestore,
+            onRestore = onRestore,
+        )
+    }
+
     if (confirmClear) {
         VaneConfirmDialog(
             title = "清除 WebDAV 同步配置",
@@ -885,6 +970,132 @@ private fun SyncSection(
             },
             onDismiss = { confirmClear = false },
         )
+    }
+}
+
+@Composable
+private fun SyncRestoreDiffDialog(
+    loading: Boolean,
+    error: String?,
+    preview: dev.vane.data.SyncRestorePreview?,
+    onDismiss: () -> Unit,
+    onRestore: (String) -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        titleContentColor = colors.text,
+        textContentColor = colors.textMuted,
+        title = { Text("从云端备份恢复", style = VaneSubtitle) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    loading -> Text("正在下载并对比云端与本机差异…", style = VaneBody, color = colors.textMuted)
+                    error != null -> Text(error, style = VaneBody, color = colors.danger)
+                    preview == null || !preview.found ->
+                        Text("云端尚无备份文件，请先在一台设备上点击「备份到云端」。", style = VaneBody)
+                    else -> {
+                        val timeText = if (preview.remoteTime > 0L) {
+                            java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+                                .format(java.util.Date(preview.remoteTime))
+                        } else {
+                            ""
+                        }
+                        Text(
+                            "来源：${preview.remoteDevice.ifEmpty { "未知设备" }}" +
+                                if (timeText.isNotEmpty()) " · $timeText" else "",
+                            style = VaneCaption,
+                            color = colors.textMuted,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (preview.same) {
+                                VaneBadge("与本机完全一致", colors.ok, colors.okSoft)
+                            } else {
+                                if (preview.summary.added > 0) VaneBadge("+${preview.summary.added} 云端新增", colors.ok, colors.okSoft)
+                                if (preview.summary.changed > 0) VaneBadge("~${preview.summary.changed} 差异", colors.warn, colors.warnSoft)
+                                if (preview.summary.removed > 0) VaneBadge("-${preview.summary.removed} 仅本机", colors.danger, colors.dangerSoft)
+                            }
+                        }
+                        Text(
+                            "兼容恢复保留本机独有项目并合入云端；覆盖恢复用云端完整替换本机（支持撤销）。",
+                            style = VaneCaption,
+                            color = colors.textFaint,
+                        )
+                        if (preview.items.isNotEmpty()) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                items(preview.items) { item ->
+                                    SyncDiffItemCard(item)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (!loading && error == null && preview != null && preview.found) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    VaneButton(
+                        text = "覆盖恢复",
+                        variant = VaneButtonVariant.Danger,
+                        onClick = { onRestore("overwrite") },
+                    )
+                    VaneButton(
+                        text = "兼容恢复",
+                        variant = VaneButtonVariant.Primary,
+                        onClick = { onRestore("merge") },
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", style = VaneLabel, color = colors.textMuted)
+            }
+        },
+    )
+}
+
+@Composable
+private fun SyncDiffItemCard(item: SyncDiffItem) {
+    val colors = LocalVaneColors.current
+    val sectionLabel = when (item.section) {
+        "provider" -> "订阅源"
+        "route" -> "路由组"
+        "ruleset" -> "规则集"
+        "routing_mode" -> "路由模式"
+        "general" -> "通用偏好"
+        else -> item.section
+    }
+    val (kindLabel, kindColor, kindSoft) = when (item.kind) {
+        "added" -> Triple("云端新增", colors.ok, colors.okSoft)
+        "removed" -> Triple("仅本机", colors.danger, colors.dangerSoft)
+        else -> Triple("差异", colors.warn, colors.warnSoft)
+    }
+    VaneCard(Modifier.fillMaxWidth(), containerColor = colors.bg) {
+        Column(Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                VaneBadge(sectionLabel, colors.textMuted, colors.raised)
+                VaneBadge(kindLabel, kindColor, kindSoft)
+                Text(
+                    item.name,
+                    style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (item.localSummary.isNotEmpty()) {
+                Text("本机：${item.localSummary}", style = VaneCaption, color = colors.textFaint)
+            }
+            if (item.remoteSummary.isNotEmpty()) {
+                Text("云端：${item.remoteSummary}", style = VaneCaption, color = colors.textMuted)
+            }
+        }
     }
 }
 

@@ -312,6 +312,7 @@ private fun Page(
         )
         VaneTab.Routes -> RoutesScreen(
             state = state,
+            tickFlow = viewModel.tickFlow,
             layoutMode = layoutMode,
             onOpen = viewModel::selectRoute,
             onReorder = viewModel::reorderRoutes,
@@ -363,7 +364,10 @@ private fun Page(
             onRefreshApps = { viewModel.loadInstalledApps(force = true) },
             onSaveSync = viewModel::saveSyncConfig,
             onClearSync = viewModel::clearSyncConfig,
-            onSyncNow = viewModel::syncNow,
+            onBackupSync = viewModel::backupSync,
+            onOpenRestorePreview = viewModel::openRestorePreview,
+            onDismissRestorePreview = viewModel::dismissRestorePreview,
+            onRestoreSync = viewModel::restoreSync,
             onTestSync = viewModel::testSync,
             onResolveConflict = viewModel::resolveConflict,
             onUndoSync = viewModel::undoSync,

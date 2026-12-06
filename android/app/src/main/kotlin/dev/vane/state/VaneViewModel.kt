@@ -24,6 +24,7 @@ import dev.vane.data.RuleTest
 import dev.vane.data.Settings
 import dev.vane.data.SpeedSample
 import dev.vane.data.SyncConfig
+import dev.vane.data.SyncRestorePreview
 import dev.vane.data.TailnetStatus
 import dev.vane.data.TickRoute
 import dev.vane.data.VaneApiClient
@@ -66,6 +67,10 @@ data class VaneUiState(
     val snapshot: VaneSnapshot = VaneSnapshot.empty,
     val settings: Settings = Settings.defaults,
     val syncConfig: SyncConfig = SyncConfig.empty,
+    val restorePreview: SyncRestorePreview? = null,
+    val restorePreviewOpen: Boolean = false,
+    val restorePreviewLoading: Boolean = false,
+    val restorePreviewError: String? = null,
     val connections: Connections = Connections.empty,
     val history: List<ConnectionHistoryItem> = emptyList(),
     val logs: List<LogLine> = emptyList(),
@@ -737,6 +742,57 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun syncNow() = mutate("立即同步") { it.syncNow() }
+
+    fun backupSync() = mutate("备份到云端") { it.backupSync() }
+
+    fun openRestorePreview() {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        _state.update {
+            it.copy(
+                restorePreviewOpen = true,
+                restorePreviewLoading = true,
+                restorePreviewError = null,
+                restorePreview = null,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val preview = withContext(Dispatchers.IO) { api.previewRestoreSync() }
+                _state.update {
+                    it.copy(
+                        restorePreviewLoading = false,
+                        restorePreview = preview,
+                    )
+                }
+            } catch (error: Throwable) {
+                _state.update {
+                    it.copy(
+                        restorePreviewLoading = false,
+                        restorePreviewError = error.message ?: "读取云端差异失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissRestorePreview() {
+        _state.update {
+            it.copy(
+                restorePreviewOpen = false,
+                restorePreviewLoading = false,
+                restorePreviewError = null,
+            )
+        }
+    }
+
+    fun restoreSync(mode: String) {
+        _state.update { it.copy(restorePreviewOpen = false) }
+        val label = if (mode == "merge") "兼容恢复" else "覆盖恢复"
+        mutate(label) { it.restoreSync(mode) }
+    }
 
     fun testSync(draft: JSONObject? = null) = mutate("测试连接") { it.testSync(draft) }
 

@@ -77,11 +77,71 @@ const POLICIES: { value: Policy; label: string }[] = [
 const RULE_PREFIXES = ['DOMAIN-SUFFIX,', 'DOMAIN,', 'DOMAIN-KEYWORD,', 'IP-CIDR,']
 
 /** Leaf tick subscriber showing the active route's live node & delay in the list. */
-function RouteListDelay({ routeId, fallbackDelay }: { routeId: string; fallbackDelay: number }) {
-  const live = useTickStore((state) => state.routeNodes[routeId])
-  const delay = live?.delay ?? fallbackDelay
-  if (delay <= 0) return null
-  return <DelayBadge delay={delay} />
+function RouteListLive({ route }: { route: RouteView }) {
+  const live = useTickStore((state) => state.routeNodes[route.id])
+  const nodeName = live?.node || route.currentNode
+  const delay = live?.delay ?? route.currentDelay
+  const matched = route.nodes.find((n) => n.name === nodeName)
+  const flagCode = resolveCountryCode({ name: nodeName, exitCountry: matched?.exitCountry })
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, marginTop: 1 }}>
+      {nodeName ? <RegionFlag code={flagCode} size={13} /> : null}
+      <span
+        title={nodeName || undefined}
+        style={{
+          fontSize: 11.5,
+          color: nodeName ? 'var(--text-muted)' : 'var(--text-faint)',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          flex: 1,
+          minWidth: 0,
+        }}
+      >
+        {nodeName ? cleanNodeDisplayName(nodeName) : '未选择节点'}
+      </span>
+      <DelayBadge delay={delay} />
+    </div>
+  )
+}
+
+/** Leaf tick subscriber for the right-hand route detail header. */
+function RouteHeaderLive({ route }: { route: RouteView }) {
+  const live = useTickStore((state) => state.routeNodes[route.id])
+  const nodeName = live?.node || route.currentNode
+  const delay = live?.delay ?? route.currentDelay
+  const matched = route.nodes.find((n) => n.name === nodeName)
+  const flagCode = resolveCountryCode({ name: nodeName, exitCountry: matched?.exitCountry })
+  if (!nodeName) return null
+  return (
+    <span
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 6,
+        fontSize: 12,
+        color: 'var(--text-muted)',
+        minWidth: 0,
+        maxWidth: 300,
+      }}
+    >
+      <span style={{ flex: 'none' }}>当前：</span>
+      <RegionFlag code={flagCode} size={15} />
+      <strong
+        title={nodeName}
+        style={{
+          color: 'var(--text)',
+          fontWeight: 550,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {cleanNodeDisplayName(nodeName)}
+      </strong>
+      <DelayBadge delay={delay} />
+    </span>
+  )
 }
 
 export function RoutesPage() {
@@ -403,15 +463,13 @@ export function RoutesPage() {
                         {route.name}
                       </span>
                     </div>
+                    {route.action === 'proxy' ? <RouteListLive route={route} /> : null}
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>
                         {route.action === 'proxy'
                           ? `${ACTION_LABEL[route.action]} · ${POLICY_LABEL[route.policy]} · ${route.ruleCount} 规则`
                           : `${ACTION_LABEL[route.action]} · ${route.ruleCount} 规则`}
                       </span>
-                      {route.action === 'proxy' ? (
-                        <RouteListDelay routeId={route.id} fallbackDelay={route.currentDelay} />
-                      ) : null}
                       {route.locked ? (
                         <Lock
                           size={10}
@@ -464,35 +522,7 @@ export function RoutesPage() {
                   <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>{selected.name}</h2>
                   <Pill colour={ACTION_COLOUR[selected.action]}>{ACTION_LABEL[selected.action]}</Pill>
                   {selected.builtin ? <Pill>内置分组</Pill> : null}
-                  {selected.currentNode ? (
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        fontSize: 12,
-                        color: 'var(--text-muted)',
-                        minWidth: 0,
-                        maxWidth: 280,
-                      }}
-                    >
-                      <span style={{ flex: 'none' }}>当前：</span>
-                      <RegionFlag code={resolveCountryCode({ name: selected.currentNode })} size={15} />
-                      <strong
-                        title={selected.currentNode}
-                        style={{
-                          color: 'var(--text)',
-                          fontWeight: 550,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {cleanNodeDisplayName(selected.currentNode)}
-                      </strong>
-                      <DelayBadge delay={selected.currentDelay} />
-                    </span>
-                  ) : null}
+                  {selected.action === 'proxy' ? <RouteHeaderLive route={selected} /> : null}
                 </div>
 
                 {selected.action === 'proxy' ? (

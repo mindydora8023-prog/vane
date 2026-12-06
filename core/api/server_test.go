@@ -47,9 +47,10 @@ type fakeApp struct {
 	tailnet tailnetState
 
 	// Phase 2B answers and failures.
-	syncConfig SyncConfigView
-	syncErr    error
-	syncPulled bool
+	syncConfig  SyncConfigView
+	syncErr     error
+	syncPulled  bool
+	syncPreview SyncRestorePreview
 	mcpActiveUI bool
 	mcpErr      error
 	mcpCallErr  error
@@ -179,6 +180,21 @@ func (f *fakeApp) ResolveSync(_ context.Context, choice string) (bool, error) {
 func (f *fakeApp) UndoSync(_ context.Context) error {
 	f.record("UndoSync")
 	return f.syncErr
+}
+
+func (f *fakeApp) BackupSync(_ context.Context) error {
+	f.record("BackupSync")
+	return f.syncErr
+}
+
+func (f *fakeApp) PreviewRestoreSync(_ context.Context) (SyncRestorePreview, error) {
+	f.record("PreviewRestoreSync")
+	return f.syncPreview, f.syncErr
+}
+
+func (f *fakeApp) RestoreSync(_ context.Context, mode string) (bool, error) {
+	f.record("RestoreSync:" + mode)
+	return f.syncPulled, f.syncErr
 }
 
 func (f *fakeApp) MCPPolicyView() MCPPolicyView {

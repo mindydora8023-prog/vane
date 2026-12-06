@@ -242,6 +242,70 @@ func (a *App) UndoSync(ctx context.Context) error {
 	return nil
 }
 
+// BackupSync encrypts and uploads the current shared configuration to WebDAV.
+func (a *App) BackupSync(ctx context.Context) error {
+	a.mu.RLock()
+	manager := a.syncMgr
+	a.mu.RUnlock()
+	if manager == nil {
+		return errors.New("app: sync is not available")
+	}
+	err := manager.Backup(ctx)
+	a.broadcastSnapshot()
+	return err
+}
+
+// PreviewRestoreSync fetches the remote backup and returns its structured diff against local.
+func (a *App) PreviewRestoreSync(ctx context.Context) (api.SyncRestorePreview, error) {
+	a.mu.RLock()
+	manager := a.syncMgr
+	a.mu.RUnlock()
+	if manager == nil {
+		return api.SyncRestorePreview{}, errors.New("app: sync is not available")
+	}
+	prev, err := manager.PreviewRestore(ctx)
+	if err != nil {
+		return api.SyncRestorePreview{}, err
+	}
+	items := make([]api.SyncDiffItem, 0, len(prev.Items))
+	for _, item := range prev.Items {
+		items = append(items, api.SyncDiffItem{
+			Section:       item.Section,
+			Kind:          item.Kind,
+			Name:          item.Name,
+			LocalSummary:  item.LocalSummary,
+			RemoteSummary: item.RemoteSummary,
+		})
+	}
+	return api.SyncRestorePreview{
+		Found:        prev.Found,
+		Same:         prev.Same,
+		RemoteDevice: prev.RemoteDevice,
+		RemoteTime:   prev.RemoteTime,
+		LocalHash:    prev.LocalHash,
+		RemoteHash:   prev.RemoteHash,
+		Summary: api.SyncDiffSummary{
+			Added:   prev.Summary.Added,
+			Changed: prev.Summary.Changed,
+			Removed: prev.Summary.Removed,
+		},
+		Items: items,
+	}, nil
+}
+
+// RestoreSync restores from the WebDAV backup in "merge" or "overwrite" mode.
+func (a *App) RestoreSync(ctx context.Context, mode string) (bool, error) {
+	a.mu.RLock()
+	manager := a.syncMgr
+	a.mu.RUnlock()
+	if manager == nil {
+		return false, errors.New("app: sync is not available")
+	}
+	applied, err := manager.Restore(ctx, mode)
+	a.afterSyncChange(ctx, applied)
+	return applied, err
+}
+
 // syncProxyAddr is the fallback route for sync, or "" when there is none.
 //
 // Empty is the honest answer in three states: the engine is stopped, there is no port, or

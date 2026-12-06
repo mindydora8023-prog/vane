@@ -178,6 +178,51 @@ func TestSyncUndoMapsAnExpiredUndoTo409(t *testing.T) {
 	}
 }
 
+func TestSyncBackupPreviewAndRestore(t *testing.T) {
+	_, app, url := newTestServer(t)
+	app.syncPreview = SyncRestorePreview{
+		Found:        true,
+		RemoteDevice: "Desktop",
+		Summary:      SyncDiffSummary{Added: 1},
+		Items:        []SyncDiffItem{{Section: "provider", Kind: "added", Name: "SubA"}},
+	}
+
+	resp := do(t, "POST", url+"/v1/sync/backup", "test-token", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("backup: want 200, got %d", resp.StatusCode)
+	}
+
+	resp = do(t, "GET", url+"/v1/sync/preview", "test-token", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("preview: want 200, got %d", resp.StatusCode)
+	}
+	var preview SyncRestorePreview
+	if err := decodeBody(resp, &preview); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	resp.Body.Close()
+	if !preview.Found || len(preview.Items) != 1 || preview.Items[0].Name != "SubA" {
+		t.Fatalf("unexpected preview: %+v", preview)
+	}
+
+	bad := do(t, "POST", url+"/v1/sync/restore", "test-token", `{"mode":"invalid"}`)
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid restore mode: want 400, got %d", bad.StatusCode)
+	}
+
+	app.syncPulled = true
+	ok := do(t, "POST", url+"/v1/sync/restore", "test-token", `{"mode":"merge"}`)
+	ok.Body.Close()
+	if ok.StatusCode != http.StatusOK {
+		t.Fatalf("merge restore: want 200, got %d", ok.StatusCode)
+	}
+	if calls := app.callsSnapshot(); len(calls) < 3 || calls[len(calls)-1] != "RestoreSync:merge" {
+		t.Fatalf("unexpected calls: %v", calls)
+	}
+}
+
 func TestMCPPolicyRoundTrip(t *testing.T) {
 	_, app, url := newTestServer(t)
 
@@ -339,6 +384,9 @@ func TestPhase2BEndpointsRequireTheToken(t *testing.T) {
 		{"DELETE", "/v1/sync/config", ""},
 		{"POST", "/v1/sync/test", ""},
 		{"POST", "/v1/sync/now", ""},
+		{"POST", "/v1/sync/backup", ""},
+		{"GET", "/v1/sync/preview", ""},
+		{"POST", "/v1/sync/restore", `{"mode":"merge"}`},
 		{"POST", "/v1/sync/resolve", `{"choice":"remote"}`},
 		{"POST", "/v1/sync/undo", ""},
 		{"GET", "/v1/mcp/policy", ""},

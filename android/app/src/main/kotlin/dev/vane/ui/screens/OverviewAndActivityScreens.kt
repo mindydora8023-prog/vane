@@ -665,17 +665,6 @@ private fun AlertRow(alert: Alert, onAction: () -> Unit) {
 }
 
 @Composable
-private fun LiveRouteDelayBadge(
-    tickFlow: StateFlow<VaneTickState>,
-    routeId: String,
-    fallbackDelay: Int,
-) {
-    val tick by tickFlow.collectAsState()
-    val delay = tick.routeNodes[routeId]?.delay ?: fallbackDelay
-    DelayBadge(delay = delay)
-}
-
-@Composable
 private fun RouteSummary(
     route: Route,
     tickFlow: StateFlow<VaneTickState>,
@@ -683,8 +672,13 @@ private fun RouteSummary(
     onClick: () -> Unit,
 ) {
     val colors = LocalVaneColors.current
-    val currentNodeObj = route.nodes.firstOrNull { it.name == route.currentNode || it.selected }
+    val tick by tickFlow.collectAsState()
+    val live = tick.routeNodes[route.id]
+    val liveNode = live?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
+    val liveDelay = live?.delay ?: route.currentDelay
+    val currentNodeObj = route.nodes.firstOrNull { it.name == liveNode || (liveNode.isEmpty() && it.selected) }
     val eff = currentNodeObj?.let { effectiveExitOf(it, exitProbes) }
+    val flagCode = eff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
 
     VaneCard(Modifier.fillMaxWidth()) {
         Row(
@@ -694,8 +688,8 @@ private fun RouteSummary(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (route.isProxy && eff != null) {
-                RegionFlag(code = eff.flagCode, width = 20.dp)
+            if (route.isProxy && flagCode.isNotEmpty()) {
+                RegionFlag(code = flagCode, width = 20.dp)
                 Spacer(Modifier.width(10.dp))
             }
             Column(Modifier.weight(1f)) {
@@ -735,8 +729,8 @@ private fun RouteSummary(
                             "fixed" -> "固定"
                             else -> route.policy
                         }
-                        val displayNode = if (route.currentNode.isNotEmpty()) {
-                            cleanNodeDisplayName(route.currentNode)
+                        val displayNode = if (liveNode.isNotEmpty()) {
+                            cleanNodeDisplayName(liveNode)
                         } else {
                             "未选择节点"
                         }
@@ -756,7 +750,7 @@ private fun RouteSummary(
             }
             if (route.isProxy) {
                 Spacer(Modifier.width(6.dp))
-                LiveRouteDelayBadge(tickFlow, route.id, route.currentDelay)
+                DelayBadge(delay = liveDelay)
                 Spacer(Modifier.width(6.dp))
             }
             Icon(

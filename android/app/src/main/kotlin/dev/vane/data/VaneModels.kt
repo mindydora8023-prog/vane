@@ -439,6 +439,71 @@ data class SyncConfig(
     }
 }
 
+/** One difference between the local config and the cloud backup. */
+data class SyncDiffItem(
+    val section: String,
+    val kind: String,
+    val name: String,
+    val localSummary: String,
+    val remoteSummary: String,
+) {
+    companion object {
+        fun from(json: JSONObject): SyncDiffItem = SyncDiffItem(
+            section = json.optString("section", ""),
+            kind = json.optString("kind", ""),
+            name = json.optString("name", ""),
+            localSummary = json.optString("localSummary", ""),
+            remoteSummary = json.optString("remoteSummary", ""),
+        )
+    }
+}
+
+/** Counts of diff items by change kind. */
+data class SyncDiffSummary(
+    val added: Int,
+    val changed: Int,
+    val removed: Int,
+) {
+    companion object {
+        val empty = SyncDiffSummary(0, 0, 0)
+
+        fun from(json: JSONObject?): SyncDiffSummary {
+            if (json == null) return empty
+            return SyncDiffSummary(
+                added = json.optInt("added", 0),
+                changed = json.optInt("changed", 0),
+                removed = json.optInt("removed", 0),
+            )
+        }
+    }
+}
+
+/** Remote backup metadata and diff against local shared configuration. */
+data class SyncRestorePreview(
+    val found: Boolean,
+    val same: Boolean,
+    val remoteDevice: String,
+    val remoteTime: Long,
+    val summary: SyncDiffSummary,
+    val items: List<SyncDiffItem>,
+) {
+    companion object {
+        val empty = SyncRestorePreview(false, false, "", 0L, SyncDiffSummary.empty, emptyList())
+
+        fun from(json: JSONObject?): SyncRestorePreview {
+            if (json == null) return empty
+            return SyncRestorePreview(
+                found = json.optBoolean("found", false),
+                same = json.optBoolean("same", false),
+                remoteDevice = json.optString("remoteDevice", ""),
+                remoteTime = json.optLong("remoteTime", 0L),
+                summary = SyncDiffSummary.from(json.optJSONObject("summary")),
+                items = json.optJSONArray("items").objects { SyncDiffItem.from(it) },
+            )
+        }
+    }
+}
+
 /** The machine's own network (LAN & overlay), matching core/api/DevNetView. */
 data class DevNet(
     val enabled: Boolean,

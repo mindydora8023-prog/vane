@@ -130,6 +130,65 @@ func (s *Server) handleSyncUndo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, OKResponse{OK: true})
 }
 
+// handleSyncBackup encrypts and uploads the local shared config to WebDAV.
+func (s *Server) handleSyncBackup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	ctx, cancel := requestContext(r)
+	defer cancel()
+
+	if err := s.app.BackupSync(ctx); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleSyncPreview downloads the remote backup and returns its diff against local.
+func (s *Server) handleSyncPreview(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	ctx, cancel := requestContext(r)
+	defer cancel()
+
+	preview, err := s.app.PreviewRestoreSync(ctx)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, preview)
+}
+
+// handleSyncRestore restores the remote backup in "merge" or "overwrite" mode.
+func (s *Server) handleSyncRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req SyncRestoreRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "merge" && mode != "overwrite" {
+		writeError(w, http.StatusBadRequest, `mode must be "merge" or "overwrite"`)
+		return
+	}
+	ctx, cancel := requestContext(r)
+	defer cancel()
+
+	applied, err := s.app.RestoreSync(ctx, mode)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "applied": applied})
+}
+
 // handleMCPPolicy reads or changes the tool policy table.
 func (s *Server) handleMCPPolicy(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {

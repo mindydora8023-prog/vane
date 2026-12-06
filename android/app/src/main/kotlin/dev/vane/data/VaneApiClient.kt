@@ -312,6 +312,17 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/sync/now", JSONObject(), slowHttp)
     }
 
+    fun backupSync() {
+        post("/v1/sync/backup", JSONObject(), slowHttp)
+    }
+
+    fun previewRestoreSync(): SyncRestorePreview =
+        SyncRestorePreview.from(get("/v1/sync/preview", slowHttp))
+
+    fun restoreSync(mode: String) {
+        post("/v1/sync/restore", JSONObject().put("mode", mode), slowHttp)
+    }
+
     fun resolveConflict(choice: String) {
         post("/v1/sync/resolve", JSONObject().put("choice", choice), slowHttp)
     }
