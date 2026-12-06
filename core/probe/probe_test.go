@@ -7,6 +7,7 @@ package probe
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -484,5 +485,37 @@ func TestQueueCancelsRemainingNodes(t *testing.T) {
 		if result.Status == "" {
 			t.Errorf("slot %d has no status", i)
 		}
+	}
+}
+
+func TestProbeExcludesDialHandshakeOverhead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	prober := &HTTPProber{
+		Timeout: 5 * time.Second,
+		Client: &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					time.Sleep(120 * time.Millisecond)
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			},
+		},
+	}
+
+	result, err := prober.Probe(context.Background(), "dial-slow", server.URL)
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if result.Status != StatusOK {
+		t.Fatalf("status = %q, want ok (%+v)", result.Status, result)
+	}
+	if result.DelayMs >= 80 {
+		t.Fatalf("DelayMs = %d, want < 80ms (dial overhead should be excluded)", result.DelayMs)
 	}
 }

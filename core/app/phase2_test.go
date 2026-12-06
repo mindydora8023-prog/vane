@@ -8,6 +8,8 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -16,8 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/engine"
 	"github.com/vane-proxy/vane/core/probe"
+	"github.com/vane-proxy/vane/core/routes"
 )
 
 // delayServer answers mihomo's delay endpoint for one node whose answer is fixed, and
@@ -198,5 +202,96 @@ func TestRefusalCodesDefaultsTo403Only(t *testing.T) {
 	got := refusalCodes("")
 	if len(got) != 1 || got[0] != http.StatusForbidden {
 		t.Fatalf("refusalCodes(\"\") = %v, want [403]", got)
+	}
+}
+
+func TestProbeSpeedUsesIsolatedProbePortsAndGroupFilter(t *testing.T) {
+	var mu sync.Mutex
+	currentSlotNode := ""
+
+	// Fake HTTP proxy listener on probe port 0.
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		node := currentSlotNode
+		mu.Unlock()
+		switch node {
+		case "US-OK":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "US-Refused":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer proxySrv.Close()
+	_, portStr, _ := net.SplitHostPort(proxySrv.Listener.Addr().String())
+	proxyPort, _ := strconv.Atoi(portStr)
+
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/proxies/"+routes.ProbeSelectorName(0):
+			var body struct {
+				Name string `json:"name"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			currentSlotNode = body.Name
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"proxies":{}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/providers/proxies":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"providers":{}}`))
+		default:
+			t.Fatalf("unexpected controller request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	a, _, _, _ := testApp(t)
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		c.Providers = []config.ProviderSpec{{ID: "p1", Name: "P1", Kind: config.ProviderSubscription, Enabled: true}}
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID == config.GroupAI {
+				c.RouteGroups[i].SelectionMode = config.SelectionInclude
+				c.RouteGroups[i].SelectedNodes = []string{"US-OK", "US-Refused"}
+				c.RouteGroups[i].TargetURL = "http://openai.invalid/v1/models"
+				c.RouteGroups[i].ExpectedStatus = "401"
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateShared: %v", err)
+	}
+
+	slots := make(chan int, 1)
+	slots <- 0
+	a.mu.Lock()
+	a.controller = engine.NewController(strings.TrimPrefix(ctrlSrv.URL, "http://"), "")
+	a.probePorts = []int{proxyPort}
+	a.probeSlots = slots
+	a.providerNodes = map[string][]string{"p1": {"US-OK", "US-Refused", "HK-Excluded"}}
+	a.mu.Unlock()
+
+	if err := a.ProbeSpeed(context.Background(), config.GroupAI); err != nil {
+		t.Fatalf("ProbeSpeed: %v", err)
+	}
+
+	a.mu.RLock()
+	okRes, hasOK := a.speedResults[config.GroupAI+"\x00US-OK"]
+	refRes, hasRef := a.speedResults[config.GroupAI+"\x00US-Refused"]
+	_, hasExcluded := a.speedResults[config.GroupAI+"\x00HK-Excluded"]
+	a.mu.RUnlock()
+
+	if !hasOK || okRes.Status != probe.StatusOK || okRes.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("US-OK = (%v, %+v), want StatusOK/401", hasOK, okRes)
+	}
+	if !hasRef || refRes.Status != probe.StatusRefused || refRes.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("US-Refused = (%v, %+v), want StatusRefused/403", hasRef, refRes)
+	}
+	if hasExcluded {
+		t.Fatalf("HK-Excluded should have been filtered out of AI ProbeSpeed")
 	}
 }

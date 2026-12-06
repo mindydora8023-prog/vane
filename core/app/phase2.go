@@ -417,6 +417,8 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 	a.mu.RLock()
 	controller := a.controller
 	engineErr := a.engineErr
+	probePorts := append([]int(nil), a.probePorts...)
+	probeSlots := a.probeSlots
 	a.mu.RUnlock()
 	if controller == nil || engineErr != "" {
 		return errors.New("app: the engine is not running, so there is nothing to test")
@@ -443,11 +445,15 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 		if group.Action != config.ActionProxy {
 			continue
 		}
-		testURL := group.TargetURL
-		if testURL == "" {
-			testURL = "https://www.gstatic.com/generate_204"
+		testURL := routeTargetURL(group)
+		filter, err := routes.NodeFilterFor(group)
+		if err != nil {
+			filter = nil
 		}
 		for _, node := range a.routeNodeNames(group) {
+			if filter != nil && !filter.IsEmpty() && !filter.Matches(node) {
+				continue
+			}
 			queue = append(queue, pending{
 				groupID: group.ID,
 				target: probe.Target{
@@ -473,8 +479,33 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 		concurrency = 8
 	}
 
-	prober := &controllerProber{controller: controller, timeout: 8 * time.Second}
-	results := probe.RunTargets(ctx, targets, concurrency, prober.probe)
+	var probeFn func(context.Context, probe.Target) probe.Result
+	if len(probePorts) > 0 && probeSlots != nil {
+		probeFn = func(pctx context.Context, target probe.Target) probe.Result {
+			var slot int
+			select {
+			case slot = <-probeSlots:
+				defer func() { probeSlots <- slot }()
+			case <-pctx.Done():
+				return probe.Result{Node: target.Node, Status: probe.StatusTimeout, Error: "已取消", TestedAt: time.Now().UnixMilli()}
+			}
+			if err := controller.SelectProxy(pctx, routes.ProbeSelectorName(slot), target.Node); err != nil {
+				return probe.Result{Node: target.Node, Status: probe.StatusError, Error: err.Error(), TestedAt: time.Now().UnixMilli()}
+			}
+			hp := &probe.HTTPProber{
+				ProxyAddr: fmt.Sprintf("127.0.0.1:%d", probePorts[slot]),
+				Expected:  target.Expected,
+				Refused:   target.Refused,
+				Timeout:   8 * time.Second,
+			}
+			res, _ := hp.Probe(pctx, target.Node, target.URL)
+			return res
+		}
+	} else {
+		prober := &controllerProber{controller: controller, timeout: 8 * time.Second}
+		probeFn = prober.probe
+	}
+	results := probe.RunTargets(ctx, targets, concurrency, probeFn)
 
 	for i, result := range results {
 		if i >= len(queue) {

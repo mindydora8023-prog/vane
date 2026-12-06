@@ -300,27 +300,29 @@ func DefaultShared() SharedConfig {
 				Builtin:        true,
 				Action:         ActionProxy,
 				Policy:         PolicyAuto,
-				TargetURL:      "https://api.openai.com",
+				TargetURL:      "https://api.openai.com/v1/models",
 				ExpectedStatus: "401",
 				Services:       []ServiceRef{"openai", "anthropic", "gemini", "ai-other"},
 			},
 			{
-				ID:        GroupStreaming,
-				Name:      "流媒体",
-				Builtin:   true,
-				Action:    ActionProxy,
-				Policy:    PolicyAuto,
-				TargetURL: "https://www.youtube.com/generate_204",
-				Services:  []ServiceRef{"youtube", "netflix", "disney", "spotify"},
+				ID:             GroupStreaming,
+				Name:           "流媒体",
+				Builtin:        true,
+				Action:         ActionProxy,
+				Policy:         PolicyAuto,
+				TargetURL:      "https://www.youtube.com/generate_204",
+				ExpectedStatus: "204",
+				Services:       []ServiceRef{"youtube", "netflix", "disney", "spotify"},
 			},
 			{
-				ID:        GroupDev,
-				Name:      "开发",
-				Builtin:   true,
-				Action:    ActionProxy,
-				Policy:    PolicyAuto,
-				TargetURL: "https://github.com",
-				Services:  []ServiceRef{"github", "google"},
+				ID:             GroupDev,
+				Name:           "开发",
+				Builtin:        true,
+				Action:         ActionProxy,
+				Policy:         PolicyAuto,
+				TargetURL:      "https://github.com",
+				ExpectedStatus: "200",
+				Services:       []ServiceRef{"github", "google"},
 			},
 			{
 				ID:       GroupDirect,
@@ -330,12 +332,13 @@ func DefaultShared() SharedConfig {
 				Services: []ServiceRef{"private", "cn"},
 			},
 			{
-				ID:        GroupDefault,
-				Name:      "其他流量",
-				Builtin:   true,
-				Action:    ActionProxy,
-				Policy:    PolicyAuto,
-				TargetURL: "https://www.gstatic.com/generate_204",
+				ID:             GroupDefault,
+				Name:           "其他流量",
+				Builtin:        true,
+				Action:         ActionProxy,
+				Policy:         PolicyAuto,
+				TargetURL:      "https://www.gstatic.com/generate_204",
+				ExpectedStatus: "204",
 			},
 		},
 		RuleSets: []RuleSetSpec{},
@@ -401,6 +404,7 @@ func (c *SharedConfig) Validate() error {
 		if g.Action == ActionProxy && g.Policy == "" {
 			g.Policy = PolicyAuto
 		}
+		migrateBuiltinProbeDefaults(g)
 		switch g.SelectionMode {
 		case SelectionAll, SelectionInclude, SelectionExclude:
 		default:
@@ -450,6 +454,33 @@ func (c *SharedConfig) Validate() error {
 		c.ImportedRoutingProviderID = ""
 	}
 	return nil
+}
+
+// migrateBuiltinProbeDefaults upgrades unmodified legacy builtin probe defaults
+// (e.g. api.openai.com returning HTTP 421 instead of 401) while preserving any
+// custom TargetURL or ExpectedStatus configured by the user.
+func migrateBuiltinProbeDefaults(g *RouteGroupSpec) {
+	switch g.ID {
+	case GroupAI:
+		if g.TargetURL == "https://api.openai.com" {
+			g.TargetURL = "https://api.openai.com/v1/models"
+			if g.ExpectedStatus == "" {
+				g.ExpectedStatus = "401"
+			}
+		}
+	case GroupStreaming:
+		if g.TargetURL == "https://www.youtube.com/generate_204" && g.ExpectedStatus == "" {
+			g.ExpectedStatus = "204"
+		}
+	case GroupDev:
+		if g.TargetURL == "https://github.com" && g.ExpectedStatus == "" {
+			g.ExpectedStatus = "200"
+		}
+	case GroupDefault:
+		if g.TargetURL == "https://www.gstatic.com/generate_204" && g.ExpectedStatus == "" {
+			g.ExpectedStatus = "204"
+		}
+	}
 }
 
 // CanonicalHash is the hash that decides whether two devices' shared configs

@@ -488,3 +488,42 @@ func TestCompileChainedDialerProxyAndProbeListeners(t *testing.T) {
 	runMihomoTest(t, in, res)
 }
 
+func TestCompilePolicyFixedWithProviderNodePassesMihomo(t *testing.T) {
+	in := baseInput(t)
+	provDir := filepath.Join(in.WorkDir, "providers")
+	if err := os.MkdirAll(provDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	body := `proxies:
+  - name: HK-01
+    type: ss
+    server: 192.0.2.10
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+`
+	if err := os.WriteFile(filepath.Join(provDir, "p-a1b2.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write provider: %v", err)
+	}
+	in.Shared.Providers = []config.ProviderSpec{{
+		ID: "a1b2", Name: "test", Kind: config.ProviderSubscription,
+		FileName: "p-a1b2.yaml", Enabled: true, Suffix: " · a1b2",
+	}}
+	for i := range in.Shared.RouteGroups {
+		if in.Shared.RouteGroups[i].ID == config.GroupAI {
+			in.Shared.RouteGroups[i].Policy = config.PolicyFixed
+		}
+	}
+	in.PinnedNode = map[string]string{config.GroupAI: "HK-01 · a1b2"}
+
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	yaml := string(res.ConfigYAML)
+	if !strings.Contains(yaml, "name: vane-ai-auto") || !strings.Contains(yaml, "name: vane-ai-fallback") {
+		t.Fatalf("expected auto and fallback groups even under PolicyFixed:\n%s", yaml)
+	}
+	runMihomoTest(t, in, res)
+}
+

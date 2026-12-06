@@ -240,3 +240,51 @@ func TestIsLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestControllerGetAllProxiesMergesProvidersAndExtraDelay(t *testing.T) {
+	var serveProviders atomic.Bool
+	serveProviders.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/proxies":
+			io.WriteString(w, `{"proxies":{"vane-ai":{"name":"vane-ai","type":"Selector","now":"vane-ai-auto","all":["vane-ai-auto"]},"vane-ai-auto":{"name":"vane-ai-auto","type":"URLTest","now":"US-01","all":["US-01"]}}}`)
+		case "/providers/proxies":
+			if !serveProviders.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			io.WriteString(w, `{"providers":{"p-1":{"proxies":[{"name":"US-01","type":"Shadowsocks","alive":true,"history":[{"time":"2026-12-06T11:30:00Z","delay":220}],"extra":{"https://api.openai.com/v1/models":{"alive":true,"history":[{"time":"2026-12-06T11:35:00Z","delay":310}]}}}]}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewController(strings.TrimPrefix(srv.URL, "http://"), "")
+	all, err := c.GetAllProxies(t.Context())
+	if err != nil {
+		t.Fatalf("GetAllProxies: %v", err)
+	}
+	us, ok := all["US-01"]
+	if !ok {
+		t.Fatal("expected US-01 merged from /providers/proxies")
+	}
+	if d, tested := us.LatestDelay("https://api.openai.com/v1/models"); !tested || d != 310 {
+		t.Fatalf("LatestDelay(openai) = (%d, %v), want (310, true)", d, tested)
+	}
+	if d, tested := us.LatestDelay("https://other.example"); !tested || d != 220 {
+		t.Fatalf("LatestDelay(fallback history) = (%d, %v), want (220, true)", d, tested)
+	}
+
+	// Missing /providers/proxies degrades gracefully to /proxies.
+	serveProviders.Store(false)
+	fallback, err := c.GetAllProxies(t.Context())
+	if err != nil {
+		t.Fatalf("GetAllProxies fallback: %v", err)
+	}
+	if _, ok := fallback["vane-ai"]; !ok {
+		t.Fatal("expected top-level selector preserved on /providers/proxies 404")
+	}
+}

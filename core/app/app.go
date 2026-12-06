@@ -489,8 +489,11 @@ func (a *App) startEngine(ctx context.Context) error {
 	a.engineErr = ""
 	a.mu.Unlock()
 
-	// The engine lost its node names on a restart, so they are read back.
+	// The engine lost its node names on a restart, so they are read back, and
+	// route selectors are reconciled against shared.json's Policy so stale
+	// cache.db entries never trap an auto/fallback group on a single node.
 	a.refreshProviderNodes(ctx)
+	a.reconcileRouteSelectors(ctx)
 	a.startLogStream(ctrl)
 	return nil
 }
@@ -598,7 +601,7 @@ func (a *App) tick(now time.Time) {
 
 	if controller != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-		proxies, err := controller.GetProxies(ctx)
+		proxies, err := controller.GetAllProxies(ctx)
 		if err != nil {
 			cancel()
 			// The engine stopped answering. That is the state the status light is
@@ -695,9 +698,16 @@ type routeStat struct {
 	failed int
 }
 
+func routeTargetURL(g config.RouteGroupSpec) string {
+	if g.TargetURL != "" {
+		return g.TargetURL
+	}
+	return "https://www.gstatic.com/generate_204"
+}
+
 // resolveCurrentNode follows nested proxy groups (selector -> url-test/fallback)
-// down to the active leaf proxy and reads its latest measured delay.
-func resolveCurrentNode(proxies engine.Proxies, start string) (node string, delay int, failed bool) {
+// down to the active leaf proxy and reads its latest measured delay for targetURL.
+func resolveCurrentNode(proxies engine.Proxies, start, targetURL string) (node string, delay int, failed bool) {
 	cur := start
 	if cur == "" || proxies == nil {
 		return cur, 0, false
@@ -714,11 +724,49 @@ func resolveCurrentNode(proxies engine.Proxies, start string) (node string, dela
 		}
 		cur = p.Now
 	}
-	if p, ok := proxies[cur]; ok && len(p.History) > 0 {
-		d := p.History[len(p.History)-1].Delay
-		return cur, d, d <= 0
+	if p, ok := proxies[cur]; ok {
+		if d, tested := p.LatestDelay(targetURL); tested {
+			return cur, d, d <= 0
+		}
 	}
 	return cur, 0, false
+}
+
+func (a *App) speedResultFallback(groupID, name string) (delay int, failed bool, testedAt int64, ok bool) {
+	if name == "" {
+		return 0, false, 0, false
+	}
+	a.mu.RLock()
+	res, found := a.speedResults[groupID+"\x00"+name]
+	if !found {
+		res, found = a.speedResults[name]
+	}
+	a.mu.RUnlock()
+	if !found {
+		return 0, false, 0, false
+	}
+	switch res.Status {
+	case probe.StatusOK, probe.StatusRefused:
+		return res.DelayMs, false, res.TestedAt, true
+	default:
+		return 0, true, res.TestedAt, true
+	}
+}
+
+func (a *App) resolveRouteNodeDelay(proxies engine.Proxies, groupID, name, targetURL string) (delay int, failed bool) {
+	fbDelay, fbFailed, fbAt, fbOK := a.speedResultFallback(groupID, name)
+	if p, ok := proxies[name]; ok {
+		if entry, tested := p.LatestDelayEntry(targetURL); tested {
+			if fbOK && fbAt > entry.Time.UnixMilli() {
+				return fbDelay, fbFailed
+			}
+			return entry.Delay, entry.Delay <= 0
+		}
+	}
+	if fbOK {
+		return fbDelay, fbFailed
+	}
+	return 0, false
 }
 
 func (a *App) routeStats(proxies engine.Proxies) map[string]routeStat {
@@ -732,7 +780,9 @@ func (a *App) routeStats(proxies engine.Proxies) map[string]routeStat {
 		if !ok {
 			continue
 		}
-		node, delay, failed := resolveCurrentNode(proxies, selector.Now)
+		targetURL := routeTargetURL(g)
+		node, _, _ := resolveCurrentNode(proxies, selector.Now, targetURL)
+		delay, failed := a.resolveRouteNodeDelay(proxies, g.ID, node, targetURL)
 		stat := routeStat{node: node, delay: delay}
 		if failed {
 			stat.failed = 1
@@ -970,7 +1020,7 @@ func (a *App) Snapshot() *api.Snapshot {
 	var proxies engine.Proxies
 	if controller != nil && engineErr == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		proxies, _ = controller.GetProxies(ctx)
+		proxies, _ = controller.GetAllProxies(ctx)
 		cancel()
 	}
 	shadowed := map[string]map[string]string{}
@@ -1107,7 +1157,9 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	// The nodes it can choose from, and the one in use.
 	if proxies != nil && g.Action == config.ActionProxy {
 		if selector, ok := proxies[routes.OutboundSelector(g.ID)]; ok {
-			currentNode, currentDelay, _ := resolveCurrentNode(proxies, selector.Now)
+			targetURL := routeTargetURL(g)
+			currentNode, _, _ := resolveCurrentNode(proxies, selector.Now, targetURL)
+			currentDelay, _ := a.resolveRouteNodeDelay(proxies, g.ID, currentNode, targetURL)
 			view.CurrentNode = currentNode
 			view.CurrentDelay = currentDelay
 			// The selector's members are the automatic groups; the nodes come from
@@ -1129,10 +1181,12 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 						continue
 					}
 					seen[name] = true
-					node := api.NodeView{Name: name, Selected: name == currentNode}
-					if p, ok := proxies[name]; ok && len(p.History) > 0 {
-						node.Delay = p.History[len(p.History)-1].Delay
-						node.Failed = node.Delay <= 0
+					delay, failed := a.resolveRouteNodeDelay(proxies, g.ID, name, targetURL)
+					node := api.NodeView{
+						Name:     name,
+						Selected: name == currentNode,
+						Delay:    delay,
+						Failed:   failed,
 					}
 					// The probe's opinion, from the cache: a refusal is not a failure, and
 					// where the node exits is worth showing beside its delay.
@@ -1499,7 +1553,8 @@ func (a *App) SetMode(mode config.EngineMode) error {
 	return nil
 }
 
-// SelectNode points a route group at a node, or back at an automatic group.
+// SelectNode points a route group at a node, or back at an automatic group,
+// keeping the group's Policy and FixedNodes synchronized with the choice.
 func (a *App) SelectNode(groupID, target string) error {
 	g, ok := a.store.Shared().GroupByID(groupID)
 	if !ok {
@@ -1509,46 +1564,58 @@ func (a *App) SelectNode(groupID, target string) error {
 		return fmt.Errorf("app: %q does not choose a node", g.Name)
 	}
 
-	// Map a short target onto the compiled name.
 	outbound := target
+	newPolicy := config.PolicyFixed
 	switch target {
 	case api.TargetAuto:
 		outbound = routes.OutboundAuto(groupID)
+		newPolicy = config.PolicyAuto
 	case api.TargetFallback:
 		outbound = routes.OutboundFallback(groupID)
+		newPolicy = config.PolicyFallback
 	}
 
 	a.mu.RLock()
 	controller := a.controller
 	a.mu.RUnlock()
-	if controller == nil {
-		// Without an engine the choice is only remembered, which is what happens
-		// before the first start.
-		return a.store.UpdateLocal(func(c *config.LocalConfig) error {
+	if controller != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// A selector move needs no reload, which is why choosing a node is instant and
+		// why open connections survive it.
+		if err := controller.SelectProxy(ctx, routes.OutboundSelector(groupID), outbound); err != nil {
+			return err
+		}
+	}
+
+	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
+		if newPolicy == config.PolicyFixed {
 			if c.FixedNodes == nil {
 				c.FixedNodes = map[string]string{}
 			}
 			c.FixedNodes[groupID] = target
-			return nil
-		})
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	// A selector move needs no reload, which is why choosing a node is instant and
-	// why open connections survive it.
-	if err := controller.SelectProxy(ctx, routes.OutboundSelector(groupID), outbound); err != nil {
-		return err
-	}
-	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
-		if c.FixedNodes == nil {
-			c.FixedNodes = map[string]string{}
+		} else {
+			delete(c.FixedNodes, groupID)
 		}
-		c.FixedNodes[groupID] = target
 		return nil
 	}); err != nil {
 		return err
 	}
+
+	if g.Policy != newPolicy {
+		if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+			for i := range c.RouteGroups {
+				if c.RouteGroups[i].ID == groupID {
+					c.RouteGroups[i].Policy = newPolicy
+					return nil
+				}
+			}
+			return fmt.Errorf("app: no route group %q", groupID)
+		}); err != nil {
+			return err
+		}
+	}
+
 	a.broadcastSnapshot()
 	return nil
 }
@@ -1556,14 +1623,22 @@ func (a *App) SelectNode(groupID, target string) error {
 // SetPolicy changes how a group picks its node.
 func (a *App) SetPolicy(groupID string, policy config.Policy) error {
 	switch policy {
-	case config.PolicyAuto, config.PolicyFallback, config.PolicyFixed:
+	case config.PolicyAuto:
+		return a.SelectNode(groupID, api.TargetAuto)
+	case config.PolicyFallback:
+		return a.SelectNode(groupID, api.TargetFallback)
+	case config.PolicyFixed:
 	default:
 		return fmt.Errorf("app: unknown policy %q", policy)
 	}
+
 	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
 		for i := range c.RouteGroups {
 			if c.RouteGroups[i].ID == groupID {
-				c.RouteGroups[i].Policy = policy
+				if c.RouteGroups[i].Action != config.ActionProxy {
+					return fmt.Errorf("app: %q does not choose a node", c.RouteGroups[i].Name)
+				}
+				c.RouteGroups[i].Policy = config.PolicyFixed
 				return nil
 			}
 		}
@@ -1571,19 +1646,88 @@ func (a *App) SetPolicy(groupID string, policy config.Policy) error {
 	}); err != nil {
 		return err
 	}
-	// The policy decides which automatic group the selector points at, which is a
-	// selector move, not a config change.
-	target := api.TargetAuto
-	if policy == config.PolicyFallback {
-		target = api.TargetFallback
-	}
-	if policy != config.PolicyFixed {
-		if err := a.SelectNode(groupID, target); err != nil {
-			a.opts.Log.Printf("move selector after policy change: %v", err)
+
+	a.mu.RLock()
+	controller := a.controller
+	a.mu.RUnlock()
+	if controller != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var target string
+		if proxies, err := controller.GetAllProxies(ctx); err == nil {
+			if sel, ok := proxies[routes.OutboundSelector(groupID)]; ok {
+				leaf, _, _ := resolveCurrentNode(proxies, sel.Now, "")
+				if leaf != "" && leaf != routes.OutboundAuto(groupID) && leaf != routes.OutboundFallback(groupID) {
+					target = leaf
+				}
+			}
+		}
+		if target == "" {
+			if pinned := a.store.Local().FixedNodes[groupID]; pinned != "" && pinned != api.TargetAuto && pinned != api.TargetFallback {
+				target = pinned
+			}
+		}
+		if target != "" {
+			if err := controller.SelectProxy(ctx, routes.OutboundSelector(groupID), target); err != nil {
+				a.opts.Log.Printf("pin node after policy change: %v", err)
+			} else {
+				_ = a.store.UpdateLocal(func(c *config.LocalConfig) error {
+					if c.FixedNodes == nil {
+						c.FixedNodes = map[string]string{}
+					}
+					c.FixedNodes[groupID] = target
+					return nil
+				})
+			}
 		}
 	}
+
 	a.broadcastSnapshot()
 	return nil
+}
+
+// reconcileRouteSelectors aligns mihomo's selector groups with shared.json's
+// Policy (overriding stale selections persisted in cache.db).
+func (a *App) reconcileRouteSelectors(ctx context.Context) {
+	a.mu.RLock()
+	controller := a.controller
+	a.mu.RUnlock()
+	if controller == nil {
+		return
+	}
+	proxies, err := controller.GetProxies(ctx)
+	if err != nil {
+		return
+	}
+	shared := a.store.Shared()
+	fixedNodes := a.store.Local().FixedNodes
+	for _, g := range shared.RouteGroups {
+		if g.Action != config.ActionProxy {
+			continue
+		}
+		var desired string
+		switch g.Policy {
+		case config.PolicyAuto:
+			desired = routes.OutboundAuto(g.ID)
+		case config.PolicyFallback:
+			desired = routes.OutboundFallback(g.ID)
+		case config.PolicyFixed:
+			pinned := fixedNodes[g.ID]
+			if pinned == "" || pinned == api.TargetAuto || pinned == api.TargetFallback {
+				continue
+			}
+			desired = pinned
+		default:
+			continue
+		}
+		sel, ok := proxies[routes.OutboundSelector(g.ID)]
+		if !ok || sel.Now == desired {
+			continue
+		}
+		if err := controller.SelectProxy(ctx, routes.OutboundSelector(g.ID), desired); err != nil {
+			a.opts.Log.Printf("reconcile selector %s -> %s: %v", g.ID, desired, err)
+		}
+	}
 }
 
 // SetLock turns a group's exit lock on or off and says whether it can be kept.
@@ -1772,6 +1916,7 @@ func (a *App) reload(ctx context.Context) error {
 	// providers that existed at startup. Without this a newly added subscription
 	// compiles into a config with no candidate nodes for its own group.
 	a.refreshProviderNodes(ctx)
+	a.reconcileRouteSelectors(ctx)
 	return nil
 }
 

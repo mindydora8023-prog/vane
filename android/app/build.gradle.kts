@@ -16,7 +16,7 @@ android {
         applicationId = "dev.vane.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
+        versionCode = 4
         versionName = "0.2.0-beta"
 
         // Phase 3A ships one architecture on purpose. arm64-v8a covers every phone this is

@@ -177,20 +177,55 @@ func (a DNSAnswer) A() string {
 	return ""
 }
 
+// ProxyDelayHistory is one delay entry recorded by mihomo for a proxy or URL.
+type ProxyDelayHistory struct {
+	Time  time.Time `json:"time"`
+	Delay int       `json:"delay"`
+}
+
+// ProxyExtra holds per-target-URL healthcheck state from mihomo's `extra` map.
+type ProxyExtra struct {
+	Alive   bool                `json:"alive"`
+	History []ProxyDelayHistory `json:"history,omitempty"`
+}
+
 // Proxy is one entry in mihomo's proxy table: a node, a group, or the built-in
 // DIRECT/REJECT.
 type Proxy struct {
-	Name    string   `json:"name"`
-	Type    string   `json:"type"`
-	Now     string   `json:"now,omitempty"`
-	All     []string `json:"all,omitempty"`
-	History []struct {
-		Time  time.Time `json:"time"`
-		Delay int       `json:"delay"`
-	} `json:"history,omitempty"`
+	Name    string                `json:"name"`
+	Type    string                `json:"type"`
+	Alive   bool                  `json:"alive"`
+	Now     string                `json:"now,omitempty"`
+	All     []string              `json:"all,omitempty"`
+	History []ProxyDelayHistory   `json:"history,omitempty"`
+	Extra   map[string]ProxyExtra `json:"extra,omitempty"`
 	// UDP reports whether the node carries UDP, which is what decides if a
 	// quarantined group's QUIC traffic can go anywhere at all.
 	UDP bool `json:"udp"`
+}
+
+// LatestDelayEntry returns the most recent delay record for targetURL (from
+// mihomo's per-URL `extra` map when present, falling back to `history`).
+func (p Proxy) LatestDelayEntry(targetURL string) (ProxyDelayHistory, bool) {
+	if targetURL != "" {
+		if ex, ok := p.Extra[targetURL]; ok && len(ex.History) > 0 {
+			return ex.History[len(ex.History)-1], true
+		}
+	}
+	if len(p.History) > 0 {
+		return p.History[len(p.History)-1], true
+	}
+	return ProxyDelayHistory{}, false
+}
+
+// LatestDelay returns the most recent delay in milliseconds for targetURL and
+// whether any measurement exists.
+func (p Proxy) LatestDelay(targetURL string) (delay int, tested bool) {
+	entry, ok := p.LatestDelayEntry(targetURL)
+	if !ok {
+		return 0, false
+	}
+	return entry.Delay, true
 }
 
 // Proxies is the whole proxy table.
@@ -205,6 +240,39 @@ func (c *Controller) GetProxies(ctx context.Context) (Proxies, error) {
 		return nil, err
 	}
 	return body.Proxies, nil
+}
+
+// GetAllProxies reads /proxies and merges in provider-backed nodes from
+// /providers/proxies (which mihomo omits from top-level /proxies). Top-level
+// groups and builtins take precedence on name collisions, and a failure on
+// /providers/proxies degrades gracefully to the /proxies response.
+func (c *Controller) GetAllProxies(ctx context.Context) (Proxies, error) {
+	proxies, err := c.GetProxies(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if proxies == nil {
+		proxies = Proxies{}
+	}
+	var body struct {
+		Providers map[string]struct {
+			Proxies []Proxy `json:"proxies"`
+		} `json:"providers"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/providers/proxies", nil, &body); err != nil {
+		return proxies, nil
+	}
+	for _, prov := range body.Providers {
+		for _, node := range prov.Proxies {
+			if node.Name == "" {
+				continue
+			}
+			if _, exists := proxies[node.Name]; !exists {
+				proxies[node.Name] = node
+			}
+		}
+	}
+	return proxies, nil
 }
 
 // ProviderProxies maps a provider name (the staged file's stem) to the node

@@ -1052,23 +1052,11 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 	var selector outbound
 	selector.Name, selector.Type = OutboundSelector(g.ID), "select"
 
-	switch g.Policy {
-	case config.PolicyFixed:
-		// A fixed group holds the pinned node and nothing that moves by itself.
-		selector.Proxies = []string{"DIRECT"}
-		if pinned := in.PinnedNode[g.ID]; pinned != "" {
-			selector.Proxies = []string{pinned}
-		}
-		if g.Locked {
-			// A locked fixed group must never resolve to a direct leak.
-			selector.Proxies = replaceDirect(selector.Proxies, "REJECT")
-		}
-		return []outbound{selector}, warnings
-	}
-
-	// The selector lists both automatic groups and every node, so the UI can
-	// move it between "auto", "fallback" and one specific node through the
-	// controller without rewriting and reloading the config.
+	// The selector lists both automatic groups and every provider node via `use`,
+	// even when Policy is "fixed": putting a provider node into top-level `proxies`
+	// is rejected by mihomo, and keeping -auto / -fallback present lets the user
+	// switch between "auto", "fallback", and a pinned node through the controller
+	// without recompiling or reloading the config.
 	selector.Proxies = []string{OutboundAuto(g.ID), OutboundFallback(g.ID)}
 	if g.Policy == config.PolicyFallback {
 		selector.Proxies = []string{OutboundFallback(g.ID), OutboundAuto(g.ID)}
@@ -1448,20 +1436,6 @@ func regionMatches(regions []string, node string) bool {
 		}
 	}
 	return false
-}
-
-// replaceDirect swaps a DIRECT entry for the given outbound, so a locked group
-// cannot resolve to a direct connection.
-func replaceDirect(proxies []string, replacement string) []string {
-	out := make([]string, 0, len(proxies))
-	for _, p := range proxies {
-		if strings.EqualFold(p, "DIRECT") {
-			out = append(out, replacement)
-			continue
-		}
-		out = append(out, p)
-	}
-	return out
 }
 
 // logLevel clamps the stored level to what mihomo accepts.

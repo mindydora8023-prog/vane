@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
@@ -329,9 +330,23 @@ func (p *HTTPProber) Probe(ctx context.Context, node, testURL string) (Result, e
 		result.Error = err.Error()
 		return result, err
 	}
-	// A small GET with no cache: the point is the round trip.
+	// A small GET with no cache: measure post-handshake RTT (GotFirstResponseByte -
+	// WroteRequest) to match mihomo's unified-delay instead of counting cold dial/TLS.
 	req.Header.Set("User-Agent", "Vane/1 speed-test")
 	req.Header.Set("Cache-Control", "no-cache")
+
+	var wroteAt, firstByteAt time.Time
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			wroteAt = time.Now()
+		},
+		GotFirstResponseByte: func() {
+			if firstByteAt.IsZero() {
+				firstByteAt = time.Now()
+			}
+		},
+	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 
 	started := time.Now()
 	resp, err := client.Do(req)
@@ -349,7 +364,15 @@ func (p *HTTPProber) Probe(ctx context.Context, node, testURL string) (Result, e
 	}
 	defer resp.Body.Close()
 
-	result.DelayMs = int(elapsed / time.Millisecond)
+	measured := elapsed
+	if !wroteAt.IsZero() && !firstByteAt.IsZero() && !firstByteAt.Before(wroteAt) {
+		measured = firstByteAt.Sub(wroteAt)
+	}
+	delayMs := int(measured / time.Millisecond)
+	if measured > 0 && delayMs <= 0 {
+		delayMs = 1
+	}
+	result.DelayMs = delayMs
 	result.HTTPStatus = resp.StatusCode
 
 	result.Status, result.Error = ClassifyStatus(resp.StatusCode, p.Expected, p.Refused)
