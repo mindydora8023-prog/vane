@@ -1216,6 +1216,7 @@ private fun RouteDetail(
                     items(keyedNodes, key = { it.first }) { (_, node) ->
                         NodeRowCard(
                             node = node,
+                            selected = if (liveNode.isNotEmpty()) node.name == liveNode else node.selected,
                             exitProbes = exitProbes,
                             probing = node.exitProbing || node.name in probingNodes,
                             onSelect = { onSelectNode(route.id, node.name) },
@@ -1740,6 +1741,7 @@ private fun effectiveFlagCodeForName(name: String, country: String): String {
 @Composable
 private fun NodeRowCard(
     node: Node,
+    selected: Boolean = node.selected,
     exitProbes: Map<String, ExitProbeResult>,
     probing: Boolean,
     onSelect: () -> Unit,
@@ -1749,8 +1751,8 @@ private fun NodeRowCard(
     val eff = effectiveExitOf(node, exitProbes)
     VaneCard(
         Modifier.fillMaxWidth(),
-        containerColor = if (node.selected) colors.accentSoft else colors.surface,
-        borderColor = if (node.selected) colors.accent.copy(alpha = 0.45f) else colors.border,
+        containerColor = if (selected) colors.accentSoft else colors.surface,
+        borderColor = if (selected) colors.accent.copy(alpha = 0.45f) else colors.border,
     ) {
         Row(
             Modifier
@@ -1767,9 +1769,9 @@ private fun NodeRowCard(
                         cleanNodeDisplayName(node.name),
                         style = VaneBody.copy(
                             fontSize = 13.sp,
-                            fontWeight = if (node.selected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         ),
-                        color = if (node.selected) colors.accent else if (node.failed) colors.textFaint else colors.text,
+                        color = if (selected) colors.accent else if (node.failed) colors.textFaint else colors.text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),

@@ -147,6 +147,9 @@ type App struct {
 	locator *probe.Locator
 	// av is the automatic exit verification and bad-exit avoidance state.
 	av autoVerifyState
+	// pd remembers the digest of the proxy table the last snapshot was built from, so a
+	// tick can tell when the engine moved on its own.
+	pd proxyDigestState
 	// speedResults is the last speed test per node, keyed by group and name.
 	speedResults map[string]probe.Result
 	// devnetOverlay and devnetEnv are the machine's own network, rebuilt on request.
@@ -497,6 +500,7 @@ func (a *App) startEngineLocked(ctx context.Context) error {
 	a.mu.Lock()
 	ctrl := engine.NewController(info.ControllerEndpoint, info.ControllerSecret)
 	a.controller = ctrl
+	a.pd.reset()
 	a.controllerAddr = info.ControllerEndpoint
 	a.controllerSecret = info.ControllerSecret
 	a.activeDriver = driver
@@ -618,6 +622,7 @@ func (a *App) tick(now time.Time) {
 	var upBps, downBps int64
 	var conns int
 	routeNodes := map[string]api.TickRoute{}
+	proxyChanged := false
 
 	if controller != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
@@ -638,6 +643,9 @@ func (a *App) tick(now time.Time) {
 			}
 		}
 		a.observeActiveNodes(routeStats)
+		// The engine moves on its own (url-test picks, health checks refresh delays); the
+		// node grid is built from the snapshot, so it must be rebuilt when that happens.
+		proxyChanged = a.pd.changed(a.proxyStateDigest(proxies))
 		conn, connErr := controller.GetConnections(ctx)
 		cancel()
 		if connErr == nil {
@@ -691,7 +699,7 @@ func (a *App) tick(now time.Time) {
 				)
 			}
 		}
-		if a.setEngineErr(nil) {
+		if a.setEngineErr(nil) || proxyChanged {
 			a.broadcastSnapshot()
 		}
 	}
@@ -1052,6 +1060,10 @@ func (a *App) Snapshot() *api.Snapshot {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		proxies, _ = controller.GetAllProxies(ctx)
 		cancel()
+		if proxies != nil {
+			// The grid built below is what the next tick compares against.
+			a.pd.store(a.proxyStateDigest(proxies))
+		}
 	}
 	shadowed := map[string]map[string]string{}
 	for _, g := range shared.RouteGroups {

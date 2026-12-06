@@ -322,6 +322,7 @@ fun OverviewScreen(
     if (pickingRoute != null) {
         NodePickerBottomSheet(
             route = pickingRoute,
+            tickFlow = tickFlow,
             exitProbes = state.exitProbes,
             probingNodes = state.probingNodes,
             batchProbing = state.batchProbing,
@@ -775,6 +776,7 @@ private fun RouteSummary(
 @Composable
 private fun NodePickerBottomSheet(
     route: Route,
+    tickFlow: StateFlow<VaneTickState>,
     exitProbes: Map<String, ExitProbeResult>,
     probingNodes: Set<String>,
     batchProbing: Boolean,
@@ -790,6 +792,8 @@ private fun NodePickerBottomSheet(
     onManageRules: () -> Unit,
 ) {
     val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
+    val liveNode = tick.routeNodes[route.id]?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var search by remember(route.id) { mutableStateOf("") }
     var sortByDelay by remember(route.id) { mutableStateOf(false) }
@@ -854,7 +858,7 @@ private fun NodePickerBottomSheet(
                 Column(Modifier.weight(1f)) {
                     Text(route.name, style = VaneSubtitle, color = colors.text)
                     Text(
-                        cleanNodeDisplayName(route.currentNode.ifEmpty { "未选择节点" }),
+                        cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" }),
                         style = VaneMono.copy(fontSize = 11.sp),
                         color = colors.textMuted,
                         maxLines = 1,
@@ -1016,7 +1020,7 @@ private fun NodePickerBottomSheet(
                     }
                 } else {
                     items(keyedNodes, key = { it.first }) { (_, node) ->
-                        val active = node.selected || route.currentNode == node.name
+                        val active = if (liveNode.isNotEmpty()) node.name == liveNode else node.selected
                         val eff = effectiveExitOf(node, exitProbes)
                         val probing = node.exitProbing || node.name in probingNodes
                         Row(

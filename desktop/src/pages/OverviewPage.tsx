@@ -710,11 +710,16 @@ export function OverviewPage() {
     }
   }
 
+  const liveActiveNode = useTickStore((state) =>
+    activeRoute ? (state.routeNodes[activeRoute.id]?.node ?? '') : '',
+  )
+  const effectiveCurrentNode = liveActiveNode || activeRoute?.currentNode || ''
+
   const locateCurrentNode = () => {
     if (!activeRoute) return
     const target =
-      activeRoute.nodes.find((n) => n.name === activeRoute.currentNode || n.selected)?.name ??
-      activeRoute.currentNode
+      activeRoute.nodes.find((n) => (effectiveCurrentNode ? n.name === effectiveCurrentNode : n.selected))?.name ??
+      effectiveCurrentNode
     if (!target) return
     if (effectiveRegion !== 'all' || filter || hideFailed || onlyNonCn) {
       setRegionFilter('all')
@@ -732,8 +737,8 @@ export function OverviewPage() {
   }
 
   // Resolve persistent exit verification info for the currently active node.
-  const activeNodeObj = activeRoute?.nodes.find(
-    (n) => n.name === activeRoute.currentNode || n.selected,
+  const activeNodeObj = activeRoute?.nodes.find((n) =>
+    effectiveCurrentNode ? n.name === effectiveCurrentNode : n.selected,
   )
   const activeExit = activeNodeObj ? effectiveExit(activeNodeObj) : null
   const activeExitCountry = activeExit?.country
@@ -1113,7 +1118,7 @@ export function OverviewPage() {
               }}
             >
               {filteredNodes.map((node) => {
-                const selected = activeRoute.currentNode === node.name || node.selected
+                const selected = effectiveCurrentNode ? effectiveCurrentNode === node.name : node.selected
                 const exit = effectiveExit(node)
                 const code = exit.resolved
                 const cleanName = cleanNodeDisplayName(node.name)
