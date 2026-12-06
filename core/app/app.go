@@ -231,6 +231,13 @@ type App struct {
 	bwCancel context.CancelFunc
 	// bwProbeFn replaces the measurement in tests.
 	bwProbeFn func(ctx context.Context, node string) (probe.BandwidthInfo, error)
+
+	// --- background subscription refresh ---------------------------------------
+	providersAutoUpdating atomic.Bool
+	providersAutoMu       sync.Mutex
+	providersAutoAttempt  map[string]time.Time
+	providerFetchFn       func(ctx context.Context, rawURL, proxyAddr string) ([]byte, provider.Usage, error)
+	nowFn                 func() time.Time
 }
 
 // New loads the settings and prepares the run, without starting the engine.
@@ -372,6 +379,7 @@ func (a *App) Start(ctx context.Context) error {
 	// The loops start now so the UI sees traffic as soon as it connects.
 	go a.tickLoop()
 	go a.assetsAutoUpdateLoop()
+	go a.providersAutoUpdateLoop()
 	if !a.opts.NoSystemProxy {
 		go a.watchdogLoop()
 	}

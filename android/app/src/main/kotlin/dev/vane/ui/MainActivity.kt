@@ -346,6 +346,7 @@ private fun Page(
             onRefresh = viewModel::refreshProvider,
             onToggle = viewModel::setProviderEnabled,
             onPatchDialer = viewModel::patchProviderDialer,
+            onPatchUpdateHours = viewModel::patchProviderUpdateHours,
             onUseImportedRouting = viewModel::useImportedRouting,
             onDelete = viewModel::deleteProvider,
             onAdd = viewModel::addProvider,

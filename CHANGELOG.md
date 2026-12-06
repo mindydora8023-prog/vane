@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.2] - 2026-12-06
+
+### Subscription Auto-Update
+- **Background Scheduler (`core/app`)**: Added `providersAutoUpdateLoop` (wakes 45s after startup and every 5 minutes) to automatically refresh enabled subscriptions with `UpdateHours > 0` once due, with mixed-port proxy + direct fallback fetching, YAML inspection before overwriting cached provider files, 1-hour failure retry backoff, hot engine reload, and snapshot broadcast.
+- **Desktop & Android Controls**: Added per-subscription auto-update toggles (`6h` / `12h` / `24h` / `72h` presets) on subscription cards and defaulted new subscription links to `24h` auto-update in the add-provider dialogs.
+
 ## [0.3.1] - 2026-12-06
 
 ### Speed Test Reliability

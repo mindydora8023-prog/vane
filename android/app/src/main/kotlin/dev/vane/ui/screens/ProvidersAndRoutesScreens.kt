@@ -142,6 +142,7 @@ fun ProvidersScreen(
     onRefresh: (String) -> Unit,
     onToggle: (String, Boolean) -> Unit,
     onPatchDialer: (String, String) -> Unit,
+    onPatchUpdateHours: (String, Int) -> Unit,
     onUseImportedRouting: (String) -> Unit,
     onDelete: (String) -> Unit,
     onAdd: (String, String, List<String>, Int, String) -> Unit,
@@ -251,6 +252,7 @@ fun ProvidersScreen(
                                         busy = refreshAllBusy,
                                         onRefresh = { onRefresh(provider.id) },
                                         onToggle = { onToggle(provider.id, it) },
+                                        onPatchUpdateHours = { onPatchUpdateHours(provider.id, it) },
                                         onEditDialer = { editingDialerFor = provider },
                                         onUseImported = { confirmImported = provider },
                                         onCopyUrl = { clipboard.setText(AnnotatedString(provider.url)) },
@@ -269,6 +271,7 @@ fun ProvidersScreen(
                             busy = refreshAllBusy,
                             onRefresh = { onRefresh(provider.id) },
                             onToggle = { onToggle(provider.id, it) },
+                            onPatchUpdateHours = { onPatchUpdateHours(provider.id, it) },
                             onEditDialer = { editingDialerFor = provider },
                             onUseImported = { confirmImported = provider },
                             onCopyUrl = { clipboard.setText(AnnotatedString(provider.url)) },
@@ -341,6 +344,8 @@ private fun dialerLabel(dialerProxy: String, proxyGroups: List<Route>): String {
     }
 }
 
+private val AUTO_UPDATE_PRESETS = listOf(6, 12, 24, 72)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProviderCard(
@@ -349,6 +354,7 @@ private fun ProviderCard(
     busy: Boolean,
     onRefresh: () -> Unit,
     onToggle: (Boolean) -> Unit,
+    onPatchUpdateHours: (Int) -> Unit,
     onEditDialer: () -> Unit,
     onUseImported: () -> Unit,
     onCopyUrl: () -> Unit,
@@ -455,6 +461,58 @@ private fun ProviderCard(
                         .background(colors.dangerSoft, RoundedCornerShape(7.dp))
                         .padding(horizontal = 9.dp, vertical = 6.dp),
                 )
+            }
+
+            if (provider.kind == "subscription") {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "自动更新",
+                        style = VaneCaption,
+                        color = colors.textMuted,
+                    )
+                    Switch(
+                        checked = provider.updateHours > 0,
+                        onCheckedChange = { next -> onPatchUpdateHours(if (next) 24 else 0) },
+                        enabled = !busy,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = colors.accent,
+                            uncheckedThumbColor = colors.textFaint,
+                            uncheckedTrackColor = colors.raised,
+                        ),
+                    )
+                    if (provider.updateHours > 0) {
+                        val presets = remember(provider.updateHours) {
+                            if (AUTO_UPDATE_PRESETS.contains(provider.updateHours)) {
+                                AUTO_UPDATE_PRESETS
+                            } else {
+                                (AUTO_UPDATE_PRESETS + provider.updateHours).sorted()
+                            }
+                        }
+                        LazyRow(
+                            Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(presets, key = { it }) { h ->
+                                val active = provider.updateHours == h
+                                VaneButton(
+                                    text = "${h}h",
+                                    variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    enabled = !busy,
+                                    onClick = { if (!active) onPatchUpdateHours(h) },
+                                )
+                            }
+                        }
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                        Text("仅手动", style = VaneCaption, color = colors.textFaint)
+                    }
+                }
             }
 
             Spacer(Modifier.height(10.dp))
@@ -569,7 +627,8 @@ private fun AddProviderDialog(
 ) {
     var draft by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
-    var hours by remember { mutableStateOf("0") }
+    var autoUpdate by remember { mutableStateOf(true) }
+    var selectedHours by remember { mutableStateOf(24) }
     var dialerProxy by remember { mutableStateOf("") }
     val colors = LocalVaneColors.current
     val clipboard = LocalClipboardManager.current
@@ -618,25 +677,50 @@ private fun AddProviderDialog(
                     textStyle = VaneMono.copy(fontSize = 11.sp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        singleLine = true,
-                        label = { Text("名称（可选）", style = VaneLabel) },
-                        textStyle = VaneMono,
-                        modifier = Modifier.weight(1.35f),
-                    )
-                    OutlinedTextField(
-                        value = hours,
-                        onValueChange = { hours = it.filter { ch -> ch.isDigit() } },
-                        singleLine = true,
-                        label = { Text("刷新间隔", style = VaneLabel) },
-                        suffix = { Text("小时", style = VaneCaption, color = colors.textFaint) },
-                        textStyle = VaneMono,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(0.65f),
-                    )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("名称（可选）", style = VaneLabel) },
+                    textStyle = VaneMono,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (!isNodes) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("自动更新订阅", style = VaneLabel, color = colors.text)
+                            Text(
+                                if (autoUpdate) "每 $selectedHours 小时后台刷新" else "仅手动刷新",
+                                style = VaneCaption,
+                                color = colors.textFaint,
+                            )
+                        }
+                        Switch(
+                            checked = autoUpdate,
+                            onCheckedChange = { autoUpdate = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = colors.accent,
+                                uncheckedThumbColor = colors.textFaint,
+                                uncheckedTrackColor = colors.raised,
+                            ),
+                        )
+                    }
+                    if (autoUpdate) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(AUTO_UPDATE_PRESETS, key = { it }) { h ->
+                                val active = selectedHours == h
+                                VaneButton(
+                                    text = "每 ${h}h",
+                                    variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    onClick = { selectedHours = h },
+                                )
+                            }
+                        }
+                    }
                 }
                 if (proxyGroups.isNotEmpty()) {
                     Text("可选：前置链式中转组", style = VaneCaption, color = colors.textMuted)
@@ -670,9 +754,9 @@ private fun AddProviderDialog(
                     val label = name.trim().ifEmpty { if (isNodes) "自建节点" else "新订阅" }
                     if (isNodes) {
                         val links = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                        onConfirm(label, "", links, hours.toIntOrNull() ?: 0, dialerProxy)
+                        onConfirm(label, "", links, 0, dialerProxy)
                     } else {
-                        onConfirm(label, trimmed, emptyList(), hours.toIntOrNull() ?: 0, dialerProxy)
+                        onConfirm(label, trimmed, emptyList(), if (autoUpdate) selectedHours else 0, dialerProxy)
                     }
                 },
             ) {

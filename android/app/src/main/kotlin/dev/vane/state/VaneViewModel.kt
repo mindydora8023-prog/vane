@@ -798,6 +798,11 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
             it.patchProvider(id, JSONObject().put("dialerProxy", dialerProxy))
         }
 
+    fun patchProviderUpdateHours(id: String, updateHours: Int) =
+        mutate(if (updateHours > 0) "开启自动更新" else "关闭自动更新") {
+            it.patchProvider(id, JSONObject().put("updateHours", updateHours))
+        }
+
     fun setProviderEnabled(id: String, enabled: Boolean) =
         mutate(if (enabled) "启用订阅" else "停用订阅") { it.setProviderEnabled(id, enabled) }
 

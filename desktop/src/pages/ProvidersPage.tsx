@@ -62,6 +62,8 @@ function looksLikeNodes(text: string): boolean {
   return NODE_SCHEMES.some((scheme) => only.startsWith(scheme) && scheme !== 'http://' && scheme !== 'https://')
 }
 
+const AUTO_UPDATE_PRESETS = [6, 12, 24, 72] as const
+
 function QuotaBar({ used, total }: { used: number; total: number }) {
   if (total <= 0) {
     return (
@@ -101,6 +103,8 @@ export function ProvidersPage() {
   const [draft, setDraft] = useState('')
   const [name, setName] = useState('')
   const [dialerProxy, setDialerProxy] = useState('')
+  const [autoUpdate, setAutoUpdate] = useState(true)
+  const [updateHours, setUpdateHours] = useState(24)
   const [adding, setAdding] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
@@ -144,6 +148,7 @@ export function ProvidersPage() {
           kind: 'subscription',
           url: text,
           enabled: true,
+          updateHours: autoUpdate ? updateHours : 0,
           ...(dialerProxy ? { dialerProxy } : {}),
         })
       } else {
@@ -159,6 +164,8 @@ export function ProvidersPage() {
       setDraft('')
       setName('')
       setDialerProxy('')
+      setAutoUpdate(true)
+      setUpdateHours(24)
       setAddOpen(false)
       showToast('ok', '已添加订阅源')
     } catch (error) {
@@ -334,6 +341,8 @@ export function ProvidersPage() {
           setDraft('')
           setName('')
           setDialerProxy('')
+          setAutoUpdate(true)
+          setUpdateHours(24)
         }}
         title="添加订阅源"
         subtitle="自动识别订阅链接或节点分享链接，无需手动选择类型"
@@ -348,6 +357,8 @@ export function ProvidersPage() {
                 setDraft('')
                 setName('')
                 setDialerProxy('')
+                setAutoUpdate(true)
+                setUpdateHours(24)
               }}
             >
               取消
@@ -421,6 +432,47 @@ export function ProvidersPage() {
               />
             </Field>
           )}
+
+          {kind === 'subscription' ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: 'color-mix(in srgb, var(--bg) 60%, var(--surface))',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Switch
+                  checked={autoUpdate}
+                  ariaLabel="自动更新订阅"
+                  onChange={(next) => setAutoUpdate(next)}
+                />
+                <span style={{ fontSize: 12.5, fontWeight: 500 }}>自动更新订阅</span>
+              </div>
+              {autoUpdate ? (
+                <select
+                  className="v-select"
+                  aria-label="自动更新间隔"
+                  value={updateHours}
+                  onChange={(event) => setUpdateHours(Number(event.target.value) || 24)}
+                  style={{ height: 28, fontSize: 12, padding: '0 24px 0 10px' }}
+                >
+                  {AUTO_UPDATE_PRESETS.map((h) => (
+                    <option key={h} value={h}>
+                      每 {h} 小时
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>仅手动刷新</span>
+              )}
+            </div>
+          ) : null}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
             <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>或者直接导入本地节点配置</span>
@@ -655,6 +707,51 @@ function ProviderCard({
             <RefreshCw size={12} />
             刷新
           </Button>
+          {provider.kind === 'subscription' ? (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '0 4px' }}>
+              <Switch
+                checked={provider.updateHours > 0}
+                disabled={busy}
+                ariaLabel={`自动更新 ${provider.name}`}
+                onChange={(next) =>
+                  void onAct(
+                    provider.id,
+                    () => api.patchProvider(provider.id, { updateHours: next ? 24 : 0 }),
+                    next ? '已开启自动更新（每 24 小时）' : '已关闭自动更新',
+                  )
+                }
+              />
+              <span style={{ fontSize: 11.5, color: provider.updateHours > 0 ? 'var(--text)' : 'var(--text-faint)' }}>
+                自动更新
+              </span>
+              {provider.updateHours > 0 ? (
+                <select
+                  className="v-select"
+                  disabled={busy}
+                  aria-label={`${provider.name} 自动更新间隔`}
+                  value={provider.updateHours}
+                  onChange={(event) => {
+                    const nextHours = Number(event.target.value) || 24
+                    void onAct(
+                      provider.id,
+                      () => api.patchProvider(provider.id, { updateHours: nextHours }),
+                      `已设为每 ${nextHours} 小时自动更新`,
+                    )
+                  }}
+                  style={{ height: 27, fontSize: 11.5, padding: '0 22px 0 8px' }}
+                >
+                  {(AUTO_UPDATE_PRESETS.includes(provider.updateHours as (typeof AUTO_UPDATE_PRESETS)[number])
+                    ? AUTO_UPDATE_PRESETS
+                    : [...AUTO_UPDATE_PRESETS, provider.updateHours].sort((a, b) => a - b)
+                  ).map((h) => (
+                    <option key={h} value={h}>
+                      每 {h}h
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+            </div>
+          ) : null}
           {proxyRoutes.length > 0 ? (
             <select
               className="v-select"
