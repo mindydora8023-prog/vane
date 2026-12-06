@@ -27,32 +27,23 @@ export function hasOpenModal(): boolean {
   return openModalStack.length > 0
 }
 
-/** Brand mark: sculptural dual-wing wind vane matching Vane's flagship app icon. */
+/** Brand mark: Vane red-orange (#FF3D00) & white V-arrow mark matching Desktop & Android app icons. */
 export function VaneLogo({ size = 22 }: { size?: number }) {
-  const blueGrad = useId()
-  const greenGrad = useId()
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <defs>
-        <linearGradient id={blueGrad} x1="4" y1="4" x2="20" y2="12" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#69A3FF" />
-          <stop offset="100%" stopColor="#38BDF8" />
-        </linearGradient>
-        <linearGradient id={greenGrad} x1="10" y1="10" x2="20" y2="20" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#34D399" />
-          <stop offset="100%" stopColor="#10B981" />
-        </linearGradient>
-      </defs>
-      <rect
-        width="24"
-        height="24"
-        rx="6.5"
-        fill="color-mix(in srgb, var(--surface-raised) 88%, var(--bg))"
-        stroke="var(--border-strong)"
+      <rect width="24" height="24" rx="5.8" fill="#FF3D00" />
+      <path
+        d="M13.35,18.84L12.94,19.04L12.47,19.16L11.79,19.19L11.27,19.11L10.78,18.92L10.41,18.69L10.03,18.34L9.76,17.98L4.26,6L4.19,5.7L4.21,5.46L4.3,5.23L4.51,4.99L4.76,4.84L4.97,4.79L7.83,4.79L8.23,4.94L8.49,5.2L13.82,16.78L14.09,17.13L14.47,17.44L14.31,17.84L14.05,18.23L13.71,18.59Z"
+        fill="#FFFFFF"
       />
-      <circle cx="12" cy="12" r="7.5" stroke="var(--border)" strokeWidth="0.75" strokeDasharray="1.5 2.5" />
-      <path d="M5.2 10.6L18.4 5.4L12.1 11.7L5.2 10.6Z" fill={`url(#${blueGrad})`} />
-      <path d="M18.6 5.6L13.4 18.8L12.3 11.9L18.6 5.6Z" fill={`url(#${greenGrad})`} />
+      <path
+        d="M19.75,4.99L19.79,5.13L19.79,10.22L19.72,10.45L19.55,10.58L19.29,10.55L18,9.65L16.05,9.98L15.52,10.16L14.98,10.55L14.57,11.09L13.38,13.66L13.34,13.7L13.19,13.41L12.12,11.04L13.35,8.34L13.81,7.78L14.47,7.27L13.2,6.35L13.11,6.16L13.17,5.93L13.38,5.78L19.27,4.8L19.55,4.8L19.66,4.87Z"
+        fill="#FFFFFF"
+      />
+      <path
+        d="M17.2,11.13L17.27,11.27L17.24,11.41L14.84,16.66L14.72,16.6L14.6,16.45L14.03,15.21L14.06,15.07L15.56,11.81L15.73,11.53L15.98,11.32L16.27,11.2L17.04,11.06Z"
+        fill="#FFFFFF"
+      />
     </svg>
   )
 }

@@ -10,14 +10,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
 import androidx.compose.ui.graphics.vector.path
@@ -40,68 +37,97 @@ private fun strokeIcon(name: String, block: PathBuilder.() -> Unit): ImageVector
         pathBuilder = block,
     ).build()
 
-/** Brand mark: sculptural dual-wing wind vane matching Vane's flagship Desktop & Launcher icon. */
+/** Brand mark: Vane red-orange (#FF3D00) & white V-arrow mark matching Desktop & Launcher icon. */
 @Composable
 fun VaneLogo(size: Dp = 24.dp, modifier: Modifier = Modifier) {
-    val colors = LocalVaneColors.current
     Canvas(modifier.size(size)) {
         val s = this.size.minDimension / 24f
-        val bgColor = if (colors.isDark) Color(0xFF151820) else Color(0xFF0E1117)
-        val strokeColor = if (colors.isDark) colors.borderStrong else Color(0xFF283040)
-        val radius = 6.5f * s
+        val radius = 5.8f * s
 
         drawRoundRect(
-            color = bgColor,
+            color = Color(0xFFFF3D00),
             topLeft = Offset.Zero,
             size = Size(24f * s, 24f * s),
             cornerRadius = CornerRadius(radius, radius),
         )
-        drawRoundRect(
-            color = strokeColor,
-            topLeft = Offset.Zero,
-            size = Size(24f * s, 24f * s),
-            cornerRadius = CornerRadius(radius, radius),
-            style = Stroke(width = 1f * s),
-        )
-        drawCircle(
-            color = Color(0x4098A2B3),
-            radius = 7.5f * s,
-            center = Offset(12f * s, 12f * s),
-            style = Stroke(
-                width = 0.75f * s,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(1.5f * s, 2.5f * s), 0f),
-            ),
-        )
 
-        val upperWing = Path().apply {
-            moveTo(5.2f * s, 10.6f * s)
-            lineTo(18.4f * s, 5.4f * s)
-            lineTo(12.1f * s, 11.7f * s)
+        val leftPillar = Path().apply {
+            moveTo(13.35f * s, 18.84f * s)
+            lineTo(12.94f * s, 19.04f * s)
+            lineTo(12.47f * s, 19.16f * s)
+            lineTo(11.79f * s, 19.19f * s)
+            lineTo(11.27f * s, 19.11f * s)
+            lineTo(10.78f * s, 18.92f * s)
+            lineTo(10.41f * s, 18.69f * s)
+            lineTo(10.03f * s, 18.34f * s)
+            lineTo(9.76f * s, 17.98f * s)
+            lineTo(4.26f * s, 6f * s)
+            lineTo(4.19f * s, 5.7f * s)
+            lineTo(4.21f * s, 5.46f * s)
+            lineTo(4.3f * s, 5.23f * s)
+            lineTo(4.51f * s, 4.99f * s)
+            lineTo(4.76f * s, 4.84f * s)
+            lineTo(4.97f * s, 4.79f * s)
+            lineTo(7.83f * s, 4.79f * s)
+            lineTo(8.23f * s, 4.94f * s)
+            lineTo(8.49f * s, 5.2f * s)
+            lineTo(13.82f * s, 16.78f * s)
+            lineTo(14.09f * s, 17.13f * s)
+            lineTo(14.47f * s, 17.44f * s)
+            lineTo(14.31f * s, 17.84f * s)
+            lineTo(14.05f * s, 18.23f * s)
+            lineTo(13.71f * s, 18.59f * s)
             close()
         }
-        drawPath(
-            path = upperWing,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF69A3FF), Color(0xFF38BDF8)),
-                start = Offset(4f * s, 4f * s),
-                end = Offset(20f * s, 12f * s),
-            ),
-        )
+        drawPath(path = leftPillar, color = Color.White)
 
-        val lowerWing = Path().apply {
-            moveTo(18.6f * s, 5.6f * s)
-            lineTo(13.4f * s, 18.8f * s)
-            lineTo(12.3f * s, 11.9f * s)
+        val arrow = Path().apply {
+            moveTo(19.75f * s, 4.99f * s)
+            lineTo(19.79f * s, 5.13f * s)
+            lineTo(19.79f * s, 10.22f * s)
+            lineTo(19.72f * s, 10.45f * s)
+            lineTo(19.55f * s, 10.58f * s)
+            lineTo(19.29f * s, 10.55f * s)
+            lineTo(18f * s, 9.65f * s)
+            lineTo(16.05f * s, 9.98f * s)
+            lineTo(15.52f * s, 10.16f * s)
+            lineTo(14.98f * s, 10.55f * s)
+            lineTo(14.57f * s, 11.09f * s)
+            lineTo(13.38f * s, 13.66f * s)
+            lineTo(13.34f * s, 13.7f * s)
+            lineTo(13.19f * s, 13.41f * s)
+            lineTo(12.12f * s, 11.04f * s)
+            lineTo(13.35f * s, 8.34f * s)
+            lineTo(13.81f * s, 7.78f * s)
+            lineTo(14.47f * s, 7.27f * s)
+            lineTo(13.2f * s, 6.35f * s)
+            lineTo(13.11f * s, 6.16f * s)
+            lineTo(13.17f * s, 5.93f * s)
+            lineTo(13.38f * s, 5.78f * s)
+            lineTo(19.27f * s, 4.8f * s)
+            lineTo(19.55f * s, 4.8f * s)
+            lineTo(19.66f * s, 4.87f * s)
             close()
         }
-        drawPath(
-            path = lowerWing,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF34D399), Color(0xFF10B981)),
-                start = Offset(10f * s, 10f * s),
-                end = Offset(20f * s, 20f * s),
-            ),
-        )
+        drawPath(path = arrow, color = Color.White)
+
+        val tailWedge = Path().apply {
+            moveTo(17.2f * s, 11.13f * s)
+            lineTo(17.27f * s, 11.27f * s)
+            lineTo(17.24f * s, 11.41f * s)
+            lineTo(14.84f * s, 16.66f * s)
+            lineTo(14.72f * s, 16.6f * s)
+            lineTo(14.6f * s, 16.45f * s)
+            lineTo(14.03f * s, 15.21f * s)
+            lineTo(14.06f * s, 15.07f * s)
+            lineTo(15.56f * s, 11.81f * s)
+            lineTo(15.73f * s, 11.53f * s)
+            lineTo(15.98f * s, 11.32f * s)
+            lineTo(16.27f * s, 11.2f * s)
+            lineTo(17.04f * s, 11.06f * s)
+            close()
+        }
+        drawPath(path = tailWedge, color = Color.White)
     }
 }
 
