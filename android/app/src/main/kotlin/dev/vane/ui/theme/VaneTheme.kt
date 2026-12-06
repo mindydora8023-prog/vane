@@ -17,19 +17,26 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +54,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -145,7 +155,7 @@ enum class FoldLayoutMode {
 
 fun foldLayoutMode(width: Dp, height: Dp): FoldLayoutMode = when {
     width < 560.dp -> FoldLayoutMode.CompactPortrait
-    width >= 740.dp && width > height -> FoldLayoutMode.ExpandedLandscape
+    width >= 680.dp && width > height -> FoldLayoutMode.ExpandedLandscape
     else -> FoldLayoutMode.ExpandedPortrait
 }
 
@@ -318,17 +328,20 @@ fun VaneButton(
     enabled: Boolean = true,
 ) {
     val colors = LocalVaneColors.current
-    val (bg, fg, border) = when (variant) {
+    val (baseBg, baseFg, baseBorder) = when (variant) {
         VaneButtonVariant.Primary -> Triple(colors.accent, Color.White, Color.Transparent)
         VaneButtonVariant.Secondary -> Triple(colors.raised, colors.text, colors.border)
         VaneButtonVariant.Danger -> Triple(colors.dangerSoft, colors.danger, colors.danger.copy(alpha = 0.3f))
         VaneButtonVariant.Ghost -> Triple(Color.Transparent, colors.textMuted, Color.Transparent)
     }
+    val bg = if (enabled) baseBg else if (variant == VaneButtonVariant.Ghost) Color.Transparent else colors.raised
+    val fg = if (enabled) baseFg else colors.textFaint
+    val border = if (enabled) baseBorder else if (variant == VaneButtonVariant.Ghost) Color.Transparent else colors.border
     val shape = RoundedCornerShape(8.dp)
     Row(
         modifier = modifier
             .clip(shape)
-            .background(if (enabled) bg else bg.copy(alpha = 0.5f), shape)
+            .background(bg, shape)
             .then(
                 if (border != Color.Transparent) Modifier.border(1.dp, border, shape) else Modifier,
             )
@@ -341,7 +354,7 @@ fun VaneButton(
             Icon(
                 icon,
                 contentDescription = null,
-                tint = if (enabled) fg else fg.copy(alpha = 0.5f),
+                tint = fg,
                 modifier = Modifier.size(14.dp),
             )
             Spacer(Modifier.width(5.dp))
@@ -349,10 +362,68 @@ fun VaneButton(
         Text(
             text = text,
             style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
-            color = if (enabled) fg else fg.copy(alpha = 0.5f),
+            color = fg,
             maxLines = 1,
         )
     }
+}
+
+/** Icon button preserving a visual crisp icon inside a >=40dp touch target. */
+@Composable
+fun VaneIconTouchButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    iconSize: Dp = 15.dp,
+) {
+    Box(
+        modifier = modifier
+            .sizeIn(minWidth = 40.dp, minHeight = 40.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(iconSize))
+    }
+}
+
+/** Masked secret input with inline reveal toggle inside a 40dp touch target. */
+@Composable
+fun VaneSecretField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    placeholder: String = "",
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalVaneColors.current
+    var revealed by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = true,
+        label = { Text(label, style = VaneLabel) },
+        placeholder = if (placeholder.isNotEmpty()) {
+            { Text(placeholder, style = VaneMono, color = colors.textFaint) }
+        } else {
+            null
+        },
+        textStyle = VaneMono,
+        visualTransformation = if (revealed) VisualTransformation.None else PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        trailingIcon = {
+            VaneIconTouchButton(
+                icon = if (revealed) VaneIcons.EyeOff else VaneIcons.Eye,
+                contentDescription = if (revealed) "隐藏内容" else "显示内容",
+                tint = colors.textMuted,
+                onClick = { revealed = !revealed },
+                iconSize = 16.dp,
+            )
+        },
+        modifier = modifier,
+    )
 }
 
 @Composable
@@ -438,12 +509,13 @@ fun VaneSearchBar(
             )
         }
         if (value.isNotEmpty()) {
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
             Box(
                 modifier = Modifier
+                    .sizeIn(minWidth = 36.dp, minHeight = 36.dp)
                     .clip(CircleShape)
-                    .clickable { onValueChange("") }
-                    .padding(4.dp),
+                    .clickable { onValueChange("") },
+                contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     VaneIcons.Close,
@@ -681,6 +753,25 @@ fun formatTimeOfDay(epochMillis: Long): String {
     if (epochMillis <= 0L) return ""
     val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     return fmt.format(Date(epochMillis))
+}
+
+fun middleTruncate(text: String, maxChars: Int = 34, tailChars: Int = 12): String {
+    if (text.length <= maxChars || maxChars <= tailChars + 2) return text
+    val headLen = (maxChars - tailChars - 1).coerceAtLeast(1)
+    return "${text.take(headLen)}…${text.takeLast(tailChars)}"
+}
+
+fun formatRelativeTime(epochMillis: Long, nowMillis: Long = System.currentTimeMillis()): String {
+    if (epochMillis <= 0L) return "—"
+    val sec = ((nowMillis - epochMillis) / 1000L).coerceAtLeast(0L)
+    return when {
+        sec < 10L -> "刚刚"
+        sec < 60L -> "${sec}秒前"
+        sec < 3_600L -> "${sec / 60L}分钟前"
+        sec < 86_400L -> "${sec / 3_600L}小时前"
+        sec < 30L * 86_400L -> "${sec / 86_400L}天前"
+        else -> SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(epochMillis))
+    }
 }
 
 fun formatExpiry(atMillis: Long): String {

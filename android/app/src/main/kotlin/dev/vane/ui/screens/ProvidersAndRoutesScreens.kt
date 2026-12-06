@@ -9,6 +9,7 @@ package dev.vane.ui.screens
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -17,6 +18,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,10 +36,12 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -52,6 +57,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,6 +97,7 @@ import dev.vane.ui.theme.VaneCaption
 import dev.vane.ui.theme.VaneCard
 import dev.vane.ui.theme.VaneConfirmDialog
 import dev.vane.ui.theme.VaneEmptyState
+import dev.vane.ui.theme.VaneIconTouchButton
 import dev.vane.ui.theme.VaneIcons
 import dev.vane.ui.theme.VaneLabel
 import dev.vane.ui.theme.VaneMono
@@ -101,9 +108,13 @@ import dev.vane.ui.theme.VaneSubtitle
 import dev.vane.ui.theme.cleanNodeDisplayName
 import dev.vane.ui.theme.formatBytes
 import dev.vane.ui.theme.formatExpiry
+import dev.vane.ui.theme.middleTruncate
 import dev.vane.ui.theme.resolveCountryCode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val NODE_SCHEMES = listOf(
     "vmess://", "vless://", "trojan://", "ss://", "ssr://",
@@ -144,15 +155,18 @@ fun ProvidersScreen(
     var editingDialerFor by remember { mutableStateOf<Provider?>(null) }
     val colors = LocalVaneColors.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val proxyGroups = remember(state.snapshot.routes) { state.snapshot.routes.filter { it.isProxy } }
     val refreshAllBusy = state.busy == "刷新订阅"
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching { readPickedFile(context, uri) }
-            .onSuccess { (name, content) -> onImport(name, name, content, "") }
-            .onFailure { onImportError(it.message ?: "无法读取所选文件") }
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { readPickedFile(context, uri) } }
+                .onSuccess { (name, content) -> onImport(name, name, content, "") }
+                .onFailure { onImportError(it.message ?: "无法读取所选文件") }
+        }
     }
 
     Column(modifier.fillMaxSize()) {
@@ -327,6 +341,7 @@ private fun dialerLabel(dialerProxy: String, proxyGroups: List<Route>): String {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProviderCard(
     provider: Provider,
@@ -365,9 +380,6 @@ private fun ProviderCard(
                             colors.textMuted,
                             colors.raised,
                         )
-                        if (chainTarget.isNotEmpty()) {
-                            VaneBadge("经 $chainTarget 中转", colors.accent, colors.accentSoft)
-                        }
                     }
                     Spacer(Modifier.height(3.dp))
                     Text(
@@ -378,6 +390,10 @@ private fun ProviderCard(
                         style = VaneMono.copy(fontSize = 11.sp),
                         color = colors.textFaint,
                     )
+                    if (chainTarget.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        VaneBadge("经 $chainTarget 中转", colors.accent, colors.accentSoft)
+                    }
                 }
                 Switch(
                     checked = provider.enabled,
@@ -444,7 +460,11 @@ private fun ProviderCard(
             Spacer(Modifier.height(10.dp))
             VaneRule()
             Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 VaneButton(
                     text = "刷新",
                     icon = VaneIcons.Refresh,
@@ -506,7 +526,10 @@ private fun DialerProxyDialog(
         containerColor = colors.surface,
         title = { Text("设置链式中转（前置代理）", style = VaneSubtitle, color = colors.text) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
                     "将「${provider.name}」的节点经由下列路由组中转出站（适合落地家宽/原生 IP 订阅）。",
                     style = VaneCaption,
@@ -570,7 +593,10 @@ private fun AddProviderDialog(
             }
         },
         text = {
-            Column(Modifier.imePadding(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                Modifier.imePadding().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     VaneButton(
                         text = "从剪贴板粘贴",
@@ -592,23 +618,26 @@ private fun AddProviderDialog(
                     textStyle = VaneMono.copy(fontSize = 11.sp),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    singleLine = true,
-                    label = { Text("名称（可留空自动生成）", style = VaneLabel) },
-                    textStyle = VaneMono,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = hours,
-                    onValueChange = { hours = it.filter { ch -> ch.isDigit() } },
-                    singleLine = true,
-                    label = { Text("自动刷新间隔（小时，0 为手动）", style = VaneLabel) },
-                    textStyle = VaneMono,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        singleLine = true,
+                        label = { Text("名称（可选）", style = VaneLabel) },
+                        textStyle = VaneMono,
+                        modifier = Modifier.weight(1.35f),
+                    )
+                    OutlinedTextField(
+                        value = hours,
+                        onValueChange = { hours = it.filter { ch -> ch.isDigit() } },
+                        singleLine = true,
+                        label = { Text("刷新间隔", style = VaneLabel) },
+                        suffix = { Text("小时", style = VaneCaption, color = colors.textFaint) },
+                        textStyle = VaneMono,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(0.65f),
+                    )
+                }
                 if (proxyGroups.isNotEmpty()) {
                     Text("可选：前置链式中转组", style = VaneCaption, color = colors.textMuted)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -956,13 +985,18 @@ private fun RouteDetail(
         mutableStateOf(route.providerFilter.joinToString(", "))
     }
     var poolPreview by remember(route.id) { mutableStateOf<RouteFilterPreview?>(null) }
+    var poolPreviewLoading by remember(route.id) { mutableStateOf(false) }
 
     val poolProviderList = remember(poolProviders) {
         poolProviders.split(',', '，', ' ', '\t').map { it.trim() }.filter { it.isNotEmpty() }
     }
 
     LaunchedEffect(route.id, subTab, poolMode, poolSelected, poolInclude, poolExclude, poolRegex, poolProviders) {
-        if (subTab != 1 || !route.isProxy) return@LaunchedEffect
+        if (subTab != 1 || !route.isProxy) {
+            poolPreviewLoading = false
+            return@LaunchedEffect
+        }
+        poolPreviewLoading = true
         delay(300)
         onPreviewFilter(
             route.id,
@@ -972,7 +1006,14 @@ private fun RouteDetail(
             poolExclude,
             poolRegex,
             poolProviderList,
-        ) { poolPreview = it }
+        ) {
+            poolPreview = it
+            poolPreviewLoading = false
+        }
+    }
+
+    if (onBack != null) {
+        BackHandler(onBack = onBack)
     }
 
     Column(modifier) {
@@ -1171,7 +1212,8 @@ private fun RouteDetail(
                         }
                     }
                 } else {
-                    itemsIndexed(nodes, key = { idx, node -> "n_${idx}_${node.name}" }) { _, node ->
+                    val keyedNodes = nodes.withStableKeys("n") { it.name }
+                    items(keyedNodes, key = { it.first }) { (_, node) ->
                         NodeRowCard(
                             node = node,
                             exitProbes = exitProbes,
@@ -1204,6 +1246,7 @@ private fun RouteDetail(
                     onProvidersChange = { poolProviders = it },
                     providerList = poolProviderList,
                     preview = poolPreview,
+                    previewLoading = poolPreviewLoading,
                     exitProbes = exitProbes,
                     onSetFilters = onSetFilters,
                 )
@@ -1470,6 +1513,7 @@ private fun LazyListScope.nodeSelectionItems(
     onProvidersChange: (String) -> Unit,
     providerList: List<String>,
     preview: RouteFilterPreview?,
+    previewLoading: Boolean,
     exitProbes: Map<String, ExitProbeResult>,
     onSetFilters: (String, String, List<String>, String, String, Boolean, List<String>) -> Unit,
 ) {
@@ -1481,7 +1525,7 @@ private fun LazyListScope.nodeSelectionItems(
     val includeEmpty = mode == "include" && validSelected.isEmpty()
     val hasNarrowing = mode != "all" || include.trim().isNotEmpty() || exclude.trim().isNotEmpty()
     val zeroHit = preview?.let { it.known && it.total > 0 && it.matched == 0 } == true
-    val blocked = includeEmpty || (zeroHit && hasNarrowing)
+    val blocked = includeEmpty || previewLoading || (preview?.error?.isNotEmpty() == true) || (zeroHit && hasNarrowing)
 
     item(key = "pool_controls") {
         val colors = LocalVaneColors.current
@@ -1537,7 +1581,8 @@ private fun LazyListScope.nodeSelectionItems(
                 Text("引擎尚未上报节点，稍后刷新", style = VaneCaption, color = colors.textFaint)
             }
         } else {
-            itemsIndexed(stale, key = { idx, name -> "stale_${idx}_$name" }) { _, name ->
+            val keyedStale = stale.withStableKeys("stale") { it }
+            items(keyedStale, key = { it.first }) { (_, name) ->
                 NodeCheckRowCard(
                     name = name,
                     exitCountry = "",
@@ -1548,7 +1593,8 @@ private fun LazyListScope.nodeSelectionItems(
                     onToggle = { onSelectedChange(selected.filter { it != name }) },
                 )
             }
-            itemsIndexed(filtered, key = { idx, node -> "pool_${idx}_${node.name}" }) { _, node ->
+            val keyedPool = filtered.withStableKeys("pool") { it.name }
+            items(keyedPool, key = { it.first }) { (_, node) ->
                 NodeCheckRowCard(
                     name = node.name,
                     exitCountry = node.exitCountry,
@@ -1570,6 +1616,7 @@ private fun LazyListScope.nodeSelectionItems(
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val current = preview
                 val status = when {
+                    previewLoading -> "正在计算命中节点…"
                     current == null -> "实时预览命中节点"
                     current.error.isNotEmpty() -> "规则无效：${current.error}"
                     !current.known -> "暂无法预览"
@@ -1581,7 +1628,7 @@ private fun LazyListScope.nodeSelectionItems(
                     Text(
                         status,
                         style = VaneMono.copy(fontSize = 10.5.sp),
-                        color = if (blocked || current?.error?.isNotEmpty() == true) colors.danger else colors.textMuted,
+                        color = if (!previewLoading && (blocked || current?.error?.isNotEmpty() == true)) colors.danger else colors.textMuted,
                         modifier = Modifier.weight(1f),
                     )
                     VaneButton(
@@ -1591,7 +1638,7 @@ private fun LazyListScope.nodeSelectionItems(
                     )
                     Spacer(Modifier.width(4.dp))
                     VaneButton(
-                        text = if (blocked) "禁止保存" else "保存",
+                        text = if (!previewLoading && blocked) "禁止保存" else "保存",
                         variant = VaneButtonVariant.Primary,
                         enabled = !blocked,
                         onClick = { onSetFilters(route.id, mode, selected, include, exclude, regex, providerList) },
@@ -1779,15 +1826,29 @@ private fun RuleSetRow(rs: RuleSetItem, onRefresh: () -> Unit, onDelete: () -> U
             if (rs.lastError.isNotEmpty()) {
                 Text(rs.lastError, style = VaneCaption, color = colors.danger, maxLines = 1, overflow = TextOverflow.Ellipsis)
             } else if (rs.url.isNotEmpty()) {
-                Text(rs.url, style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    middleTruncate(rs.url, maxChars = 42, tailChars = 16),
+                    style = VaneMono.copy(fontSize = 10.sp),
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
-        Box(Modifier.clip(CircleShape).clickable(onClick = onRefresh).padding(6.dp)) {
-            Icon(VaneIcons.Refresh, contentDescription = "更新规则集", tint = colors.textMuted, modifier = Modifier.size(14.dp))
-        }
-        Box(Modifier.clip(CircleShape).clickable(onClick = onDelete).padding(6.dp)) {
-            Icon(VaneIcons.Trash, contentDescription = "删除规则集", tint = colors.textFaint, modifier = Modifier.size(14.dp))
-        }
+        VaneIconTouchButton(
+            icon = VaneIcons.Refresh,
+            contentDescription = "更新规则集",
+            tint = colors.textMuted,
+            onClick = onRefresh,
+            iconSize = 14.dp,
+        )
+        VaneIconTouchButton(
+            icon = VaneIcons.Trash,
+            contentDescription = "删除规则集",
+            tint = colors.textFaint,
+            onClick = onDelete,
+            iconSize = 14.dp,
+        )
     }
 }
 
@@ -1802,7 +1863,10 @@ private fun AddRuleSetDialog(onDismiss: () -> Unit, onConfirm: (String, String) 
         containerColor = colors.surface,
         title = { Text("添加远程规则集", style = VaneSubtitle, color = colors.text) },
         text = {
-            Column(Modifier.imePadding(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                Modifier.imePadding().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -1857,7 +1921,7 @@ private fun RuleRow(rule: Rule, onDelete: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(
-                rule.text,
+                middleTruncate(rule.text, maxChars = 38, tailChars = 14),
                 style = VaneMono.copy(fontSize = 11.5.sp),
                 color = if (rule.disabled) colors.textFaint else colors.text,
                 maxLines = 1,
@@ -1869,17 +1933,17 @@ private fun RuleRow(rule: Rule, onDelete: () -> Unit) {
                     style = VaneCaption,
                     color = colors.warn,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        Spacer(Modifier.width(6.dp))
-        Box(
-            Modifier
-                .clip(CircleShape)
-                .clickable(onClick = onDelete)
-                .padding(6.dp),
-        ) {
-            Icon(VaneIcons.Trash, contentDescription = "删除规则", tint = colors.textFaint, modifier = Modifier.size(14.dp))
-        }
+        Spacer(Modifier.width(4.dp))
+        VaneIconTouchButton(
+            icon = VaneIcons.Trash,
+            contentDescription = "删除规则",
+            tint = colors.textFaint,
+            onClick = onDelete,
+            iconSize = 14.dp,
+        )
     }
 }

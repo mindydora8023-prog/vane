@@ -80,8 +80,17 @@ internal object AssetSync {
             val manifest = JSONObject(File(target, ManifestName).readText())
             val files = manifest.optJSONArray("files") ?: return false
             for (index in 0 until files.length()) {
-                val path = files.getJSONObject(index).optString("path")
-                if (path.isEmpty() || !File(target, path).isFile) {
+                val obj = files.getJSONObject(index)
+                val path = obj.optString("path")
+                if (path.isEmpty()) {
+                    return false
+                }
+                val file = File(target, path)
+                if (!file.isFile) {
+                    return false
+                }
+                val expectedSize = obj.optLong("size", -1L)
+                if (expectedSize >= 0L && file.length() != expectedSize) {
                     return false
                 }
             }
@@ -100,12 +109,35 @@ internal object AssetSync {
 
             val files = manifest.optJSONArray("files")
                 ?: throw IllegalStateException("the asset manifest names no files")
+            val keep = HashSet<String>(files.length() + 2).apply {
+                add(ManifestName)
+                add(DigestName)
+            }
             for (index in 0 until files.length()) {
                 val path = files.getJSONObject(index).optString("path")
                 if (path.isEmpty()) {
                     continue
                 }
+                keep.add(path.replace('\\', '/'))
                 copyAsset(context, target, path)
+            }
+            pruneObsolete(target, target, keep)
+        }
+    }
+
+    private fun pruneObsolete(root: File, dir: File, keep: Set<String>) {
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            if (child.isDirectory) {
+                pruneObsolete(root, child, keep)
+                if (child.listFiles()?.isEmpty() == true) {
+                    child.delete()
+                }
+            } else {
+                val rel = child.relativeTo(root).path.replace('\\', '/')
+                if (rel !in keep) {
+                    child.delete()
+                }
             }
         }
     }

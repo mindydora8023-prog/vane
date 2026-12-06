@@ -16,7 +16,9 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.service.quicksettings.TileService
 import android.util.Log
@@ -29,8 +31,10 @@ import java.net.InetSocketAddress
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The process that owns the engine.
@@ -87,6 +91,9 @@ class VaneVpnService : VpnService() {
         private const val TunnelAddress = "172.19.0.1"
         private const val TunnelPrefix = 30
         private const val TunnelDns = "172.19.0.2"
+        private const val TunnelAddress6 = "fdfe:dcba:9876::1"
+        private const val TunnelPrefix6 = 126
+        private const val TunnelDns6 = "fdfe:dcba:9876::2"
 
         // A large MTU is right for a gVisor stack over loopback: bigger reads mean fewer
         // syscalls, and the stack fragments where it must. It matches the compiler's
@@ -132,6 +139,23 @@ class VaneVpnService : VpnService() {
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "vane-core").apply { isDaemon = true }
     }
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var destroyed = false
+
+    private val vpnGen = AtomicLong(0L)
+
+    private fun postWorker(task: () -> Unit) {
+        if (destroyed || worker.isShutdown) return
+        try {
+            worker.execute {
+                if (!destroyed) task()
+            }
+        } catch (_: RejectedExecutionException) {
+            // Service is already shutting down; ignore late callbacks safely.
+        }
+    }
 
     private lateinit var connectivity: ConnectivityManager
 
@@ -150,6 +174,7 @@ class VaneVpnService : VpnService() {
 
     /** The networks that can carry the engine's own traffic, newest last. */
     private val underlying = LinkedHashMap<Network, LinkProperties>()
+    private val networkCaps = LinkedHashMap<Network, NetworkCapabilities>()
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -181,7 +206,7 @@ class VaneVpnService : VpnService() {
         }
 
         override fun rebuildTunnel() {
-            worker.execute { rebuildTunnelInternal() }
+            postWorker { rebuildTunnelInternal() }
         }
     }
 
@@ -189,11 +214,11 @@ class VaneVpnService : VpnService() {
         super.onCreate()
         connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-        // The callbacks are installed before the core, because mihomo reads them when a
-        // socket is created: a hook installed after the engine is up would leave the first
-        // connections unprotected, which is exactly the loop that takes networking down.
+        // Before the tunnel is active, outbound sockets (e.g., subscription fetches or
+        // probes) do not need VpnService.protect(fd); enforcing protect() without an
+        // active tunnel would fail before VPN consent is granted.
         NativeBridge.setCallbacks(
-            protect = { fd -> protect(fd) },
+            protect = { fd -> if (!tunnelActive && !starting.get()) true else protect(fd) },
             resolvePackage = { protocol, srcIp, srcPort, dstIp, dstPort ->
                 resolveOwnerPackage(protocol, srcIp, srcPort, dstIp, dstPort)
             },
@@ -213,7 +238,7 @@ class VaneVpnService : VpnService() {
         // into the engine, and one that fires before the engine exists would be dropped.
         // ensureCore pushes the resolver list itself once it is up, so nothing is lost by
         // the ordering.
-        worker.execute { ensureCore() }
+        postWorker { ensureCore() }
         registerNetworkCallback()
     }
 
@@ -230,22 +255,23 @@ class VaneVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START_VPN -> {
+                val gen = vpnGen.incrementAndGet()
                 // Foreground first: the system allows seconds between startForegroundService
                 // and startForeground, and a start that waited for the engine to boot would
                 // miss that window on a cold launch.
                 startForegroundCompat()
-                worker.execute { startVpn() }
+                postWorker { startVpn(gen) }
             }
 
             ACTION_STOP_VPN -> stopVpnInternal()
 
-            ACTION_REBUILD_VPN -> worker.execute { rebuildTunnelInternal() }
+            ACTION_REBUILD_VPN -> postWorker { rebuildTunnelInternal() }
 
             else -> {
                 // A restart after the process was killed: the tunnel may still exist from
                 // the platform's point of view, so the state is rebuilt from the store
                 // rather than assumed.
-                worker.execute { ensureCore() }
+                postWorker { ensureCore() }
             }
         }
         // Not sticky: a redelivered start would try to establish a second tunnel over the
@@ -257,22 +283,31 @@ class VaneVpnService : VpnService() {
         // The user turned the VPN off in system settings, or another VPN app took over.
         // There is no case in which continuing is right.
         Log.i(Tag, "the VPN was revoked")
+        val gen = vpnGen.incrementAndGet()
         tunnelActive = false
         syncTile(this)
-        // Clear the core's takeover and record why: a revoke is exactly the case where the
-        // stored flag would otherwise stay true with no tunnel, leaving the switch stuck on.
-        worker.execute {
+        postWorker {
             try {
                 NativeBridge.nativeMarkVpnStopped("the VPN was revoked by the system")
             } catch (error: Throwable) {
                 Log.w(Tag, "could not record the revoke", error)
             }
+            if (vpnGen.get() == gen) {
+                tunnelActive = false
+                syncTile(this)
+            }
+            mainHandler.post {
+                if (!destroyed && vpnGen.get() == gen) {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
         }
-        stopForegroundCompat()
-        stopSelf()
     }
 
     override fun onDestroy() {
+        destroyed = true
+        vpnGen.incrementAndGet()
         unregisterNetworkCallback()
         // The callbacks go first: a socket opened during teardown must not call into a
         // service that is being destroyed.
@@ -280,13 +315,13 @@ class VaneVpnService : VpnService() {
         NativeBridge.setSecretCallbacks(null, null)
         tunnelActive = false
         syncTile(this)
-        worker.execute { NativeBridge.nativeShutdown() }
-        worker.shutdown()
         try {
-            worker.awaitTermination(5, TimeUnit.SECONDS)
-        } catch (interrupted: InterruptedException) {
-            Thread.currentThread().interrupt()
+            if (!worker.isShutdown) {
+                worker.execute { NativeBridge.nativeShutdown() }
+            }
+        } catch (_: RejectedExecutionException) {
         }
+        worker.shutdown()
         super.onDestroy()
     }
 
@@ -345,7 +380,27 @@ class VaneVpnService : VpnService() {
     // --- Tunnel ----------------------------------------------------------------
 
     /** Establishes the tunnel and hands its descriptor to the engine. */
-    private fun startVpn() {
+    private fun startVpn(gen: Long) {
+        if (destroyed || vpnGen.get() != gen) {
+            return
+        }
+        if (NativeBridge.nativeIsVpnRunning()) {
+            Log.i(Tag, "the tunnel is already up")
+            return
+        }
+        if (!awaitCore()) {
+            failStart(gen, "the core did not start: ${NativeBridge.nativeLastError()}")
+            return
+        }
+        if (destroyed || vpnGen.get() != gen) {
+            return
+        }
+
+        // The resolver list goes in before the tunnel: the engine's own bootstrap
+        // queries happen the moment it applies the config, and a config with no
+        // resolver would fail them.
+        pushResolvers(currentDns())
+
         if (!starting.compareAndSet(false, true)) {
             // A start is already in flight; establishing a second tunnel over it would
             // leave the first one's descriptor with no reader.
@@ -353,29 +408,26 @@ class VaneVpnService : VpnService() {
             return
         }
         try {
-            if (NativeBridge.nativeIsVpnRunning()) {
-                Log.i(Tag, "the tunnel is already up")
+            if (destroyed || vpnGen.get() != gen) {
                 return
             }
-            if (!awaitCore()) {
-                failStart("the core did not start: ${NativeBridge.nativeLastError()}")
-                return
-            }
-
-            // The resolver list goes in before the tunnel: the engine's own bootstrap
-            // queries happen the moment it applies the config, and a config with no
-            // resolver would fail them.
-            pushResolvers(currentDns())
-
             val descriptor = try {
                 establishTunnel()
             } catch (error: Throwable) {
-                failStart("cannot establish the tunnel: ${error.message}")
+                failStart(gen, "cannot establish the tunnel: ${error.message}")
                 return
             } ?: run {
                 // establish() returned null: the platform refused, which happens when the
                 // permission was revoked between prepare() and this call.
-                failStart("the platform refused to establish the tunnel")
+                failStart(gen, "the platform refused to establish the tunnel")
+                return
+            }
+
+            if (destroyed || vpnGen.get() != gen) {
+                try {
+                    descriptor.close()
+                } catch (_: Throwable) {
+                }
                 return
             }
 
@@ -389,7 +441,14 @@ class VaneVpnService : VpnService() {
             } catch (error: Throwable) {
                 // The bridge closed the descriptor before throwing - it owns it now - so
                 // there is nothing to close here.
-                failStart("the engine refused the tunnel: ${error.message}")
+                failStart(gen, "the engine refused the tunnel: ${error.message}")
+                return
+            }
+            if (destroyed || vpnGen.get() != gen) {
+                try {
+                    NativeBridge.nativeStopVpn()
+                } catch (_: Throwable) {
+                }
                 return
             }
             Log.i(Tag, "the tunnel is up")
@@ -420,6 +479,9 @@ class VaneVpnService : VpnService() {
             .addAddress(TunnelAddress, TunnelPrefix)
             .addRoute("0.0.0.0", 0)
             .addDnsServer(TunnelDns)
+            .addAddress(TunnelAddress6, TunnelPrefix6)
+            .addRoute("::", 0)
+            .addDnsServer(TunnelDns6)
             // Not metered: the tunnel is not a data plan, and telling the system it is
             // makes every app on the device throttle its own background work.
             .setMetered(false)
@@ -459,13 +521,21 @@ class VaneVpnService : VpnService() {
             excludeSelf(builder)
             return
         }
+        var added = 0
         for (name in allowed) {
             try {
                 builder.addAllowedApplication(name)
+                added += 1
             } catch (error: PackageManager.NameNotFoundException) {
                 // Uninstalled since the list was saved. Nothing to route.
                 Log.i(Tag, "allowed package $name is not installed")
             }
+        }
+        if (added == 0) {
+            // All configured packages were uninstalled; calling excludeSelf prevents
+            // Android from routing Vane's own traffic back into its own TUN.
+            Log.w(Tag, "no allowed packages installed; falling back to self-exclusion")
+            excludeSelf(builder)
         }
     }
 
@@ -482,7 +552,8 @@ class VaneVpnService : VpnService() {
 
     /** Rebuilds the tunnel in place so a saved split-tunnel list takes effect. */
     private fun rebuildTunnelInternal() {
-        if (!NativeBridge.nativeIsVpnRunning()) {
+        val gen = vpnGen.get()
+        if (destroyed || !NativeBridge.nativeIsVpnRunning()) {
             // Nothing to rebuild. The next start reads the new list anyway.
             Log.i(Tag, "no tunnel to rebuild")
             return
@@ -495,30 +566,57 @@ class VaneVpnService : VpnService() {
         try {
             NativeBridge.nativeStopVpn()
         } catch (error: Throwable) {
-            failStart("the engine refused to release the tunnel: ${error.message}")
+            failStart(gen, "the engine refused to release the tunnel: ${error.message}")
+            return
+        }
+        if (destroyed || vpnGen.get() != gen) {
             return
         }
 
-        val descriptor = try {
-            establishTunnel()
-        } catch (error: Throwable) {
-            failStart("cannot rebuild the tunnel: ${error.message}")
-            return
-        } ?: run {
-            failStart("the platform refused to rebuild the tunnel")
+        if (!starting.compareAndSet(false, true)) {
             return
         }
-
-        val fd = descriptor.detachFd()
         try {
-            NativeBridge.nativeStartVpn(fd)
-        } catch (error: Throwable) {
-            failStart("the engine refused the rebuilt tunnel: ${error.message}")
-            return
+            if (destroyed || vpnGen.get() != gen) {
+                return
+            }
+            val descriptor = try {
+                establishTunnel()
+            } catch (error: Throwable) {
+                failStart(gen, "cannot rebuild the tunnel: ${error.message}")
+                return
+            } ?: run {
+                failStart(gen, "the platform refused to rebuild the tunnel")
+                return
+            }
+            if (destroyed || vpnGen.get() != gen) {
+                try {
+                    descriptor.close()
+                } catch (_: Throwable) {
+                }
+                return
+            }
+
+            val fd = descriptor.detachFd()
+            try {
+                NativeBridge.nativeStartVpn(fd)
+            } catch (error: Throwable) {
+                failStart(gen, "the engine refused the rebuilt tunnel: ${error.message}")
+                return
+            }
+            if (destroyed || vpnGen.get() != gen) {
+                try {
+                    NativeBridge.nativeStopVpn()
+                } catch (_: Throwable) {
+                }
+                return
+            }
+            tunnelActive = true
+            syncTile(this)
+            Log.i(Tag, "the tunnel is up again")
+        } finally {
+            starting.set(false)
         }
-        tunnelActive = true
-        syncTile(this)
-        Log.i(Tag, "the tunnel is up again")
     }
 
     /**
@@ -560,28 +658,33 @@ class VaneVpnService : VpnService() {
 
     /** Tears the tunnel and the core down, and stops the service. */
     private fun stopVpnInternal() {
-        // The tile flips immediately rather than waiting for the worker: the user just
-        // turned the VPN off, and a tile that stays lit for a second reads as a missed tap.
+        val gen = vpnGen.incrementAndGet()
         tunnelActive = false
         syncTile(this)
-        worker.execute {
+        postWorker {
             try {
-                // Always ask the bridge to stop, not only when a descriptor is held: the
-                // bridge now also clears a stale takeover flag, which is the only way a
-                // switch stuck on over a dead tunnel can be turned back off.
                 NativeBridge.nativeStopVpn()
             } catch (error: Throwable) {
                 Log.e(Tag, "the engine did not stop cleanly", error)
             }
+            if (vpnGen.get() == gen) {
+                tunnelActive = false
+                syncTile(this)
+            }
+            mainHandler.post {
+                if (!destroyed && vpnGen.get() == gen) {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
         }
-        // stopForeground and stopSelf are main-thread calls; posting them keeps the
-        // teardown ordered after the work above without blocking the caller.
-        stopForegroundCompat()
-        stopSelf()
     }
 
-    private fun failStart(reason: String) {
+    private fun failStart(gen: Long, reason: String) {
         Log.e(Tag, reason)
+        if (vpnGen.get() != gen) {
+            return
+        }
         tunnelActive = false
         syncTile(this)
         // Record the failure in the core so the snapshot stops claiming a takeover over a
@@ -592,8 +695,12 @@ class VaneVpnService : VpnService() {
         } catch (error: Throwable) {
             Log.w(Tag, "could not record the start failure", error)
         }
-        stopForegroundCompat()
-        stopSelf()
+        mainHandler.post {
+            if (!destroyed && vpnGen.get() == gen) {
+                stopForegroundCompat()
+                stopSelf()
+            }
+        }
     }
 
     // --- Networks --------------------------------------------------------------
@@ -617,14 +724,20 @@ class VaneVpnService : VpnService() {
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // onLinkPropertiesChanged follows with the details; the network is recorded
-                // here so setUnderlyingNetworks has something to name.
-                worker.execute { publishNetworks() }
+                val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
+                if (caps != null) {
+                    synchronized(underlying) { networkCaps[network] = caps }
+                }
+                postWorker { publishNetworks() }
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                synchronized(underlying) { underlying[network] = linkProperties }
-                worker.execute {
+                val caps = runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
+                synchronized(underlying) {
+                    underlying[network] = linkProperties
+                    if (caps != null) networkCaps[network] = caps
+                }
+                postWorker {
                     publishNetworks()
                     pushResolvers(currentDns())
                 }
@@ -634,12 +747,19 @@ class VaneVpnService : VpnService() {
                 network: Network,
                 networkCapabilities: NetworkCapabilities,
             ) {
-                worker.execute { publishNetworks() }
+                synchronized(underlying) { networkCaps[network] = networkCapabilities }
+                postWorker {
+                    publishNetworks()
+                    pushResolvers(currentDns())
+                }
             }
 
             override fun onLost(network: Network) {
-                synchronized(underlying) { underlying.remove(network) }
-                worker.execute {
+                synchronized(underlying) {
+                    underlying.remove(network)
+                    networkCaps.remove(network)
+                }
+                postWorker {
                     publishNetworks()
                     pushResolvers(currentDns())
                 }
@@ -671,8 +791,31 @@ class VaneVpnService : VpnService() {
      * then keeps the tunnel's sockets off the wire rather than sending them out an
      * interface that is gone.
      */
+    private fun orderedNetworks(): List<Network> {
+        val active = runCatching { connectivity.activeNetwork }.getOrNull()
+        return synchronized(underlying) {
+            val all = LinkedHashSet<Network>(underlying.keys.size + networkCaps.keys.size)
+            all.addAll(underlying.keys)
+            all.addAll(networkCaps.keys)
+            all.sortedWith(
+                compareByDescending<Network> { net ->
+                    val caps = networkCaps[net]
+                    val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    val isActive = net == active
+                    val transportRank = when {
+                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 4
+                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 3
+                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 1
+                        else -> 2
+                    }
+                    (if (isActive) 100 else 0) + (if (validated) 20 else 0) + transportRank
+                },
+            )
+        }
+    }
+
     private fun publishNetworks() {
-        val networks = synchronized(underlying) { underlying.keys.toList() }
+        val networks = orderedNetworks()
         try {
             setUnderlyingNetworks(networks.takeIf { it.isNotEmpty() }?.toTypedArray())
         } catch (error: Throwable) {
@@ -683,18 +826,21 @@ class VaneVpnService : VpnService() {
     /**
      * The current resolvers, comma separated and deduplicated.
      *
-     * Deduplication matters: a phone reports the same resolver on several networks, and a
-     * repeated entry is a duplicate query on every cache miss.
+     * Prefers DNS servers from the highest-priority active network (e.g. Wi-Fi over
+     * standby cellular) so inactive cellular resolvers do not pollute DNS lookups.
      */
     private fun currentDns(): String {
+        val networks = orderedNetworks()
         val seen = LinkedHashSet<String>()
         synchronized(underlying) {
-            for (properties in underlying.values) {
-                for (address in properties.dnsServers) {
+            for (network in networks) {
+                val props = underlying[network] ?: continue
+                for (address in props.dnsServers) {
                     if (!address.isLoopbackAddress && !address.isAnyLocalAddress) {
                         seen.add(address.hostAddress ?: continue)
                     }
                 }
+                if (seen.isNotEmpty()) break
             }
         }
         return seen.joinToString(",")

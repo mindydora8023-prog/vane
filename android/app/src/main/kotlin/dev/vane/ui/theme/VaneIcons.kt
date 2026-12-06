@@ -389,4 +389,26 @@ object VaneIcons {
             moveTo(3f, 5f); lineTo(21f, 5f); lineTo(14f, 13f); lineTo(14f, 19f); lineTo(10f, 21f); lineTo(10f, 13f); close()
         }
     }
+
+    val Eye: ImageVector by lazy {
+        strokeIcon("Eye") {
+            moveTo(2f, 12f)
+            quadTo(12f, 3f, 22f, 12f)
+            quadTo(12f, 21f, 2f, 12f)
+            close()
+            moveTo(15f, 12f)
+            arcTo(3f, 3f, 0f, isMoreThanHalf = true, isPositiveArc = true, 9f, 12f)
+            arcTo(3f, 3f, 0f, isMoreThanHalf = true, isPositiveArc = true, 15f, 12f)
+        }
+    }
+
+    val EyeOff: ImageVector by lazy {
+        strokeIcon("EyeOff") {
+            moveTo(2f, 12f)
+            quadTo(12f, 3f, 22f, 12f)
+            quadTo(12f, 21f, 2f, 12f)
+            close()
+            moveTo(3f, 3f); lineTo(21f, 21f)
+        }
+    }
 }

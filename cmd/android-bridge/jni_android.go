@@ -121,9 +121,12 @@ static int vane_jni_on_load(JavaVM *vm) {
 
 // vane_protect_fd asks Kotlin to keep one socket out of the tunnel.
 static int vane_protect_fd(int fd) {
+    if (g_bridge_class == NULL || g_protect_fd == NULL) {
+        return 0;
+    }
     int attached = 0;
     JNIEnv *env = vane_env(&attached);
-    if (env == NULL || g_bridge_class == NULL || g_protect_fd == NULL) {
+    if (env == NULL) {
         return 0;
     }
     jboolean keep = (*env)->CallStaticBooleanMethod(env, g_bridge_class, g_protect_fd, (jint)fd);
@@ -224,7 +227,7 @@ static int vane_call_secret_method(jmethodID method, const unsigned char *in, in
     }
     *out = NULL;
     *out_len = 0;
-    if (method == NULL || in == NULL || in_len <= 0) {
+    if (g_bridge_class == NULL || method == NULL || in == NULL || in_len <= 0) {
         return 0;
     }
 
@@ -238,14 +241,18 @@ static int vane_call_secret_method(jmethodID method, const unsigned char *in, in
     jbyteArray input = (*env)->NewByteArray(env, (jsize)in_len);
     if (input != NULL && !(*env)->ExceptionCheck(env)) {
         (*env)->SetByteArrayRegion(env, input, 0, (jsize)in_len, (const jbyte *)in);
-        if (!(*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        } else {
             jbyteArray result = (jbyteArray)(*env)->CallStaticObjectMethod(
                 env, g_bridge_class, method, input);
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);
             } else if (result != NULL) {
                 jsize result_len = (*env)->GetArrayLength(env, result);
-                if (result_len > 0 && !(*env)->ExceptionCheck(env)) {
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                } else if (result_len > 0) {
                     unsigned char *copy = (unsigned char *)malloc((size_t)result_len);
                     if (copy != NULL) {
                         (*env)->GetByteArrayRegion(env, result, 0, result_len, (jbyte *)copy);
@@ -264,7 +271,12 @@ static int vane_call_secret_method(jmethodID method, const unsigned char *in, in
         }
         (*env)->DeleteLocalRef(env, input);
     } else {
-        (*env)->ExceptionClear(env);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        if (input != NULL) {
+            (*env)->DeleteLocalRef(env, input);
+        }
     }
 
     if (attached) {
@@ -291,9 +303,10 @@ static int vane_unprotect_secret(const unsigned char *in, int in_len,
     return vane_call_secret_method(g_unprotect_secret, in, in_len, out, out_len);
 }
 
-// vane_throw raises a Java exception, which is how a JNI call reports a failure: it
-// cannot return a Go error. The Kotlin side already handles exceptions from the SDK.
-static void vane_throw(JNIEnv *env, const char *class_name, const char *message) {
+// vane_throw_utf16 raises a Java exception using UTF-16 NewString so 4-byte UTF-8
+// characters (such as flag emojis) never trigger CheckJNI Modified-UTF-8 aborts.
+static void vane_throw_utf16(JNIEnv *env, const char *class_name,
+                             const jchar *chars, jsize len) {
     if (env == NULL || class_name == NULL) {
         return;
     }
@@ -302,25 +315,32 @@ static void vane_throw(JNIEnv *env, const char *class_name, const char *message)
         (*env)->ExceptionClear(env);
         return;
     }
-    (*env)->ThrowNew(env, cls, (message == NULL) ? "" : message);
+    jstring jmsg = (*env)->NewString(env, chars, len);
+    if (jmsg != NULL) {
+        jmethodID ctor = (*env)->GetMethodID(env, cls, "<init>", "(Ljava/lang/String;)V");
+        if (ctor != NULL) {
+            jthrowable exc = (jthrowable)(*env)->NewObject(env, cls, ctor, jmsg);
+            if (exc != NULL) {
+                (*env)->Throw(env, exc);
+                (*env)->DeleteLocalRef(env, exc);
+                (*env)->DeleteLocalRef(env, jmsg);
+                (*env)->DeleteLocalRef(env, cls);
+                return;
+            }
+        }
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, jmsg);
+    }
+    (*env)->ThrowNew(env, cls, "");
     (*env)->DeleteLocalRef(env, cls);
 }
 
-// vane_new_string copies a C string into a Java string; the caller's buffer is freed
-// here so Go does not have to remember to.
-static jstring vane_new_string(JNIEnv *env, char *value) {
+// vane_new_string_utf16 creates a Java string from UTF-16 code units.
+static jstring vane_new_string_utf16(JNIEnv *env, const jchar *chars, jsize len) {
     if (env == NULL) {
-        if (value != NULL) {
-            free(value);
-        }
         return NULL;
     }
-    if (value == NULL) {
-        return (*env)->NewStringUTF(env, "");
-    }
-    jstring result = (*env)->NewStringUTF(env, value);
-    free(value);
-    return result;
+    return (*env)->NewString(env, chars, len);
 }
 */
 import "C"
@@ -329,6 +349,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -362,20 +383,37 @@ func jstringToGo(env *C.JNIEnv, value C.jstring) string {
 	return C.GoString(cStr)
 }
 
-// throwIllegalState reports a failed call to Kotlin, freeing both C strings.
-//
-// Both arguments are Go strings, so both have to be allocated and both have to be freed.
-// A throw is not a hot path, but a leak on every failed init is one the process would
-// keep for as long as it runs.
+// throwIllegalState reports a failed call to Kotlin using UTF-16 encoding.
 func throwIllegalState(env *C.JNIEnv, message string) {
 	if env == nil {
 		return
 	}
 	cClass := C.CString(illegalStateClass)
-	cMessage := C.CString(message)
 	defer C.free(unsafe.Pointer(cClass))
-	defer C.free(unsafe.Pointer(cMessage))
-	C.vane_throw(env, cClass, cMessage)
+	encoded := utf16.Encode([]rune(message))
+	var ptr *C.jchar
+	if len(encoded) > 0 {
+		ptr = (*C.jchar)(unsafe.Pointer(&encoded[0]))
+	} else {
+		var empty C.jchar
+		ptr = &empty
+	}
+	C.vane_throw_utf16(env, cClass, ptr, C.jsize(len(encoded)))
+}
+
+func newJavaString(env *C.JNIEnv, value string) C.jstring {
+	if env == nil {
+		return 0
+	}
+	encoded := utf16.Encode([]rune(value))
+	var ptr *C.jchar
+	if len(encoded) > 0 {
+		ptr = (*C.jchar)(unsafe.Pointer(&encoded[0]))
+	} else {
+		var empty C.jchar
+		ptr = &empty
+	}
+	return C.vane_new_string_utf16(env, ptr, C.jsize(len(encoded)))
 }
 
 //export JNI_OnLoad
@@ -511,12 +549,12 @@ func Java_dev_vane_vpn_NativeBridge_nativeUpdateNetworks(
 
 //export Java_dev_vane_vpn_NativeBridge_nativeApiEndpoint
 func Java_dev_vane_vpn_NativeBridge_nativeApiEndpoint(env *C.JNIEnv, _ C.jclass) C.jstring {
-	return C.vane_new_string(env, goCString(bridge.APIEndpoint()))
+	return newJavaString(env, bridge.APIEndpoint())
 }
 
 //export Java_dev_vane_vpn_NativeBridge_nativeApiToken
 func Java_dev_vane_vpn_NativeBridge_nativeApiToken(env *C.JNIEnv, _ C.jclass) C.jstring {
-	return C.vane_new_string(env, goCString(bridge.APIToken()))
+	return newJavaString(env, bridge.APIToken())
 }
 
 // The receiver and class arguments are unnamed in C, so they carry placeholder names
@@ -535,12 +573,12 @@ func Java_dev_vane_vpn_NativeBridge_nativeIsVpnRunning(env *C.JNIEnv, cls C.jcla
 
 //export Java_dev_vane_vpn_NativeBridge_nativeLastError
 func Java_dev_vane_vpn_NativeBridge_nativeLastError(env *C.JNIEnv, _ C.jclass) C.jstring {
-	return C.vane_new_string(env, goCString(bridge.LastError()))
+	return newJavaString(env, bridge.LastError())
 }
 
 //export Java_dev_vane_vpn_NativeBridge_nativeUnderlyingDns
 func Java_dev_vane_vpn_NativeBridge_nativeUnderlyingDns(env *C.JNIEnv, _ C.jclass) C.jstring {
-	return C.vane_new_string(env, goCString(bridge.UnderlyingDNS()))
+	return newJavaString(env, bridge.UnderlyingDNS())
 }
 
 //export Java_dev_vane_vpn_NativeBridge_nativeShutdown

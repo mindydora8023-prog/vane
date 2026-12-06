@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,6 +34,8 @@ import (
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
+	"github.com/metacubex/mihomo/listener"
+	"github.com/metacubex/mihomo/tunnel"
 
 	"github.com/vane-proxy/vane/core/engine"
 )
@@ -64,7 +67,12 @@ type EmbeddedDriver struct {
 	// protect and resolvePkg are the platform hooks, installed once.
 	protect    ProtectFunc
 	resolvePkg PackageResolverFunc
+	// tunClaimed tracks whether the most recent applyConfig handed a TUN FD to mihomo.
+	tunClaimed atomic.Bool
 }
+
+// LastApplyClaimedTUN reports whether the last Start handed the TUN descriptor to mihomo.
+func (d *EmbeddedDriver) LastApplyClaimedTUN() bool { return d.tunClaimed.Load() }
 
 // NewEmbeddedDriver returns a driver with no hooks installed.
 func NewEmbeddedDriver() *EmbeddedDriver { return &EmbeddedDriver{} }
@@ -125,9 +133,15 @@ func (d *EmbeddedDriver) Start(ctx context.Context, cfg engine.RunConfig) (engin
 	}
 	workDir := cfg.WorkDir
 	d.mu.Unlock()
+	d.tunClaimed.Store(false)
 
-	if err := applyConfig(workDir, cfg.ConfigBytes, cfg.ControllerAddr, cfg.ControllerSecret); err != nil {
+	claimedTUN, err := d.applyConfig(workDir, cfg.ConfigBytes, cfg.ControllerAddr, cfg.ControllerSecret)
+	if err != nil {
 		return engine.RunningInfo{}, err
+	}
+	if claimedTUN && !listener.GetTunConf().Enable {
+		shutdownEmbeddedListeners()
+		return engine.RunningInfo{}, errors.New("vane: the embedded TUN interface did not start")
 	}
 
 	// The controller is an HTTP server the apply started. Waiting for it here is what
@@ -136,6 +150,9 @@ func (d *EmbeddedDriver) Start(ctx context.Context, cfg engine.RunConfig) (engin
 	// like a network problem.
 	controller := engine.NewController(cfg.ControllerAddr, cfg.ControllerSecret)
 	if _, err := controller.WaitForController(ctx, 15*time.Second); err != nil {
+		// Shut down the half-started engine so its listeners and claimed TUN FD are
+		// torn down cleanly instead of running orphaned in-process.
+		shutdownEmbeddedListeners()
 		return engine.RunningInfo{}, fmt.Errorf("vane: the embedded controller did not answer: %w", err)
 	}
 
@@ -155,7 +172,7 @@ func (d *EmbeddedDriver) Start(ctx context.Context, cfg engine.RunConfig) (engin
 }
 
 // applyConfig sets the engine's home, unlocks the controller and applies the document.
-func applyConfig(workDir string, configBytes []byte, controllerAddr, secret string) error {
+func (d *EmbeddedDriver) applyConfig(workDir string, configBytes []byte, controllerAddr, secret string) (bool, error) {
 	if workDir != "" {
 		// mihomo resolves a provider's relative path against its home directory, which
 		// is a process global. Setting it per apply is what lets a test and a phone use
@@ -171,7 +188,7 @@ func applyConfig(workDir string, configBytes []byte, controllerAddr, secret stri
 
 	parsed, err := executor.ParseWithBytes(configBytes)
 	if err != nil {
-		return fmt.Errorf("vane: the compiled config did not parse: %w", err)
+		return false, fmt.Errorf("vane: the compiled config did not parse: %w", err)
 	}
 	// The controller address and secret are the caller's, not the document's: a document
 	// written by an imported provider could otherwise move the controller to a port
@@ -183,8 +200,12 @@ func applyConfig(workDir string, configBytes []byte, controllerAddr, secret stri
 		parsed.Controller.Secret = secret
 	}
 
+	claimedTUN := parsed.General != nil && parsed.General.Tun.Enable && parsed.General.Tun.FileDescriptor > 0
+	if claimedTUN {
+		d.tunClaimed.Store(true)
+	}
 	hub.ApplyConfig(parsed)
-	return nil
+	return claimedTUN, nil
 }
 
 // Reload applies a new config without replacing the controller.
@@ -228,8 +249,17 @@ func (d *EmbeddedDriver) Stop(ctx context.Context) error {
 	if !wasRunning {
 		return nil
 	}
-	executor.Shutdown()
+	shutdownEmbeddedListeners()
 	return nil
+}
+
+func shutdownEmbeddedListeners() {
+	executor.Shutdown()
+	listener.ReCreateMixed(0, tunnel.Tunnel)
+	listener.ReCreateHTTP(0, tunnel.Tunnel)
+	listener.ReCreateSocks(0, tunnel.Tunnel)
+	listener.PatchInboundListeners(nil, tunnel.Tunnel, true)
+	route.ReCreateServer(&route.Config{})
 }
 
 // Status reports the engine without changing it.

@@ -28,10 +28,12 @@ import dev.vane.data.SyncRestorePreview
 import dev.vane.data.TailnetStatus
 import dev.vane.data.TickRoute
 import dev.vane.data.VaneApiClient
+import dev.vane.data.VaneApiException
 import dev.vane.data.VaneSnapshot
 import dev.vane.data.VaneTickState
 import dev.vane.vpn.IVaneControl
 import dev.vane.vpn.VaneVpnService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -40,6 +42,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -90,6 +94,8 @@ data class VaneUiState(
     val busy: String? = null,
     val toast: String? = null,
     val toastIsError: Boolean = false,
+    val toastId: Long = 0L,
+    val toastActionLabel: String? = null,
 
     val connected: Boolean = false,
     val coreReady: Boolean = false,
@@ -108,10 +114,16 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     private var client: VaneApiClient? = null
     private var control: IVaneControl? = null
+    private val connectMutex = Mutex()
     private var activityPollJob: Job? = null
     private var wsReconnectJob: Job? = null
+    private var previewJob: Job? = null
     private var wsReconnectAttempt = 0
+    private var previewSeq = 0L
+    private var lastAuthRecoverAt = 0L
     private var foreground = false
+    private var nextToastId = 0L
+    private var pendingToastAction: (() -> Unit)? = null
 
     private val coordinator = CoreBindingCoordinator(
         scope = viewModelScope,
@@ -193,8 +205,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         foreground = true
         wsReconnectAttempt = 0
         coordinator.onForeground()
-        viewModelScope.launch {
-            connect()
+        if (client != null) {
             refreshAll()
             openEvents()
             restartActivityPolling()
@@ -219,7 +230,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- connection ------------------------------------------------------------
 
-    private suspend fun connect() {
+    private suspend fun connect() = connectMutex.withLock {
         if (client != null) return
         val service = control ?: return
         val (endpoint, token) = withContext(Dispatchers.IO) {
@@ -236,6 +247,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
             }
             endpoint to token
         }
+        if (control !== service || client != null) return
         if (endpoint.isNullOrEmpty() || token.isNullOrEmpty()) {
             _state.update { it.copy(coreReady = false, coreError = "核心尚未就绪") }
             return
@@ -250,23 +262,29 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         wsReconnectJob = null
         api.openEvents(
             onSnapshot = { snapshot ->
-                wsReconnectAttempt = 0
-                applySnapshot(snapshot)
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    wsReconnectAttempt = 0
+                    applySnapshot(snapshot)
+                }
             },
             onTick = { downBps, upBps, ts, counters, routeNodes ->
-                wsReconnectAttempt = 0
-                _tick.update { current ->
-                    val samples = (current.speed + SpeedSample(ts, downBps, upBps)).takeLast(RingSize)
-                    current.copy(
-                        speed = samples,
-                        counters = counters,
-                        routeNodes = if (routeNodes.isEmpty()) current.routeNodes else routeNodes,
-                    )
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    wsReconnectAttempt = 0
+                    _tick.update { current ->
+                        val samples = (current.speed + SpeedSample(ts, downBps, upBps)).takeLast(RingSize)
+                        current.copy(
+                            speed = samples,
+                            counters = counters,
+                            routeNodes = if (routeNodes.isEmpty()) current.routeNodes else routeNodes,
+                        )
+                    }
                 }
             },
             onClosed = {
-                _state.update { it.copy(connected = false) }
-                scheduleWsReconnect()
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    _state.update { it.copy(connected = false) }
+                    scheduleWsReconnect()
+                }
             },
         )
         _state.update { it.copy(connected = true) }
@@ -288,12 +306,18 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun applySnapshot(snapshot: VaneSnapshot) {
-        val active = realTunnelActive()
+    private suspend fun applySnapshot(snapshot: VaneSnapshot) {
+        val active = withContext(Dispatchers.IO) { realTunnelActive() }
+        val currentSnap = _state.value.snapshot
+        val sameInstance = currentSnap.instanceId.isNotEmpty() &&
+            currentSnap.instanceId == snapshot.instanceId
+        if (sameInstance && snapshot.revision < currentSnap.revision) {
+            return
+        }
         _state.update { current ->
-            val sameInstance = current.snapshot.instanceId.isNotEmpty() &&
+            val currentSame = current.snapshot.instanceId.isNotEmpty() &&
                 current.snapshot.instanceId == snapshot.instanceId
-            if (sameInstance && snapshot.revision < current.snapshot.revision) {
+            if (currentSame && snapshot.revision < current.snapshot.revision) {
                 return@update current
             }
             current.copy(
@@ -327,15 +351,51 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val api = client ?: return@launch
             try {
-                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
-                val settings = withContext(Dispatchers.IO) { api.settings() }
-                val sync = withContext(Dispatchers.IO) { api.syncConfig() }
+                val (snapshot, settings, sync) = withContext(Dispatchers.IO) {
+                    val snap = api.snapshot()
+                    val set = api.settings()
+                    val sc = api.syncConfig()
+                    Triple(snap, set, sc)
+                }
                 applySnapshot(snapshot)
-                _state.update { it.copy(settings = settings, syncConfig = sync) }
+                _state.update {
+                    it.copy(
+                        settings = settings,
+                        syncConfig = sync,
+                    )
+                }
+                viewModelScope.launch {
+                    val tn = withContext(Dispatchers.IO) { runCatching { api.tailnetStatus() }.getOrNull() }
+                    if (tn != null) {
+                        _state.update { it.copy(tailnetStatus = tn) }
+                    }
+                }
             } catch (error: Throwable) {
+                if (recoverFromUnauthorized(error)) return@launch
                 _state.update { it.copy(coreError = error.message, connected = false) }
             }
         }
+    }
+
+    private fun recoverFromUnauthorized(error: Throwable): Boolean {
+        if (error !is VaneApiException || error.statusCode != 401) return false
+        wsReconnectJob?.cancel()
+        wsReconnectJob = null
+        client?.shutdown()
+        client = null
+        _state.update { it.copy(connected = false) }
+        val now = System.currentTimeMillis()
+        if (now - lastAuthRecoverAt > 2000L && control != null) {
+            lastAuthRecoverAt = now
+            viewModelScope.launch {
+                connect()
+                if (client != null) {
+                    refreshAll()
+                    if (foreground) openEvents()
+                }
+            }
+        }
+        return true
     }
 
     fun loadInstalledApps(force: Boolean = false) {
@@ -363,6 +423,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         return manager.getInstalledApplications(PackageManager.MATCH_ALL)
             .asSequence()
             .filter { it.packageName != self }
+            .distinctBy { it.packageName }
             .map { info ->
                 InstalledApp(
                     packageName = info.packageName,
@@ -391,6 +452,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                         val logs = withContext(Dispatchers.IO) { api.logs("") }
                         _state.update { it.copy(connections = connections, history = history, logs = logs) }
                     } catch (error: Throwable) {
+                        if (recoverFromUnauthorized(error)) break
                         // Retry on next tick
                     }
                 }
@@ -441,9 +503,12 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
             toast("核心未连接", error = true)
             return
         }
+        _state.update { it.copy(busy = "切换接管") }
         try {
             service.stopVpn()
+            reconcileTunnelState()
         } catch (error: Throwable) {
+            _state.update { it.copy(busy = null) }
             toast(error.message ?: "关闭失败", error = true)
         }
     }
@@ -451,10 +516,27 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     fun startTunnel() {
         val intent = Intent(getApplication(), VaneVpnService::class.java)
             .setAction(VaneVpnService.ACTION_START_VPN)
+        _state.update { it.copy(busy = "切换接管") }
         try {
             getApplication<Application>().startForegroundService(intent)
+            reconcileTunnelState()
         } catch (error: Throwable) {
+            _state.update { it.copy(busy = null) }
             toast(error.message ?: "启动失败", error = true)
+        }
+    }
+
+    private fun reconcileTunnelState() {
+        viewModelScope.launch {
+            delay(800)
+            val active = withContext(Dispatchers.IO) { realTunnelActive() }
+            _state.update {
+                it.copy(
+                    tunnelActive = active,
+                    busy = if (it.busy == "切换接管") null else it.busy,
+                )
+            }
+            refreshAll()
         }
     }
 
@@ -524,22 +606,46 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         providers: List<String>,
         onResult: (RouteFilterPreview?) -> Unit,
     ) {
-        val api = client ?: return
-        viewModelScope.launch {
+        val api = client ?: run {
+            onResult(null)
+            return
+        }
+        val seq = ++previewSeq
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch {
             val result = try {
                 withContext(Dispatchers.IO) {
                     api.previewRouteFilter(groupId, selectionMode, selectedNodes, include, exclude, regex, providers)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (error: Throwable) {
                 null
             }
-            onResult(result)
+            if (seq == previewSeq) {
+                onResult(result)
+            }
         }
     }
 
     fun addRule(groupId: String, text: String) = mutate("添加规则") { it.addRule(groupId, text) }
 
-    fun deleteRule(groupId: String, ruleId: String) = mutate("删除规则") { it.deleteRule(groupId, ruleId) }
+    fun deleteRule(groupId: String, ruleId: String) {
+        val ruleText = _state.value.snapshot.routes
+            .firstOrNull { it.id == groupId }
+            ?.rules
+            ?.firstOrNull { it.id == ruleId }
+            ?.text
+        mutate(
+            label = "删除规则",
+            showToast = false,
+            successMessage = "已删除规则",
+            successActionLabel = if (!ruleText.isNullOrEmpty()) "撤销" else null,
+            successAction = if (!ruleText.isNullOrEmpty()) ({ addRule(groupId, ruleText) }) else null,
+        ) {
+            it.deleteRule(groupId, ruleId)
+        }
+    }
 
     fun addRuleSet(name: String, groupId: String, url: String) = mutate("添加规则集") { it.addRuleSet(name, groupId, url) }
 
@@ -741,7 +847,28 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun syncNow() = mutate("立即同步") { it.syncNow() }
+    fun syncNow() {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        _state.update { it.copy(busy = "立即同步") }
+        viewModelScope.launch {
+            try {
+                val reply = withContext(Dispatchers.IO) { api.syncNow() }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                val settings = withContext(Dispatchers.IO) { api.settings() }
+                applySnapshot(snapshot)
+                _state.update { it.copy(settings = settings, busy = null) }
+                toast(if (reply.pulled) "已从云端拉取最新配置" else "同步完成")
+            } catch (error: Throwable) {
+                _state.update { it.copy(busy = null) }
+                if (!recoverFromUnauthorized(error)) {
+                    toast(error.message ?: "立即同步失败", error = true)
+                }
+            }
+        }
+    }
 
     fun backupSync() = mutate("备份到云端") { it.backupSync() }
 
@@ -791,12 +918,56 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     fun restoreSync(mode: String) {
         _state.update { it.copy(restorePreviewOpen = false) }
         val label = if (mode == "merge") "兼容恢复" else "覆盖恢复"
-        mutate(label) { it.restoreSync(mode) }
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        _state.update { it.copy(busy = label) }
+        viewModelScope.launch {
+            try {
+                val reply = withContext(Dispatchers.IO) { api.restoreSync(mode) }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                val settings = withContext(Dispatchers.IO) { api.settings() }
+                applySnapshot(snapshot)
+                _state.update { it.copy(settings = settings, busy = null) }
+                if (reply.applied) {
+                    toast("${label}完成", actionLabel = "撤销", action = { undoSync() })
+                } else {
+                    toast("云端与本机一致，无需恢复")
+                }
+            } catch (error: Throwable) {
+                _state.update { it.copy(busy = null) }
+                if (!recoverFromUnauthorized(error)) {
+                    toast(error.message ?: "${label}失败", error = true)
+                }
+            }
+        }
     }
 
     fun testSync(draft: JSONObject? = null) = mutate("测试连接") { it.testSync(draft) }
 
-    fun resolveConflict(choice: String) = mutate("解决冲突") { it.resolveConflict(choice) }
+    fun resolveConflict(choice: String) {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        _state.update { it.copy(busy = "解决冲突") }
+        viewModelScope.launch {
+            try {
+                val reply = withContext(Dispatchers.IO) { api.resolveConflict(choice) }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                val settings = withContext(Dispatchers.IO) { api.settings() }
+                applySnapshot(snapshot)
+                _state.update { it.copy(settings = settings, busy = null) }
+                toast(if (reply.pulled) "已采用云端配置" else "已解决冲突并上传")
+            } catch (error: Throwable) {
+                _state.update { it.copy(busy = null) }
+                if (!recoverFromUnauthorized(error)) {
+                    toast(error.message ?: "解决冲突失败", error = true)
+                }
+            }
+        }
+    }
 
     fun undoSync() = mutate("撤销同步") { it.undoSync() }
 
@@ -851,7 +1022,9 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (error: Throwable) {
                 _state.update { it.copy(busy = null) }
-                this@VaneViewModel.toast(error.message ?: "$label 失败", error = true)
+                if (!recoverFromUnauthorized(error)) {
+                    this@VaneViewModel.toast(error.message ?: "$label 失败", error = true)
+                }
             }
         }
     }
@@ -860,7 +1033,14 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     fun patchShared(body: JSONObject, label: String) = mutate(label) { it.patchShared(body) }
 
-    private fun mutate(label: String, showToast: Boolean = true, block: (VaneApiClient) -> Unit) {
+    private fun mutate(
+        label: String,
+        showToast: Boolean = true,
+        successMessage: String? = null,
+        successActionLabel: String? = null,
+        successAction: (() -> Unit)? = null,
+        block: (VaneApiClient) -> Unit,
+    ) {
         val api = client ?: run {
             toast("核心未连接", error = true)
             return
@@ -873,19 +1053,51 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                 val settings = withContext(Dispatchers.IO) { api.settings() }
                 applySnapshot(snapshot)
                 _state.update { it.copy(settings = settings, busy = null) }
-                if (showToast) toast("$label 完成")
+                when {
+                    successMessage != null -> toast(
+                        message = successMessage,
+                        actionLabel = successActionLabel,
+                        action = successAction,
+                    )
+                    showToast -> toast("$label 完成")
+                }
             } catch (error: Throwable) {
                 _state.update { it.copy(busy = null) }
-                toast(error.message ?: "$label 失败", error = true)
+                if (!recoverFromUnauthorized(error)) {
+                    toast(error.message ?: "$label 失败", error = true)
+                }
             }
         }
     }
 
-    fun toast(message: String, error: Boolean = false) {
-        _state.update { it.copy(toast = message, toastIsError = error) }
+    fun toast(
+        message: String,
+        error: Boolean = false,
+        actionLabel: String? = null,
+        action: (() -> Unit)? = null,
+    ) {
+        pendingToastAction = action
+        val id = ++nextToastId
+        _state.update {
+            it.copy(
+                toast = message,
+                toastIsError = error,
+                toastId = id,
+                toastActionLabel = if (action != null) actionLabel else null,
+            )
+        }
     }
 
-    fun clearToast() = _state.update { it.copy(toast = null) }
+    fun triggerToastAction() {
+        val action = pendingToastAction
+        clearToast()
+        action?.invoke()
+    }
+
+    fun clearToast() {
+        pendingToastAction = null
+        _state.update { it.copy(toast = null, toastActionLabel = null) }
+    }
 
     override fun onCleared() {
         activityPollJob?.cancel()
@@ -895,6 +1107,13 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         client = null
         super.onCleared()
     }
+
+    private data class RefreshBundle(
+        val snapshot: VaneSnapshot,
+        val settings: Settings,
+        val syncConfig: SyncConfig,
+        val tailnetStatus: TailnetStatus?,
+    )
 
     private companion object {
         const val Tag = "VaneViewModel"

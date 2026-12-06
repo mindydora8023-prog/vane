@@ -18,7 +18,7 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
-class VaneApiException(message: String) : IOException(message)
+class VaneApiException(message: String, val statusCode: Int = 0) : IOException(message)
 
 class VaneApiClient(endpoint: String, private val token: String) {
     private val base = "http://$endpoint"
@@ -37,7 +37,11 @@ class VaneApiClient(endpoint: String, private val token: String) {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    @Volatile
     private var socket: WebSocket? = null
+
+    private fun enc(segment: String): String =
+        URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
 
     // --- reads -----------------------------------------------------------------
 
@@ -57,7 +61,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
     }
 
     fun logs(level: String): List<LogLine> {
-        val query = if (level.isEmpty()) "" else "?level=$level"
+        val query = if (level.isEmpty()) "" else "?level=${enc(level)}"
         return get("/v1/logs$query").optJSONArray("items").objects { LogLine.from(it) }
     }
 
@@ -73,7 +77,9 @@ class VaneApiClient(endpoint: String, private val token: String) {
     // --- providers -------------------------------------------------------------
 
     fun refreshProvider(id: String) {
-        post("/v1/providers/$id/refresh", JSONObject(), slowHttp)
+        val resp = post("/v1/providers/${enc(id)}/refresh", JSONObject(), slowHttp)
+        val err = resp.optString("lastError", "")
+        if (err.isNotBlank()) throw VaneApiException(err)
     }
 
     fun refreshDevNet() {
@@ -114,19 +120,19 @@ class VaneApiClient(endpoint: String, private val token: String) {
     }
 
     fun patchProvider(id: String, body: JSONObject) {
-        patch("/v1/providers/$id", body)
+        patch("/v1/providers/${enc(id)}", body)
     }
 
     fun setProviderEnabled(id: String, enabled: Boolean) {
-        patch("/v1/providers/$id", JSONObject().put("enabled", enabled))
+        patch("/v1/providers/${enc(id)}", JSONObject().put("enabled", enabled))
     }
 
     fun deleteProvider(id: String) {
-        delete("/v1/providers/$id")
+        delete("/v1/providers/${enc(id)}")
     }
 
     fun useImportedRouting(id: String) {
-        post("/v1/providers/$id/use-imported", JSONObject(), slowHttp)
+        post("/v1/providers/${enc(id)}/use-imported", JSONObject(), slowHttp)
     }
 
     // --- routes ----------------------------------------------------------------
@@ -136,15 +142,15 @@ class VaneApiClient(endpoint: String, private val token: String) {
     }
 
     fun selectNode(groupId: String, node: String) {
-        post("/v1/routes/$groupId/select", JSONObject().put("node", node))
+        post("/v1/routes/${enc(groupId)}/select", JSONObject().put("node", node))
     }
 
     fun setPolicy(groupId: String, policy: String) {
-        post("/v1/routes/$groupId/policy", JSONObject().put("policy", policy))
+        post("/v1/routes/${enc(groupId)}/policy", JSONObject().put("policy", policy))
     }
 
     fun setLock(groupId: String, locked: Boolean) {
-        post("/v1/routes/$groupId/lock", JSONObject().put("locked", locked))
+        post("/v1/routes/${enc(groupId)}/lock", JSONObject().put("locked", locked))
     }
 
     fun previewRouteFilter(
@@ -183,7 +189,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
             .put("excludeFilter", excludeFilter)
             .put("filterRegex", filterRegex)
             .put("providerFilter", JSONArray(providerFilter))
-        post("/v1/routes/$groupId/filters", body)
+        post("/v1/routes/${enc(groupId)}/filters", body)
     }
 
     fun addRule(groupId: String, text: String) {
@@ -191,24 +197,27 @@ class VaneApiClient(endpoint: String, private val token: String) {
     }
 
     fun deleteRule(groupId: String, ruleId: String) {
-        delete("/v1/rules/$groupId/$ruleId")
+        delete("/v1/rules/${enc(groupId)}/${enc(ruleId)}")
     }
 
-    fun addRuleSet(name: String, groupId: String, url: String) {
+    fun addRuleSet(name: String, groupId: String, url: String, content: String = "") {
         val body = JSONObject()
             .put("name", name)
             .put("groupId", groupId)
-            .put("url", url)
             .put("enabled", true)
+        if (url.isNotBlank()) body.put("url", url)
+        if (content.isNotBlank()) body.put("content", content)
         post("/v1/rulesets", body, slowHttp)
     }
 
     fun deleteRuleSet(id: String) {
-        delete("/v1/rulesets/$id")
+        delete("/v1/rulesets/${enc(id)}")
     }
 
     fun refreshRuleSet(id: String) {
-        post("/v1/rulesets/$id/refresh", JSONObject(), slowHttp)
+        val resp = post("/v1/rulesets/${enc(id)}/refresh", JSONObject(), slowHttp)
+        val err = resp.optString("lastError", "")
+        if (err.isNotBlank()) throw VaneApiException(err)
     }
 
     fun addAppRule(groupId: String, process: String) {
@@ -216,8 +225,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
     }
 
     fun deleteAppRule(process: String) {
-        val encoded = URLEncoder.encode(process, "UTF-8").replace("+", "%20")
-        delete("/v1/app-rules/$encoded")
+        delete("/v1/app-rules/${enc(process)}")
     }
 
     fun probeSpeed(groupId: String?) {
@@ -242,7 +250,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
     // --- connections -----------------------------------------------------------
 
     fun closeConnection(id: String) {
-        delete("/v1/connections/$id")
+        delete("/v1/connections/${enc(id)}")
     }
 
     fun closeAllConnections() {
@@ -308,9 +316,8 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/sync/test", payload, slowHttp)
     }
 
-    fun syncNow() {
-        post("/v1/sync/now", JSONObject(), slowHttp)
-    }
+    fun syncNow(): SyncRunReply =
+        SyncRunReply.from(post("/v1/sync/now", JSONObject(), slowHttp))
 
     fun backupSync() {
         post("/v1/sync/backup", JSONObject(), slowHttp)
@@ -319,13 +326,11 @@ class VaneApiClient(endpoint: String, private val token: String) {
     fun previewRestoreSync(): SyncRestorePreview =
         SyncRestorePreview.from(get("/v1/sync/preview", slowHttp))
 
-    fun restoreSync(mode: String) {
-        post("/v1/sync/restore", JSONObject().put("mode", mode), slowHttp)
-    }
+    fun restoreSync(mode: String): SyncRestoreReply =
+        SyncRestoreReply.from(post("/v1/sync/restore", JSONObject().put("mode", mode), slowHttp))
 
-    fun resolveConflict(choice: String) {
-        post("/v1/sync/resolve", JSONObject().put("choice", choice), slowHttp)
-    }
+    fun resolveConflict(choice: String): SyncRunReply =
+        SyncRunReply.from(post("/v1/sync/resolve", JSONObject().put("choice", choice), slowHttp))
 
     fun undoSync() {
         post("/v1/sync/undo", JSONObject(), slowHttp)
@@ -340,7 +345,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
     ) {
         closeEvents()
         val request = Request.Builder()
-            .url("$wsBase/v1/events?token=$token")
+            .url("$wsBase/v1/events?token=${enc(token)}")
             .build()
 
         val listener = object : WebSocketListener() {
@@ -465,13 +470,16 @@ class VaneApiClient(endpoint: String, private val token: String) {
     private fun execute(request: Request, client: OkHttpClient = http): JSONObject {
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
+            if (response.code == 401) {
+                throw VaneApiException("本地 API 拒绝了访问令牌；核心可能已重启。", 401)
+            }
             if (!response.isSuccessful) {
                 val message = try {
                     JSONObject(body).optString("error", "HTTP ${response.code}")
                 } catch (error: Throwable) {
                     if (body.isBlank()) "HTTP ${response.code}" else body.take(200)
                 }
-                throw VaneApiException(message)
+                throw VaneApiException(message, response.code)
             }
             if (body.isBlank()) return JSONObject()
             return try {

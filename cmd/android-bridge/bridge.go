@@ -39,7 +39,7 @@ import (
 // It is not the mihomo version: this is Vane's own build string, and the engine's version
 // is visible from the controller. A phone that shows one number should show the one the
 // user installed.
-var Version = "0.1.0-android"
+var Version = "0.0.0-dev"
 
 // Bridge owns one run.
 type Bridge struct {
@@ -260,9 +260,13 @@ func (b *Bridge) StartVPN(tunFd int) error {
 	if err := a.RestartEngine(ctx); err != nil {
 		b.mu.Lock()
 		b.tunFd = 0
+		drv := b.driver
 		b.mu.Unlock()
-		// The engine never took the descriptor, so it is still ours to close.
-		closeDescriptor(tunFd)
+		// Close tunFd only if the driver did not already hand ownership to sing_tun/executor,
+		// preventing a double-close fdsan abort on Android 11+.
+		if drv == nil || !drv.LastApplyClaimedTUN() {
+			closeDescriptor(tunFd)
+		}
 		// And the takeover flag goes back, so the next compile does not claim a TUN that
 		// is not there. The method stays the VPN: this platform has no other mechanism,
 		// and writing "system-proxy" here is what made the stopped snapshot lie.

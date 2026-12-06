@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,8 +28,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -91,7 +94,9 @@ import dev.vane.ui.theme.countryName
 import dev.vane.ui.theme.formatBytes
 import dev.vane.ui.theme.formatDurationMs
 import dev.vane.ui.theme.formatRate
+import dev.vane.ui.theme.formatRelativeTime
 import dev.vane.ui.theme.formatTimeOfDay
+import dev.vane.ui.theme.middleTruncate
 import dev.vane.ui.theme.resolveCountryCode
 import kotlinx.coroutines.flow.StateFlow
 
@@ -837,6 +842,7 @@ private fun NodePickerBottomSheet(
         Column(
             Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp),
@@ -873,128 +879,149 @@ private fun NodePickerBottomSheet(
                 )
             }
 
-            VaneSegmentedControl(
-                selected = route.policy,
-                options = listOf("auto" to "自动", "fallback" to "故障转移", "fixed" to "固定"),
-                onSelect = onSetPolicy,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(VaneIcons.Lock, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(14.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("锁定出口", style = VaneLabel, color = colors.text, modifier = Modifier.weight(1f))
-                if (route.locked) {
-                    VaneBadge(
-                        if (route.lockEffective) "生效中" else "未生效",
-                        if (route.lockEffective) colors.ok else colors.warn,
-                        if (route.lockEffective) colors.okSoft else colors.warnSoft,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                }
-                Switch(
-                    checked = route.locked,
-                    onCheckedChange = onSetLock,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.accent,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                    ),
-                )
-            }
-
             VaneSearchBar(
                 value = search,
                 onValueChange = { search = it },
                 placeholder = "搜索节点名…",
             )
 
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                item {
-                    val active = regionFilter == "ALL"
-                    val shape = RoundedCornerShape(999.dp)
-                    Text(
-                        "全部 (${route.nodes.size})",
-                        style = VaneCaption.copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
-                        color = if (active) colors.accent else colors.textMuted,
-                        modifier = Modifier
-                            .clip(shape)
-                            .background(if (active) colors.accentSoft else colors.raised, shape)
-                            .border(1.dp, if (active) colors.accent.copy(alpha = 0.35f) else colors.border, shape)
-                            .clickable { regionFilter = "ALL" }
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                    )
-                }
-                items(regions, key = { it.key }) { (code, cnt) ->
-                    val active = regionFilter == code
-                    val shape = RoundedCornerShape(999.dp)
-                    Row(
-                        Modifier
-                            .clip(shape)
-                            .background(if (active) colors.accentSoft else colors.raised, shape)
-                            .border(1.dp, if (active) colors.accent.copy(alpha = 0.35f) else colors.border, shape)
-                            .clickable { regionFilter = if (active) "ALL" else code }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        if (code != "OTHER") {
-                            RegionFlag(code = code, width = 14.dp)
-                        }
-                        Text(
-                            "${if (code == "OTHER") "其他" else countryName(code)} $cnt",
-                            style = VaneCaption.copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
-                            color = if (active) colors.accent else colors.textMuted,
-                        )
-                    }
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                VaneButton(
-                    text = if (sortByDelay) "延迟↑ ✓" else "延迟排序",
-                    icon = VaneIcons.Sort,
-                    variant = if (sortByDelay) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                    onClick = { sortByDelay = !sortByDelay },
-                )
-                VaneButton(
-                    text = if (hideFailed) "仅可用 ✓" else "滤超时",
-                    variant = if (hideFailed) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                    onClick = { hideFailed = !hideFailed },
-                )
-                VaneButton(
-                    text = if (nonCnOnly) "非送中 ✓" else "非送中",
-                    variant = if (nonCnOnly) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                    onClick = { nonCnOnly = !nonCnOnly },
-                )
-                Spacer(Modifier.weight(1f))
-                Text("${nodes.size}/${route.nodes.size}", style = VaneMono.copy(fontSize = 11.sp), color = colors.textFaint)
-            }
-
+            val keyedNodes = remember(nodes) { nodes.withStableKeys("picker") { it.name } }
             LazyColumn(
                 Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 350.dp)
-                    .background(colors.bg, RoundedCornerShape(10.dp))
-                    .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
+                    .weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
+                item(key = "picker_policy") {
+                    VaneSegmentedControl(
+                        selected = route.policy,
+                        options = listOf("auto" to "自动", "fallback" to "故障转移", "fixed" to "固定"),
+                        onSelect = onSetPolicy,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                item(key = "picker_lock") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(VaneIcons.Lock, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("锁定出口", style = VaneLabel, color = colors.text, modifier = Modifier.weight(1f))
+                        if (route.locked) {
+                            VaneBadge(
+                                if (route.lockEffective) "生效中" else "未生效",
+                                if (route.lockEffective) colors.ok else colors.warn,
+                                if (route.lockEffective) colors.okSoft else colors.warnSoft,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Switch(
+                            checked = route.locked,
+                            onCheckedChange = onSetLock,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = colors.accent,
+                                uncheckedThumbColor = colors.textFaint,
+                                uncheckedTrackColor = colors.raised,
+                            ),
+                        )
+                    }
+                }
+
+                item(key = "picker_regions") {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            val active = regionFilter == "ALL"
+                            val shape = RoundedCornerShape(999.dp)
+                            Text(
+                                "全部 (${route.nodes.size})",
+                                style = VaneCaption.copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
+                                color = if (active) colors.accent else colors.textMuted,
+                                modifier = Modifier
+                                    .clip(shape)
+                                    .background(if (active) colors.accentSoft else colors.raised, shape)
+                                    .border(1.dp, if (active) colors.accent.copy(alpha = 0.35f) else colors.border, shape)
+                                    .clickable { regionFilter = "ALL" }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                            )
+                        }
+                        items(regions, key = { it.key }) { (code, cnt) ->
+                            val active = regionFilter == code
+                            val shape = RoundedCornerShape(999.dp)
+                            Row(
+                                Modifier
+                                    .clip(shape)
+                                    .background(if (active) colors.accentSoft else colors.raised, shape)
+                                    .border(1.dp, if (active) colors.accent.copy(alpha = 0.35f) else colors.border, shape)
+                                    .clickable { regionFilter = if (active) "ALL" else code }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (code != "OTHER") {
+                                    RegionFlag(code = code, width = 14.dp)
+                                }
+                                Text(
+                                    "${if (code == "OTHER") "其他" else countryName(code)} $cnt",
+                                    style = VaneCaption.copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
+                                    color = if (active) colors.accent else colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "picker_filters") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        LazyRow(
+                            Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            item(key = "f_sort") {
+                                VaneButton(
+                                    text = if (sortByDelay) "延迟↑ ✓" else "延迟排序",
+                                    icon = VaneIcons.Sort,
+                                    variant = if (sortByDelay) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    onClick = { sortByDelay = !sortByDelay },
+                                )
+                            }
+                            item(key = "f_avail") {
+                                VaneButton(
+                                    text = if (hideFailed) "仅可用 ✓" else "滤超时",
+                                    variant = if (hideFailed) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    onClick = { hideFailed = !hideFailed },
+                                )
+                            }
+                            item(key = "f_noncn") {
+                                VaneButton(
+                                    text = if (nonCnOnly) "非送中 ✓" else "非送中",
+                                    variant = if (nonCnOnly) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    onClick = { nonCnOnly = !nonCnOnly },
+                                )
+                            }
+                        }
+                        Text("${nodes.size}/${route.nodes.size}", style = VaneMono.copy(fontSize = 11.sp), color = colors.textFaint)
+                    }
+                }
+
                 if (nodes.isEmpty()) {
-                    item {
+                    item(key = "picker_empty") {
                         VaneEmptyState(
                             icon = VaneIcons.Search,
                             title = if (route.nodes.isEmpty()) "暂无可用节点" else "没有匹配的节点",
                         )
                     }
                 } else {
-                    itemsIndexed(nodes, key = { idx, n -> "picker_${idx}_${n.name}" }) { _, node ->
+                    items(keyedNodes, key = { it.first }) { (_, node) ->
                         val active = node.selected || route.currentNode == node.name
                         val eff = effectiveExitOf(node, exitProbes)
                         val probing = node.name in probingNodes
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .background(if (active) colors.accentSoft else Color.Transparent)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) colors.accentSoft else colors.bg)
+                                .border(1.dp, if (active) colors.accent.copy(alpha = 0.35f) else colors.border, RoundedCornerShape(8.dp))
                                 .clickable { onSelectNode(node.name) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1299,12 +1326,13 @@ fun ActivityScreen(
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
+                    val keyedLive = remember(rows) { rows.withStableKeys("live") { it.id } }
                     LazyColumn(
                         Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        itemsIndexed(rows, key = { idx, row -> "live_${idx}_${row.id}" }) { _, row ->
+                        items(keyedLive, key = { it.first }) { (_, row) ->
                             ConnectionRow(row, onClick = { inspected = LiveInspect(row) })
                         }
                     }
@@ -1339,12 +1367,13 @@ fun ActivityScreen(
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
+                    val keyedHist = remember(rows) { rows.withStableKeys("hist") { "${it.id}_${it.started}" } }
                     LazyColumn(
                         Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        itemsIndexed(rows, key = { idx, row -> "hist_${idx}_${row.id}_${row.started}" }) { _, row ->
+                        items(keyedHist, key = { it.first }) { (_, row) ->
                             HistoryRow(row, onClick = { inspected = HistoryInspect(row) })
                         }
                     }
@@ -1473,6 +1502,7 @@ fun ActivityScreen(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1596,7 +1626,10 @@ fun ActivityScreen(
             containerColor = colors.surface,
             title = { Text("设置应用分流", style = VaneSubtitle, color = colors.text) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(proc, style = VaneMono, color = colors.textMuted)
                     state.snapshot.routes.forEach { route ->
                         VaneButton(
@@ -1662,8 +1695,9 @@ private fun ConnectionRow(row: Connection, onClick: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
+                val hostDisplay = row.host.ifEmpty { row.destIp.ifEmpty { "—" } }
                 Text(
-                    row.host.ifEmpty { row.destIp.ifEmpty { "—" } },
+                    middleTruncate(hostDisplay, maxChars = 34, tailChars = 12),
                     style = VaneMono.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                     color = colors.text,
                     maxLines = 1,
@@ -1675,6 +1709,7 @@ private fun ConnectionRow(row: Connection, onClick: () -> Unit) {
                         row.process.ifEmpty { null },
                         row.rule.ifEmpty { null },
                         row.chain.ifEmpty { null },
+                        if (row.started > 0L) formatRelativeTime(row.started) else null,
                     ).joinToString(" · "),
                     style = VaneMono.copy(fontSize = 10.5.sp),
                     color = colors.textFaint,
@@ -1705,8 +1740,9 @@ private fun HistoryRow(row: ConnectionHistoryItem, onClick: () -> Unit) {
         ) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    val hostDisplay = row.host.ifEmpty { row.destIp.ifEmpty { "—" } }
                     Text(
-                        row.host.ifEmpty { row.destIp.ifEmpty { "—" } },
+                        middleTruncate(hostDisplay, maxChars = 32, tailChars = 12),
                         style = VaneMono.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
                         color = if (row.error.isNotEmpty()) colors.danger else colors.text,
                         maxLines = 1,
@@ -1727,6 +1763,7 @@ private fun HistoryRow(row: ConnectionHistoryItem, onClick: () -> Unit) {
                         row.process.ifEmpty { null },
                         row.rule.ifEmpty { null },
                         row.chain.ifEmpty { null },
+                        if (row.started > 0L) formatRelativeTime(row.started) else null,
                     ).joinToString(" · "),
                     style = VaneMono.copy(fontSize = 10.5.sp),
                     color = colors.textFaint,
@@ -1772,4 +1809,14 @@ private fun LogRow(line: LogLine, onClick: () -> Unit) {
             .clickable(onClick = onClick)
             .padding(vertical = 2.dp),
     )
+}
+
+internal fun <T> List<T>.withStableKeys(prefix: String, idOf: (T) -> String): List<Pair<String, T>> {
+    val counts = HashMap<String, Int>(size)
+    return map { item ->
+        val id = idOf(item)
+        val occ = (counts[id] ?: 0) + 1
+        counts[id] = occ
+        "${prefix}_${id}#${occ}" to item
+    }
 }

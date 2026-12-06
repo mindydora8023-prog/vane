@@ -51,9 +51,10 @@ data class Takeover(
     val engineError: String,
     val mixedPort: Int,
     val proxyBackend: String,
+    val noSystemProxy: Boolean = false,
 ) {
     companion object {
-        val stopped = Takeover(false, "tun", false, "", 0, "vpn")
+        val stopped = Takeover(false, "tun", false, "", 0, "vpn", false)
 
         fun from(json: JSONObject?): Takeover {
             if (json == null) return stopped
@@ -64,6 +65,7 @@ data class Takeover(
                 engineError = json.optString("engineError", ""),
                 mixedPort = json.optInt("mixedPort", 0),
                 proxyBackend = json.optString("proxyBackend", "vpn"),
+                noSystemProxy = json.optBoolean("noSystemProxy", false),
             )
         }
     }
@@ -211,6 +213,7 @@ data class Rule(
     val value: String,
     val disabled: Boolean,
     val shadowedReason: String,
+    val resolve: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject): Rule = Rule(
@@ -220,6 +223,7 @@ data class Rule(
             value = json.optString("value", ""),
             disabled = json.optBoolean("disabled", false),
             shadowedReason = json.optString("shadowedReason", ""),
+            resolve = json.optBoolean("resolve", false),
         )
     }
 }
@@ -267,6 +271,8 @@ data class Route(
     val filterRegex: Boolean = false,
     val providerFilter: List<String> = emptyList(),
     val matchedNodes: Int = 0,
+    val expectedStatus: String = "",
+    val refusedStatus: String = "",
 ) {
     val isProxy: Boolean get() = action == "proxy"
 
@@ -298,6 +304,8 @@ data class Route(
             filterRegex = json.optBoolean("filterRegex", false),
             providerFilter = json.optJSONArray("providerFilter").stringList(),
             matchedNodes = json.optInt("matchedNodes", 0),
+            expectedStatus = json.optString("expectedStatus", ""),
+            refusedStatus = json.optString("refusedStatus", ""),
         )
     }
 }
@@ -373,7 +381,38 @@ data class Alert(
 }
 
 /** A sync conflict, which the user settles by keeping one side. */
-data class SyncConflict(val remoteDevice: String, val remoteTime: Long)
+data class SyncConflict(
+    val remoteDevice: String,
+    val remoteTime: Long,
+    val localHash: String = "",
+    val remoteHash: String = "",
+)
+
+/** Result of a manual or conflict-resolution sync run. */
+data class SyncRunReply(
+    val ok: Boolean,
+    val pulled: Boolean,
+) {
+    companion object {
+        fun from(json: JSONObject): SyncRunReply = SyncRunReply(
+            ok = json.optBoolean("ok", true),
+            pulled = json.optBoolean("pulled", false),
+        )
+    }
+}
+
+/** Result of restoring from WebDAV backup. */
+data class SyncRestoreReply(
+    val ok: Boolean,
+    val applied: Boolean,
+) {
+    companion object {
+        fun from(json: JSONObject): SyncRestoreReply = SyncRestoreReply(
+            ok = json.optBoolean("ok", true),
+            applied = json.optBoolean("applied", true),
+        )
+    }
+}
 
 /** The WebDAV sync state. */
 data class SyncState(
@@ -383,6 +422,8 @@ data class SyncState(
     val lastSyncAt: Long,
     val canUndo: Boolean,
     val conflict: SyncConflict?,
+    val remoteHash: String = "",
+    val baseHash: String = "",
 ) {
     companion object {
         val empty = SyncState(false, "not-configured", "", 0, false, null)
@@ -400,8 +441,12 @@ data class SyncState(
                     SyncConflict(
                         remoteDevice = it.optString("remoteDevice", ""),
                         remoteTime = it.optLong("remoteTime", 0),
+                        localHash = it.optString("localHash", ""),
+                        remoteHash = it.optString("remoteHash", ""),
                     )
                 },
+                remoteHash = json.optString("remoteHash", ""),
+                baseHash = json.optString("baseHash", ""),
             )
         }
     }
@@ -486,6 +531,8 @@ data class SyncRestorePreview(
     val remoteTime: Long,
     val summary: SyncDiffSummary,
     val items: List<SyncDiffItem>,
+    val localHash: String = "",
+    val remoteHash: String = "",
 ) {
     companion object {
         val empty = SyncRestorePreview(false, false, "", 0L, SyncDiffSummary.empty, emptyList())
@@ -499,6 +546,8 @@ data class SyncRestorePreview(
                 remoteTime = json.optLong("remoteTime", 0L),
                 summary = SyncDiffSummary.from(json.optJSONObject("summary")),
                 items = json.optJSONArray("items").objects { SyncDiffItem.from(it) },
+                localHash = json.optString("localHash", ""),
+                remoteHash = json.optString("remoteHash", ""),
             )
         }
     }
@@ -601,6 +650,7 @@ data class LocalSettings(
     val splitTunnelMode: String,
     val excludedApps: List<String>,
     val includedApps: List<String>,
+    val takeoverMethod: String = "tun",
 ) {
     val activeApps: List<String>
         get() = if (splitTunnelMode == "include") includedApps else excludedApps
@@ -610,12 +660,13 @@ data class LocalSettings(
             mixedPort = 17890,
             allowLan = false,
             mode = "rule",
-            tunStrictDns = false,
+            tunStrictDns = true,
             themeOverride = "",
             appRules = emptyList(),
             splitTunnelMode = "exclude",
             excludedApps = emptyList(),
             includedApps = emptyList(),
+            takeoverMethod = "tun",
         )
 
         fun from(json: JSONObject?): LocalSettings {
@@ -624,12 +675,13 @@ data class LocalSettings(
                 mixedPort = json.optInt("mixedPort", 17890),
                 allowLan = json.optBoolean("allowLan", false),
                 mode = json.optString("mode", "rule"),
-                tunStrictDns = json.optBoolean("tunStrictDns", false),
+                tunStrictDns = json.optBoolean("tunStrictDns", true),
                 themeOverride = json.optString("themeOverride", ""),
                 appRules = json.optJSONArray("appRules").objects { AppRule.from(it) },
                 splitTunnelMode = json.optString("splitTunnelMode", "exclude").ifEmpty { "exclude" },
                 excludedApps = json.optJSONArray("excludedApps").stringList(),
                 includedApps = json.optJSONArray("includedApps").stringList(),
+                takeoverMethod = json.optString("takeoverMethod", "tun").ifEmpty { "tun" },
             )
         }
     }
@@ -646,20 +698,20 @@ data class GeneralPrefs(
     companion object {
         val defaults = GeneralPrefs(
             speedTestIntervalSec = 300,
-            speedTestConcurrency = 4,
-            logLevel = "info",
+            speedTestConcurrency = 8,
+            logLevel = "warning",
             theme = "system",
-            language = "zh-CN",
+            language = "zh-Hans",
         )
 
         fun from(json: JSONObject?): GeneralPrefs {
             if (json == null) return defaults
             return GeneralPrefs(
                 speedTestIntervalSec = json.optInt("speedTestIntervalSec", 300),
-                speedTestConcurrency = json.optInt("speedTestConcurrency", 4),
-                logLevel = json.optString("logLevel", "info"),
+                speedTestConcurrency = json.optInt("speedTestConcurrency", 8),
+                logLevel = json.optString("logLevel", "warning"),
                 theme = json.optString("theme", "system"),
-                language = json.optString("language", "zh-CN"),
+                language = json.optString("language", "zh-Hans"),
             )
         }
     }
@@ -862,6 +914,8 @@ data class RuleTest(
     val outbound: String,
     val matchedRule: String,
     val note: String,
+    val groupId: String = "",
+    val matchedSource: String = "",
 ) {
     companion object {
         fun from(json: JSONObject?): RuleTest? {
@@ -874,6 +928,8 @@ data class RuleTest(
                 outbound = json.optString("outbound", ""),
                 matchedRule = matched?.optString("rule", "") ?: "",
                 note = json.optString("note", ""),
+                groupId = json.optString("groupId", ""),
+                matchedSource = matched?.optString("source", "") ?: "",
             )
         }
     }
@@ -900,6 +956,7 @@ data class VaneSnapshot(
     val lockEffective: Boolean,
     val lockWarning: String,
     val importedRouting: String = "",
+    val generatedAt: Long = 0,
 ) {
     companion object {
         val empty = VaneSnapshot(
@@ -922,6 +979,7 @@ data class VaneSnapshot(
             lockEffective = false,
             lockWarning = "",
             importedRouting = "",
+            generatedAt = 0,
         )
 
         fun from(json: JSONObject): VaneSnapshot = VaneSnapshot(
@@ -946,6 +1004,7 @@ data class VaneSnapshot(
             lockEffective = json.optBoolean("lockEffective", false),
             lockWarning = json.optString("lockWarning", ""),
             importedRouting = json.optString("importedRouting", ""),
+            generatedAt = json.optLong("generatedAt", 0),
         )
     }
 }

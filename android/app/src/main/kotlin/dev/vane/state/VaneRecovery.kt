@@ -121,16 +121,18 @@ class CoreBindingCoordinator(
     fun onServiceConnected() {
         rebindJob?.cancel()
         rebindJob = null
+        connectJob?.cancel()
         backoff.reset()
         bound = true
         connected = true
-        scope.launch {
+        connectJob = scope.launch {
             if (!onConnectedAction()) {
                 // Bound, but the core has no endpoint yet. Retry without unbinding: the
                 // service is alive, so unbinding would only tear down a working binding.
                 connected = false
-                scheduleConnectRetry()
+                runConnectRetryLoop()
             }
+            connectJob = null
         }
     }
 
@@ -152,6 +154,8 @@ class CoreBindingCoordinator(
 
     private fun loseBinding() {
         if (closed) return
+        connectJob?.cancel()
+        connectJob = null
         // Report the loss once per episode: the platform may deliver a disconnect and then
         // a death for the same process, and a UI that reset itself twice would clear the
         // second attempt's state.
@@ -228,16 +232,20 @@ class CoreBindingCoordinator(
     private fun scheduleConnectRetry() {
         if (closed || connectJob?.isActive == true) return
         connectJob = scope.launch {
-            while (!connected && !closed && bound) {
-                val wait = backoff.nextDelayMs() ?: break
-                delayFn(wait)
-                if (closed || !bound) break
-                if (onConnectedAction()) {
-                    connected = true
-                    break
-                }
-            }
+            runConnectRetryLoop()
             connectJob = null
+        }
+    }
+
+    private suspend fun runConnectRetryLoop() {
+        while (!connected && !closed && bound) {
+            val wait = backoff.nextDelayMs() ?: break
+            delayFn(wait)
+            if (closed || !bound) break
+            if (onConnectedAction()) {
+                connected = true
+                break
+            }
         }
     }
 }

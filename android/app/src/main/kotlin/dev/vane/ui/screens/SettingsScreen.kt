@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -53,7 +54,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,8 +77,10 @@ import dev.vane.ui.theme.VaneLabel
 import dev.vane.ui.theme.VaneMono
 import dev.vane.ui.theme.VaneRule
 import dev.vane.ui.theme.VaneSearchBar
+import dev.vane.ui.theme.VaneSecretField
 import dev.vane.ui.theme.VaneSegmentedControl
 import dev.vane.ui.theme.VaneSubtitle
+import dev.vane.ui.theme.formatRelativeTime
 import org.json.JSONObject
 
 fun settingsSectionsFor(state: VaneUiState): List<SettingsSection> = buildList {
@@ -365,7 +367,6 @@ private fun TailnetSection(
 ) {
     val colors = LocalVaneColors.current
     val tailnet = state.snapshot.tailnet
-    var enabled by remember(tailnet.enabled) { mutableStateOf(tailnet.enabled) }
     var hostname by remember(tailnet.hostname) { mutableStateOf(tailnet.hostname) }
     var suffix by remember(tailnet.suffix) { mutableStateOf(tailnet.suffix) }
     var authKey by remember { mutableStateOf("") }
@@ -382,10 +383,16 @@ private fun TailnetSection(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("启用内置 Tailscale", style = VaneBody, color = colors.text, modifier = Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Text("启用内置 Tailscale", style = VaneBody, color = colors.text)
+                    Text("切换后立即应用", style = VaneCaption, color = colors.textFaint)
+                }
                 Switch(
-                    checked = enabled,
-                    onCheckedChange = { enabled = it },
+                    checked = tailnet.enabled,
+                    enabled = state.busy == null,
+                    onCheckedChange = { next ->
+                        onSave(next, hostname, suffix)
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
                         checkedTrackColor = colors.accent,
@@ -395,31 +402,57 @@ private fun TailnetSection(
                 )
             }
 
-            OutlinedTextField(
-                value = hostname,
-                onValueChange = { hostname = it },
-                singleLine = true,
-                label = { Text("设备名", style = VaneLabel, color = colors.textMuted) },
-                placeholder = { Text("vane-phone", style = VaneMono, color = colors.textFaint) },
-                textStyle = VaneMono,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            OutlinedTextField(
-                value = suffix,
-                onValueChange = { suffix = it },
-                singleLine = true,
-                label = { Text("tailnet 后缀", style = VaneLabel, color = colors.textMuted) },
-                placeholder = { Text("tailabc123.ts.net", style = VaneMono, color = colors.textFaint) },
-                textStyle = VaneMono,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (maxWidth >= 450.dp) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = hostname,
+                            onValueChange = { hostname = it },
+                            singleLine = true,
+                            label = { Text("设备名", style = VaneLabel, color = colors.textMuted) },
+                            placeholder = { Text("vane-phone", style = VaneMono, color = colors.textFaint) },
+                            textStyle = VaneMono,
+                            modifier = Modifier.weight(0.9f),
+                        )
+                        OutlinedTextField(
+                            value = suffix,
+                            onValueChange = { suffix = it },
+                            singleLine = true,
+                            label = { Text("tailnet 后缀", style = VaneLabel, color = colors.textMuted) },
+                            placeholder = { Text("tailabc123.ts.net", style = VaneMono, color = colors.textFaint) },
+                            textStyle = VaneMono,
+                            modifier = Modifier.weight(1.1f),
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = hostname,
+                            onValueChange = { hostname = it },
+                            singleLine = true,
+                            label = { Text("设备名", style = VaneLabel, color = colors.textMuted) },
+                            placeholder = { Text("vane-phone", style = VaneMono, color = colors.textFaint) },
+                            textStyle = VaneMono,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = suffix,
+                            onValueChange = { suffix = it },
+                            singleLine = true,
+                            label = { Text("tailnet 后缀", style = VaneLabel, color = colors.textMuted) },
+                            placeholder = { Text("tailabc123.ts.net", style = VaneMono, color = colors.textFaint) },
+                            textStyle = VaneMono,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
 
             VaneButton(
                 text = "保存设备配置",
                 variant = VaneButtonVariant.Primary,
                 enabled = state.busy == null,
-                onClick = { onSave(enabled, hostname, suffix) },
+                onClick = { onSave(tailnet.enabled, hostname, suffix) },
             )
         }
     }
@@ -440,15 +473,11 @@ private fun TailnetSection(
                 color = colors.textFaint,
             )
 
-            OutlinedTextField(
+            VaneSecretField(
                 value = authKey,
                 onValueChange = { authKey = it },
-                singleLine = true,
-                label = { Text("Auth Key", style = VaneLabel, color = colors.textMuted) },
-                placeholder = { Text("tskey-auth-…", style = VaneMono, color = colors.textFaint) },
-                textStyle = VaneMono,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                label = "Auth Key",
+                placeholder = "tskey-auth-…",
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -838,34 +867,89 @@ private fun SyncSection(
                 label = { Text("远端路径", style = VaneLabel) }, textStyle = VaneMono,
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(
-                value = user, onValueChange = { user = it }, singleLine = true,
-                label = { Text("用户名", style = VaneLabel) }, textStyle = VaneMono,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = password, onValueChange = { password = it }, singleLine = true,
-                label = { Text(if (config.hasPassword) "密码（已存，留空不改）" else "密码（未设置）", style = VaneLabel) },
-                textStyle = VaneMono, visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = passphrase, onValueChange = { passphrase = it }, singleLine = true,
-                label = { Text(if (config.hasPassphrase) "快照口令（已存，留空不改）" else "快照口令（未设置）", style = VaneLabel) },
-                textStyle = VaneMono, visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = device, onValueChange = { device = it }, singleLine = true,
-                label = { Text("本机名称", style = VaneLabel) }, textStyle = VaneMono,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (maxWidth >= 450.dp) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = user, onValueChange = { user = it }, singleLine = true,
+                                label = { Text("用户名", style = VaneLabel) }, textStyle = VaneMono,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = device, onValueChange = { device = it }, singleLine = true,
+                                label = { Text("本机名称", style = VaneLabel) }, textStyle = VaneMono,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            VaneSecretField(
+                                value = password,
+                                onValueChange = { password = it },
+                                label = if (config.hasPassword) "密码（已存，留空不改）" else "密码（未设置）",
+                                modifier = Modifier.weight(1f),
+                            )
+                            VaneSecretField(
+                                value = passphrase,
+                                onValueChange = { passphrase = it },
+                                label = if (config.hasPassphrase) "快照口令（已存，留空不改）" else "快照口令（未设置）",
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = user, onValueChange = { user = it }, singleLine = true,
+                            label = { Text("用户名", style = VaneLabel) }, textStyle = VaneMono,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        VaneSecretField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = if (config.hasPassword) "密码（已存，留空不改）" else "密码（未设置）",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        VaneSecretField(
+                            value = passphrase,
+                            onValueChange = { passphrase = it },
+                            label = if (config.hasPassphrase) "快照口令（已存，留空不改）" else "快照口令（未设置）",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = device, onValueChange = { device = it }, singleLine = true,
+                            label = { Text("本机名称", style = VaneLabel) }, textStyle = VaneMono,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("自动同步", style = VaneBody, color = colors.text, modifier = Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Text("自动同步", style = VaneBody, color = colors.text)
+                    Text(
+                        if (config.configured) "改动后静默 30 秒自动上传（切换立即生效）" else "保存同步设置后生效",
+                        style = VaneCaption,
+                        color = colors.textFaint,
+                    )
+                }
                 Switch(
-                    checked = autoSync,
-                    onCheckedChange = { autoSync = it },
+                    checked = if (config.configured) config.autoSync else autoSync,
+                    enabled = state.busy == null,
+                    onCheckedChange = { next ->
+                        if (config.configured) {
+                            val savedPayload = JSONObject()
+                                .put("url", config.url)
+                                .put("remotePath", config.remotePath)
+                                .put("username", config.username)
+                                .put("deviceName", config.deviceName)
+                                .put("autoSync", next)
+                            onSave(savedPayload, "")
+                        } else {
+                            autoSync = next
+                        }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
                         checkedTrackColor = colors.ok,
@@ -927,6 +1011,13 @@ private fun SyncSection(
             }
 
             val sync = state.snapshot.sync
+            if (sync.lastSyncAt > 0L) {
+                Text(
+                    "上次同步：${formatRelativeTime(sync.lastSyncAt)}",
+                    style = VaneCaption,
+                    color = colors.textFaint,
+                )
+            }
             if (sync.message.isNotEmpty()) {
                 Text(sync.message, style = VaneCaption, color = colors.textMuted)
             }
@@ -1024,7 +1115,7 @@ private fun SyncRestoreDiffDialog(
                         )
                         if (preview.items.isNotEmpty()) {
                             LazyColumn(
-                                modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 260.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 items(preview.items) { item ->
@@ -1150,8 +1241,11 @@ private fun DevNetSection(state: VaneUiState, onRefresh: () -> Unit) {
 private fun ProxySection(state: VaneUiState, onPatchLocal: (JSONObject, String) -> Unit) {
     val colors = LocalVaneColors.current
     var port by remember(state.settings.local.mixedPort) { mutableStateOf(state.settings.local.mixedPort.toString()) }
-    var allowLan by remember(state.settings.local.allowLan) { mutableStateOf(state.settings.local.allowLan) }
-    var strictDns by remember(state.settings.local.tunStrictDns) { mutableStateOf(state.settings.local.tunStrictDns) }
+    val allowLan = state.settings.local.allowLan
+    val strictDns = state.settings.local.tunStrictDns
+    val parsedPort = port.toIntOrNull()
+    val portInvalid = port.isEmpty() || parsedPort == null || parsedPort !in 1024..65535
+    val portChanged = !portInvalid && parsedPort != state.settings.local.mixedPort
 
     VaneCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1163,21 +1257,52 @@ private fun ProxySection(state: VaneUiState, onPatchLocal: (JSONObject, String) 
                 VaneBadge("仅本机", colors.textMuted, colors.raised)
             }
 
-            OutlinedTextField(
-                value = port,
-                onValueChange = { port = it.filter { ch -> ch.isDigit() }.take(5) },
-                singleLine = true,
-                label = { Text("监听端口", style = VaneLabel) },
-                textStyle = VaneMono,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = { port = it.filter { ch -> ch.isDigit() }.take(5) },
+                    singleLine = true,
+                    label = { Text("监听端口", style = VaneLabel) },
+                    prefix = { Text("127.0.0.1:", style = VaneMono, color = colors.textFaint) },
+                    isError = portInvalid,
+                    supportingText = if (portInvalid) {
+                        { Text("端口需在 1024–65535 之间", style = VaneCaption, color = colors.danger) }
+                    } else {
+                        null
+                    },
+                    textStyle = VaneMono,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(196.dp),
+                )
+                VaneButton(
+                    text = "应用端口",
+                    variant = VaneButtonVariant.Primary,
+                    enabled = portChanged && state.busy == null,
+                    onClick = {
+                        val value = parsedPort ?: return@VaneButton
+                        onPatchLocal(JSONObject().put("mixedPort", value), "监听端口")
+                    },
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("允许局域网设备连接", style = VaneBody, color = colors.text, modifier = Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Text("允许局域网设备连接", style = VaneBody, color = colors.text)
+                    Text("切换立即生效", style = VaneCaption, color = colors.textFaint)
+                }
                 Switch(
                     checked = allowLan,
-                    onCheckedChange = { allowLan = it },
+                    onCheckedChange = { next ->
+                        onPatchLocal(
+                            JSONObject().put("allowLan", next),
+                            if (next) "已允许局域网设备连接" else "已关闭局域网代理",
+                        )
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
                         checkedTrackColor = colors.ok,
@@ -1190,11 +1315,16 @@ private fun ProxySection(state: VaneUiState, onPatchLocal: (JSONObject, String) 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("TUN 严格 DNS 劫持", style = VaneBody, color = colors.text)
-                    Text("关闭时跳过系统 53 端口嗅探兼容部分定制网络", style = VaneCaption, color = colors.textFaint)
+                    Text("关闭时跳过系统 53 端口嗅探兼容部分定制网络（切换立即生效）", style = VaneCaption, color = colors.textFaint)
                 }
                 Switch(
                     checked = strictDns,
-                    onCheckedChange = { strictDns = it },
+                    onCheckedChange = { next ->
+                        onPatchLocal(
+                            JSONObject().put("tunStrictDns", next),
+                            if (next) "已开启严格 DNS 劫持" else "已关闭严格 DNS 劫持",
+                        )
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
                         checkedTrackColor = colors.ok,
@@ -1203,19 +1333,6 @@ private fun ProxySection(state: VaneUiState, onPatchLocal: (JSONObject, String) 
                     ),
                 )
             }
-
-            VaneButton(
-                text = "保存本地代理",
-                variant = VaneButtonVariant.Primary,
-                onClick = {
-                    val value = port.toIntOrNull() ?: 0
-                    val body = JSONObject()
-                        .put("mixedPort", value)
-                        .put("allowLan", allowLan)
-                        .put("tunStrictDns", strictDns)
-                    onPatchLocal(body, "本地代理")
-                },
-            )
         }
     }
 }
@@ -1229,13 +1346,9 @@ private fun GeneralSection(
     onPatchShared: (JSONObject, String) -> Unit,
 ) {
     val colors = LocalVaneColors.current
-    var themeOverride by remember(state.settings.local.themeOverride) {
-        mutableStateOf(state.settings.local.themeOverride)
-    }
-    var sharedTheme by remember(state.settings.general.theme) {
-        mutableStateOf(state.settings.general.theme.ifEmpty { "system" })
-    }
-    var logLevel by remember(state.settings.general.logLevel) { mutableStateOf(state.settings.general.logLevel) }
+    val themeOverride = state.settings.local.themeOverride
+    val sharedTheme = state.settings.general.theme.ifEmpty { "system" }
+    val logLevel = state.settings.general.logLevel
     var concurrency by remember(state.settings.general.speedTestConcurrency) {
         mutableStateOf(state.settings.general.speedTestConcurrency.toString())
     }
@@ -1253,7 +1366,6 @@ private fun GeneralSection(
                 selected = themeOverride,
                 options = listOf("" to "随云端", "system" to "系统", "dark" to "深色", "light" to "浅色"),
                 onSelect = { value ->
-                    themeOverride = value
                     onPatchLocal(JSONObject().put("themeOverride", value), "本机主题")
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -1273,7 +1385,6 @@ private fun GeneralSection(
                 selected = sharedTheme,
                 options = listOf("system" to "跟随系统", "dark" to "深色", "light" to "浅色"),
                 onSelect = { value ->
-                    sharedTheme = value
                     onPatchShared(JSONObject().put("theme", value), "默认主题")
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -1284,11 +1395,15 @@ private fun GeneralSection(
                 selected = logLevel,
                 options = listOf("debug" to "debug", "info" to "info", "warning" to "warn", "error" to "error"),
                 onSelect = { level ->
-                    logLevel = level
                     onPatchShared(JSONObject().put("logLevel", level), "日志级别")
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            val concValue = concurrency.toIntOrNull()
+            val concInvalid = concValue == null || concValue !in 1..64
+            val intervalValue = intervalSec.toIntOrNull()
+            val intervalInvalid = intervalValue == null || intervalValue !in 5..3600
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -1296,26 +1411,41 @@ private fun GeneralSection(
                     onValueChange = { concurrency = it.filter { ch -> ch.isDigit() }.take(2) },
                     singleLine = true,
                     label = { Text("测速并发数", style = VaneLabel) },
+                    suffix = { Text("并发", style = VaneCaption, color = colors.textFaint) },
+                    isError = concInvalid,
+                    supportingText = if (concInvalid) {
+                        { Text("范围 1–64", style = VaneCaption, color = colors.danger) }
+                    } else {
+                        null
+                    },
                     textStyle = VaneMono,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(0.85f),
                 )
                 OutlinedTextField(
                     value = intervalSec,
                     onValueChange = { intervalSec = it.filter { ch -> ch.isDigit() }.take(4) },
                     singleLine = true,
-                    label = { Text("测速间隔(秒)", style = VaneLabel) },
+                    label = { Text("测速间隔", style = VaneLabel) },
+                    suffix = { Text("秒", style = VaneCaption, color = colors.textFaint) },
+                    isError = intervalInvalid,
+                    supportingText = if (intervalInvalid) {
+                        { Text("范围 5–3600", style = VaneCaption, color = colors.danger) }
+                    } else {
+                        null
+                    },
                     textStyle = VaneMono,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1.15f),
                 )
             }
             VaneButton(
                 text = "保存测速偏好",
                 variant = VaneButtonVariant.Primary,
+                enabled = !concInvalid && !intervalInvalid && state.busy == null,
                 onClick = {
-                    val conc = concurrency.toIntOrNull() ?: 4
-                    val interval = intervalSec.toIntOrNull() ?: 300
+                    val conc = concValue ?: return@VaneButton
+                    val interval = intervalValue ?: return@VaneButton
                     onPatchShared(
                         JSONObject()
                             .put("speedTestConcurrency", conc)

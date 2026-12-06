@@ -61,7 +61,8 @@ class VaneTileService : TileService() {
             VpnService.prepare(this)
         } catch (error: Throwable) {
             Log.e(Tag, "cannot read the VPN consent state", error)
-            null
+            openConsentFlow()
+            return
         }
 
         if (consent == null) {

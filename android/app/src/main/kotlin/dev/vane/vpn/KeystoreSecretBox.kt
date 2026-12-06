@@ -1,9 +1,12 @@
 package dev.vane.vpn
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Log
 import java.security.KeyStore
+import java.security.KeyStoreException
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -52,24 +55,36 @@ internal object KeystoreSecretBox {
             return null
         }
         return try {
-            val cipher = Cipher.getInstance(transformation())
-            cipher.init(Cipher.ENCRYPT_MODE, key())
-            val iv = cipher.iv
-            if (iv == null || iv.size != IvLength) {
-                // Some devices have returned a different IV length; the format has one
-                // slot for it, so a longer one would be written and misread later.
-                Log.e(Tag, "the Keystore produced a ${iv?.size ?: 0}-byte IV")
-                return null
-            }
-            val sealed = cipher.doFinal(plain)
-            ByteArray(1 + IvLength + sealed.size).also { out ->
-                out[0] = FormatVersion
-                iv.copyInto(out, destinationOffset = 1)
-                sealed.copyInto(out, destinationOffset = 1 + IvLength)
-            }
+            sealWithKey(plain, key())
+        } catch (error: KeyPermanentlyInvalidatedException) {
+            Log.w(Tag, "keystore key permanently invalidated, recreating", error)
+            deleteAlias()
+            runCatching { sealWithKey(plain, key()) }.getOrNull()
+        } catch (error: UnrecoverableKeyException) {
+            Log.w(Tag, "keystore key unrecoverable, recreating", error)
+            deleteAlias()
+            runCatching { sealWithKey(plain, key()) }.getOrNull()
         } catch (error: Throwable) {
             Log.e(Tag, "could not seal a secret", error)
             null
+        }
+    }
+
+    private fun sealWithKey(plain: ByteArray, secretKey: SecretKey): ByteArray? {
+        val cipher = Cipher.getInstance(transformation())
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val iv = cipher.iv
+        if (iv == null || iv.size != IvLength) {
+            // Some devices have returned a different IV length; the format has one
+            // slot for it, so a longer one would be written and misread later.
+            Log.e(Tag, "the Keystore produced a ${iv?.size ?: 0}-byte IV")
+            return null
+        }
+        val sealed = cipher.doFinal(plain)
+        return ByteArray(1 + IvLength + sealed.size).also { out ->
+            out[0] = FormatVersion
+            iv.copyInto(out, destinationOffset = 1)
+            sealed.copyInto(out, destinationOffset = 1 + IvLength)
         }
     }
 
@@ -96,11 +111,28 @@ internal object KeystoreSecretBox {
             val crypto = Cipher.getInstance(transformation())
             crypto.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TagBits, iv))
             crypto.doFinal(sealed)
+        } catch (error: KeyPermanentlyInvalidatedException) {
+            Log.w(Tag, "keystore key permanently invalidated during unprotect, deleting", error)
+            deleteAlias()
+            null
+        } catch (error: UnrecoverableKeyException) {
+            Log.w(Tag, "keystore key unrecoverable during unprotect, deleting", error)
+            deleteAlias()
+            null
         } catch (error: Throwable) {
             // A wrong key, a tampered blob and a re-installed app all land here, and all
             // of them mean the same thing to the caller: there is nothing readable.
             Log.e(Tag, "could not open a secret", error)
             null
+        }
+    }
+
+    private fun deleteAlias() {
+        runCatching {
+            val store = KeyStore.getInstance(KeystoreProvider).apply { load(null) }
+            if (store.containsAlias(Alias)) {
+                store.deleteEntry(Alias)
+            }
         }
     }
 
@@ -117,7 +149,15 @@ internal object KeystoreSecretBox {
      */
     private fun key(): SecretKey {
         val store = KeyStore.getInstance(KeystoreProvider).apply { load(null) }
-        (store.getEntry(Alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        try {
+            (store.getEntry(Alias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        } catch (error: UnrecoverableKeyException) {
+            Log.w(Tag, "unrecoverable keystore entry, regenerating", error)
+            runCatching { store.deleteEntry(Alias) }
+        } catch (error: KeyStoreException) {
+            Log.w(Tag, "corrupt keystore entry, regenerating", error)
+            runCatching { store.deleteEntry(Alias) }
+        }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KeystoreProvider)
         generator.init(

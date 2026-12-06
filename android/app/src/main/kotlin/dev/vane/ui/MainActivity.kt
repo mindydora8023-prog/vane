@@ -50,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -430,7 +431,7 @@ private fun TopBar(
 
         Spacer(Modifier.weight(1f))
 
-        if (state.tunnelActive) {
+        if (state.tunnelActive && (!compact || (state.coreReady && state.busy == null))) {
             TopBarRateReadout(tickFlow)
             Spacer(Modifier.width(8.dp))
         }
@@ -452,6 +453,9 @@ private fun TopBarRateReadout(tickFlow: StateFlow<VaneTickState>) {
         "↓${formatRate(last?.downBps ?: 0)}  ↑${formatRate(last?.upBps ?: 0)}",
         style = VaneMono.copy(fontSize = 10.5.sp),
         color = colors.textMuted,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Clip,
     )
 }
 
@@ -626,9 +630,10 @@ private fun TabBar(
 private fun Toast(state: VaneUiState, viewModel: VaneViewModel, compact: Boolean) {
     val message = state.toast ?: return
     val colors = LocalVaneColors.current
+    val actionLabel = state.toastActionLabel
 
-    LaunchedEffect(message) {
-        delay(3200)
+    LaunchedEffect(state.toastId, message) {
+        delay(if (actionLabel != null) 5200 else 3200)
         viewModel.clearToast()
     }
 
@@ -649,10 +654,24 @@ private fun Toast(state: VaneUiState, viewModel: VaneViewModel, compact: Boolean
                 .clickable { viewModel.clearToast() }
                 .padding(horizontal = 13.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(Modifier.size(6.dp).background(accent, CircleShape))
-            Spacer(Modifier.width(8.dp))
-            Text(message, style = VaneLabel, color = colors.text)
+            Text(message, style = VaneLabel, color = colors.text, modifier = Modifier.weight(1f, fill = false))
+            if (actionLabel != null) {
+                val pillShape = RoundedCornerShape(6.dp)
+                Text(
+                    text = actionLabel,
+                    style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.accent,
+                    modifier = Modifier
+                        .clip(pillShape)
+                        .background(colors.accentSoft, pillShape)
+                        .border(1.dp, colors.accent.copy(alpha = 0.35f), pillShape)
+                        .clickable { viewModel.triggerToastAction() }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
         }
     }
 }
