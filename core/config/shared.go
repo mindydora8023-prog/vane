@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -370,6 +371,14 @@ func (c *SharedConfig) Validate() error {
 		if p.ID == "" {
 			return fmt.Errorf("config: provider %d has no id", i)
 		}
+		switch p.Kind {
+		case "", ProviderSubscription, ProviderInline, ProviderFile:
+		default:
+			return fmt.Errorf("config: provider %q has unknown kind %q", p.ID, p.Kind)
+		}
+		if err := validatePlainFileName(p.FileName, "provider", p.ID); err != nil {
+			return err
+		}
 		if seenProviders[p.ID] {
 			return fmt.Errorf("config: duplicate provider id %q", p.ID)
 		}
@@ -443,6 +452,9 @@ func (c *SharedConfig) Validate() error {
 		if rs.ID == "" {
 			return fmt.Errorf("config: rule set %d has no id", i)
 		}
+		if err := validatePlainFileName(rs.FileName, "rule set", rs.ID); err != nil {
+			return err
+		}
 		if rs.GroupID != "" && !groupIDs[rs.GroupID] {
 			return fmt.Errorf("config: rule set %q belongs to unknown group %q", rs.ID, rs.GroupID)
 		}
@@ -452,6 +464,16 @@ func (c *SharedConfig) Validate() error {
 		// The provider was deleted while its routing was in use. Fall back
 		// rather than refuse the whole config.
 		c.ImportedRoutingProviderID = ""
+	}
+	return nil
+}
+
+func validatePlainFileName(name, kind, id string) error {
+	if name == "" {
+		return nil
+	}
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) || filepath.Base(name) != name {
+		return fmt.Errorf("config: %s %q has invalid fileName %q", kind, id, name)
 	}
 	return nil
 }

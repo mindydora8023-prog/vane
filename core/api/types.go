@@ -787,6 +787,7 @@ type SharedSettingsPatch struct {
 	SpeedTestConcurrency *int    `json:"speedTestConcurrency,omitempty"`
 	LogLevel             *string `json:"logLevel,omitempty"`
 	Theme                *string `json:"theme,omitempty"`
+	Language             *string `json:"language,omitempty"`
 }
 
 // ErrorResponse is what a failed request returns, so the UI can show the reason

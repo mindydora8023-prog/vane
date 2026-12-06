@@ -105,6 +105,10 @@ func TestRedactValueMasksSecretsInsideStrings(t *testing.T) {
 			input:   "GET https://sub.example.com/api?token=" + queryToken + "&name=x failed",
 			secrets: []string{queryToken},
 		},
+		"a token in a URL path": {
+			input:   "failed to fetch https://sub.example.com/sub/" + queryToken + "-secret",
+			secrets: []string{queryToken},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

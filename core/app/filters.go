@@ -216,6 +216,7 @@ func (a *App) SetRouteFilters(groupID string, req api.RouteFilterRequest) error 
 	}); err != nil {
 		return err
 	}
+	a.scheduleAutoSync()
 	if err := a.reloadBackground(); err != nil {
 		return err
 	}

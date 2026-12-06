@@ -321,6 +321,7 @@ type tunConfig struct {
 	FileDescriptor int      `yaml:"file-descriptor,omitempty"`
 	MTU            uint32   `yaml:"mtu,omitempty"`
 	Inet4Address   []string `yaml:"inet4-address,omitempty"`
+	Inet6Address   []string `yaml:"inet6-address,omitempty"`
 	// RouteExcludeAddress keeps the TUN device away from the machine's own network.
 	// Without it, the LAN and a tailnet are routed into the tunnel: the printer stops
 	// answering and the SSH session through the tailnet drops.
@@ -520,6 +521,7 @@ func Compile(in CompileInput) (*CompileResult, error) {
 			FileDescriptor:      in.TUNFileDescriptor,
 			MTU:                 9000,
 			Inet4Address:        []string{"172.19.0.1/30"},
+			Inet6Address:        []string{"fdfe:dcba:9876::1/126"},
 			// Both transports, for the same reason as on Windows: a resolver reached
 			// over TCP would otherwise answer from the phone's own network.
 			DNSHijack: []string{"any:53", "tcp://any:53"},
@@ -1093,6 +1095,9 @@ func enabledProviders(in CompileInput) (map[string]any, []string, error) {
 		if !p.Enabled || p.FileName == "" {
 			continue
 		}
+		if p.FileName == "." || p.FileName == ".." || strings.ContainsAny(p.FileName, `/\`) || filepath.Base(p.FileName) != p.FileName {
+			return nil, nil, fmt.Errorf("routes: provider %s has invalid fileName %q", p.Name, p.FileName)
+		}
 		if in.ProvidersDir != "" {
 			src := filepath.Join(in.ProvidersDir, p.FileName)
 			if _, statErr := os.Stat(src); statErr == nil {
@@ -1267,8 +1272,24 @@ func applyImportedRouting(in CompileInput, cfg *runtimeConfig) string {
 	if spec.FileName == "" {
 		return fmt.Sprintf("订阅自带路由：%s 还没有下载内容，已退回 Vane 的路由。", spec.Name)
 	}
+	if spec.FileName == "." || spec.FileName == ".." || strings.ContainsAny(spec.FileName, `/\`) || filepath.Base(spec.FileName) != spec.FileName {
+		return fmt.Sprintf("订阅自带路由：%s 文件名无效，已退回 Vane 的路由。", spec.Name)
+	}
 
-	body, err := os.ReadFile(filepath.Join(in.WorkDir, "providers", spec.FileName))
+	dst := filepath.Join(in.WorkDir, "providers", spec.FileName)
+	if in.ProvidersDir != "" {
+		src := filepath.Join(in.ProvidersDir, spec.FileName)
+		if _, statErr := os.Stat(src); statErr == nil {
+			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+				return fmt.Sprintf("订阅自带路由：准备 %s 失败，已退回 Vane 的路由。", spec.Name)
+			}
+			if err := copyFile(src, dst); err != nil {
+				return fmt.Sprintf("订阅自带路由：同步 %s 失败，已退回 Vane 的路由。", spec.Name)
+			}
+		}
+	}
+
+	body, err := os.ReadFile(dst)
 	if err != nil {
 		return fmt.Sprintf("订阅自带路由：读取 %s 失败，已退回 Vane 的路由。", spec.Name)
 	}

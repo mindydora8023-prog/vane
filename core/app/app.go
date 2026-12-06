@@ -32,6 +32,7 @@ import (
 	"github.com/vane-proxy/vane/core/probe"
 	"github.com/vane-proxy/vane/core/provider"
 	"github.com/vane-proxy/vane/core/routes"
+	"github.com/vane-proxy/vane/core/ruleset"
 	"github.com/vane-proxy/vane/core/runtimeinfo"
 	"github.com/vane-proxy/vane/core/service"
 	vanesync "github.com/vane-proxy/vane/core/sync"
@@ -104,7 +105,8 @@ type App struct {
 	// workDir is the engine's directory inside the data directory.
 	workDir string
 
-	mu sync.RWMutex
+	lifecycleMu sync.Mutex
+	mu          sync.RWMutex
 	// controller is the running engine's client, nil when it is not running.
 	controller *engine.Controller
 	// activeDriver owns the running engine, or nil when a.driver does. A TUN run is
@@ -318,7 +320,8 @@ func (a *App) Start(ctx context.Context) error {
 	// LAN-only overlay and says so.
 	a.startPhase2(ctx)
 
-	if err := a.startEngine(ctx); err != nil {
+	a.lifecycleMu.Lock()
+	if err := a.startEngineLocked(ctx); err != nil {
 		// A failed engine start is not fatal: the API still serves, so the UI can
 		// show why and let the user fix it.
 		a.setEngineErr(err)
@@ -328,13 +331,14 @@ func (a *App) Start(ctx context.Context) error {
 		// started; if the user persisted system-proxy takeover, re-apply it once
 		// the local mixed port is actually listening.
 		local := a.store.Local()
-		if !a.isAndroid() && !a.opts.NoSystemProxy &&
+		if !a.shuttingDown.Load() && !a.isAndroid() && !a.opts.NoSystemProxy &&
 			local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverSystemProxy {
 			if err := a.proxy.Enable(nil); err != nil {
 				a.opts.Log.Printf("enable system proxy on start: %v", err)
 			}
 		}
 	}
+	a.lifecycleMu.Unlock()
 
 	// runtime.json is written by PublishRuntime, once the API server has bound its
 	// port. Writing it here with a port that had merely been chosen would leave a
@@ -406,6 +410,15 @@ func (a *App) PublishRuntime(apiAddr, token string) error {
 // startEngine compiles the config and starts the engine, and keeps the controller
 // it needs to talk to it.
 func (a *App) startEngine(ctx context.Context) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	return a.startEngineLocked(ctx)
+}
+
+func (a *App) startEngineLocked(ctx context.Context) error {
+	if a.shuttingDown.Load() {
+		return errors.New("app: shutting down")
+	}
 	controllerAddr, err := engine.PickFreeLoopbackAddr()
 	if err != nil {
 		return err
@@ -487,7 +500,11 @@ func (a *App) startEngine(ctx context.Context) error {
 	a.activeDriver = driver
 	a.compileResult = res
 	a.engineErr = ""
+	a.lastSampleAt = time.Time{}
+	a.lastUp = 0
+	a.lastDown = 0
 	a.mu.Unlock()
+	a.mon.ResetRun()
 
 	// The engine lost its node names on a restart, so they are read back, and
 	// route selectors are reconciled against shared.json's Policy so stale
@@ -606,8 +623,9 @@ func (a *App) tick(now time.Time) {
 			cancel()
 			// The engine stopped answering. That is the state the status light is
 			// for, so it is recorded rather than logged and forgotten.
-			a.setEngineErr(err)
-			a.broadcastSnapshot()
+			if a.setEngineErr(err) {
+				a.broadcastSnapshot()
+			}
 			return
 		}
 		routeStats := a.routeStats(proxies)
@@ -648,22 +666,30 @@ func (a *App) tick(now time.Time) {
 			// difference since the last reading. A closing connection takes its
 			// bytes out of the sum, which is why a negative difference reads as
 			// zero rather than as negative traffic.
-			elapsed := now.Sub(a.lastSampleAt)
-			if !a.lastSampleAt.IsZero() {
-				upBps = rate(a.lastUp, conn.UploadTotal, elapsed)
-				downBps = rate(a.lastDown, conn.DownloadTotal, elapsed)
+			a.mu.Lock()
+			sameRun := a.controller == controller
+			prevSampleAt := a.lastSampleAt
+			prevUp := a.lastUp
+			prevDown := a.lastDown
+			if sameRun {
+				a.lastSampleAt = now
+				a.lastUp = conn.UploadTotal
+				a.lastDown = conn.DownloadTotal
+			}
+			a.mu.Unlock()
+			if sameRun && !prevSampleAt.IsZero() {
+				elapsed := now.Sub(prevSampleAt)
+				upBps = rate(prevUp, conn.UploadTotal, elapsed)
+				downBps = rate(prevDown, conn.DownloadTotal, elapsed)
 				a.mon.AddTraffic(
-					maxInt64(0, conn.UploadTotal-a.lastUp),
-					maxInt64(0, conn.DownloadTotal-a.lastDown),
+					maxInt64(0, conn.UploadTotal-prevUp),
+					maxInt64(0, conn.DownloadTotal-prevDown),
 				)
 			}
-			a.lastSampleAt = now
-			a.lastUp = conn.UploadTotal
-			a.lastDown = conn.DownloadTotal
 		}
-		a.mu.Lock()
-		a.engineErr = ""
-		a.mu.Unlock()
+		if a.setEngineErr(nil) {
+			a.broadcastSnapshot()
+		}
 	}
 
 	a.mon.SetActive(conns)
@@ -1145,12 +1171,19 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	}
 
 	// The external rule sets belonging to this group.
+	rsMetas, _ := ruleset.LoadMeta(a.opts.DataDir)
 	for _, rs := range a.store.Shared().RuleSets {
 		if rs.GroupID != g.ID {
 			continue
 		}
+		meta := rsMetas[rs.ID]
+		var updatedAt int64
+		if !meta.UpdatedAt.IsZero() {
+			updatedAt = meta.UpdatedAt.UnixMilli()
+		}
 		view.RuleSets = append(view.RuleSets, api.RuleSetView{
 			ID: rs.ID, Name: rs.Name, GroupID: rs.GroupID, Enabled: rs.Enabled, URL: rs.URL,
+			RuleCount: meta.RuleCount, Skipped: meta.Skipped, UpdatedAt: updatedAt, LastError: meta.LastError,
 		})
 	}
 
@@ -1299,6 +1332,12 @@ func (a *App) currentDriver() engine.Driver {
 
 // stopActiveEngine stops whichever driver owns the engine and forgets the handshake.
 func (a *App) stopActiveEngine(ctx context.Context) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	return a.stopActiveEngineLocked(ctx)
+}
+
+func (a *App) stopActiveEngineLocked(ctx context.Context) error {
 	a.mu.RLock()
 	driver := a.activeDriver
 	if driver == nil {
@@ -1324,7 +1363,11 @@ func (a *App) stopActiveEngine(ctx context.Context) error {
 	a.controllerSecret = ""
 	a.activeDriver = nil
 	a.logStreamCancel = nil
+	a.lastSampleAt = time.Time{}
+	a.lastUp = 0
+	a.lastDown = 0
 	a.mu.Unlock()
+	a.mon.ResetRun()
 	return nil
 }
 
@@ -1341,6 +1384,12 @@ func (a *App) stopActiveEngine(ctx context.Context) error {
 //  3. the system proxy is released only after the TUN engine is up, and re-acquired only
 //     when the system proxy is the method being entered.
 func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.shuttingDown.Load() {
+		return errors.New("app: shutting down")
+	}
+
 	prevLocal := a.store.Local()
 	targetMethod := method
 	if targetMethod == "" {
@@ -1364,7 +1413,7 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 	nextUseService := a.useServiceDriver(nextLocal)
 
 	if prevUseService != nextUseService {
-		return a.switchTakeoverDriver(enabled, prevLocal, nextLocal)
+		return a.switchTakeoverDriverLocked(enabled, prevLocal, nextLocal)
 	}
 
 	if err := a.store.UpdateLocal(func(c *config.LocalConfig) error {
@@ -1400,19 +1449,24 @@ func (a *App) SetTakeover(enabled bool, method config.TakeoverMethod) error {
 	}
 
 	// TUN changes the compiled config, so the engine is reloaded either way.
-	if err := a.reloadBackground(); err != nil {
+	if err := a.reloadBackgroundLocked(); err != nil {
 		a.opts.Log.Printf("reload after takeover change: %v", err)
 	}
 	a.broadcastSnapshot()
 	return nil
 }
 
-// switchTakeoverDriver moves the engine between the local process and the elevated service.
+// switchTakeoverDriverLocked moves the engine between the local process and the elevated service.
+// Caller must hold a.lifecycleMu.
 //
 // Both directions are the same three steps in a different order: stop the driver that owns
 // the engine, start the one the new method wants, and only then move the system proxy. The
 // order is what keeps a failure from leaving the machine with no interception at all.
-func (a *App) switchTakeoverDriver(enabled bool, prevLocal, nextLocal config.LocalConfig) error {
+func (a *App) switchTakeoverDriverLocked(enabled bool, prevLocal, nextLocal config.LocalConfig) error {
+	if a.shuttingDown.Load() {
+		return errors.New("app: shutting down")
+	}
+
 	enteringService := a.useServiceDriver(nextLocal)
 
 	if enteringService {
@@ -1438,19 +1492,19 @@ func (a *App) switchTakeoverDriver(enabled bool, prevLocal, nextLocal config.Loc
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	if err := a.stopActiveEngine(ctx); err != nil {
+	if err := a.stopActiveEngineLocked(ctx); err != nil {
 		a.restoreTakeover(prevLocal)
 		a.broadcastSnapshot()
 		return fmt.Errorf("app: stop the engine before switching takeover: %w", err)
 	}
 
-	if err := a.startEngine(ctx); err != nil {
+	if err := a.startEngineLocked(ctx); err != nil {
 		if enteringService {
 			// The TUN engine could not come up. The previous method is restored and its
 			// engine restarted, so the machine ends where it started rather than with no
 			// proxy at all.
 			a.restoreTakeover(prevLocal)
-			rollbackErr := a.startEngine(ctx)
+			rollbackErr := a.startEngineLocked(ctx)
 			if rollbackErr != nil {
 				a.setEngineErr(rollbackErr)
 				a.opts.Log.Printf("rollback engine did not start: %v", rollbackErr)
@@ -1614,6 +1668,7 @@ func (a *App) SelectNode(groupID, target string) error {
 		}); err != nil {
 			return err
 		}
+		a.scheduleAutoSync()
 	}
 
 	a.broadcastSnapshot()
@@ -1743,6 +1798,7 @@ func (a *App) SetLock(groupID string, locked bool) (warning string, err error) {
 	}); err != nil {
 		return "", err
 	}
+	a.scheduleAutoSync()
 	if err := a.reloadBackground(); err != nil {
 		return "", err
 	}
@@ -1784,7 +1840,11 @@ func (a *App) Reorder(ids []string) error {
 	}); err != nil {
 		return err
 	}
-	return a.reloadBackground()
+	a.scheduleAutoSync()
+	if err := a.reloadBackground(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // AddRule adds a rule to a group.
@@ -1810,6 +1870,7 @@ func (a *App) AddRule(groupID, text string) (api.RuleView, error) {
 	}); err != nil {
 		return api.RuleView{}, err
 	}
+	a.scheduleAutoSync()
 	if err := a.reloadBackground(); err != nil {
 		return api.RuleView{}, err
 	}
@@ -1840,7 +1901,11 @@ func (a *App) RemoveRule(groupID, ruleID string) error {
 	}); err != nil {
 		return err
 	}
-	return a.reloadBackground()
+	a.scheduleAutoSync()
+	if err := a.reloadBackground(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // TestAddress answers where a host would go, using the same rule order the
@@ -1864,6 +1929,15 @@ func (a *App) TestAddress(host string) (api.RuleTestResult, error) {
 // reload recompiles and applies the config, keeping the controller address and
 // secret so the engine is reachable before and after.
 func (a *App) reload(ctx context.Context) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	return a.reloadLocked(ctx)
+}
+
+func (a *App) reloadLocked(ctx context.Context) error {
+	if a.shuttingDown.Load() {
+		return nil
+	}
 	shared := a.store.Shared()
 	local := a.store.Local()
 	if a.opts.MixedPort != 0 {
@@ -1879,7 +1953,11 @@ func (a *App) reload(ctx context.Context) error {
 	devnetOverlay := a.devnetOverlay
 	a.mu.RUnlock()
 	if controllerAddr == "" {
-		// Nothing running to reload; the next start compiles fresh.
+		// Nothing running to reload; keep the proxy port aligned if held and let the
+		// next start compile fresh.
+		if a.proxy != nil {
+			_ = a.proxy.SetPort(a.mixedPort())
+		}
 		return nil
 	}
 
@@ -1911,6 +1989,11 @@ func (a *App) reload(ctx context.Context) error {
 	a.mu.Lock()
 	a.compileResult = res
 	a.mu.Unlock()
+	if a.proxy != nil {
+		if err := a.proxy.SetPort(a.mixedPort()); err != nil {
+			a.opts.Log.Printf("update system proxy port: %v", err)
+		}
+	}
 	// The reload may have introduced a provider the engine has never reported nodes
 	// for, so the map is rebuilt from the engine rather than left describing the
 	// providers that existed at startup. Without this a newly added subscription
@@ -1947,17 +2030,23 @@ func (a *App) tunFileDescriptor() int {
 // A failure is not rolled back: the caller's descriptor may already be owned by the
 // engine, and pretending the old state survived would be worse than reporting it.
 func (a *App) RestartEngine(ctx context.Context) error {
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.shuttingDown.Load() {
+		return errors.New("app: shutting down")
+	}
+
 	a.mu.RLock()
 	controller := a.controller
 	a.mu.RUnlock()
 
 	if controller != nil {
-		if err := a.stopActiveEngine(ctx); err != nil {
+		if err := a.stopActiveEngineLocked(ctx); err != nil {
 			return fmt.Errorf("app: stop the engine for a restart: %w", err)
 		}
 	}
 
-	if err := a.startEngine(ctx); err != nil {
+	if err := a.startEngineLocked(ctx); err != nil {
 		a.setEngineErr(err)
 		return err
 	}
@@ -1976,18 +2065,20 @@ func (a *App) mixedPort() int {
 // MixedPort is the port this run uses, for a banner or a client.
 func (a *App) MixedPort() int { return a.mixedPort() }
 
-// setEngineErr records why the engine is not answering.
-func (a *App) setEngineErr(err error) {
+// setEngineErr records why the engine is not answering and reports whether it changed.
+func (a *App) setEngineErr(err error) bool {
+	next := ""
+	if err != nil {
+		// Scrubbed here rather than at each caller: this field is what the snapshot, the log
+		// buffer and the MCP bridge all read, and a tailnet credential that reached it once
+		// would reach all three.
+		next = a.redactTailnet(err.Error())
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if err == nil {
-		a.engineErr = ""
-		return
-	}
-	// Scrubbed here rather than at each caller: this field is what the snapshot, the log
-	// buffer and the MCP bridge all read, and a tailnet credential that reached it once
-	// would reach all three.
-	a.engineErr = a.redactTailnet(err.Error())
+	changed := a.engineErr != next
+	a.engineErr = next
+	return changed
 }
 
 // Controller is the running engine's client, for the parts of the API that need
@@ -2024,6 +2115,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 		// A pending automatic sync is cancelled before anything else: it would write to
 		// a data directory that is being torn down.
 		a.stopAutoSync()
+
+		a.lifecycleMu.Lock()
+		defer a.lifecycleMu.Unlock()
 
 		// The system proxy goes back before the engine stops, so nothing is left
 		// pointing at a port that is closing.
@@ -2157,8 +2251,9 @@ func (a *App) logStreamLoop(ctx context.Context, controller *engine.Controller) 
 			}
 			now := time.Now()
 			if entry.Payload != "" {
-				a.mon.PushLog(now, entry.Type, entry.Payload)
-				if rec, ok := monitor.ParseMihomoConnLog(entry.Payload); ok {
+				payload := a.redactTailnet(entry.Payload)
+				a.mon.PushLog(now, entry.Type, payload)
+				if rec, ok := monitor.ParseMihomoConnLog(payload); ok {
 					a.mon.RecordLogConnection(now, rec)
 				}
 			}

@@ -26,10 +26,8 @@ func (s *Server) handleProbeSpeed(w http.ResponseWriter, r *http.Request) {
 	var req SpeedProbeRequest
 	// An empty body means "every proxy group", which is the useful default for a button
 	// that says "test everything".
-	if r.ContentLength > 0 {
-		if !decode(w, r, &req) {
-			return
-		}
+	if _, ok := decodeOptional(w, r, &req); !ok {
+		return
 	}
 
 	ctx, cancel := requestContext(r)
@@ -82,10 +80,8 @@ func (s *Server) handleProbeExitBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ExitBatchRequest
-	if r.ContentLength > 0 {
-		if !decode(w, r, &req) {
-			return
-		}
+	if _, ok := decodeOptional(w, r, &req); !ok {
+		return
 	}
 	ctx, cancel := requestContext(r)
 	defer cancel()
@@ -161,6 +157,10 @@ func (s *Server) handleAppRuleByProcess(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	process := strings.TrimPrefix(r.URL.Path, "/v1/app-rules/")
+	if strings.Contains(process, "/") {
+		writeError(w, http.StatusNotFound, "no such app rule")
+		return
+	}
 	process = strings.TrimSpace(process)
 	if process == "" {
 		writeError(w, http.StatusBadRequest, "no process named")

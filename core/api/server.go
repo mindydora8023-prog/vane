@@ -11,6 +11,7 @@ package api
 // subscription the user added, which is a deliberate act.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,6 +75,8 @@ type App interface {
 	Reload() error
 	// BroadcastSnapshot pushes the new state to every connected UI.
 	BroadcastSnapshot()
+	// ScheduleAutoSync arms debounced WebDAV auto-sync after a user shared-config mutation.
+	ScheduleAutoSync()
 
 	// --- Phase 2A ------------------------------------------------------------
 	// ProbeSpeed measures the nodes of one group, or of every proxy group.
@@ -274,7 +277,7 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 				token = after
 			}
 		}
-		if token == "" {
+		if token == "" && r.URL.Path == "/v1/events" {
 			token = r.URL.Query().Get("token")
 		}
 		if !constantTimeEqual(token, s.token) {
@@ -327,6 +330,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+
+	const pongWait = 65 * time.Second
+	conn.SetReadLimit(4096)
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
 
 	events, unsubscribe := s.app.Subscribe()
 	defer unsubscribe()
@@ -435,7 +445,7 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRouteByID(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/routes/")
 	parts := strings.Split(rest, "/")
-	if len(parts) < 1 || parts[0] == "" {
+	if len(parts) > 2 || parts[0] == "" || (len(parts) == 2 && parts[1] == "") {
 		writeError(w, http.StatusNotFound, "no route group named")
 		return
 	}
@@ -591,7 +601,7 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/rules/")
 	parts := strings.Split(rest, "/")
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		writeError(w, http.StatusNotFound, "want /v1/rules/{group}/{rule}")
 		return
 	}
@@ -713,6 +723,10 @@ func (s *Server) handleConnectionByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/v1/connections/")
+	if strings.Contains(id, "/") {
+		writeError(w, http.StatusNotFound, "no such connection")
+		return
+	}
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "no connection id")
 		return
@@ -758,6 +772,7 @@ func (s *Server) handleSettingsByScope(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := strings.TrimPrefix(r.URL.Path, "/v1/settings/")
+	needsReload := false
 	switch scope {
 	case "local":
 		var patch LocalSettingsPatch
@@ -768,6 +783,7 @@ func (s *Server) handleSettingsByScope(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		needsReload = patch.MixedPort != nil || patch.AllowLan != nil || patch.TUNStrictDNS != nil
 	case "shared":
 		var patch SharedSettingsPatch
 		if !decode(w, r, &patch) {
@@ -777,9 +793,24 @@ func (s *Server) handleSettingsByScope(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		needsReload = patch.SpeedTestIntervalSec != nil || patch.LogLevel != nil
 	default:
 		writeError(w, http.StatusNotFound, "unknown settings scope")
 		return
+	}
+	if needsReload {
+		if err := s.reloadAfterChange(); err != nil {
+			s.app.BroadcastSnapshot()
+			if scope == "shared" {
+				s.app.ScheduleAutoSync()
+			}
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+	}
+	s.app.BroadcastSnapshot()
+	if scope == "shared" {
+		s.app.ScheduleAutoSync()
 	}
 	writeJSON(w, settingsView(s.app))
 }
@@ -843,4 +874,26 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 		return false
 	}
 	return true
+}
+
+// decodeOptional reads an optional JSON body (supporting chunked requests whose
+// ContentLength is -1) and reports whether a non-empty body was present.
+func decodeOptional(w http.ResponseWriter, r *http.Request, v any) (hasBody bool, ok bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "could not read the body")
+		return false, false
+	}
+	if len(body) > maxBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "the body is too large")
+		return false, false
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return false, true
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false, false
+	}
+	return true, true
 }

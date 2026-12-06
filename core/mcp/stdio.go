@@ -294,10 +294,16 @@ func (c *HTTPToolCaller) Call(ctx context.Context, tool string, args map[string]
 		Error  string `json:"error"`
 	}
 	if err := json.Unmarshal(payload, &reply); err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("mcp: core returned HTTP %s", resp.Status)
+		}
 		return nil, fmt.Errorf("mcp: the core answered with something that is not JSON")
 	}
 	if reply.Error != "" {
 		return nil, errors.New(reply.Error)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("mcp: core returned HTTP %s", resp.Status)
 	}
 	return reply.Result, nil
 }

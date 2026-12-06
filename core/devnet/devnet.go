@@ -300,6 +300,12 @@ func Build(env Env, opts Options) Overlay {
 			addExclude(entry)
 			continue
 		}
+		if prefix, ok := hostPrefix(entry); ok {
+			addIPRule(prefix)
+			addBypass(prefix)
+			addExclude(prefix)
+			continue
+		}
 		domain := strings.TrimPrefix(entry, ".")
 		addRule("DOMAIN-SUFFIX," + domain + ",DIRECT")
 		addBypass("." + domain)

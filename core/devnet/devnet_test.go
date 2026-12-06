@@ -403,3 +403,13 @@ func containsRule(rules []Rule, want string) bool {
 	}
 	return false
 }
+
+func TestBuildBareExtraIPBecomesIPCIDR(t *testing.T) {
+	overlay := Build(Env{}, Options{Extra: []string{"10.0.0.5"}})
+	if !containsRule(overlay.Rules, "IP-CIDR,10.0.0.5/32,DIRECT,no-resolve") {
+		t.Fatalf("bare IP did not produce IP-CIDR rule: %+v", overlay.Rules)
+	}
+	if containsRule(overlay.Rules, "DOMAIN-SUFFIX,10.0.0.5,DIRECT") {
+		t.Fatalf("bare IP mistakenly produced DOMAIN-SUFFIX rule: %+v", overlay.Rules)
+	}
+}

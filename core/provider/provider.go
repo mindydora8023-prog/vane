@@ -485,7 +485,7 @@ func fetchWithTimeoutContext(ctx context.Context, rawURL, proxyAddr string, time
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, Usage{}, fmt.Errorf("provider: download: %w", err)
+		return nil, Usage{}, redactFetchError("provider: download", err)
 	}
 	defer resp.Body.Close()
 
@@ -672,4 +672,21 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// redactFetchError formats a download error without leaking query tokens, userinfo,
+// or secret path segments from a wrapped *url.Error.
+func redactFetchError(prefix string, err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		target := ""
+		if parsed, parseErr := url.Parse(ue.URL); parseErr == nil && parsed.Host != "" {
+			target = parsed.Scheme + "://" + parsed.Host
+		}
+		if target != "" {
+			return fmt.Errorf("%s: %s %s: %w", prefix, ue.Op, target, ue.Err)
+		}
+		return fmt.Errorf("%s: %s: %w", prefix, ue.Op, ue.Err)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }

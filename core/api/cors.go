@@ -12,8 +12,8 @@ package api
 // page cannot even read a 401.
 
 import (
-	"net"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -54,15 +54,12 @@ func IsAllowedOrigin(origin string) bool {
 			continue
 		}
 		port := rest[1:]
-		if port == "" {
+		if !allDigits(port) {
 			continue
 		}
-		if _, err := net.LookupPort("tcp", port); err != nil {
-			// LookupPort accepts a service name too, which is not what an origin
-			// carries; require digits.
-			if !allDigits(port) {
-				continue
-			}
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			continue
 		}
 		return true
 	}

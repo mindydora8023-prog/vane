@@ -396,10 +396,13 @@ func (a *App) hydrateSyncedAssets(ctx context.Context) {
 		}
 		dest := filepath.Join(providersDir, p.FileName)
 		// A file that is already here is the user's own copy and is left alone -
-		// except for an imported-file provider whose payload is authoritative: that
-		// one is compared by bytes and overwritten when it differs, so a same-name
-		// update and an Undo both leave disk and shared.json in agreement.
-		if _, statErr := os.Stat(dest); statErr == nil && !(p.Kind == config.ProviderFile && p.LocalPayload != "") {
+		// except for an imported-file provider whose payload is authoritative, or an
+		// inline provider whose links are stored in shared.json: both are compared by
+		// bytes and overwritten when they differ, so a same-name update and an Undo
+		// both leave disk and shared.json in agreement.
+		if _, statErr := os.Stat(dest); statErr == nil &&
+			!(p.Kind == config.ProviderFile && p.LocalPayload != "") &&
+			!(p.Kind == config.ProviderInline && len(p.Links) > 0) {
 			continue
 		}
 
@@ -414,6 +417,9 @@ func (a *App) hydrateSyncedAssets(ctx context.Context) {
 				a.recordProviderError(&metas, p, err)
 				metaChanged = true
 				a.opts.Log.Printf("sync: inline provider %s: %v", p.Name, err)
+				continue
+			}
+			if onDisk, err := os.ReadFile(dest); err == nil && bytes.Equal(onDisk, wrapped) {
 				continue
 			}
 			if err := provider.Save(providersDir, p.FileName, wrapped); err != nil {
@@ -493,9 +499,11 @@ func (a *App) hydrateSyncedAssets(ctx context.Context) {
 		_ = provider.SaveMeta(a.opts.DataDir, metas)
 	}
 
+	rsMetas, _ := ruleset.LoadMeta(a.opts.DataDir)
+	rsMetaChanged := false
 	for _, rs := range shared.RuleSets {
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if !rs.Enabled || rs.FileName == "" || strings.TrimSpace(rs.URL) == "" {
 			continue
@@ -508,16 +516,42 @@ func (a *App) hydrateSyncedAssets(ctx context.Context) {
 		cancel()
 		if err != nil {
 			a.opts.Log.Printf("sync: fetch rule set %s: %v", rs.Name, err)
+			meta := rsMetas[rs.ID]
+			meta.ID = rs.ID
+			meta.LastError = err.Error()
+			rsMetas[rs.ID] = meta
+			rsMetaChanged = true
 			continue
 		}
-		lines, _, err := ruleset.Parse(body)
+		lines, skipped, err := ruleset.Parse(body)
 		if err != nil {
 			a.opts.Log.Printf("sync: parse rule set %s: %v", rs.Name, err)
+			meta := rsMetas[rs.ID]
+			meta.ID = rs.ID
+			meta.LastError = err.Error()
+			rsMetas[rs.ID] = meta
+			rsMetaChanged = true
 			continue
 		}
 		if err := ruleset.Save(rulesetsDir, rs.FileName, lines); err != nil {
 			a.opts.Log.Printf("sync: save rule set %s: %v", rs.Name, err)
+			meta := rsMetas[rs.ID]
+			meta.ID = rs.ID
+			meta.LastError = err.Error()
+			rsMetas[rs.ID] = meta
+			rsMetaChanged = true
+			continue
 		}
+		rsMetas[rs.ID] = ruleset.Meta{
+			ID:        rs.ID,
+			RuleCount: len(lines),
+			Skipped:   skipped,
+			UpdatedAt: time.Now(),
+		}
+		rsMetaChanged = true
+	}
+	if rsMetaChanged {
+		_ = ruleset.SaveMeta(a.opts.DataDir, rsMetas)
 	}
 }
 
@@ -528,6 +562,9 @@ func (a *App) recordProviderError(metas *map[string]provider.Meta, p config.Prov
 	meta.LastError = err.Error()
 	(*metas)[p.ID] = meta
 }
+
+// ScheduleAutoSync arms the debounced automatic WebDAV sync after a user edit.
+func (a *App) ScheduleAutoSync() { a.scheduleAutoSync() }
 
 // scheduleAutoSync arms the debounced automatic sync.
 //

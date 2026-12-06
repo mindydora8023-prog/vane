@@ -28,6 +28,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -153,12 +154,16 @@ func (a *App) redactCompileWarnings(res *routes.CompileResult) {
 // echoed the config back in an error would put a tailnet credential in the settings page,
 // in the log buffer and in the MCP bridge at once, and the cost of preventing that is one
 // string replacement.
+var tailnetKeyPattern = regexp.MustCompile(`tskey-[A-Za-z0-9_-]+`)
+
 func (a *App) redactTailnet(text string) string {
-	key := a.tailnetSecret()
-	if key == "" || text == "" {
+	if text == "" {
 		return text
 	}
-	return strings.ReplaceAll(text, key, "tskey-***")
+	if key := a.tailnetSecret(); key != "" {
+		text = strings.ReplaceAll(text, key, "tskey-***")
+	}
+	return tailnetKeyPattern.ReplaceAllString(text, "tskey-***")
 }
 
 // TailnetSummary is the snapshot's cheap view: no DNS lookup, no Keystore round trip.

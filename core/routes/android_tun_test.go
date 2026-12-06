@@ -42,6 +42,7 @@ func TestAndroidTUNUsesTheDescriptorAndLeavesRoutingAlone(t *testing.T) {
 		"stack: gvisor",
 		"mtu: 9000",
 		"- 172.19.0.1/30",
+		"- fdfe:dcba:9876::1/126",
 		// Both transports are hijacked so a resolver reached over TCP cannot answer
 		// from the phone's own network.
 		"- any:53",

@@ -322,3 +322,30 @@ func reloadCount(d *scriptedDriver) int {
 	_, reloads, _ := d.snapshot()
 	return reloads
 }
+
+func TestReloadUpdatesSystemProxyPortWhenMixedPortChanges(t *testing.T) {
+	a, _, _, backend := switchableApp(t, fakeServiceCaller{})
+	startApp(t, a)
+
+	if err := a.SetTakeover(true, config.TakeoverSystemProxy); err != nil {
+		t.Fatalf("SetTakeover(system-proxy): %v", err)
+	}
+	if err := a.Store().UpdateLocal(func(c *config.LocalConfig) error {
+		c.MixedPort = 18899
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateLocal: %v", err)
+	}
+	if err := a.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if got := backend.current().Server; got != "127.0.0.1:18899" {
+		t.Fatalf("system proxy server = %q, want 127.0.0.1:18899", got)
+	}
+	if err := a.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if got := backend.current().Server; got != baselineProxy().Server {
+		t.Fatalf("after Shutdown server = %q, want baseline %q", got, baselineProxy().Server)
+	}
+}

@@ -4,6 +4,7 @@ package api
 // not the API's. They live here so server.go stays about HTTP.
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/vane-proxy/vane/core/config"
@@ -73,6 +74,16 @@ func normalisePackages(list []string) []string {
 // patchLocal applies the fields present in the patch, so a settings page can save
 // one field without sending the others back.
 func patchLocal(a App, patch LocalSettingsPatch) error {
+	if patch.MixedPort != nil && (*patch.MixedPort < 1 || *patch.MixedPort > 65535) {
+		return fmt.Errorf("mixedPort must be between 1 and 65535")
+	}
+	if patch.ThemeOverride != nil {
+		switch *patch.ThemeOverride {
+		case "", "light", "dark", "system":
+		default:
+			return fmt.Errorf("invalid themeOverride %q", *patch.ThemeOverride)
+		}
+	}
 	return a.Store().UpdateLocal(func(c *config.LocalConfig) error {
 		if patch.MixedPort != nil {
 			c.MixedPort = *patch.MixedPort
@@ -105,6 +116,26 @@ func patchLocal(a App, patch LocalSettingsPatch) error {
 
 // patchShared applies the fields present in the patch.
 func patchShared(a App, patch SharedSettingsPatch) error {
+	if patch.SpeedTestIntervalSec != nil && (*patch.SpeedTestIntervalSec < 1 || *patch.SpeedTestIntervalSec > 86400) {
+		return fmt.Errorf("speedTestIntervalSec must be between 1 and 86400")
+	}
+	if patch.SpeedTestConcurrency != nil && (*patch.SpeedTestConcurrency < 1 || *patch.SpeedTestConcurrency > 64) {
+		return fmt.Errorf("speedTestConcurrency must be between 1 and 64")
+	}
+	if patch.LogLevel != nil {
+		switch *patch.LogLevel {
+		case "silent", "error", "warning", "info", "debug":
+		default:
+			return fmt.Errorf("invalid logLevel %q", *patch.LogLevel)
+		}
+	}
+	if patch.Theme != nil {
+		switch *patch.Theme {
+		case "light", "dark", "system":
+		default:
+			return fmt.Errorf("invalid theme %q", *patch.Theme)
+		}
+	}
 	return a.Store().UpdateShared(func(c *config.SharedConfig) error {
 		if patch.SpeedTestIntervalSec != nil {
 			c.General.SpeedTestIntervalSec = *patch.SpeedTestIntervalSec
@@ -117,6 +148,11 @@ func patchShared(a App, patch SharedSettingsPatch) error {
 		}
 		if patch.Theme != nil {
 			c.General.Theme = *patch.Theme
+		}
+		if patch.Language != nil {
+			if lang := strings.TrimSpace(*patch.Language); lang != "" {
+				c.General.Language = lang
+			}
 		}
 		return nil
 	})

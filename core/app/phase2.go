@@ -793,22 +793,21 @@ func (a *App) probeNodeExit(ctx context.Context, node string) (probe.ExitInfo, e
 	probeSlots := a.probeSlots
 	a.mu.RUnlock()
 
-	if controller != nil && engineErr == "" && len(probePorts) > 0 && probeSlots != nil {
-		var slot int
-		select {
-		case slot = <-probeSlots:
-			defer func() { probeSlots <- slot }()
-		case <-ctx.Done():
-			return probe.ExitInfo{Source: probe.SourceUnknown, At: time.Now().UnixMilli()}, ctx.Err()
-		}
-		if err := controller.SelectProxy(ctx, routes.ProbeSelectorName(slot), node); err == nil {
-			proxyAddr := fmt.Sprintf("127.0.0.1:%d", probePorts[slot])
-			return a.locator.ProbeDirect(ctx, node, proxyAddr)
-		}
+	if controller == nil || engineErr != "" || len(probePorts) == 0 || probeSlots == nil {
+		return probe.ExitInfo{Source: probe.SourceUnknown, At: time.Now().UnixMilli()}, errors.New("app: no dedicated exit probe slot is available")
 	}
-
-	proxyAddr := fmt.Sprintf("127.0.0.1:%d", a.mixedPort())
-	return a.locator.Probe(ctx, node, proxyAddr)
+	var slot int
+	select {
+	case slot = <-probeSlots:
+		defer func() { probeSlots <- slot }()
+	case <-ctx.Done():
+		return probe.ExitInfo{Source: probe.SourceUnknown, At: time.Now().UnixMilli()}, ctx.Err()
+	}
+	if err := controller.SelectProxy(ctx, routes.ProbeSelectorName(slot), node); err != nil {
+		return probe.ExitInfo{Source: probe.SourceUnknown, At: time.Now().UnixMilli()}, err
+	}
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", probePorts[slot])
+	return a.locator.ProbeDirect(ctx, node, proxyAddr)
 }
 
 func (a *App) collectBatchProbeNodes(req api.ExitBatchRequest) []string {

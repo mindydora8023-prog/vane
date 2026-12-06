@@ -92,6 +92,10 @@ var (
 	userInfoPattern = regexp.MustCompile(`(?i)\b(https?://)[^/\s@]+@`)
 	// Query parameters that carry a token.
 	querySecretPattern = regexp.MustCompile(`(?i)([?&](?:token|key|auth|secret|pass|password|access_token)=)[^&\s]+`)
+	// URL paths often carry a subscription token directly (https://host/sub/<secret>).
+	urlPathPattern = regexp.MustCompile(`(?i)\b(https?://[^/\s?#<>"']+)/[^\s<>"')]+`)
+	// Tailscale auth keys (e.g. tskey-auth-...).
+	tskeyPattern = regexp.MustCompile(`tskey-[A-Za-z0-9_-]+`)
 )
 
 // RedactValue returns v with every secret replaced.
@@ -194,6 +198,8 @@ func RedactString(s string) string {
 	s = bearerPattern.ReplaceAllString(s, "Bearer "+redacted)
 	s = userInfoPattern.ReplaceAllString(s, "${1}"+redacted+"@")
 	s = querySecretPattern.ReplaceAllString(s, "${1}"+redacted)
+	s = urlPathPattern.ReplaceAllString(s, "${1}/"+redacted)
+	s = tskeyPattern.ReplaceAllString(s, redacted)
 	return s
 }
 

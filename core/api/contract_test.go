@@ -62,6 +62,8 @@ var contractTypes = map[string]reflect.Type{
 	"SyncDiffSummary":             reflect.TypeOf(SyncDiffSummary{}),
 	"SyncRestorePreview":          reflect.TypeOf(SyncRestorePreview{}),
 	"SyncRestoreRequest":          reflect.TypeOf(SyncRestoreRequest{}),
+	"SyncRunResponse":             reflect.TypeOf(SyncRunResponse{}),
+	"SyncRestoreResponse":         reflect.TypeOf(SyncRestoreResponse{}),
 	"MCPApprovalView":             reflect.TypeOf(MCPApprovalView{}),
 	"MCPToolPolicyView":           reflect.TypeOf(MCPToolPolicyView{}),
 	"MCPPolicyView":               reflect.TypeOf(MCPPolicyView{}),

@@ -93,6 +93,9 @@ func hasEnabledProvider(providers []ProviderView) bool {
 // addProvider validates and stores one provider, fetching its nodes once so the
 // row can show a count and a quota straight away.
 func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
+	if req.UpdateHours < 0 {
+		return ProviderView{}, errors.New("updateHours must be >= 0")
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = defaultProviderName(req)
@@ -113,8 +116,12 @@ func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
 		spec.Kind = config.ProviderSubscription
 	}
 	if spec.Kind == config.ProviderFile && req.FileName != "" {
-		spec.FileName = req.FileName
-		fileName = req.FileName
+		trimmed := strings.TrimSpace(req.FileName)
+		if trimmed == "." || trimmed == ".." || strings.ContainsAny(trimmed, `/\`) || filepath.Base(trimmed) != trimmed {
+			return ProviderView{}, fmt.Errorf("invalid fileName %q", req.FileName)
+		}
+		spec.FileName = trimmed
+		fileName = trimmed
 	}
 
 	// Fetch now, so a bad URL is refused while the user is looking at it rather
@@ -160,6 +167,9 @@ func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
 		if spec.FileName == "" {
 			return ProviderView{}, errors.New("a file provider needs a file")
 		}
+
+	default:
+		return ProviderView{}, fmt.Errorf("unknown provider kind %q", spec.Kind)
 	}
 
 	if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
@@ -188,28 +198,21 @@ func (s *Server) addProvider(req ProviderRequest) (ProviderView, error) {
 	// the list it had before the user pressed Add. Both failures look identical from
 	// the outside - "I added it and nothing happened" - which is why they happen
 	// together here rather than at the next poll that happens to carry a snapshot.
+	s.app.ScheduleAutoSync()
 	if err := s.reloadAfterChange(); err != nil {
+		s.app.BroadcastSnapshot()
 		return ProviderView{}, err
 	}
 	s.app.BroadcastSnapshot()
 
-	return ProviderView{
-		ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
-		URL: spec.URL, NodeCount: meta.NodeCount, FetchedAt: meta.Fetched.UnixMilli(),
-		Usage: UsageView{
-			Used: meta.Usage.Used(), Total: meta.Usage.Total, Remaining: meta.Usage.Remaining(),
-		},
-		HasImportedRouting: spec.HasImportedRouting,
-		UpdateHours:        spec.UpdateHours,
-		DialerProxy:        spec.DialerProxy,
-	}, nil
+	return providerViewFrom(spec, meta), nil
 }
 
 // handleProviderByID serves /v1/providers/{id}/{action}.
 func (s *Server) handleProviderByID(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/providers/")
 	parts := strings.Split(rest, "/")
-	if len(parts) < 1 || parts[0] == "" {
+	if len(parts) > 2 || parts[0] == "" || (len(parts) == 2 && parts[1] == "") {
 		writeError(w, http.StatusNotFound, "no provider named")
 		return
 	}
@@ -277,6 +280,9 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 					c.Providers[i].Enabled = *patch.Enabled
 				}
 				if patch.UpdateHours != nil {
+					if *patch.UpdateHours < 0 {
+						return errors.New("updateHours must be >= 0")
+					}
 					c.Providers[i].UpdateHours = *patch.UpdateHours
 				}
 				if patch.DialerProxy != nil {
@@ -291,7 +297,9 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 		}
 		// Enabling, disabling or renaming a provider changes what the engine compiles,
 		// and the window that sent the request is the one showing the stale row.
+		s.app.ScheduleAutoSync()
 		if err := s.reloadAfterChange(); err != nil {
+			s.app.BroadcastSnapshot()
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -316,7 +324,9 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 			return
 		}
 		// Removing a provider removes its nodes from the compiled config.
+		s.app.ScheduleAutoSync()
 		if err := s.reloadAfterChange(); err != nil {
+			s.app.BroadcastSnapshot()
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -356,16 +366,14 @@ func (s *Server) refreshProvider(id string) (ProviderView, error) {
 			// The row is the only place this error is shown, so the window has to hear
 			// about it now rather than at the next tick that happens to carry a snapshot.
 			s.app.BroadcastSnapshot()
-			return ProviderView{
-				ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
-				URL: spec.URL, LastError: meta.LastError, NodeCount: meta.NodeCount,
-			}, nil
+			return providerViewFrom(spec, meta), nil
 		}
 		inspected, err := provider.Inspect(body)
 		if err != nil {
 			meta.LastError = err.Error()
 			metas[id] = meta
 			_ = provider.SaveMeta(s.app.Store().Dir(), metas)
+			s.app.BroadcastSnapshot()
 			return ProviderView{}, err
 		}
 		if err := provider.Save(filepath.Join(s.app.Store().Dir(), "providers"), spec.FileName, body); err != nil {
@@ -386,19 +394,36 @@ func (s *Server) refreshProvider(id string) (ProviderView, error) {
 	// A refresh replaces the provider's nodes, so the engine recompiles and the
 	// windows redraw with the new count.
 	if err := s.reloadAfterChange(); err != nil {
+		s.app.BroadcastSnapshot()
 		return ProviderView{}, err
 	}
 	s.app.BroadcastSnapshot()
+	return providerViewFrom(spec, meta), nil
+}
+
+func providerViewFrom(spec config.ProviderSpec, meta provider.Meta) ProviderView {
+	var fetchedAt int64
+	if !meta.Fetched.IsZero() {
+		fetchedAt = meta.Fetched.UnixMilli()
+	}
+	usage := UsageView{
+		Used:      meta.Usage.Used(),
+		Total:     meta.Usage.Total,
+		Remaining: meta.Usage.Remaining(),
+	}
+	if !meta.Usage.Expire.IsZero() {
+		usage.ExpireAt = meta.Usage.Expire.UnixMilli()
+	}
+	hasImported := spec.HasImportedRouting || meta.HasImportedRouting
 	return ProviderView{
 		ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
-		URL: spec.URL, NodeCount: meta.NodeCount, FetchedAt: meta.Fetched.UnixMilli(),
-		Usage: UsageView{
-			Used: meta.Usage.Used(), Total: meta.Usage.Total, Remaining: meta.Usage.Remaining(),
-		},
-		HasImportedRouting: meta.HasImportedRouting,
+		URL: spec.URL, NodeCount: meta.NodeCount, FetchedAt: fetchedAt,
+		Usage:              usage,
+		LastError:          meta.LastError,
+		HasImportedRouting: hasImported,
 		UpdateHours:        spec.UpdateHours,
 		DialerProxy:        spec.DialerProxy,
-	}, nil
+	}
 }
 
 // setImportedRouting puts one provider's own routing in use, or takes it out when
@@ -429,7 +454,9 @@ func (s *Server) setImportedRouting(id string) error {
 	}
 	// The routing change is a whole new config, so the engine reloads and every
 	// window is told, or the routes page keeps showing the groups it had before.
+	s.app.ScheduleAutoSync()
 	if err := s.reloadAfterChange(); err != nil {
+		s.app.BroadcastSnapshot()
 		return err
 	}
 	s.app.BroadcastSnapshot()
@@ -560,7 +587,9 @@ func (s *Server) importProvider(req ProviderImportRequest) (ProviderView, error)
 
 	// A new provider the engine does not yet know must be reloaded into it and the
 	// windows told, or "I imported it and nothing happened".
+	s.app.ScheduleAutoSync()
 	if err := s.reloadAfterChange(); err != nil {
+		s.app.BroadcastSnapshot()
 		return ProviderView{}, err
 	}
 	s.app.BroadcastSnapshot()

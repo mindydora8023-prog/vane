@@ -299,6 +299,9 @@ func (f *fakeApp) Reload() error             { f.calls = append(f.calls, "reload
 func (f *fakeApp) BroadcastSnapshot() {
 	f.calls = append(f.calls, "broadcast")
 }
+func (f *fakeApp) ScheduleAutoSync() {
+	f.record("autosync")
+}
 
 // reloadedAndBroadcast asserts the pair of calls a change that alters the compiled
 // config owes every open window.
@@ -706,5 +709,43 @@ func TestBodyLimit(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("want 413, got %d", resp.StatusCode)
+	}
+}
+
+func TestHardenedAuthRoutingOriginsAndBounds(t *testing.T) {
+	_, _, url := newTestServer(t)
+
+	// ?token= query auth must only work for /v1/events, never normal HTTP routes.
+	resp := do(t, "GET", url+"/v1/snapshot?token=test-token", "", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /v1/snapshot?token=... = %d, want 401", resp.StatusCode)
+	}
+
+	// Extra trailing path segments and empty trailing slashes must 404.
+	for _, p := range []string{"/v1/routes/ai/", "/v1/routes/ai/select/extra", "/v1/providers/p1/refresh/extra"} {
+		r := do(t, "GET", url+p, "test-token", "")
+		r.Body.Close()
+		if r.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", p, r.StatusCode)
+		}
+	}
+
+	// Parameter bounds validation must reject out-of-range mixedPort with 400.
+	r := do(t, "PATCH", url+"/v1/settings/local", "test-token", `{"mixedPort":0}`)
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PATCH mixedPort=0 = %d, want 400", r.StatusCode)
+	}
+
+	// Origin checks must reject service names and out-of-range numeric ports.
+	if IsAllowedOrigin("http://localhost:http") {
+		t.Error("IsAllowedOrigin accepted service name :http")
+	}
+	if IsAllowedOrigin("http://localhost:99999") {
+		t.Error("IsAllowedOrigin accepted out-of-range port :99999")
+	}
+	if !IsAllowedOrigin("http://localhost:1420") {
+		t.Error("IsAllowedOrigin rejected valid dev origin")
 	}
 }

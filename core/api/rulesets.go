@@ -20,7 +20,7 @@ import (
 func (s *Server) handleRuleSets(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "GET":
-		writeJSON(w, allRuleSets(s.app.Store().Shared()))
+		writeJSON(w, allRuleSets(s.app.Store().Dir(), s.app.Store().Shared()))
 
 	case "POST":
 		var req RuleSetRequest
@@ -41,6 +41,13 @@ func (s *Server) handleRuleSets(w http.ResponseWriter, r *http.Request) {
 
 // addRuleSet fetches or ingests one list and stores it.
 func (s *Server) addRuleSet(req RuleSetRequest) (RuleSetView, error) {
+	groupID := strings.TrimSpace(req.GroupID)
+	if groupID == "" {
+		return RuleSetView{}, errors.New("a rule set needs a groupId")
+	}
+	if _, ok := s.app.Store().Shared().GroupByID(groupID); !ok {
+		return RuleSetView{}, fmt.Errorf("unknown route group %q", groupID)
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = "规则集"
@@ -71,16 +78,20 @@ func (s *Server) addRuleSet(req RuleSetRequest) (RuleSetView, error) {
 		return RuleSetView{}, errors.New("a rule set needs a URL or a list")
 	}
 
-	dir := filepath.Join(s.app.Store().Dir(), "rulesets")
+	storeDir := s.app.Store().Dir()
+	dir := filepath.Join(storeDir, "rulesets")
 	if err := ruleset.Save(dir, fileName, lines); err != nil {
 		return RuleSetView{}, err
 	}
 
 	spec := config.RuleSetSpec{
 		ID: id, Name: name, URL: req.URL, FileName: fileName,
-		GroupID: req.GroupID, Enabled: req.Enabled,
+		GroupID: groupID, Enabled: req.Enabled,
 	}
 	if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
+		if _, ok := c.GroupByID(groupID); !ok {
+			return fmt.Errorf("unknown route group %q", groupID)
+		}
 		for i := range c.RuleSets {
 			if c.RuleSets[i].ID == id {
 				c.RuleSets[i] = spec
@@ -92,14 +103,24 @@ func (s *Server) addRuleSet(req RuleSetRequest) (RuleSetView, error) {
 	}); err != nil {
 		return RuleSetView{}, err
 	}
+
+	now := nowTime()
+	metas, _ := ruleset.LoadMeta(storeDir)
+	metas[id] = ruleset.Meta{ID: id, RuleCount: len(lines), Skipped: skipped, UpdatedAt: now}
+	if err := ruleset.SaveMeta(storeDir, metas); err != nil {
+		return RuleSetView{}, err
+	}
+
+	s.app.ScheduleAutoSync()
 	if err := s.app.Reload(); err != nil {
+		s.app.BroadcastSnapshot()
 		return RuleSetView{}, err
 	}
 	s.app.BroadcastSnapshot()
 
 	return RuleSetView{
-		ID: id, Name: name, GroupID: req.GroupID, Enabled: req.Enabled,
-		URL: req.URL, RuleCount: len(lines), Skipped: skipped, UpdatedAt: nowTime().UnixMilli(),
+		ID: id, Name: name, GroupID: groupID, Enabled: req.Enabled,
+		URL: req.URL, RuleCount: len(lines), Skipped: skipped, UpdatedAt: now.UnixMilli(),
 	}, nil
 }
 
@@ -107,7 +128,7 @@ func (s *Server) addRuleSet(req RuleSetRequest) (RuleSetView, error) {
 func (s *Server) handleRuleSetByID(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/rulesets/")
 	parts := strings.Split(rest, "/")
-	if len(parts) < 1 || parts[0] == "" {
+	if len(parts) > 2 || parts[0] == "" || (len(parts) == 2 && parts[1] == "") {
 		writeError(w, 404, "no rule set named")
 		return
 	}
@@ -135,7 +156,14 @@ func (s *Server) handleRuleSetByID(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, err.Error())
 			return
 		}
+		storeDir := s.app.Store().Dir()
+		if metas, err := ruleset.LoadMeta(storeDir); err == nil {
+			delete(metas, id)
+			_ = ruleset.SaveMeta(storeDir, metas)
+		}
+		s.app.ScheduleAutoSync()
 		if err := s.app.Reload(); err != nil {
+			s.app.BroadcastSnapshot()
 			writeError(w, 500, err.Error())
 			return
 		}
@@ -176,40 +204,63 @@ func (s *Server) refreshRuleSet(id string) (RuleSetView, error) {
 		return RuleSetView{}, errors.New("this rule set has no URL to refresh from")
 	}
 
+	storeDir := s.app.Store().Dir()
+	metas, _ := ruleset.LoadMeta(storeDir)
+	meta := metas[id]
+	meta.ID = id
+
 	body, err := ruleset.Fetch(spec.URL)
 	if err != nil {
-		// The last good list stays; the row says why it is stale.
-		return RuleSetView{
-			ID: spec.ID, Name: spec.Name, GroupID: spec.GroupID,
-			Enabled: spec.Enabled, URL: spec.URL, LastError: err.Error(),
-		}, nil
+		// The last good list stays; persist and broadcast why it is stale.
+		meta.LastError = err.Error()
+		metas[id] = meta
+		_ = ruleset.SaveMeta(storeDir, metas)
+		s.app.BroadcastSnapshot()
+		return ruleSetViewFrom(spec, meta), nil
 	}
 	lines, skipped, err := ruleset.Parse(body)
 	if err != nil {
+		meta.LastError = err.Error()
+		metas[id] = meta
+		_ = ruleset.SaveMeta(storeDir, metas)
+		s.app.BroadcastSnapshot()
 		return RuleSetView{}, err
 	}
-	dir := filepath.Join(s.app.Store().Dir(), "rulesets")
+	dir := filepath.Join(storeDir, "rulesets")
 	if err := ruleset.Save(dir, spec.FileName, lines); err != nil {
 		return RuleSetView{}, err
 	}
+	now := nowTime()
+	meta = ruleset.Meta{ID: id, RuleCount: len(lines), Skipped: skipped, UpdatedAt: now}
+	metas[id] = meta
+	if err := ruleset.SaveMeta(storeDir, metas); err != nil {
+		return RuleSetView{}, err
+	}
 	if err := s.app.Reload(); err != nil {
+		s.app.BroadcastSnapshot()
 		return RuleSetView{}, err
 	}
 	s.app.BroadcastSnapshot()
-	return RuleSetView{
-		ID: spec.ID, Name: spec.Name, GroupID: spec.GroupID, Enabled: spec.Enabled,
-		URL: spec.URL, RuleCount: len(lines), Skipped: skipped, UpdatedAt: nowTime().UnixMilli(),
-	}, nil
+	return ruleSetViewFrom(spec, meta), nil
 }
 
-// allRuleSets lists every set, with its rule count read back from disk so the count
-// is what is actually there rather than what was once counted.
-func allRuleSets(shared config.SharedConfig) []RuleSetView {
+func ruleSetViewFrom(rs config.RuleSetSpec, meta ruleset.Meta) RuleSetView {
+	var updatedAt int64
+	if !meta.UpdatedAt.IsZero() {
+		updatedAt = meta.UpdatedAt.UnixMilli()
+	}
+	return RuleSetView{
+		ID: rs.ID, Name: rs.Name, GroupID: rs.GroupID, Enabled: rs.Enabled, URL: rs.URL,
+		RuleCount: meta.RuleCount, Skipped: meta.Skipped, UpdatedAt: updatedAt, LastError: meta.LastError,
+	}
+}
+
+// allRuleSets lists every set with its persisted count, timestamp, and last error.
+func allRuleSets(storeDir string, shared config.SharedConfig) []RuleSetView {
+	metas, _ := ruleset.LoadMeta(storeDir)
 	out := make([]RuleSetView, 0, len(shared.RuleSets))
 	for _, rs := range shared.RuleSets {
-		out = append(out, RuleSetView{
-			ID: rs.ID, Name: rs.Name, GroupID: rs.GroupID, Enabled: rs.Enabled, URL: rs.URL,
-		})
+		out = append(out, ruleSetViewFrom(rs, metas[rs.ID]))
 	}
 	return out
 }

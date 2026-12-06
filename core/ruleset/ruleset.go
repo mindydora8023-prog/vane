@@ -15,6 +15,7 @@ package ruleset
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -164,7 +165,7 @@ func FetchContext(ctx context.Context, rawURL string) ([]byte, error) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("ruleset: download: %w", err)
+		return nil, redactFetchError("ruleset: download", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -255,4 +256,80 @@ func Matches(lines []string, host string) (matched bool, by string) {
 		}
 	}
 	return false, ""
+}
+
+// Meta records the last fetch count, timestamp, and failure for a rule set.
+type Meta struct {
+	ID        string    `json:"id"`
+	RuleCount int       `json:"ruleCount"`
+	Skipped   int       `json:"skipped"`
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
+	LastError string    `json:"lastError,omitempty"`
+}
+
+// LoadMeta reads the rule-set metadata map from dir. Missing files return an empty map.
+func LoadMeta(dir string) (map[string]Meta, error) {
+	path := filepath.Join(dir, "rulesets-meta.json")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]Meta{}, nil
+		}
+		return map[string]Meta{}, fmt.Errorf("ruleset: read meta: %w", err)
+	}
+	var metas map[string]Meta
+	if err := json.Unmarshal(body, &metas); err != nil {
+		return map[string]Meta{}, fmt.Errorf("ruleset: decode meta: %w", err)
+	}
+	if metas == nil {
+		metas = map[string]Meta{}
+	}
+	return metas, nil
+}
+
+// SaveMeta writes the rule-set metadata file atomically under dir.
+func SaveMeta(dir string, metas map[string]Meta) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("ruleset: create dir: %w", err)
+	}
+	body, err := json.MarshalIndent(metas, "", "  ")
+	if err != nil {
+		return fmt.Errorf("ruleset: encode meta: %w", err)
+	}
+	body = append(body, '\n')
+	path := filepath.Join(dir, "rulesets-meta.json")
+	tmp, err := os.CreateTemp(dir, ".rulesets-meta.*")
+	if err != nil {
+		return fmt.Errorf("ruleset: temp meta: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		return fmt.Errorf("ruleset: write meta: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("ruleset: close meta: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("ruleset: replace meta: %w", err)
+	}
+	return nil
+}
+
+// redactFetchError formats a download error without leaking query tokens, userinfo,
+// or secret path segments from a wrapped *url.Error.
+func redactFetchError(prefix string, err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		target := ""
+		if parsed, parseErr := url.Parse(ue.URL); parseErr == nil && parsed.Host != "" {
+			target = parsed.Scheme + "://" + parsed.Host
+		}
+		if target != "" {
+			return fmt.Errorf("%s: %s %s: %w", prefix, ue.Op, target, ue.Err)
+		}
+		return fmt.Errorf("%s: %s: %w", prefix, ue.Op, ue.Err)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }

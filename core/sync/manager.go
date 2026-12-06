@@ -248,10 +248,38 @@ func (m *Manager) saveSecrets() error {
 		return fmt.Errorf("sync: protect the credentials: %w", err)
 	}
 	path := filepath.Join(m.dataDir, secretFileName)
-	if err := os.WriteFile(path, cipher, 0o600); err != nil {
+	if err := writeBytesAtomic(path, cipher, 0o600); err != nil {
 		return fmt.Errorf("sync: write %s: %w", secretFileName, err)
 	}
 	return nil
+}
+
+// writeBytesAtomic writes data to path via a temp sibling file and rename.
+func writeBytesAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	temp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	name := temp.Name()
+	defer os.Remove(name)
+
+	if err := temp.Chmod(perm); err != nil {
+		temp.Close()
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
 }
 
 // writeJSONAtomic writes v to path through a temp sibling and a rename.
@@ -343,6 +371,9 @@ func (m *Manager) Configure(req ConfigureRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	prevState := m.state
+	prevSecrets := m.secrets
+
 	// An empty secret field keeps the stored one. The alternative - a page that must
 	// send the password back to save the device name - would put the secret in every
 	// request for no reason.
@@ -353,6 +384,7 @@ func (m *Manager) Configure(req ConfigureRequest) error {
 		m.secrets.Passphrase = req.Passphrase
 	}
 	if m.secrets.Passphrase == "" {
+		m.secrets = prevSecrets
 		return errors.New("sync: a passphrase is required; it is what encrypts the snapshot")
 	}
 
@@ -375,9 +407,16 @@ func (m *Manager) Configure(req ConfigureRequest) error {
 	m.state.LastMessage = ""
 
 	if err := m.saveSecrets(); err != nil {
+		m.state = prevState
+		m.secrets = prevSecrets
 		return err
 	}
-	return m.saveState()
+	if err := m.saveState(); err != nil {
+		m.state = prevState
+		m.secrets = prevSecrets
+		return err
+	}
+	return nil
 }
 
 // ClearConfig forgets the server and the credentials.
@@ -385,12 +424,18 @@ func (m *Manager) ClearConfig() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	prevState := m.state
+	prevSecrets := m.secrets
 	m.state = state{Status: StatusNotConfigured}
 	m.secrets = secrets{}
 	if err := m.saveSecrets(); err != nil {
+		m.state = prevState
+		m.secrets = prevSecrets
 		return err
 	}
 	if err := m.saveState(); err != nil {
+		m.state = prevState
+		m.secrets = prevSecrets
 		return err
 	}
 	// The undo copy belongs to the configuration that was just forgotten.
@@ -710,12 +755,14 @@ func (m *Manager) Undo() error {
 	// The restored configuration is this device's own, so it is not in agreement with
 	// the remote any more. Leaving the base alone would make the next sync look like a
 	// clean pull and undo the undo.
+	prevState := m.state
 	m.state.BaseHash = ""
 	m.state.RemoteHash = ""
 	m.state.HasUndo = false
 	m.state.Status = StatusIdle
 	m.state.LastMessage = "已撤销上次同步"
 	if err := m.saveState(); err != nil {
+		m.state = prevState
 		return err
 	}
 	return os.Remove(filepath.Join(m.dataDir, undoFileName))

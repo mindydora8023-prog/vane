@@ -83,6 +83,18 @@ type SyncRestoreRequest struct {
 	Mode string `json:"mode"`
 }
 
+// SyncRunResponse acknowledges a sync exchange and reports whether local config was replaced.
+type SyncRunResponse struct {
+	OK     bool `json:"ok"`
+	Pulled bool `json:"pulled"`
+}
+
+// SyncRestoreResponse acknowledges a backup restore and reports whether local config changed.
+type SyncRestoreResponse struct {
+	OK      bool `json:"ok"`
+	Applied bool `json:"applied"`
+}
+
 // MCPApprovalView is one request waiting for a person.
 type MCPApprovalView struct {
 	ID      string `json:"id"`

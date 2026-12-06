@@ -20,3 +20,9 @@ func (a *App) reloadBackground() error {
 	defer cancel()
 	return a.reload(ctx)
 }
+
+func (a *App) reloadBackgroundLocked() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return a.reloadLocked(ctx)
+}

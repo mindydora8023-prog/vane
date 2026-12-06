@@ -117,6 +117,58 @@ func TestSplitTunnelPatchLeavesOtherFieldsAlone(t *testing.T) {
 	}
 }
 
+func TestSettingsPatchReloadsEngineAndBroadcastsSnapshot(t *testing.T) {
+	_, app, url := newTestServer(t)
+
+	// Engine-affecting local setting triggers both Reload and BroadcastSnapshot.
+	resp := do(t, "PATCH", url+"/v1/settings/local", "test-token", `{"mixedPort": 17899}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH local mixedPort = %d", resp.StatusCode)
+	}
+	reloadedAndBroadcast(t, app)
+
+	// UI-only local setting triggers BroadcastSnapshot without Reload.
+	app.calls = nil
+	resp = do(t, "PATCH", url+"/v1/settings/local", "test-token", `{"themeOverride": "dark"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH local themeOverride = %d", resp.StatusCode)
+	}
+	if hasCall(app.calls, "reload") || !hasCall(app.calls, "broadcast") {
+		t.Fatalf("UI-only local patch calls = %v, want broadcast only", app.calls)
+	}
+
+	// Engine-affecting shared setting triggers both Reload and BroadcastSnapshot.
+	app.calls = nil
+	resp = do(t, "PATCH", url+"/v1/settings/shared", "test-token", `{"logLevel": "debug"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH shared logLevel = %d", resp.StatusCode)
+	}
+	reloadedAndBroadcast(t, app)
+
+	// UI-only shared setting triggers BroadcastSnapshot without Reload.
+	app.calls = nil
+	resp = do(t, "PATCH", url+"/v1/settings/shared", "test-token", `{"theme": "light"}`)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH shared theme = %d", resp.StatusCode)
+	}
+	if hasCall(app.calls, "reload") || !hasCall(app.calls, "broadcast") {
+		t.Fatalf("UI-only shared patch calls = %v, want broadcast only", app.calls)
+	}
+}
+
+func hasCall(calls []string, target string) bool {
+	for _, c := range calls {
+		if c == target {
+			return true
+		}
+	}
+	return false
+}
+
 // readSettings fetches and decodes the settings document.
 func readSettings(t *testing.T, url string) SettingsView {
 	t.Helper()

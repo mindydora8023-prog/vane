@@ -54,11 +54,12 @@ func (s *Server) handleSyncTest(w http.ResponseWriter, r *http.Request) {
 	// An empty body tests the saved configuration; a body tests the values on the page
 	// before they are saved, which is what a "test" button next to unsaved fields means.
 	var req *SyncConfigRequest
-	if r.ContentLength > 0 {
-		var body SyncConfigRequest
-		if !decode(w, r, &body) {
-			return
-		}
+	var body SyncConfigRequest
+	hasBody, ok := decodeOptional(w, r, &body)
+	if !ok {
+		return
+	}
+	if hasBody {
 		req = &body
 	}
 
@@ -90,7 +91,7 @@ func (s *Server) handleSyncNow(w http.ResponseWriter, r *http.Request) {
 	}
 	// Pulled says whether shared.json was replaced, which is what tells the UI that the
 	// route list it is showing came from another device.
-	writeJSON(w, map[string]any{"ok": true, "pulled": pulled})
+	writeJSON(w, SyncRunResponse{OK: true, Pulled: pulled})
 }
 
 // handleSyncResolve settles a conflict.
@@ -111,7 +112,7 @@ func (s *Server) handleSyncResolve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "pulled": pulled})
+	writeJSON(w, SyncRunResponse{OK: true, Pulled: pulled})
 }
 
 // handleSyncUndo restores the configuration a pull replaced.
@@ -186,7 +187,7 @@ func (s *Server) handleSyncRestore(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "applied": applied})
+	writeJSON(w, SyncRestoreResponse{OK: true, Applied: applied})
 }
 
 // handleMCPPolicy reads or changes the tool policy table.
