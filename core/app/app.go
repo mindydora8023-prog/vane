@@ -761,7 +761,7 @@ func routeTargetURL(g config.RouteGroupSpec) string {
 	if g.TargetURL != "" {
 		return g.TargetURL
 	}
-	return "https://www.gstatic.com/generate_204"
+	return "http://www.gstatic.com/generate_204"
 }
 
 // resolveCurrentNode follows nested proxy groups (selector -> url-test/fallback)

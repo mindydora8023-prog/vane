@@ -928,7 +928,7 @@ func outboundsFor(g config.RouteGroupSpec, in CompileInput, providerNames []stri
 
 	url := g.TargetURL
 	if url == "" {
-		url = "https://www.gstatic.com/generate_204"
+		url = "http://www.gstatic.com/generate_204"
 	}
 	interval := 300
 	if in.Shared.General.SpeedTestIntervalSec > 0 {

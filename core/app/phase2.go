@@ -445,23 +445,35 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 		groups = []config.RouteGroupSpec{group}
 	}
 
-	type groupProbeKey struct {
+	type groupMember struct {
+		groupID string
+		nodes   []string
+		nodeSet map[string]bool
+	}
+	type candidateGroup struct {
+		outboundGroup string
+		member        groupMember
+		url           string
+		expected      string
+		refused       string
+	}
+	type targetSpec struct {
 		url      string
 		expected string
 		refused  string
-		nodesKey string
 	}
 	type groupTask struct {
 		outboundGroup string
-		groupIDs      []string
+		members       []groupMember
 		nodes         []string
+		nodeSet       map[string]bool
 		url           string
 		expected      string
 		refused       string
 	}
 
-	var tasks []*groupTask
-	tasksByKey := map[groupProbeKey]*groupTask{}
+	bySpec := map[targetSpec][]candidateGroup{}
+	var specOrder []targetSpec
 	for _, group := range groups {
 		if group.Action != config.ActionProxy {
 			continue
@@ -472,49 +484,85 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 			filter = nil
 		}
 		var nodes []string
+		nodeSet := map[string]bool{}
 		for _, node := range a.routeNodeNames(group) {
 			if filter != nil && !filter.IsEmpty() && !filter.Matches(node) {
 				continue
 			}
-			nodes = append(nodes, node)
+			if !nodeSet[node] {
+				nodeSet[node] = true
+				nodes = append(nodes, node)
+			}
 		}
 		if len(nodes) == 0 {
 			continue
 		}
-
-		key := groupProbeKey{
+		spec := targetSpec{
 			url:      testURL,
 			expected: group.ExpectedStatus,
 			refused:  group.RefusedStatus,
-			nodesKey: strings.Join(nodes, "\x00"),
 		}
-		if existing, ok := tasksByKey[key]; ok {
-			seenGID := false
-			for _, id := range existing.groupIDs {
-				if id == group.ID {
-					seenGID = true
+		if _, seen := bySpec[spec]; !seen {
+			specOrder = append(specOrder, spec)
+		}
+		bySpec[spec] = append(bySpec[spec], candidateGroup{
+			outboundGroup: routes.OutboundAuto(group.ID),
+			member: groupMember{
+				groupID: group.ID,
+				nodes:   nodes,
+				nodeSet: nodeSet,
+			},
+			url:      testURL,
+			expected: group.ExpectedStatus,
+			refused:  group.RefusedStatus,
+		})
+	}
+	if len(specOrder) == 0 {
+		return nil
+	}
+
+	isSubset := func(nodes []string, superset map[string]bool) bool {
+		for _, n := range nodes {
+			if !superset[n] {
+				return false
+			}
+		}
+		return true
+	}
+
+	var tasks []*groupTask
+	for _, spec := range specOrder {
+		candidates := bySpec[spec]
+		// Larger node pools first so subset groups (e.g. a filtered AI group) reuse the
+		// superset's single /group/.../delay probe without issuing a duplicate engine call.
+		sort.SliceStable(candidates, func(i, j int) bool {
+			return len(candidates[i].member.nodes) > len(candidates[j].member.nodes)
+		})
+		var specTasks []*groupTask
+		for _, cand := range candidates {
+			var host *groupTask
+			for _, existing := range specTasks {
+				if isSubset(cand.member.nodes, existing.nodeSet) {
+					host = existing
 					break
 				}
 			}
-			if !seenGID {
-				existing.groupIDs = append(existing.groupIDs, group.ID)
+			if host != nil {
+				host.members = append(host.members, cand.member)
+				continue
 			}
-			continue
+			t := &groupTask{
+				outboundGroup: cand.outboundGroup,
+				members:       []groupMember{cand.member},
+				nodes:         cand.member.nodes,
+				nodeSet:       cand.member.nodeSet,
+				url:           cand.url,
+				expected:      cand.expected,
+				refused:       cand.refused,
+			}
+			specTasks = append(specTasks, t)
+			tasks = append(tasks, t)
 		}
-
-		t := &groupTask{
-			outboundGroup: routes.OutboundAuto(group.ID),
-			groupIDs:      []string{group.ID},
-			nodes:         nodes,
-			url:           testURL,
-			expected:      group.ExpectedStatus,
-			refused:       group.RefusedStatus,
-		}
-		tasksByKey[key] = t
-		tasks = append(tasks, t)
-	}
-	if len(tasks) == 0 {
-		return nil
 	}
 
 	const probeTimeout = 5 * time.Second
@@ -563,8 +611,10 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 						return res
 					}
 					a.mu.Lock()
-					for _, gid := range task.groupIDs {
-						a.speedResults[gid+"\x00"+res.Node] = res
+					for _, m := range task.members {
+						if m.nodeSet[res.Node] {
+							a.speedResults[m.groupID+"\x00"+res.Node] = res
+						}
 					}
 					a.mu.Unlock()
 					return res
@@ -575,15 +625,14 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 			if err != nil {
 				nowMs := time.Now().UnixMilli()
 				a.mu.Lock()
-				for _, node := range task.nodes {
-					res := probe.Result{
-						Node:     node,
-						Status:   probe.StatusError,
-						Error:    err.Error(),
-						TestedAt: nowMs,
-					}
-					for _, gid := range task.groupIDs {
-						a.speedResults[gid+"\x00"+node] = res
+				for _, m := range task.members {
+					for _, node := range m.nodes {
+						a.speedResults[m.groupID+"\x00"+node] = probe.Result{
+							Node:     node,
+							Status:   probe.StatusError,
+							Error:    err.Error(),
+							TestedAt: nowMs,
+						}
 					}
 				}
 				a.mu.Unlock()
@@ -640,11 +689,10 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 
 			nowMs := time.Now().UnixMilli()
 			okHTTP := expectedStatusNumber(task.expected)
-			a.mu.Lock()
+			resByNode := make(map[string]probe.Result, len(task.nodes))
 			for _, node := range task.nodes {
-				var res probe.Result
 				if d := okDelays[node]; d > 0 {
-					res = probe.Result{
+					resByNode[node] = probe.Result{
 						Node:       node,
 						Status:     probe.StatusOK,
 						DelayMs:    d,
@@ -652,7 +700,7 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 						TestedAt:   nowMs,
 					}
 				} else if hit, refused := refusedByNode[node]; refused {
-					res = probe.Result{
+					resByNode[node] = probe.Result{
 						Node:       node,
 						Status:     probe.StatusRefused,
 						DelayMs:    hit.delay,
@@ -661,15 +709,18 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 						TestedAt:   nowMs,
 					}
 				} else {
-					res = probe.Result{
+					resByNode[node] = probe.Result{
 						Node:     node,
 						Status:   probe.StatusTimeout,
 						Error:    "请求超时",
 						TestedAt: nowMs,
 					}
 				}
-				for _, gid := range task.groupIDs {
-					a.speedResults[gid+"\x00"+node] = res
+			}
+			a.mu.Lock()
+			for _, m := range task.members {
+				for _, node := range m.nodes {
+					a.speedResults[m.groupID+"\x00"+node] = resByNode[node]
 				}
 			}
 			a.mu.Unlock()
@@ -725,7 +776,7 @@ type controllerProber struct {
 func (p *controllerProber) probe(ctx context.Context, target probe.Target) probe.Result {
 	out := probe.Result{Node: target.Node, TestedAt: time.Now().UnixMilli()}
 	if target.URL == "" {
-		target.URL = "https://www.gstatic.com/generate_204"
+		target.URL = "http://www.gstatic.com/generate_204"
 	}
 
 	// 1. The route's own expectation. A match here is the answer, full stop.

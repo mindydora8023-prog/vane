@@ -361,6 +361,12 @@ func TestProbeSpeedDeduplicatesSharedTargetsAcrossGroups(t *testing.T) {
 	a, _, _, _ := testApp(t)
 	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
 		c.Providers = []config.ProviderSpec{{ID: "p1", Name: "P1", Kind: config.ProviderSubscription, Enabled: true}}
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID == config.GroupAI {
+				c.RouteGroups[i].SelectionMode = config.SelectionInclude
+				c.RouteGroups[i].SelectedNodes = []string{"HK-01"}
+			}
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("UpdateShared: %v", err)
@@ -375,10 +381,18 @@ func TestProbeSpeedDeduplicatesSharedTargetsAcrossGroups(t *testing.T) {
 	}
 
 	if len(gstaticCalls) != 1 {
-		t.Fatalf("gstatic group delay calls = %d (%v), want exactly 1 (dedup + no 403 re-probe)", len(gstaticCalls), gstaticCalls)
+		t.Fatalf("gstatic group delay calls = %d (%v), want exactly 1 (superset dedup + no 403 re-probe)", len(gstaticCalls), gstaticCalls)
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	if rAI, okAI := a.speedResults[config.GroupAI+"\x00HK-01"]; !okAI || rAI.DelayMs != 88 || rAI.Status != probe.StatusOK {
+		t.Fatalf("ai HK-01 = (%v, %+v), want 88ms ok", okAI, rAI)
+	}
+	for _, omitted := range []string{"JP-01", "DEAD-01"} {
+		if _, polluted := a.speedResults[config.GroupAI+"\x00"+omitted]; polluted {
+			t.Fatalf("ai must not receive superset-only node %s", omitted)
+		}
+	}
 	for _, gid := range []string{config.GroupStreaming, config.GroupDev, config.GroupDefault} {
 		r1, ok1 := a.speedResults[gid+"\x00HK-01"]
 		r2, ok2 := a.speedResults[gid+"\x00JP-01"]

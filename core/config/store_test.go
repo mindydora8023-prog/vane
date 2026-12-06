@@ -295,10 +295,10 @@ func TestNewerSchemaIsRefused(t *testing.T) {
 func TestDefaultSharedProbesAndLegacyMigration(t *testing.T) {
 	def := DefaultShared()
 	want := map[string]struct{ url, expected string }{
-		GroupAI:        {"https://api.openai.com/v1/models", "401"},
-		GroupStreaming: {"https://www.gstatic.com/generate_204", "204"},
-		GroupDev:       {"https://www.gstatic.com/generate_204", "204"},
-		GroupDefault:   {"https://www.gstatic.com/generate_204", "204"},
+		GroupAI:        {"http://www.gstatic.com/generate_204", "204"},
+		GroupStreaming: {"http://www.gstatic.com/generate_204", "204"},
+		GroupDev:       {"http://www.gstatic.com/generate_204", "204"},
+		GroupDefault:   {"http://www.gstatic.com/generate_204", "204"},
 	}
 	for _, g := range def.RouteGroups {
 		if w, ok := want[g.ID]; ok {
@@ -308,31 +308,69 @@ func TestDefaultSharedProbesAndLegacyMigration(t *testing.T) {
 		}
 	}
 
-	// Both very old (empty expectedStatus) and previous (youtube/github) unmodified
-	// defaults migrate cleanly to gstatic.com/generate_204 + 204.
+	// Unmodified legacy defaults (initial openai/youtube/github/empty and v0.3.0 https gstatic)
+	// must all migrate cleanly to http://www.gstatic.com/generate_204 + 204.
 	for _, tc := range []struct {
 		name              string
+		aiURL             string
+		aiExpected        string
+		streamingURL      string
 		streamingExpected string
+		devURL            string
 		devExpected       string
+		defaultURL        string
+		defaultExpected   string
 	}{
-		{name: "empty expectedStatus", streamingExpected: "", devExpected: ""},
-		{name: "previous defaults", streamingExpected: "204", devExpected: "200"},
+		{
+			name:              "initial empty expectedStatus",
+			aiURL:             "https://api.openai.com",
+			aiExpected:        "",
+			streamingURL:      "https://www.youtube.com/generate_204",
+			streamingExpected: "",
+			devURL:            "https://github.com",
+			devExpected:       "",
+			defaultURL:        "https://www.gstatic.com/generate_204",
+			defaultExpected:   "",
+		},
+		{
+			name:              "previous explicit defaults",
+			aiURL:             "https://api.openai.com/v1/models",
+			aiExpected:        "401",
+			streamingURL:      "https://www.youtube.com/generate_204",
+			streamingExpected: "204",
+			devURL:            "https://github.com",
+			devExpected:       "200",
+			defaultURL:        "https://www.gstatic.com/generate_204",
+			defaultExpected:   "204",
+		},
+		{
+			name:              "v0.3.0 https gstatic defaults",
+			aiURL:             "https://api.openai.com/v1/models",
+			aiExpected:        "401",
+			streamingURL:      "https://www.gstatic.com/generate_204",
+			streamingExpected: "204",
+			devURL:            "https://www.gstatic.com/generate_204",
+			devExpected:       "204",
+			defaultURL:        "https://www.gstatic.com/generate_204",
+			defaultExpected:   "204",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			legacy := DefaultShared()
 			for i := range legacy.RouteGroups {
 				switch legacy.RouteGroups[i].ID {
 				case GroupAI:
-					legacy.RouteGroups[i].TargetURL = "https://api.openai.com"
-					legacy.RouteGroups[i].ExpectedStatus = ""
+					legacy.RouteGroups[i].TargetURL = tc.aiURL
+					legacy.RouteGroups[i].ExpectedStatus = tc.aiExpected
 				case GroupStreaming:
-					legacy.RouteGroups[i].TargetURL = "https://www.youtube.com/generate_204"
+					legacy.RouteGroups[i].TargetURL = tc.streamingURL
 					legacy.RouteGroups[i].ExpectedStatus = tc.streamingExpected
 				case GroupDev:
-					legacy.RouteGroups[i].TargetURL = "https://github.com"
+					legacy.RouteGroups[i].TargetURL = tc.devURL
 					legacy.RouteGroups[i].ExpectedStatus = tc.devExpected
 				case GroupDefault:
-					legacy.RouteGroups[i].ExpectedStatus = ""
+					legacy.RouteGroups[i].TargetURL = tc.defaultURL
+					legacy.RouteGroups[i].ExpectedStatus = tc.defaultExpected
 				}
 			}
 			if err := legacy.Validate(); err != nil {

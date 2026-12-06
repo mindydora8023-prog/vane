@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1] - 2026-12-06
+
+### Speed Test Reliability
+- **Unified HTTP `generate_204` Defaults**: Switched all 4 builtin proxy groups (`ai`, `streaming`, `dev`, `default`) and fallback probe URLs to `http://www.gstatic.com/generate_204` (`expected: 204`), eliminating inner-TLS handshake drops across multi-hop relays and Cloudflare false `403` rejections on `api.openai.com` probes while smoothly migrating unmodified legacy defaults.
+- **Superset Deduplication**: Enhanced `ProbeSpeed` to reuse a single `/group/{group}/delay` measurement when a smaller group (such as a filtered `ai` subset) shares the same probe target with a larger superset group, preventing duplicate engine probes without leaking unrelated nodes into the subset group.
+
 ## [0.3.0] - 2026-12-06
 
 ### Speed Test Overhaul

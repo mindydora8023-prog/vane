@@ -309,8 +309,8 @@ func DefaultShared() SharedConfig {
 				Builtin:        true,
 				Action:         ActionProxy,
 				Policy:         PolicyAuto,
-				TargetURL:      "https://api.openai.com/v1/models",
-				ExpectedStatus: "401",
+				TargetURL:      "http://www.gstatic.com/generate_204",
+				ExpectedStatus: "204",
 				Services:       []ServiceRef{"openai", "anthropic", "gemini", "ai-other"},
 			},
 			{
@@ -319,7 +319,7 @@ func DefaultShared() SharedConfig {
 				Builtin:        true,
 				Action:         ActionProxy,
 				Policy:         PolicyAuto,
-				TargetURL:      "https://www.gstatic.com/generate_204",
+				TargetURL:      "http://www.gstatic.com/generate_204",
 				ExpectedStatus: "204",
 				Services:       []ServiceRef{"youtube", "netflix", "disney", "spotify"},
 			},
@@ -329,7 +329,7 @@ func DefaultShared() SharedConfig {
 				Builtin:        true,
 				Action:         ActionProxy,
 				Policy:         PolicyAuto,
-				TargetURL:      "https://www.gstatic.com/generate_204",
+				TargetURL:      "http://www.gstatic.com/generate_204",
 				ExpectedStatus: "204",
 				Services:       []ServiceRef{"github", "google"},
 			},
@@ -346,7 +346,7 @@ func DefaultShared() SharedConfig {
 				Builtin:        true,
 				Action:         ActionProxy,
 				Policy:         PolicyAuto,
-				TargetURL:      "https://www.gstatic.com/generate_204",
+				TargetURL:      "http://www.gstatic.com/generate_204",
 				ExpectedStatus: "204",
 			},
 		},
@@ -497,30 +497,37 @@ func validatePlainFileName(name, kind, id string) error {
 // (e.g. api.openai.com returning HTTP 421 instead of 401) while preserving any
 // custom TargetURL or ExpectedStatus configured by the user.
 func migrateBuiltinProbeDefaults(g *RouteGroupSpec) {
+	const defaultProbeURL = "http://www.gstatic.com/generate_204"
 	switch g.ID {
 	case GroupAI:
-		if g.TargetURL == "https://api.openai.com" {
-			g.TargetURL = "https://api.openai.com/v1/models"
-			if g.ExpectedStatus == "" {
-				g.ExpectedStatus = "401"
-			}
+		if ((g.TargetURL == "https://api.openai.com" || g.TargetURL == "https://api.openai.com/v1/models") && (g.ExpectedStatus == "" || g.ExpectedStatus == "401")) ||
+			(g.TargetURL == "https://www.gstatic.com/generate_204" && (g.ExpectedStatus == "" || g.ExpectedStatus == "204")) {
+			g.TargetURL = defaultProbeURL
+			g.ExpectedStatus = "204"
+		} else if g.TargetURL == defaultProbeURL && g.ExpectedStatus == "" {
+			g.ExpectedStatus = "204"
 		}
 	case GroupStreaming:
-		if g.TargetURL == "https://www.youtube.com/generate_204" && (g.ExpectedStatus == "" || g.ExpectedStatus == "204") {
-			g.TargetURL = "https://www.gstatic.com/generate_204"
+		if (g.TargetURL == "https://www.youtube.com/generate_204" || g.TargetURL == "https://www.gstatic.com/generate_204") &&
+			(g.ExpectedStatus == "" || g.ExpectedStatus == "204") {
+			g.TargetURL = defaultProbeURL
 			g.ExpectedStatus = "204"
-		} else if g.TargetURL == "https://www.gstatic.com/generate_204" && g.ExpectedStatus == "" {
+		} else if g.TargetURL == defaultProbeURL && g.ExpectedStatus == "" {
 			g.ExpectedStatus = "204"
 		}
 	case GroupDev:
-		if g.TargetURL == "https://github.com" && (g.ExpectedStatus == "" || g.ExpectedStatus == "200") {
-			g.TargetURL = "https://www.gstatic.com/generate_204"
+		if (g.TargetURL == "https://github.com" && (g.ExpectedStatus == "" || g.ExpectedStatus == "200")) ||
+			(g.TargetURL == "https://www.gstatic.com/generate_204" && (g.ExpectedStatus == "" || g.ExpectedStatus == "204")) {
+			g.TargetURL = defaultProbeURL
 			g.ExpectedStatus = "204"
-		} else if g.TargetURL == "https://www.gstatic.com/generate_204" && g.ExpectedStatus == "" {
+		} else if g.TargetURL == defaultProbeURL && g.ExpectedStatus == "" {
 			g.ExpectedStatus = "204"
 		}
 	case GroupDefault:
-		if g.TargetURL == "https://www.gstatic.com/generate_204" && g.ExpectedStatus == "" {
+		if g.TargetURL == "https://www.gstatic.com/generate_204" && (g.ExpectedStatus == "" || g.ExpectedStatus == "204") {
+			g.TargetURL = defaultProbeURL
+			g.ExpectedStatus = "204"
+		} else if g.TargetURL == defaultProbeURL && g.ExpectedStatus == "" {
 			g.ExpectedStatus = "204"
 		}
 	}
