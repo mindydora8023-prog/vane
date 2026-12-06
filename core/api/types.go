@@ -312,6 +312,8 @@ type NodeView struct {
 	ExitIP      string `json:"exitIp,omitempty"`
 	ExitWarp    bool   `json:"exitWarp,omitempty"`
 	ExitSource  string `json:"exitSource,omitempty"`
+	// ExitProbing is true while an exit verification for this node is in flight.
+	ExitProbing bool `json:"exitProbing,omitempty"`
 }
 
 // ServiceView is one built-in rule set a group uses.
@@ -537,8 +539,10 @@ type TickRoute struct {
 
 // Event is one message on the WebSocket stream.
 type Event struct {
-	// Type is "snapshot" or "tick".
+	// Type is "snapshot", "tick" or "notice".
 	Type string `json:"type"`
+	// Notice is set when Type is "notice".
+	Notice *NoticeEvent `json:"notice,omitempty"`
 	// Snapshot is set when Type is "snapshot".
 	Snapshot *Snapshot `json:"snapshot,omitempty"`
 	// Tick is set when Type is "tick".
@@ -549,7 +553,15 @@ type Event struct {
 const (
 	EventSnapshot = "snapshot"
 	EventTick     = "tick"
+	EventNotice   = "notice"
 )
+
+// NoticeEvent is a transient message for the user, raised by the core itself.
+type NoticeEvent struct {
+	// Kind is "info" or "warn".
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+}
 
 // ConnectionItem is one live connection.
 type ConnectionItem struct {

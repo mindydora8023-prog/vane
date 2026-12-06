@@ -453,6 +453,25 @@ func TestFlagCountryDoesNotMatchPlainLetters(t *testing.T) {
 	}
 }
 
+func TestCountryFromNameNeedsAWholeWord(t *testing.T) {
+	for name, want := range map[string]string{
+		"GCP-Reality · e6cc": "", // "IT" inside "Reality"
+		"Node-7":             "", // "DE" inside "Node"
+		"Trojan-Plus-Ultra":  "", // "TR", "US" inside words
+		"HK01":               "HK",
+		"HK-01":              "HK",
+		"us west":            "US",
+		"[US] 03":            "US",
+		"香港HK":               "HK",
+		"Hong Kong Premium":  "HK",
+		"IT-Milan":           "IT",
+	} {
+		if got := CountryFromName(name); got != want {
+			t.Errorf("CountryFromName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
 func TestCountryFromNamePrefersLongerTokens(t *testing.T) {
 	if got := CountryFromName("Hong Kong Premium"); got != "HK" {
 		t.Errorf("Hong Kong = %q, want HK", got)

@@ -786,6 +786,16 @@ func (a *App) ProbeExitBatch(ctx context.Context, req api.ExitBatchRequest) (api
 }
 
 func (a *App) probeNodeExit(ctx context.Context, node string) (probe.ExitInfo, error) {
+	a.beginExitProbe(node)
+	defer a.endExitProbe(node)
+	if hook := a.av.probeFn; hook != nil {
+		info, err := hook(ctx, node)
+		if err == nil {
+			a.locator.Store(node, info)
+		}
+		return info, err
+	}
+
 	a.mu.RLock()
 	controller := a.controller
 	engineErr := a.engineErr

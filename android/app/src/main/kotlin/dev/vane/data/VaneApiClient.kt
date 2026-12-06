@@ -342,6 +342,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
         onSnapshot: (VaneSnapshot) -> Unit,
         onTick: (downBps: Long, upBps: Long, ts: Long, counters: Counters, routeNodes: Map<String, TickRoute>) -> Unit,
         onClosed: () -> Unit,
+        onNotice: (kind: String, text: String) -> Unit = { _, _ -> },
     ) {
         closeEvents()
         val request = Request.Builder()
@@ -354,6 +355,10 @@ class VaneApiClient(endpoint: String, private val token: String) {
                 try {
                     val event = JSONObject(text)
                     event.optJSONObject("snapshot")?.let { onSnapshot(VaneSnapshot.from(it)) }
+                    event.optJSONObject("notice")?.let { notice ->
+                        val text = notice.optString("text", "")
+                        if (text.isNotEmpty()) onNotice(notice.optString("kind", "info"), text)
+                    }
 
                     event.optJSONObject("tick")?.let { tick ->
                         val sample = tick.optJSONObject("sample")

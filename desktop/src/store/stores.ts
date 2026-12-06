@@ -235,6 +235,10 @@ export const useUIStore = create<UIState>((set) => ({
 
 /** applyEvent routes one socket frame to the store that owns it. */
 export function applyEvent(event: Event): void {
+  if (event.type === 'notice' && event.notice) {
+    useUIStore.getState().showToast(event.notice.kind === 'warn' ? 'error' : 'ok', event.notice.text)
+    return
+  }
   if (event.type === 'snapshot' && event.snapshot) {
     const previous = useSnapshotStore.getState().snapshot
     useSnapshotStore.getState().applySnapshot(event.snapshot)

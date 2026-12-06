@@ -286,6 +286,11 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                     scheduleWsReconnect()
                 }
             },
+            onNotice = { kind, text ->
+                viewModelScope.launch(Dispatchers.Main.immediate) {
+                    toast(text, error = kind == "warn")
+                }
+            },
         )
         _state.update { it.copy(connected = true) }
     }

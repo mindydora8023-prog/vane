@@ -126,6 +126,8 @@ export interface NodeView {
   exitWarp?: boolean
   /** "probe", "name" or "unknown": measured or guessed. */
   exitSource?: string
+  /** True while an exit verification for this node is in flight. */
+  exitProbing?: boolean
 }
 
 /** One built-in rule set a group uses. */
@@ -543,9 +545,16 @@ export interface Tick {
 
 /** One message on the WebSocket stream. */
 export interface Event {
-  type: 'snapshot' | 'tick'
+  type: 'snapshot' | 'tick' | 'notice'
+  notice?: NoticeEvent
   snapshot?: Snapshot
   tick?: Tick
+}
+
+/** A transient message raised by the core. */
+export interface NoticeEvent {
+  kind: 'info' | 'warn'
+  text: string
 }
 
 /** One live connection. */

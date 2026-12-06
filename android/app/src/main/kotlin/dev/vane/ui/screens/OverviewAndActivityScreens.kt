@@ -724,6 +724,9 @@ private fun RouteSummary(
                             VaneBadge("WARP", colors.accent, colors.accentSoft)
                         }
                     }
+                    if (currentNodeObj?.exitProbing == true) {
+                        VaneBadge("验真中…", colors.accent, colors.accentSoft)
+                    }
                 }
                 Spacer(Modifier.height(2.dp))
                 Text(
@@ -1015,7 +1018,7 @@ private fun NodePickerBottomSheet(
                     items(keyedNodes, key = { it.first }) { (_, node) ->
                         val active = node.selected || route.currentNode == node.name
                         val eff = effectiveExitOf(node, exitProbes)
-                        val probing = node.name in probingNodes
+                        val probing = node.exitProbing || node.name in probingNodes
                         Row(
                             Modifier
                                 .fillMaxWidth()

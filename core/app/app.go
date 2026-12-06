@@ -145,6 +145,8 @@ type App struct {
 	// --- Phase 2A state, all of it cached so Snapshot never blocks -------------
 	// locator caches exit probes per node, in a file under the data directory.
 	locator *probe.Locator
+	// av is the automatic exit verification and bad-exit avoidance state.
+	av autoVerifyState
 	// speedResults is the last speed test per node, keyed by group and name.
 	speedResults map[string]probe.Result
 	// devnetOverlay and devnetEnv are the machine's own network, rebuilt on request.
@@ -511,6 +513,7 @@ func (a *App) startEngineLocked(ctx context.Context) error {
 	// cache.db entries never trap an auto/fallback group on a single node.
 	a.refreshProviderNodes(ctx)
 	a.reconcileRouteSelectors(ctx)
+	a.cancelAllAutoProbes()
 	a.startLogStream(ctrl)
 	return nil
 }
@@ -634,6 +637,7 @@ func (a *App) tick(now time.Time) {
 				Node: stat.node, Delay: stat.delay, FailedNodes: stat.failed,
 			}
 		}
+		a.observeActiveNodes(routeStats)
 		conn, connErr := controller.GetConnections(ctx)
 		cancel()
 		if connErr == nil {
@@ -1231,6 +1235,7 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 					node.ExitIP = ip
 					node.ExitWarp = warp
 					node.ExitSource = source
+					node.ExitProbing = a.isExitProbing(name)
 					if node.Failed {
 						view.FailedNodes++
 					}
@@ -1672,6 +1677,7 @@ func (a *App) SelectNode(groupID, target string) error {
 	}
 
 	a.broadcastSnapshot()
+	a.onSelection(groupID, target, newPolicy == config.PolicyFixed)
 	return nil
 }
 
@@ -1733,6 +1739,7 @@ func (a *App) SetPolicy(groupID string, policy config.Policy) error {
 					c.FixedNodes[groupID] = target
 					return nil
 				})
+				a.onSelection(groupID, target, false)
 			}
 		}
 	}
@@ -2000,6 +2007,7 @@ func (a *App) reloadLocked(ctx context.Context) error {
 	// compiles into a config with no candidate nodes for its own group.
 	a.refreshProviderNodes(ctx)
 	a.reconcileRouteSelectors(ctx)
+	a.cancelAllAutoProbes()
 	return nil
 }
 
@@ -2105,6 +2113,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 	a.shutdownOnce.Do(func() {
 		a.shuttingDown.Store(true)
 		close(a.shutdownCh)
+		a.cancelAllAutoProbes()
 		a.mu.Lock()
 		cancelLogs := a.logStreamCancel
 		a.logStreamCancel = nil

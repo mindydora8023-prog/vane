@@ -1217,7 +1217,7 @@ private fun RouteDetail(
                         NodeRowCard(
                             node = node,
                             exitProbes = exitProbes,
-                            probing = node.name in probingNodes,
+                            probing = node.exitProbing || node.name in probingNodes,
                             onSelect = { onSelectNode(route.id, node.name) },
                             onProbeExit = { onProbeExit(node.name) },
                         )

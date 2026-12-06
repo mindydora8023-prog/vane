@@ -76,6 +76,7 @@ var contractTypes = map[string]reflect.Type{
 	"TickRoute":            reflect.TypeOf(TickRoute{}),
 	"Tick":                 reflect.TypeOf(Tick{}),
 	"Event":                reflect.TypeOf(Event{}),
+	"NoticeEvent":          reflect.TypeOf(NoticeEvent{}),
 	"ConnectionItem":       reflect.TypeOf(ConnectionItem{}),
 	"ConnectionsView":      reflect.TypeOf(ConnectionsView{}),
 	"LogEntry":             reflect.TypeOf(monitor.LogEntry{}),

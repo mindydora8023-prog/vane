@@ -400,6 +400,9 @@ export function OverviewPage() {
   const ctxMenuRef = useRef<HTMLDivElement>(null)
   const paused = !visible || tab !== 'overview'
 
+  // A node is being verified by this window, or by the core on its own.
+  const isNodeProbing = (node: NodeView) => Boolean(node.exitProbing) || probingNodes.has(node.name)
+
   const effectiveExit = (node: NodeView) => {
     const cached: ExitProbeResult | undefined = exitProbes[node.name]
     const country = cached?.country ?? node.exitCountry
@@ -738,6 +741,7 @@ export function OverviewPage() {
   const activeExitIp = activeExit?.ip
   const activeExitWarp = activeExit?.warp
   const activeExitVerified = activeExit?.verified ?? false
+  const activeExitProbing = Boolean(activeNodeObj && isNodeProbing(activeNodeObj))
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -871,7 +875,7 @@ export function OverviewPage() {
               {activeNodeObj ? (
                 <button
                   type="button"
-                  disabled={probingNodes.has(activeNodeObj.name)}
+                  disabled={activeExitProbing}
                   onClick={() => void probeExit(activeNodeObj.name)}
                   title={
                     activeExitIp
@@ -894,10 +898,10 @@ export function OverviewPage() {
                       : undefined,
                   }}
                 >
-                  {activeExitCountry ? (
+                  {activeExitCountry && !activeExitProbing ? (
                     <RegionFlag code={activeExitCountry} size={15} />
                   ) : (
-                    <Globe size={12} className={probingNodes.has(activeNodeObj.name) ? 'v-spin' : undefined} />
+                    <Globe size={12} className={activeExitProbing ? 'v-spin' : undefined} />
                   )}
                   <span
                     className="tnum"
@@ -908,7 +912,9 @@ export function OverviewPage() {
                       whiteSpace: 'nowrap',
                     }}
                   >
-                    {activeExitVerified && activeExitCountry
+                    {activeExitProbing
+                      ? '验真中…'
+                      : activeExitVerified && activeExitCountry
                       ? `${activeExitCountry}${activeExitColo ? `·${activeExitColo}` : ''}${activeExitIp ? ` · ${activeExitIp}` : ''}`
                       : activeExitCountry
                         ? `推测 ${activeExitCountry} · 点击验真`
@@ -1111,7 +1117,7 @@ export function OverviewPage() {
                 const exit = effectiveExit(node)
                 const code = exit.resolved
                 const cleanName = cleanNodeDisplayName(node.name)
-                const probingExit = probingNodes.has(node.name)
+                const probingExit = isNodeProbing(node)
                 const switching = busyAction === `node:${node.name}`
                 const exitCountry = exit.country
                 const exitColo = exit.colo

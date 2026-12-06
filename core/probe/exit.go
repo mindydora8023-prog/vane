@@ -310,11 +310,44 @@ func CountryFromName(name string) string {
 
 	// Ordered so a longer, more specific token wins: "HK" before "H", "JP" before "P".
 	for _, entry := range nameHints {
-		if strings.Contains(upper, entry.token) {
+		if containsHintToken(upper, entry.token) {
 			return entry.country
 		}
 	}
 	return ""
+}
+
+// containsHintToken reports whether token appears in upper as a word of its own.
+//
+// An ASCII token must not be glued to letters on either side: "IT" is Italy in
+// "IT-01" but not in "Reality", and "DE" is Germany in "DE 02" but not in "Node". A
+// digit, hyphen, space, bracket or CJK character is a boundary. CJK tokens carry no
+// such ambiguity and match anywhere.
+func containsHintToken(upper, token string) bool {
+	ascii := true
+	for i := 0; i < len(token); i++ {
+		if token[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if !ascii {
+		return strings.Contains(upper, token)
+	}
+	isLetter := func(b byte) bool { return b >= 'A' && b <= 'Z' }
+	for from := 0; from < len(upper); {
+		i := strings.Index(upper[from:], token)
+		if i < 0 {
+			return false
+		}
+		start := from + i
+		end := start + len(token)
+		if (start == 0 || !isLetter(upper[start-1])) && (end == len(upper) || !isLetter(upper[end])) {
+			return true
+		}
+		from = start + 1
+	}
+	return false
 }
 
 type nameHint struct {

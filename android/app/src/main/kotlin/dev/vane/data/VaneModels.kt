@@ -149,6 +149,7 @@ data class Node(
     val exitIp: String = "",
     val exitWarp: Boolean = false,
     val exitSource: String = "",
+    val exitProbing: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject): Node = Node(
@@ -164,6 +165,7 @@ data class Node(
             exitIp = json.optString("exitIp", ""),
             exitWarp = json.optBoolean("exitWarp", false),
             exitSource = json.optString("exitSource", ""),
+            exitProbing = json.optBoolean("exitProbing", false),
         )
     }
 }
