@@ -170,6 +170,7 @@ export function RoutesPage() {
 
   const [ruleSearch, setRuleSearch] = useState('')
   const [ruleDraft, setRuleDraft] = useState('')
+  const [ruleDropDraft, setRuleDropDraft] = useState(false)
   const [setName, setSetName] = useState('')
   const [setUrl, setSetUrl] = useState('')
   const [confirmDelSet, setConfirmDelSet] = useState<{ id: string; name: string } | null>(null)
@@ -270,6 +271,18 @@ export function RoutesPage() {
       else showToast('ok', locked ? '已锁定出口' : '已解除出口锁定')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '修改锁定失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const setRejectDrop = async (route: RouteView, rejectDrop: boolean) => {
+    setBusy(`rejectdrop:${route.id}`)
+    try {
+      await api.setRejectDrop(route.id, rejectDrop)
+      showToast('ok', rejectDrop ? '已开启整组静音丢弃（REJECT-DROP）' : '已切回普通拦截（REJECT）')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '切换失败')
     } finally {
       setBusy(null)
     }
@@ -554,7 +567,24 @@ export function RoutesPage() {
                     <ExternalLink size={12} />
                     去总览选节点
                   </Button>
-                ) : null}
+                ) : selected.action === 'reject' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                      </span>
+                    </div>
+                    <Switch
+                      checked={Boolean(selected.rejectDrop)}
+                      disabled={busy === `rejectdrop:${selected.id}`}
+                      ariaLabel="整组静音丢弃"
+                      onChange={(next) => void setRejectDrop(selected, next)}
+                    />
+                  </div>
+                </div>
+              ) : null}
               </div>
 
               {selected.action === 'proxy' ? (
@@ -591,6 +621,23 @@ export function RoutesPage() {
                     ) : null}
                   </div>
                 </div>
+              ) : selected.action === 'reject' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                      </span>
+                    </div>
+                    <Switch
+                      checked={Boolean(selected.rejectDrop)}
+                      disabled={busy === `rejectdrop:${selected.id}`}
+                      ariaLabel="整组静音丢弃"
+                      onChange={(next) => void setRejectDrop(selected, next)}
+                    />
+                  </div>
+                </div>
               ) : null}
 
               {selected.locked && !selected.lockEffective ? (
@@ -608,6 +655,23 @@ export function RoutesPage() {
                   {selected.lockWarning ||
                     lockWarning ||
                     '系统代理模式下出口锁定无法阻止应用绕过代理直连；改为 TUN 模式后才会全量生效。'}
+                </div>
+              ) : selected.action === 'reject' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                      </span>
+                    </div>
+                    <Switch
+                      checked={Boolean(selected.rejectDrop)}
+                      disabled={busy === `rejectdrop:${selected.id}`}
+                      ariaLabel="整组静音丢弃"
+                      onChange={(next) => void setRejectDrop(selected, next)}
+                    />
+                  </div>
                 </div>
               ) : null}
 
@@ -685,9 +749,43 @@ export function RoutesPage() {
                         >
                           {servicesExpanded ? '收起' : `+${selected.services.length - 5}`}
                         </button>
-                      ) : null}
+                      ) : selected.action === 'reject' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                      </span>
                     </div>
-                  ) : null}
+                    <Switch
+                      checked={Boolean(selected.rejectDrop)}
+                      disabled={busy === `rejectdrop:${selected.id}`}
+                      ariaLabel="整组静音丢弃"
+                      onChange={(next) => void setRejectDrop(selected, next)}
+                    />
+                  </div>
+                </div>
+              ) : null}
+                    </div>
+                  ) : selected.action === 'reject' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                      </span>
+                    </div>
+                    <Switch
+                      checked={Boolean(selected.rejectDrop)}
+                      disabled={busy === `rejectdrop:${selected.id}`}
+                      ariaLabel="整组静音丢弃"
+                      onChange={(next) => void setRejectDrop(selected, next)}
+                    />
+                  </div>
+                </div>
+              ) : null}
 
                   {filteredRules.length === 0 ? (
                     <Empty>{selected.rules.length === 0 ? '还没有自定义分流规则。' : '没有匹配的规则。'}</Empty>
@@ -720,9 +818,56 @@ export function RoutesPage() {
                               <span style={{ fontSize: 11, color: 'var(--warn)' }}>
                                 被更靠前的规则覆盖：{rule.shadowedReason}
                               </span>
-                            ) : null}
+                            ) : selected.action === 'reject' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                      </span>
+                    </div>
+                    <Switch
+                      checked={Boolean(selected.rejectDrop)}
+                      disabled={busy === `rejectdrop:${selected.id}`}
+                      ariaLabel="整组静音丢弃"
+                      onChange={(next) => void setRejectDrop(selected, next)}
+                    />
+                  </div>
+                </div>
+              ) : null}
                           </div>
-                          <Pill colour={rule.disabled ? 'var(--text-faint)' : undefined}>{rule.type}</Pill>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            {selected.action === 'reject' ? (
+                              selected.rejectDrop ? (
+                                <Pill colour="var(--warn)" title="整组已开启静音丢弃">
+                                  跟随 DROP
+                                </Pill>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busy === `rule:drop:${rule.id}`}
+                                  title="点击切换 REJECT（立即断开）/ REJECT-DROP（静音丢弃）"
+                                  onClick={() =>
+                                    void act(`rule:drop:${rule.id}`, async () => {
+                                      await api.patchRule(selected.id, rule.id, { drop: !rule.drop })
+                                    })
+                                  }
+                                  className="v-btn v-btn-sm v-btn-default mono"
+                                  style={{
+                                    height: 22,
+                                    padding: '0 7px',
+                                    fontSize: 10.5,
+                                    color: rule.drop ? 'var(--warn)' : 'var(--text-muted)',
+                                    borderColor: rule.drop ? 'color-mix(in srgb, var(--warn) 45%, transparent)' : undefined,
+                                  }}
+                                >
+                                  {rule.drop ? 'REJECT-DROP' : 'REJECT'}
+                                </button>
+                              )
+                            ) : null}
+                            <Pill colour={rule.disabled ? 'var(--text-faint)' : undefined}>{rule.type}</Pill>
+                          </div>
                           <button
                             type="button"
                             title="删除规则"
@@ -733,7 +878,7 @@ export function RoutesPage() {
                                   label: '撤销',
                                   onClick: async () => {
                                     try {
-                                      await api.addRule(selected.id, rule.text)
+                                      await api.addRule(selected.id, rule.text, Boolean(rule.drop))
                                       showToast('ok', '已恢复规则')
                                     } catch (error) {
                                       showToast('error', error instanceof Error ? error.message : '恢复规则失败')
@@ -789,13 +934,34 @@ export function RoutesPage() {
                           void act(
                             'rule:add',
                             async () => {
-                              await api.addRule(selected.id, text)
+                              await api.addRule(selected.id, text, selected.action === 'reject' && ruleDropDraft)
                               setRuleDraft('')
                             },
                             '已添加规则',
                           )
                         }}
                       />
+                      {selected.action === 'reject' ? (
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            fontSize: 12,
+                            color: 'var(--text-muted)',
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title="新规则编译为 REJECT-DROP（静音丢弃）"
+                        >
+                          <Checkbox
+                            checked={ruleDropDraft}
+                            onChange={setRuleDropDraft}
+                            ariaLabel="静音丢弃"
+                          />
+                          <span>静音丢弃</span>
+                        </label>
+                      ) : null}
                       <Button
                         variant="primary"
                         loading={busy === 'rule:add'}
@@ -806,7 +972,7 @@ export function RoutesPage() {
                           void act(
                             'rule:add',
                             async () => {
-                              await api.addRule(selected.id, text)
+                              await api.addRule(selected.id, text, selected.action === 'reject' && ruleDropDraft)
                               setRuleDraft('')
                             },
                             '已添加规则',
@@ -939,7 +1105,24 @@ export function RoutesPage() {
                                 <span className="selectable" style={{ fontSize: 11, color: 'var(--danger)' }}>
                                   {set.lastError}
                                 </span>
-                              ) : null}
+                              ) : selected.action === 'reject' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                      </span>
+                    </div>
+                    <Switch
+                      checked={Boolean(selected.rejectDrop)}
+                      disabled={busy === `rejectdrop:${selected.id}`}
+                      ariaLabel="整组静音丢弃"
+                      onChange={(next) => void setRejectDrop(selected, next)}
+                    />
+                  </div>
+                </div>
+              ) : null}
                             </div>
                             <Button
                               small

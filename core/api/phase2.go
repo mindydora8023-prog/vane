@@ -9,8 +9,10 @@ package api
 // setting is a bug waiting for a link preview to find it.
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // handleProbeSpeed measures nodes.
@@ -30,7 +32,11 @@ func (s *Server) handleProbeSpeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := requestContext(r)
+	parent := r.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
 
 	if err := s.app.ProbeSpeed(ctx, req.GroupID); err != nil {
@@ -38,6 +44,68 @@ func (s *Server) handleProbeSpeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleCacheFlush clears the engine's DNS and fake-IP caches.
+func (s *Server) handleCacheFlush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	ctx, cancel := requestContext(r)
+	defer cancel()
+	if err := s.app.FlushCache(ctx); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, OKResponse{OK: true})
+}
+
+// handleAssetsUpdate refreshes the rule data. Synchronous: it is one explicit action.
+func (s *Server) handleAssetsUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	res, err := s.app.UpdateRuleAssets(ctx)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, res)
+}
+
+// handleProbeBandwidth runs (POST) or cancels (DELETE) a bandwidth test.
+func (s *Server) handleProbeBandwidth(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		var req BandwidthProbeRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if (req.Node == "") == (req.GroupID == "") {
+			writeError(w, http.StatusBadRequest, "name exactly one of node or groupId")
+			return
+		}
+		// A group run is serial and each node takes up to a few seconds, so it gets a
+		// far longer budget than a latency test; the user can cancel it at any time.
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+		defer cancel()
+		res, err := s.app.ProbeBandwidth(ctx, req)
+		if err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		res.Results = nonNil(res.Results)
+		writeJSON(w, res)
+	case http.MethodDelete:
+		s.app.CancelBandwidthProbe()
+		writeJSON(w, OKResponse{OK: true})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "use POST or DELETE")
+	}
 }
 
 // handleProbeExit asks where one node appears from.

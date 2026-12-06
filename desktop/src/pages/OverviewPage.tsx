@@ -18,12 +18,14 @@ import {
   Crosshair,
   EyeOff,
   Filter,
+  Gauge,
   Globe,
   Layers,
   Lock,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Unlock,
   Waypoints,
   Zap,
@@ -63,6 +65,20 @@ const ACTION_LABEL: Record<Action, string> = {
   proxy: '代理',
   direct: '直连',
   reject: '拒绝',
+}
+
+function formatBandwidth(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return ''
+  const mb = bps / (1024 * 1024)
+  if (mb >= 1) return `${mb.toFixed(mb >= 10 ? 1 : 2)} MB/s`
+  return `${Math.round(bps / 1024)} KB/s`
+}
+
+function bandwidthColour(bps: number): string {
+  const mb = bps / (1024 * 1024)
+  if (mb >= 10) return 'var(--ok)'
+  if (mb >= 2) return 'var(--warn)'
+  return 'var(--danger)'
 }
 
 /** Leaf tick subscriber: throughput curve + real-time rates. */
@@ -384,6 +400,8 @@ export function OverviewPage() {
   const [probingAll, setProbingAll] = useState(false)
   const [batchProbing, setBatchProbing] = useState(false)
   const [probingNodes, setProbingNodes] = useState<Set<string>>(() => new Set())
+  const bwStatus = snapshot?.bandwidthProbe
+  const bwRunning = Boolean(bwStatus?.running)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [locatedNode, setLocatedNode] = useState<string | null>(null)
   const [regionsExpanded, setRegionsExpanded] = useState(false)
@@ -701,6 +719,49 @@ export function OverviewPage() {
     }
   }
 
+  const probeBandwidthNode = async (nodeName: string) => {
+    if (bwRunning) return
+    try {
+      const res = await api.probeBandwidth({ node: nodeName })
+      const item = res.results[0]
+      if (res.cancelled) {
+        showToast('ok', `已停止测速 ${nodeName}`)
+      } else if (item && !item.error && item.bytesPerSec > 0) {
+        showToast('ok', `${nodeName} 下载速度：${formatBandwidth(item.bytesPerSec)}`)
+      } else {
+        showToast('error', `${nodeName} 测带宽失败${item?.error ? `：${item.error}` : ''}`)
+      }
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '带宽测速失败')
+    }
+  }
+
+  const probeBandwidthGroup = async () => {
+    if (!activeRoute || bwRunning) return
+    try {
+      const res = await api.probeBandwidth({ groupId: activeRoute.id })
+      const okCount = res.results.filter((item) => !item.error && item.bytesPerSec > 0).length
+      if (res.cancelled) {
+        showToast('ok', `已停止测带宽，完成 ${okCount} 个节点`)
+      } else {
+        showToast(
+          okCount > 0 ? 'ok' : 'error',
+          `${activeRoute.name} 测带宽完成：${okCount} 个成功${res.failed > 0 ? `，${res.failed} 个失败` : ''}`,
+        )
+      }
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '分组带宽测速失败')
+    }
+  }
+
+  const stopBandwidthProbe = async () => {
+    try {
+      await api.cancelBandwidthProbe()
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '停止测速失败')
+    }
+  }
+
   const copyNodeName = async (name: string) => {
     try {
       await navigator.clipboard.writeText(name)
@@ -1006,6 +1067,32 @@ export function OverviewPage() {
                   },
                 ]}
               />
+              {bwRunning ? (
+                <button
+                  type="button"
+                  onClick={() => void stopBandwidthProbe()}
+                  title={bwStatus?.current ? `正在测：${bwStatus.current}` : '点击停止带宽测速'}
+                  className="v-btn v-btn-sm v-btn-danger"
+                  style={{ gap: 5 }}
+                >
+                  <Square size={10} fill="currentColor" />
+                  <span className="tnum">
+                    停止 {bwStatus?.completed ?? 0}/{bwStatus?.total ?? 0}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={activeRoute.nodes.length === 0}
+                  onClick={() => void probeBandwidthGroup()}
+                  title="顺序测速该组可用节点的真实下载带宽（单节点最多 10MB / 5 秒）"
+                  className="v-btn v-btn-sm v-btn-default"
+                  style={{ gap: 5 }}
+                >
+                  <Gauge size={12} />
+                  测带宽
+                </button>
+              )}
             </div>
           </div>
 
@@ -1303,6 +1390,37 @@ export function OverviewPage() {
                       </div>
 
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4, flex: 'none' }}>
+                        {node.bandwidthProbing ? (
+                          <span className="mono" style={{ fontSize: 10, color: 'var(--accent)' }}>
+                            测速中…
+                          </span>
+                        ) : node.bandwidthBps && node.bandwidthBps > 0 ? (
+                          <span
+                            className="mono tnum"
+                            title={`实测下载速度 ${formatBandwidth(node.bandwidthBps)}`}
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 600,
+                              color: bandwidthColour(node.bandwidthBps),
+                            }}
+                          >
+                            {formatBandwidth(node.bandwidthBps)}
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          data-busy={node.bandwidthProbing ? 'true' : undefined}
+                          title="测试该节点真实下载带宽（上限 10MB / 5 秒）"
+                          disabled={bwRunning}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void probeBandwidthNode(node.name)
+                          }}
+                          className="v-btn v-btn-ghost v-btn-sm v-btn-icon v-node-hover-action"
+                          style={{ width: 20, height: 20, color: 'var(--text-muted)' }}
+                        >
+                          <Gauge size={11} className={node.bandwidthProbing ? 'v-spin' : undefined} />
+                        </button>
                         <button
                           type="button"
                           data-busy={probingExit ? 'true' : undefined}

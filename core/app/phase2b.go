@@ -829,11 +829,18 @@ func (a *App) runMCPTool(ctx context.Context, tool string, args map[string]any) 
 		if group == "" || text == "" {
 			return nil, errors.New("app: vane_add_rule needs groupId and text")
 		}
-		rule, err := a.AddRule(group, text)
+		drop, _ := boolArg(args, "drop")
+		rule, err := a.AddRule(group, text, drop)
 		if err != nil {
 			return nil, err
 		}
 		return rule, nil
+
+	case "vane_flush_cache":
+		if err := a.FlushCache(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"flushed": true}, nil
 
 	case "vane_probe_speed":
 		group := stringArg(args, "groupId")

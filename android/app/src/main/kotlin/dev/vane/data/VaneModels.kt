@@ -150,6 +150,10 @@ data class Node(
     val exitWarp: Boolean = false,
     val exitSource: String = "",
     val exitProbing: Boolean = false,
+    val bandwidthBps: Long = 0,
+    val bandwidthAt: Long = 0,
+    val bandwidthError: String = "",
+    val bandwidthProbing: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject): Node = Node(
@@ -166,6 +170,10 @@ data class Node(
             exitWarp = json.optBoolean("exitWarp", false),
             exitSource = json.optString("exitSource", ""),
             exitProbing = json.optBoolean("exitProbing", false),
+            bandwidthBps = json.optLong("bandwidthBps", 0),
+            bandwidthAt = json.optLong("bandwidthAt", 0),
+            bandwidthError = json.optString("bandwidthError", ""),
+            bandwidthProbing = json.optBoolean("bandwidthProbing", false),
         )
     }
 }
@@ -216,6 +224,7 @@ data class Rule(
     val disabled: Boolean,
     val shadowedReason: String,
     val resolve: Boolean = false,
+    val drop: Boolean = false,
 ) {
     companion object {
         fun from(json: JSONObject): Rule = Rule(
@@ -226,6 +235,7 @@ data class Rule(
             disabled = json.optBoolean("disabled", false),
             shadowedReason = json.optString("shadowedReason", ""),
             resolve = json.optBoolean("resolve", false),
+            drop = json.optBoolean("drop", false),
         )
     }
 }
@@ -264,6 +274,7 @@ data class Route(
     val rules: List<Rule> = emptyList(),
     val ruleSets: List<RuleSetItem> = emptyList(),
     val builtin: Boolean = false,
+    val rejectDrop: Boolean = false,
     val targetUrl: String = "",
     val selectionMode: String = "all",
     val selectedNodes: List<String> = emptyList(),
@@ -297,6 +308,7 @@ data class Route(
             rules = json.optJSONArray("rules").objects { Rule.from(it) },
             ruleSets = json.optJSONArray("ruleSets").objects { RuleSetItem.from(it) },
             builtin = json.optBoolean("builtin", false),
+            rejectDrop = json.optBoolean("rejectDrop", false),
             targetUrl = json.optString("targetUrl", ""),
             selectionMode = json.optString("selectionMode", "all").ifEmpty { "all" },
             selectedNodes = json.optJSONArray("selectedNodes").stringList(),
@@ -696,6 +708,7 @@ data class GeneralPrefs(
     val logLevel: String,
     val theme: String,
     val language: String,
+    val autoUpdateAssets: Boolean = true,
 ) {
     companion object {
         val defaults = GeneralPrefs(
@@ -704,6 +717,7 @@ data class GeneralPrefs(
             logLevel = "warning",
             theme = "system",
             language = "zh-Hans",
+            autoUpdateAssets = true,
         )
 
         fun from(json: JSONObject?): GeneralPrefs {
@@ -714,6 +728,7 @@ data class GeneralPrefs(
                 logLevel = json.optString("logLevel", "warning"),
                 theme = json.optString("theme", "system"),
                 language = json.optString("language", "zh-Hans"),
+                autoUpdateAssets = json.optBoolean("autoUpdateAssets", true),
             )
         }
     }
@@ -937,6 +952,113 @@ data class RuleTest(
     }
 }
 
+/** Online rule-data refresh status. */
+data class RuleAssets(
+    val totalCount: Int = 0,
+    val overrideCount: Int = 0,
+    val updating: Boolean = false,
+    val lastCheckedAt: Long = 0,
+    val lastUpdatedAt: Long = 0,
+    val lastError: String = "",
+) {
+    companion object {
+        val empty = RuleAssets()
+
+        fun from(json: JSONObject?): RuleAssets {
+            if (json == null) return empty
+            return RuleAssets(
+                totalCount = json.optInt("totalCount", 0),
+                overrideCount = json.optInt("overrideCount", 0),
+                updating = json.optBoolean("updating", false),
+                lastCheckedAt = json.optLong("lastCheckedAt", 0),
+                lastUpdatedAt = json.optLong("lastUpdatedAt", 0),
+                lastError = json.optString("lastError", ""),
+            )
+        }
+    }
+}
+
+/** Result of one rule-data refresh. */
+data class RuleAssetsUpdateResult(
+    val checked: Int = 0,
+    val updated: Int = 0,
+    val unchanged: Int = 0,
+    val failed: Int = 0,
+    val updatedAt: Long = 0,
+    val error: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject): RuleAssetsUpdateResult = RuleAssetsUpdateResult(
+            checked = json.optInt("checked", 0),
+            updated = json.optInt("updated", 0),
+            unchanged = json.optInt("unchanged", 0),
+            failed = json.optInt("failed", 0),
+            updatedAt = json.optLong("updatedAt", 0),
+            error = json.optString("error", ""),
+        )
+    }
+}
+
+/** Live progress of a running download-bandwidth probe. */
+data class BandwidthProbeStatus(
+    val running: Boolean = false,
+    val groupId: String = "",
+    val current: String = "",
+    val completed: Int = 0,
+    val total: Int = 0,
+) {
+    companion object {
+        val idle = BandwidthProbeStatus()
+
+        fun from(json: JSONObject?): BandwidthProbeStatus {
+            if (json == null) return idle
+            return BandwidthProbeStatus(
+                running = json.optBoolean("running", false),
+                groupId = json.optString("groupId", ""),
+                current = json.optString("current", ""),
+                completed = json.optInt("completed", 0),
+                total = json.optInt("total", 0),
+            )
+        }
+    }
+}
+
+/** One node's bandwidth measurement. */
+data class BandwidthProbeItem(
+    val node: String,
+    val bytesPerSec: Long,
+    val bytes: Long,
+    val durationMs: Long,
+    val testedAt: Long,
+    val error: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject): BandwidthProbeItem = BandwidthProbeItem(
+            node = json.optString("node", ""),
+            bytesPerSec = json.optLong("bytesPerSec", 0),
+            bytes = json.optLong("bytes", 0),
+            durationMs = json.optLong("durationMs", 0),
+            testedAt = json.optLong("testedAt", 0),
+            error = json.optString("error", ""),
+        )
+    }
+}
+
+/** Result of a finished or cancelled bandwidth probe run. */
+data class BandwidthProbeResult(
+    val results: List<BandwidthProbeItem>,
+    val cancelled: Boolean,
+    val failed: Int,
+) {
+    companion object {
+        fun from(json: JSONObject): BandwidthProbeResult = BandwidthProbeResult(
+            results = json.optJSONArray("results").objects { BandwidthProbeItem.from(it) },
+            cancelled = json.optBoolean("cancelled", false),
+            failed = json.optInt("failed", 0),
+        )
+    }
+}
+
 /** The whole first screen snapshot. */
 data class VaneSnapshot(
     val instanceId: String,
@@ -959,6 +1081,8 @@ data class VaneSnapshot(
     val lockWarning: String,
     val importedRouting: String = "",
     val generatedAt: Long = 0,
+    val ruleAssets: RuleAssets = RuleAssets.empty,
+    val bandwidthProbe: BandwidthProbeStatus = BandwidthProbeStatus.idle,
 ) {
     companion object {
         val empty = VaneSnapshot(
@@ -982,6 +1106,8 @@ data class VaneSnapshot(
             lockWarning = "",
             importedRouting = "",
             generatedAt = 0,
+            ruleAssets = RuleAssets.empty,
+            bandwidthProbe = BandwidthProbeStatus.idle,
         )
 
         fun from(json: JSONObject): VaneSnapshot = VaneSnapshot(
@@ -1007,6 +1133,8 @@ data class VaneSnapshot(
             lockWarning = json.optString("lockWarning", ""),
             importedRouting = json.optString("importedRouting", ""),
             generatedAt = json.optLong("generatedAt", 0),
+            ruleAssets = RuleAssets.from(json.optJSONObject("ruleAssets")),
+            bandwidthProbe = BandwidthProbeStatus.from(json.optJSONObject("bandwidthProbe")),
         )
     }
 }

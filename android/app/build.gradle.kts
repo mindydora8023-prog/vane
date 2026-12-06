@@ -16,8 +16,8 @@ android {
         applicationId = "dev.vane.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.2.0"
+        versionCode = 6
+        versionName = "0.3.0"
 
         // Phase 3A ships one architecture on purpose. arm64-v8a covers every phone this is
         // for, and an armeabi-v7a build would need its own ELF alignment check, its own

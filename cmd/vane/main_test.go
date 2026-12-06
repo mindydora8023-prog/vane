@@ -199,6 +199,19 @@ func mockCore(t *testing.T, dir string) (baseURL string) {
 	mux.HandleFunc("/v1/mode", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONForTest(w, map[string]any{"ok": true})
 	})
+	mux.HandleFunc("/v1/cache/flush", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONForTest(w, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/v1/assets/update", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONForTest(w, map[string]any{"checked": 16, "updated": 1, "unchanged": 15, "failed": 0, "updatedAt": 1})
+	})
+	mux.HandleFunc("/v1/probe/bandwidth", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONForTest(w, map[string]any{
+			"results":   []any{map[string]any{"node": "HK-01", "bytesPerSec": 10485760}},
+			"cancelled": false,
+			"failed":    0,
+		})
+	})
 
 	server := httptest.NewServer(authForTest("test-token", mux))
 	t.Cleanup(server.Close)
@@ -660,4 +673,24 @@ func randomHex(n int) string {
 		return fmt.Sprintf("%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(raw)
+}
+
+func TestCLIDailyExperienceCommands(t *testing.T) {
+	dir := t.TempDir()
+	mockCore(t, dir)
+
+	for _, args := range [][]string{
+		{"--data-dir", dir, "flush-cache"},
+		{"--data-dir", dir, "assets", "update"},
+		{"--data-dir", dir, "probe", "bandwidth", "HK-01"},
+		{"--data-dir", dir, "probe", "bandwidth", "--group", "ai"},
+	} {
+		stdout, stderr, code := runCLI(t, args...)
+		if code != 0 {
+			t.Fatalf("%v failed (%d): stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+	}
+	if _, _, code := runCLI(t, "--data-dir", dir, "probe", "bandwidth"); code != ExitUsage {
+		t.Fatalf("missing arg want ExitUsage, got %d", code)
+	}
 }

@@ -154,6 +154,9 @@ func patchShared(a App, patch SharedSettingsPatch) error {
 				c.General.Language = lang
 			}
 		}
+		if patch.AutoUpdateAssets != nil {
+			c.General.AutoUpdateAssets = *patch.AutoUpdateAssets
+		}
 		return nil
 	})
 }

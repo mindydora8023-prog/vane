@@ -204,6 +204,41 @@ export function CommandPalette() {
         },
       },
       {
+        id: 'flush-cache',
+        group: '全局控制',
+        title: '清理 DNS 与 FakeIP 缓存',
+        subtitle: '清空域名解析与 FakeIP 映射，不强断现有连接',
+        icon: <RefreshCw size={15} />,
+        run: async () => {
+          setOpen(false)
+          try {
+            await api.flushCache()
+            showToast('ok', '已清理 DNS 与 FakeIP 缓存')
+          } catch (error) {
+            showToast('error', error instanceof Error ? error.message : '清理缓存失败')
+          }
+        },
+      },
+      {
+        id: 'update-assets',
+        group: '全局控制',
+        title: '更新内置规则库（.mrs / GeoIP）',
+        subtitle: '从 MetaCubeX 官方仓库检查并增量刷新规则集',
+        icon: <RefreshCw size={15} />,
+        run: async () => {
+          setOpen(false)
+          showToast('ok', '正在后台检查规则库更新…')
+          void api
+            .updateRuleAssets()
+            .then((res) => {
+              if (res.updated > 0) showToast('ok', `规则库已更新 ${res.updated} 项`)
+              else if (res.failed > 0) showToast('error', `规则库部分更新失败：${res.error || res.failed}`)
+              else showToast('ok', '内置规则库已是最新')
+            })
+            .catch((error) => showToast('error', error instanceof Error ? error.message : '更新规则库失败'))
+        },
+      },
+      {
         id: 'refresh-providers',
         group: '全局控制',
         title: '刷新全部已启用的订阅源',

@@ -31,6 +31,7 @@ import dev.vane.data.VaneApiClient
 import dev.vane.data.VaneApiException
 import dev.vane.data.VaneSnapshot
 import dev.vane.data.VaneTickState
+import dev.vane.vpn.BootPrefs
 import dev.vane.vpn.IVaneControl
 import dev.vane.vpn.VaneVpnService
 import kotlinx.coroutines.CancellationException
@@ -102,6 +103,7 @@ data class VaneUiState(
     val coreError: String? = null,
     val tunnelActive: Boolean = false,
     val tailnetStatus: TailnetStatus = TailnetStatus.empty,
+    val autoStartOnBoot: Boolean = false,
 )
 
 class VaneViewModel(app: Application) : AndroidViewModel(app) {
@@ -170,6 +172,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        _state.update { it.copy(autoStartOnBoot = BootPrefs.isAutoStartEnabled(app)) }
         coordinator.start()
     }
 
@@ -587,6 +590,11 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setLock(groupId: String, locked: Boolean) = mutate("出口锁定") { it.setLock(groupId, locked) }
 
+    fun setRejectDrop(groupId: String, drop: Boolean) = mutate(
+        label = "切换静音丢弃",
+        successMessage = if (drop) "已开启整组静音丢弃（REJECT-DROP）" else "已切回普通拦截（REJECT）",
+    ) { it.setRejectDrop(groupId, drop) }
+
     fun reorderRoutes(ids: List<String>) = mutate("调整路由优先级", showToast = false) { it.reorderRoutes(ids) }
 
     fun setRouteFilters(
@@ -633,20 +641,27 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addRule(groupId: String, text: String) = mutate("添加规则") { it.addRule(groupId, text) }
+    fun addRule(groupId: String, text: String, drop: Boolean = false) =
+        mutate("添加规则") { it.addRule(groupId, text, drop) }
+
+    fun setRuleDrop(groupId: String, ruleId: String, drop: Boolean) = mutate(
+        label = "切换拦截方式",
+        showToast = false,
+    ) { it.setRuleDrop(groupId, ruleId, drop) }
 
     fun deleteRule(groupId: String, ruleId: String) {
-        val ruleText = _state.value.snapshot.routes
+        val deleted = _state.value.snapshot.routes
             .firstOrNull { it.id == groupId }
             ?.rules
             ?.firstOrNull { it.id == ruleId }
-            ?.text
+        val ruleText = deleted?.text
+        val ruleDrop = deleted?.drop ?: false
         mutate(
             label = "删除规则",
             showToast = false,
             successMessage = "已删除规则",
             successActionLabel = if (!ruleText.isNullOrEmpty()) "撤销" else null,
-            successAction = if (!ruleText.isNullOrEmpty()) ({ addRule(groupId, ruleText) }) else null,
+            successAction = if (!ruleText.isNullOrEmpty()) ({ addRule(groupId, ruleText, ruleDrop) }) else null,
         ) {
             it.deleteRule(groupId, ruleId)
         }
@@ -1037,6 +1052,103 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
     fun patchLocal(body: JSONObject, label: String) = mutate(label) { it.patchLocal(body) }
 
     fun patchShared(body: JSONObject, label: String) = mutate(label) { it.patchShared(body) }
+
+    fun setAutoStartOnBoot(enabled: Boolean) {
+        BootPrefs.setAutoStartEnabled(getApplication(), enabled)
+        _state.update { it.copy(autoStartOnBoot = enabled) }
+        toast(if (enabled) "已开启开机自动连接 VPN" else "已关闭开机自动连接 VPN")
+    }
+
+    fun flushCache() = mutate(
+        label = "清理缓存",
+        successMessage = "已清理 DNS 与 FakeIP 缓存",
+    ) { it.flushCache() }
+
+    fun updateRuleAssets() {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        if (_state.value.snapshot.ruleAssets.updating || _state.value.busy != null) return
+        _state.update { it.copy(busy = "更新规则库") }
+        viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { api.updateRuleAssets() }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                applySnapshot(snapshot)
+                _state.update { it.copy(busy = null) }
+                when {
+                    res.updated > 0 -> toast("规则库已更新 ${res.updated} 项" + if (res.failed > 0) "，${res.failed} 项失败" else "")
+                    res.failed > 0 -> toast("规则库更新失败：${res.error.ifEmpty { "${res.failed} 项未完成" }}", error = true)
+                    else -> toast("内置规则库已是最新")
+                }
+            } catch (error: Throwable) {
+                _state.update { it.copy(busy = null) }
+                toast(error.message ?: "更新规则库失败", error = true)
+            }
+        }
+    }
+
+    fun probeBandwidthNode(node: String) {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        if (_state.value.snapshot.bandwidthProbe.running) return
+        viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { api.probeBandwidth(node = node) }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                applySnapshot(snapshot)
+                val item = res.results.firstOrNull()
+                when {
+                    res.cancelled -> toast("已停止测带宽")
+                    item != null && item.error.isEmpty() && item.bytesPerSec > 0 -> {
+                        val mb = item.bytesPerSec.toDouble() / (1024.0 * 1024.0)
+                        val text = if (mb >= 1.0) "%.2f MB/s".format(mb) else "${item.bytesPerSec / 1024} KB/s"
+                        toast("$node 下载速度：$text")
+                    }
+                    else -> toast("$node 测带宽失败" + if (item?.error?.isNotEmpty() == true) "：${item.error}" else "", error = true)
+                }
+            } catch (error: Throwable) {
+                toast(error.message ?: "测带宽失败", error = true)
+            }
+        }
+    }
+
+    fun probeBandwidthGroup(groupId: String) {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        if (_state.value.snapshot.bandwidthProbe.running) return
+        viewModelScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { api.probeBandwidth(groupId = groupId) }
+                val snapshot = withContext(Dispatchers.IO) { api.snapshot() }
+                applySnapshot(snapshot)
+                val okCount = res.results.count { it.error.isEmpty() && it.bytesPerSec > 0 }
+                if (res.cancelled) {
+                    toast("已停止测带宽，完成 $okCount 个节点")
+                } else {
+                    toast("测带宽完成：$okCount 个成功" + if (res.failed > 0) "，${res.failed} 个失败" else "", error = okCount == 0 && res.failed > 0)
+                }
+            } catch (error: Throwable) {
+                toast(error.message ?: "分组测带宽失败", error = true)
+            }
+        }
+    }
+
+    fun cancelBandwidthProbe() {
+        val api = client ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.cancelBandwidthProbe() }
+            } catch (error: Throwable) {
+                toast(error.message ?: "停止测速失败", error = true)
+            }
+        }
+    }
 
     private fun mutate(
         label: String,

@@ -30,6 +30,7 @@ import {
   SettingGroup,
   SettingRow,
   Switch,
+  formatRelativeTime,
 } from '../components/primitives'
 import { Phase2Cards } from './SettingsPhase2'
 import { MCPPolicyCard, WebDAVSyncCard } from './SettingsPhase2B'
@@ -106,6 +107,8 @@ export function SettingsPage() {
   const liveMethod = useSnapshotStore((state) => state.snapshot?.takeover.method)
   const serviceReady = useSnapshotStore((state) => state.snapshot?.service?.pipeReady ?? false)
   const serviceInstalled = useSnapshotStore((state) => state.snapshot?.service?.installed ?? false)
+  const engineRunning = useSnapshotStore((state) => state.snapshot?.takeover.engineRunning ?? false)
+  const ruleAssets = useSnapshotStore((state) => state.snapshot?.ruleAssets)
   const pendingMcp = useSnapshotStore((state) => state.snapshot?.mcpApprovals?.length ?? 0)
   const hasConflict = useSnapshotStore((state) => Boolean(state.snapshot?.sync?.conflict))
 
@@ -342,6 +345,20 @@ export function SettingsPage() {
                   onChange={(next) => void saveLocal('tunStrictDns', { tunStrictDns: next }, '已保存')}
                 />
               </SettingRow>
+
+              <SettingRow
+                label="清理 DNS 与 FakeIP 缓存"
+                hint="清空内核 FakeIP 映射与 DNS 解析缓存，不断开现有连接，新请求按新规则重新解析。"
+              >
+                <Button
+                  small
+                  loading={busy === 'flushCache'}
+                  disabled={!engineRunning || busy !== null}
+                  onClick={() => void flushCache()}
+                >
+                  立即清理
+                </Button>
+              </SettingRow>
             </SettingGroup>
 
             <SettingGroup title="启动与托盘" right={<Pill>仅本机</Pill>}>
@@ -550,6 +567,57 @@ export function SettingsPage() {
                 />
               </SettingRow>
             </SettingGroup>
+
+            <SettingGroup
+              title="内置规则数据（.mrs / GeoIP）"
+              subtitle="从 MetaCubeX 官方仓库增量更新路由规则库与国家库，离线保留内置兜底副本"
+              right={
+                ruleAssets?.updating || busy === 'updateAssets' ? (
+                  <Pill colour="var(--accent)">更新中</Pill>
+                ) : (ruleAssets?.overrideCount ?? 0) > 0 ? (
+                  <Pill colour="var(--ok)">
+                    已在线更新 {ruleAssets?.overrideCount}/{ruleAssets?.totalCount}
+                  </Pill>
+                ) : (
+                  <Pill colour="var(--text-faint)">内置版本</Pill>
+                )
+              }
+            >
+              <SettingRow
+                label="每周自动静默更新规则库"
+                hint="仅在接管运行中、网络空闲且未测带宽时后台检查"
+              >
+                <Switch
+                  checked={settings.general.autoUpdateAssets}
+                  disabled={busy !== null}
+                  ariaLabel="每周自动静默更新规则库"
+                  onChange={(next) => void saveShared({ autoUpdateAssets: next }, '已保存规则库更新策略')}
+                />
+              </SettingRow>
+              <SettingRow
+                label="手动检查更新"
+                hint={
+                  ruleAssets?.lastError
+                    ? `上次异常：${ruleAssets.lastError}`
+                    : ruleAssets?.lastUpdatedAt
+                      ? `上次更新：${formatRelativeTime(ruleAssets.lastUpdatedAt)}${ruleAssets.lastCheckedAt ? ` · 上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}` : ''}`
+                      : ruleAssets?.lastCheckedAt
+                        ? `上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}（已是最新）`
+                        : '尚未在线检查过更新'
+                }
+              >
+                <Button
+                  small
+                  variant="primary"
+                  loading={Boolean(ruleAssets?.updating) || busy === 'updateAssets'}
+                  disabled={busy !== null}
+                  onClick={() => void updateAssetsNow()}
+                >
+                  <RefreshCw size={12} />
+                  立即更新
+                </Button>
+              </SettingRow>
+            </SettingGroup>
           </>
         ) : null}
 
@@ -690,6 +758,36 @@ export function SettingsPage() {
       showToast('ok', '已切换接管方式')
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '切换接管方式失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function flushCache() {
+    setBusy('flushCache')
+    try {
+      await api.flushCache()
+      showToast('ok', '已清理 DNS 与 FakeIP 缓存')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '清理缓存失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function updateAssetsNow() {
+    setBusy('updateAssets')
+    try {
+      const res = await api.updateRuleAssets()
+      if (res.updated > 0) {
+        showToast('ok', `规则库已更新 ${res.updated} 项${res.failed > 0 ? `，${res.failed} 项失败` : ''}`)
+      } else if (res.failed > 0) {
+        showToast('error', `规则库更新失败：${res.error || `${res.failed} 项未完成`}`)
+      } else {
+        showToast('ok', '内置规则库已是最新')
+      }
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '更新规则库失败')
     } finally {
       setBusy(null)
     }

@@ -162,9 +162,17 @@ var tools = []Tool{
 		InputSchema: objectSchema(map[string]any{
 			"groupId": stringProp("The route group id."),
 			"text":    stringProp("The rule as written, e.g. DOMAIN-SUFFIX,openai.com or openai.com."),
+			"drop":    boolProp("Reject groups only: discard silently (REJECT-DROP) instead of refusing (REJECT)."),
 		}, "groupId", "text"),
 		Default: PolicyAsk,
 		Summary: "添加一条路由规则",
+	},
+	{
+		Name:        "vane_flush_cache",
+		Description: "Clear the engine's DNS and fake-IP caches. Open connections are kept; new lookups resolve afresh.",
+		InputSchema: objectSchema(map[string]any{}),
+		Default:     PolicyAsk,
+		Summary:     "清理 DNS 与 FakeIP 缓存",
 	},
 	{
 		Name:        "vane_probe_speed",

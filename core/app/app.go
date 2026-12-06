@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/vane-proxy/vane/core/api"
+	"github.com/vane-proxy/vane/core/assets"
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/devnet"
 	"github.com/vane-proxy/vane/core/engine"
@@ -213,6 +214,23 @@ type App struct {
 	lastDown int64
 	// todayAnchor is the local date today's totals belong to.
 	todayAnchor time.Time
+
+	// --- rule data refresh and bandwidth tests ---------------------------------
+	// assetsUpdater refreshes the rule data into assets-override; assetsUpdating is set
+	// while a run is in flight so two cannot overlap.
+	assetsUpdater  *assets.Updater
+	assetsUpdating atomic.Bool
+	// assetsAttemptAt is when an automatic run last started (unix ms), so a network that
+	// cannot reach the source is retried hours later rather than every wake-up.
+	assetsAttemptAt atomic.Int64
+	// bandwidthStore keeps each node's last bandwidth measurement.
+	bandwidthStore *probe.BandwidthStore
+	// bwMu is a leaf lock for the fields below: nothing else is taken while holding it.
+	bwMu     sync.Mutex
+	bwStatus api.BandwidthProbeStatus
+	bwCancel context.CancelFunc
+	// bwProbeFn replaces the measurement in tests.
+	bwProbeFn func(ctx context.Context, node string) (probe.BandwidthInfo, error)
 }
 
 // New loads the settings and prepares the run, without starting the engine.
@@ -276,6 +294,8 @@ func New(opts Options) (*App, error) {
 		todayAnchor:   time.Now(),
 	}
 	a.normalisePlatformTakeover()
+	a.assetsUpdater = assets.NewUpdater(filepath.Join(opts.DataDir, "assets-override"))
+	a.bandwidthStore = probe.NewBandwidthStore(filepath.Join(opts.DataDir, "bandwidth-cache.json"))
 	a.initPhase2()
 	a.initPhase2B()
 	// The tailnet store is built after the secret box, because it seals with the same
@@ -351,7 +371,7 @@ func (a *App) Start(ctx context.Context) error {
 	//
 	// The loops start now so the UI sees traffic as soon as it connects.
 	go a.tickLoop()
-
+	go a.assetsAutoUpdateLoop()
 	if !a.opts.NoSystemProxy {
 		go a.watchdogLoop()
 	}
@@ -449,6 +469,7 @@ func (a *App) startEngineLocked(ctx context.Context) error {
 		Shared:            shared,
 		Local:             local,
 		AssetsDir:         a.opts.AssetsDir,
+		AssetsOverrideDir: a.assetsUpdater.Dir(),
 		RuleSetsDir:       filepath.Join(a.opts.DataDir, "rulesets"),
 		ProvidersDir:      filepath.Join(a.opts.DataDir, "providers"),
 		WorkDir:           a.workDir,
@@ -776,9 +797,6 @@ func (a *App) speedResultFallback(groupID, name string) (delay int, failed bool,
 	}
 	a.mu.RLock()
 	res, found := a.speedResults[groupID+"\x00"+name]
-	if !found {
-		res, found = a.speedResults[name]
-	}
 	a.mu.RUnlock()
 	if !found {
 		return 0, false, 0, false
@@ -959,6 +977,8 @@ func (a *App) Snapshot() *api.Snapshot {
 		Error:     uwpStatus.Error,
 	}
 	snap.Service = serviceStatus
+	snap.RuleAssets = a.ruleAssetsView()
+	snap.BandwidthProbe = a.bandwidthProbeStatus()
 	if res != nil {
 		snap.ImportedRouting = res.ImportedRouting
 	}
@@ -1120,6 +1140,7 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	shared := a.store.Shared()
 	view := api.RouteView{
 		ID: g.ID, Name: g.Name, Action: g.Action, Policy: g.Policy,
+		RejectDrop: g.RejectDrop,
 		TargetURL: g.TargetURL, ExpectedStatus: g.ExpectedStatus, RefusedStatus: g.RefusedStatus,
 		Outbound:       routes.OutboundSelector(g.ID),
 		Locked:         g.Locked,
@@ -1180,7 +1201,7 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	for _, rule := range g.Rules {
 		rv := api.RuleView{
 			ID: rule.ID, Text: rule.Text, Type: rule.Type, Value: rule.Value,
-			Resolve: rule.Resolve, Disabled: rule.Disabled,
+			Resolve: rule.Resolve, Disabled: rule.Disabled, Drop: rule.Drop,
 			ShadowedReason: shadowed[rule.ID],
 		}
 		view.Rules = append(view.Rules, rv)
@@ -1248,6 +1269,7 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 					node.ExitWarp = warp
 					node.ExitSource = source
 					node.ExitProbing = a.isExitProbing(name)
+					a.fillBandwidth(&node)
 					if node.Failed {
 						view.FailedNodes++
 					}
@@ -1867,7 +1889,7 @@ func (a *App) Reorder(ids []string) error {
 }
 
 // AddRule adds a rule to a group.
-func (a *App) AddRule(groupID, text string) (api.RuleView, error) {
+func (a *App) AddRule(groupID, text string, drop bool) (api.RuleView, error) {
 	id := "r-" + shortHash(text+groupID)
 	rule, err := routes.NewUserRule(id, text)
 	if err != nil {
@@ -1881,6 +1903,8 @@ func (a *App) AddRule(groupID, text string) (api.RuleView, error) {
 	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
 		for i := range c.RouteGroups {
 			if c.RouteGroups[i].ID == groupID {
+				// REJECT-DROP only exists in a reject group; elsewhere the flag is ignored.
+				rule.Drop = drop && c.RouteGroups[i].Action == config.ActionReject
 				c.RouteGroups[i].Rules = append(c.RouteGroups[i].Rules, rule)
 				return nil
 			}
@@ -1896,8 +1920,92 @@ func (a *App) AddRule(groupID, text string) (api.RuleView, error) {
 	a.broadcastSnapshot()
 	return api.RuleView{
 		ID: rule.ID, Text: rule.Text, Type: rule.Type, Value: rule.Value,
-		Resolve: rule.Resolve, Disabled: rule.Disabled,
+		Resolve: rule.Resolve, Disabled: rule.Disabled, Drop: rule.Drop,
 	}, nil
+}
+
+// SetRejectDrop switches a reject group between REJECT and REJECT-DROP.
+func (a *App) SetRejectDrop(groupID string, drop bool) error {
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID != groupID {
+				continue
+			}
+			if c.RouteGroups[i].Action != config.ActionReject {
+				return fmt.Errorf("app: %q 不是拦截组，没有静音丢弃选项", groupID)
+			}
+			c.RouteGroups[i].RejectDrop = drop
+			return nil
+		}
+		return fmt.Errorf("app: no route group %q", groupID)
+	}); err != nil {
+		return err
+	}
+	a.scheduleAutoSync()
+	if err := a.reloadBackground(); err != nil {
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// SetRuleDrop switches one rule of a reject group between REJECT and REJECT-DROP.
+func (a *App) SetRuleDrop(groupID, ruleID string, drop bool) error {
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID != groupID {
+				continue
+			}
+			if c.RouteGroups[i].Action != config.ActionReject {
+				return fmt.Errorf("app: %q 不是拦截组，没有静音丢弃选项", groupID)
+			}
+			rules := c.RouteGroups[i].Rules
+			for j := range rules {
+				if rules[j].ID == ruleID {
+					rules[j].Drop = drop
+					return nil
+				}
+			}
+			return fmt.Errorf("app: no rule %q in %q", ruleID, groupID)
+		}
+		return fmt.Errorf("app: no route group %q", groupID)
+	}); err != nil {
+		return err
+	}
+	a.scheduleAutoSync()
+	if err := a.reloadBackground(); err != nil {
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// FlushCache clears the engine's DNS and fake-IP caches. Connections stay open: only
+// future lookups are affected.
+func (a *App) FlushCache(ctx context.Context) error {
+	a.mu.RLock()
+	controller := a.controller
+	engineErr := a.engineErr
+	a.mu.RUnlock()
+	if controller == nil || engineErr != "" {
+		return errors.New("app: 内核没有在运行，没有缓存可清")
+	}
+	fakeErr := controller.FlushFakeIP(ctx)
+	dnsErr := controller.FlushDNS(ctx)
+	switch {
+	case fakeErr == nil && dnsErr == nil:
+		return nil
+	case fakeErr != nil && dnsErr != nil:
+		if engine.IsNotFound(fakeErr) && engine.IsNotFound(dnsErr) {
+			return errors.New("app: 当前内核不支持清理缓存")
+		}
+		return fakeErr
+	case fakeErr != nil && !engine.IsNotFound(fakeErr):
+		return fakeErr
+	case dnsErr != nil && !engine.IsNotFound(dnsErr):
+		return dnsErr
+	}
+	return nil
 }
 
 // RemoveRule deletes a rule.
@@ -1985,6 +2093,7 @@ func (a *App) reloadLocked(ctx context.Context) error {
 		Shared:            shared,
 		Local:             local,
 		AssetsDir:         a.opts.AssetsDir,
+		AssetsOverrideDir: a.assetsUpdater.Dir(),
 		RuleSetsDir:       filepath.Join(a.opts.DataDir, "rulesets"),
 		ProvidersDir:      filepath.Join(a.opts.DataDir, "providers"),
 		WorkDir:           a.workDir,

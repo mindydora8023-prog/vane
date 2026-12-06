@@ -12,6 +12,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
   AppRule,
+  BandwidthProbeRequest,
+  BandwidthProbeResult,
   ConnectionHistoryView,
   ConnectionsView,
   DevNetView,
@@ -31,10 +33,13 @@ import type {
   ProviderPatch,
   ProviderRequest,
   ProviderView,
+  RejectDropRequest,
   ReorderRequest,
   RouteFilterPreview,
   RouteFilterPreviewRequest,
   RouteFilterRequest,
+  RuleAssetsUpdateResult,
+  RulePatchRequest,
   RuleRequest,
   RuleSetRequest,
   RuleSetView,
@@ -225,10 +230,16 @@ export const api = {
     post<RouteFilterPreview>('/v1/routes/filter-preview', body),
   setRouteFilters: (groupId: string, body: RouteFilterRequest) =>
     post<OKResponse>(`/v1/routes/${encodeURIComponent(groupId)}/filters`, body),
+  setRejectDrop: (groupId: string, rejectDrop: boolean) =>
+    post<OKResponse>(`/v1/routes/${encodeURIComponent(groupId)}/reject-drop`, {
+      rejectDrop,
+    } satisfies RejectDropRequest),
 
   /** Rules and rule sets. */
-  addRule: (groupId: string, text: string) =>
-    post<RuleView>('/v1/rules', { groupId, text } satisfies RuleRequest),
+  addRule: (groupId: string, text: string, drop = false) =>
+    post<RuleView>('/v1/rules', { groupId, text, ...(drop ? { drop } : {}) } satisfies RuleRequest),
+  patchRule: (groupId: string, ruleId: string, body: RulePatchRequest) =>
+    patch<OKResponse>(`/v1/rules/${encodeURIComponent(groupId)}/${encodeURIComponent(ruleId)}`, body),
   deleteRule: (groupId: string, ruleId: string) =>
     del<OKResponse>(`/v1/rules/${encodeURIComponent(groupId)}/${encodeURIComponent(ruleId)}`),
   testAddress: (host: string) => post<RuleTestResult>('/v1/rules/test', { host }),
@@ -253,6 +264,12 @@ export const api = {
     post<OKResponse>('/v1/probe/speed', groupId ? { groupId } : {}),
   probeExit: (node: string) => post<ExitProbeResult>('/v1/probe/exit', { node }),
   probeExitBatch: (body: ExitBatchRequest) => post<ExitBatchResult>('/v1/probe/exit/batch', body),
+  probeBandwidth: (body: BandwidthProbeRequest) => post<BandwidthProbeResult>('/v1/probe/bandwidth', body),
+  cancelBandwidthProbe: () => del<OKResponse>('/v1/probe/bandwidth'),
+
+  /** Cache & rule assets maintenance. */
+  flushCache: () => post<OKResponse>('/v1/cache/flush'),
+  updateRuleAssets: () => post<RuleAssetsUpdateResult>('/v1/assets/update'),
 
   /** The machine's own network. */
   devnet: () => get<DevNetView>('/v1/devnet'),

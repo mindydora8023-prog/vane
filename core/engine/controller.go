@@ -79,6 +79,13 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &es) && es.Code == http.StatusNotFound
 }
 
+// IsGatewayTimeout reports whether err is a 504 Gateway Timeout from the controller
+// (mihomo returns 504 when a proxy delay test exceeds its timeout).
+func IsGatewayTimeout(err error) bool {
+	var es *errStatus
+	return errors.As(err, &es) && es.Code == http.StatusGatewayTimeout
+}
+
 // do performs one request and decodes a JSON answer into out, if out is not nil.
 func (c *Controller) do(ctx context.Context, method, path string, body any, out any) error {
 	var reader io.Reader
@@ -347,6 +354,68 @@ func (c *Controller) TestDelay(ctx context.Context, name, testURL string, timeou
 	return res, err
 }
 
+// TestGroupDelay measures every node in a mihomo proxy group concurrently on one URL
+// via /group/{group}/delay, returning nodeName -> delayMs for nodes matching expectedStatus.
+//
+// Unlike /proxies/{name}/delay (which omits proxy-provider leaf nodes and returns 404 for them),
+// /group/{group}/delay resolves provider-backed groups, honours unified-delay, and updates
+// mihomo's internal delay history and url-test selection.
+func (c *Controller) TestGroupDelay(ctx context.Context, group, testURL string, timeout time.Duration, expectedStatus string) (map[string]int, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ms := int(timeout / time.Millisecond)
+	if ms <= 0 {
+		ms = 5000
+	}
+	path := "/group/" + url.PathEscape(group) + "/delay?url=" + url.QueryEscape(testURL) +
+		"&timeout=" + strconv.Itoa(ms)
+	if expectedStatus != "" {
+		path += "&expected=" + url.QueryEscape(expectedStatus)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout+15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+c.endpoint+path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("controller: build request: %w", err)
+	}
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+
+	// Copy the client without its 10s Timeout so a group probe with a longer timeout is
+	// governed cleanly by reqCtx rather than truncated by c.http.Timeout.
+	client := *c.http
+	client.Timeout = 0
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("controller: GET %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+
+	// mihomo returns 504 (or 503) when zero nodes in the group succeeded within timeout.
+	if resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode == http.StatusServiceUnavailable {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return map[string]int{}, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return nil, &errStatus{Code: resp.StatusCode, Body: strings.TrimSpace(string(msg))}
+	}
+
+	var delays map[string]int
+	if err := json.NewDecoder(resp.Body).Decode(&delays); err != nil {
+		return nil, fmt.Errorf("controller: decode %s: %w", path, err)
+	}
+	if delays == nil {
+		delays = map[string]int{}
+	}
+	return delays, nil
+}
+
 // ReloadConfig reloads the engine from a config file path, which must be the
 // path the engine already knows. mihomo also accepts a body, but a path keeps
 // the file the engine reads and the file Vane wrote identical.
@@ -461,6 +530,17 @@ func (c *Controller) CloseConnection(ctx context.Context, id string) error {
 // CloseAllConnections ends every connection.
 func (c *Controller) CloseAllConnections(ctx context.Context) error {
 	return c.do(ctx, http.MethodDelete, "/connections", nil, nil)
+}
+
+// FlushFakeIP empties the fake-IP pool's persisted mapping. Existing connections are
+// untouched; new lookups simply get fresh answers.
+func (c *Controller) FlushFakeIP(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "/cache/fakeip/flush", nil, nil)
+}
+
+// FlushDNS empties the resolver's answer cache.
+func (c *Controller) FlushDNS(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "/cache/dns/flush", nil, nil)
 }
 
 // Traffic is one sample from the traffic stream.

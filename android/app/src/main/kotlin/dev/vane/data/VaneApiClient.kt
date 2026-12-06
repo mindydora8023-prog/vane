@@ -33,7 +33,12 @@ class VaneApiClient(endpoint: String, private val token: String) {
         .build()
 
     private val slowHttp: OkHttpClient = http.newBuilder()
-        .readTimeout(100, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val longHttp: OkHttpClient = http.newBuilder()
+        .readTimeout(15, TimeUnit.MINUTES)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
@@ -153,6 +158,10 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/routes/${enc(groupId)}/lock", JSONObject().put("locked", locked))
     }
 
+    fun setRejectDrop(groupId: String, rejectDrop: Boolean) {
+        post("/v1/routes/${enc(groupId)}/reject-drop", JSONObject().put("rejectDrop", rejectDrop))
+    }
+
     fun previewRouteFilter(
         groupId: String,
         selectionMode: String,
@@ -192,8 +201,14 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/routes/${enc(groupId)}/filters", body)
     }
 
-    fun addRule(groupId: String, text: String) {
-        post("/v1/rules", JSONObject().put("groupId", groupId).put("text", text))
+    fun addRule(groupId: String, text: String, drop: Boolean = false) {
+        val body = JSONObject().put("groupId", groupId).put("text", text)
+        if (drop) body.put("drop", true)
+        post("/v1/rules", body)
+    }
+
+    fun setRuleDrop(groupId: String, ruleId: String, drop: Boolean) {
+        patch("/v1/rules/${enc(groupId)}/${enc(ruleId)}", JSONObject().put("drop", drop))
     }
 
     fun deleteRule(groupId: String, ruleId: String) {
@@ -246,6 +261,24 @@ class VaneApiClient(endpoint: String, private val token: String) {
         if (!nodes.isNullOrEmpty()) body.put("nodes", JSONArray(nodes))
         return ExitBatchResult.from(post("/v1/probe/exit/batch", body, slowHttp))
     }
+
+    fun probeBandwidth(node: String? = null, groupId: String? = null): BandwidthProbeResult {
+        val body = JSONObject()
+        if (!node.isNullOrBlank()) body.put("node", node)
+        if (!groupId.isNullOrBlank()) body.put("groupId", groupId)
+        return BandwidthProbeResult.from(post("/v1/probe/bandwidth", body, longHttp))
+    }
+
+    fun cancelBandwidthProbe() {
+        delete("/v1/probe/bandwidth")
+    }
+
+    fun flushCache() {
+        post("/v1/cache/flush", JSONObject())
+    }
+
+    fun updateRuleAssets(): RuleAssetsUpdateResult =
+        RuleAssetsUpdateResult.from(post("/v1/assets/update", JSONObject(), longHttp))
 
     // --- connections -----------------------------------------------------------
 

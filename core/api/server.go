@@ -64,8 +64,20 @@ type App interface {
 	// SetRouteFilters saves a group's include/exclude node filters.
 	SetRouteFilters(groupID string, req RouteFilterRequest) error
 	Reorder(ids []string) error
-	AddRule(groupID, text string) (RuleView, error)
+	AddRule(groupID, text string, drop bool) (RuleView, error)
 	RemoveRule(groupID, ruleID string) error
+	// SetRuleDrop switches one rule of a reject group between REJECT and REJECT-DROP.
+	SetRuleDrop(groupID, ruleID string, drop bool) error
+	// SetRejectDrop switches a reject group between REJECT and REJECT-DROP.
+	SetRejectDrop(groupID string, drop bool) error
+	// FlushCache clears the engine's DNS and fake-IP caches without closing connections.
+	FlushCache(ctx context.Context) error
+	// UpdateRuleAssets refreshes the rule data from the official source.
+	UpdateRuleAssets(ctx context.Context) (RuleAssetsUpdateResult, error)
+	// ProbeBandwidth measures download throughput of one node or one group, serially.
+	ProbeBandwidth(ctx context.Context, req BandwidthProbeRequest) (BandwidthProbeResult, error)
+	// CancelBandwidthProbe stops a running bandwidth test.
+	CancelBandwidthProbe()
 	TestAddress(host string) (RuleTestResult, error)
 
 	Store() *config.Store
@@ -227,6 +239,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/settings", s.auth(s.handleSettings))
 	mux.HandleFunc("/v1/settings/", s.auth(s.handleSettingsByScope))
 	mux.HandleFunc("/v1/shutdown", s.auth(s.handleShutdown))
+	mux.HandleFunc("/v1/cache/flush", s.auth(s.handleCacheFlush))
+	mux.HandleFunc("/v1/assets/update", s.auth(s.handleAssetsUpdate))
+	mux.HandleFunc("/v1/probe/bandwidth", s.auth(s.handleProbeBandwidth))
 
 	// Phase 2A: probing, the machine's own network, per-app routing, UWP loopback and
 	// the elevated service's state.
@@ -533,6 +548,21 @@ func (s *Server) handleRouteByID(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, OKResponse{OK: true})
 
+	case "reject-drop":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req RejectDropRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := s.app.SetRejectDrop(groupID, req.RejectDrop); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, OKResponse{OK: true})
+
 	case "reorder":
 		// Handled by its own route, which is registered before this one.
 		writeError(w, http.StatusMethodNotAllowed, "use POST /v1/routes/reorder")
@@ -585,7 +615,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	rule, err := s.app.AddRule(req.GroupID, req.Text)
+	rule, err := s.app.AddRule(req.GroupID, req.Text, req.Drop)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -605,8 +635,24 @@ func (s *Server) handleRuleByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "want /v1/rules/{group}/{rule}")
 		return
 	}
+	if r.Method == http.MethodPatch {
+		var req RulePatchRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if req.Drop == nil {
+			writeError(w, http.StatusBadRequest, "nothing to change")
+			return
+		}
+		if err := s.app.SetRuleDrop(parts[0], parts[1], *req.Drop); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, OKResponse{OK: true})
+		return
+	}
 	if r.Method != http.MethodDelete {
-		writeError(w, http.StatusMethodNotAllowed, "use DELETE")
+		writeError(w, http.StatusMethodNotAllowed, "use DELETE or PATCH")
 		return
 	}
 	if err := s.app.RemoveRule(parts[0], parts[1]); err != nil {

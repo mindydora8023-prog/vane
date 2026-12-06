@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -407,18 +408,28 @@ func (a *App) ExemptUWPLoopback() (int, error) {
 	return added, nil
 }
 
+func isGeneric204URL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.Contains(lower, "gstatic.com/generate_204") ||
+		strings.Contains(lower, "cp.cloudflare.com/generate_204")
+}
+
 // ProbeSpeed measures the nodes of one group, or of every proxy group.
 //
 // Each target carries its own route's probe URL and expected status, which is the whole
 // point: a node is not "working", it is working for a particular site. A group whose
 // expected answer is 401 (an API that answers 401 to any unauthenticated request) treats
 // 401 as success, and a group whose expected answer is 204 treats it as a refusal.
+//
+// Probes run through mihomo's /group/{group}/delay endpoint because mihomo omits
+// proxy-provider leaf nodes from /proxies/{name}/delay (returning 404). Group probing
+// executes concurrently inside mihomo with unified-delay, updates mihomo's delay cache
+// and url-test selection, and falls back to per-node /proxies/{name}/delay only when
+// the group endpoint returns 404.
 func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 	a.mu.RLock()
 	controller := a.controller
 	engineErr := a.engineErr
-	probePorts := append([]int(nil), a.probePorts...)
-	probeSlots := a.probeSlots
 	a.mu.RUnlock()
 	if controller == nil || engineErr != "" {
 		return errors.New("app: the engine is not running, so there is nothing to test")
@@ -434,13 +445,23 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 		groups = []config.RouteGroupSpec{group}
 	}
 
-	// Each target remembers which group asked for it, because the same node can be
-	// measured differently for two groups: one expects 204, another expects 401.
-	type pending struct {
-		groupID string
-		target  probe.Target
+	type groupProbeKey struct {
+		url      string
+		expected string
+		refused  string
+		nodesKey string
 	}
-	var queue []pending
+	type groupTask struct {
+		outboundGroup string
+		groupIDs      []string
+		nodes         []string
+		url           string
+		expected      string
+		refused       string
+	}
+
+	var tasks []*groupTask
+	tasksByKey := map[groupProbeKey]*groupTask{}
 	for _, group := range groups {
 		if group.Action != config.ActionProxy {
 			continue
@@ -450,79 +471,212 @@ func (a *App) ProbeSpeed(ctx context.Context, groupID string) error {
 		if err != nil {
 			filter = nil
 		}
+		var nodes []string
 		for _, node := range a.routeNodeNames(group) {
 			if filter != nil && !filter.IsEmpty() && !filter.Matches(node) {
 				continue
 			}
-			queue = append(queue, pending{
-				groupID: group.ID,
-				target: probe.Target{
-					Node:     node,
-					URL:      testURL,
-					Expected: group.ExpectedStatus,
-					Refused:  group.RefusedStatus,
-				},
-			})
+			nodes = append(nodes, node)
 		}
+		if len(nodes) == 0 {
+			continue
+		}
+
+		key := groupProbeKey{
+			url:      testURL,
+			expected: group.ExpectedStatus,
+			refused:  group.RefusedStatus,
+			nodesKey: strings.Join(nodes, "\x00"),
+		}
+		if existing, ok := tasksByKey[key]; ok {
+			seenGID := false
+			for _, id := range existing.groupIDs {
+				if id == group.ID {
+					seenGID = true
+					break
+				}
+			}
+			if !seenGID {
+				existing.groupIDs = append(existing.groupIDs, group.ID)
+			}
+			continue
+		}
+
+		t := &groupTask{
+			outboundGroup: routes.OutboundAuto(group.ID),
+			groupIDs:      []string{group.ID},
+			nodes:         nodes,
+			url:           testURL,
+			expected:      group.ExpectedStatus,
+			refused:       group.RefusedStatus,
+		}
+		tasksByKey[key] = t
+		tasks = append(tasks, t)
 	}
-	if len(queue) == 0 {
+	if len(tasks) == 0 {
 		return nil
 	}
 
-	targets := make([]probe.Target, len(queue))
-	for i, item := range queue {
-		targets[i] = item.target
-	}
-
+	const probeTimeout = 5 * time.Second
 	concurrency := shared.General.SpeedTestConcurrency
 	if concurrency <= 0 {
 		concurrency = 8
 	}
 
-	var probeFn func(context.Context, probe.Target) probe.Result
-	if len(probePorts) > 0 && probeSlots != nil {
-		probeFn = func(pctx context.Context, target probe.Target) probe.Result {
-			var slot int
-			select {
-			case slot = <-probeSlots:
-				defer func() { probeSlots <- slot }()
-			case <-pctx.Done():
-				return probe.Result{Node: target.Node, Status: probe.StatusTimeout, Error: "已取消", TestedAt: time.Now().UnixMilli()}
-			}
-			if err := controller.SelectProxy(pctx, routes.ProbeSelectorName(slot), target.Node); err != nil {
-				return probe.Result{Node: target.Node, Status: probe.StatusError, Error: err.Error(), TestedAt: time.Now().UnixMilli()}
-			}
-			hp := &probe.HTTPProber{
-				ProxyAddr: fmt.Sprintf("127.0.0.1:%d", probePorts[slot]),
-				Expected:  target.Expected,
-				Refused:   target.Refused,
-				Timeout:   8 * time.Second,
-			}
-			res, _ := hp.Probe(pctx, target.Node, target.URL)
-			return res
-		}
-	} else {
-		prober := &controllerProber{controller: controller, timeout: 8 * time.Second}
-		probeFn = prober.probe
-	}
-	results := probe.RunTargets(ctx, targets, concurrency, probeFn)
-
-	for i, result := range results {
-		if i >= len(queue) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for _, task := range tasks {
+		if ctx.Err() != nil {
 			break
 		}
-		group := queue[i].groupID
-		a.mu.Lock()
-		// Keyed by group and node, so each group sees its own verdict; the bare name is
-		// also kept for anything that looks a node up without a group.
-		a.speedResults[group+"\x00"+result.Node] = result
-		if _, taken := a.speedResults[result.Node]; !taken {
-			a.speedResults[result.Node] = result
-		}
-		a.mu.Unlock()
-	}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(task *groupTask) {
+			defer wg.Done()
+			defer func() { <-sem }()
 
-	a.broadcastSnapshot()
+			if ctx.Err() != nil {
+				return
+			}
+
+			okDelays, err := controller.TestGroupDelay(ctx, task.outboundGroup, task.url, probeTimeout, task.expected)
+			if ctx.Err() != nil {
+				return
+			}
+			if engine.IsNotFound(err) {
+				prober := &controllerProber{controller: controller, timeout: probeTimeout}
+				targets := make([]probe.Target, len(task.nodes))
+				for i, node := range task.nodes {
+					targets[i] = probe.Target{
+						Node:     node,
+						URL:      task.url,
+						Expected: task.expected,
+						Refused:  task.refused,
+					}
+				}
+				_ = probe.RunTargets(ctx, targets, concurrency, func(pctx context.Context, target probe.Target) probe.Result {
+					if pctx.Err() != nil {
+						return probe.Result{Node: target.Node, Status: probe.StatusTimeout, Error: "已取消", TestedAt: time.Now().UnixMilli()}
+					}
+					res := prober.probe(pctx, target)
+					if pctx.Err() != nil {
+						return res
+					}
+					a.mu.Lock()
+					for _, gid := range task.groupIDs {
+						a.speedResults[gid+"\x00"+res.Node] = res
+					}
+					a.mu.Unlock()
+					return res
+				})
+				a.broadcastSnapshot()
+				return
+			}
+			if err != nil {
+				nowMs := time.Now().UnixMilli()
+				a.mu.Lock()
+				for _, node := range task.nodes {
+					res := probe.Result{
+						Node:     node,
+						Status:   probe.StatusError,
+						Error:    err.Error(),
+						TestedAt: nowMs,
+					}
+					for _, gid := range task.groupIDs {
+						a.speedResults[gid+"\x00"+node] = res
+					}
+				}
+				a.mu.Unlock()
+				a.broadcastSnapshot()
+				return
+			}
+
+			type refusedHit struct {
+				code  int
+				delay int
+			}
+			refusedByNode := map[string]refusedHit{}
+
+			missing := 0
+			for _, node := range task.nodes {
+				if okDelays[node] <= 0 {
+					missing++
+				}
+			}
+			if missing > 0 && (strings.TrimSpace(task.refused) != "" || !isGeneric204URL(task.url)) {
+				for _, code := range refusalCodes(task.refused) {
+					if probe.MatchesExpected(task.expected, code) {
+						continue
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					refDelays, refErr := controller.TestGroupDelay(ctx, task.outboundGroup, task.url, probeTimeout, strconv.Itoa(code))
+					if ctx.Err() != nil {
+						return
+					}
+					if refErr != nil {
+						continue
+					}
+					newlyAccounted := 0
+					for _, node := range task.nodes {
+						if okDelays[node] > 0 {
+							continue
+						}
+						if _, already := refusedByNode[node]; already {
+							continue
+						}
+						if d := refDelays[node]; d > 0 {
+							refusedByNode[node] = refusedHit{code: code, delay: d}
+							newlyAccounted++
+						}
+					}
+					missing -= newlyAccounted
+					if missing <= 0 {
+						break
+					}
+				}
+			}
+
+			nowMs := time.Now().UnixMilli()
+			okHTTP := expectedStatusNumber(task.expected)
+			a.mu.Lock()
+			for _, node := range task.nodes {
+				var res probe.Result
+				if d := okDelays[node]; d > 0 {
+					res = probe.Result{
+						Node:       node,
+						Status:     probe.StatusOK,
+						DelayMs:    d,
+						HTTPStatus: okHTTP,
+						TestedAt:   nowMs,
+					}
+				} else if hit, refused := refusedByNode[node]; refused {
+					res = probe.Result{
+						Node:       node,
+						Status:     probe.StatusRefused,
+						DelayMs:    hit.delay,
+						HTTPStatus: hit.code,
+						Error:      fmt.Sprintf("站点拒绝该节点位置（HTTP %d）", hit.code),
+						TestedAt:   nowMs,
+					}
+				} else {
+					res = probe.Result{
+						Node:     node,
+						Status:   probe.StatusTimeout,
+						Error:    "请求超时",
+						TestedAt: nowMs,
+					}
+				}
+				for _, gid := range task.groupIDs {
+					a.speedResults[gid+"\x00"+node] = res
+				}
+			}
+			a.mu.Unlock()
+			a.broadcastSnapshot()
+		}(task)
+	}
+	wg.Wait()
 	return nil
 }
 
@@ -587,6 +741,14 @@ func (p *controllerProber) probe(ctx context.Context, target probe.Target) probe
 	if ctx.Err() != nil {
 		out.Status = probe.StatusTimeout
 		out.Error = "已取消"
+		return out
+	}
+
+	// If the first probe already timed out (504 / deadline exceeded), do not waste
+	// another full timeout probing refusal status codes.
+	if err != nil && isDelayTimeout(err) {
+		out.Status = probe.StatusTimeout
+		out.Error = err.Error()
 		return out
 	}
 
@@ -676,8 +838,21 @@ func expectedStatusNumber(expected string) int {
 	return 0
 }
 
+// isDelayTimeout reports whether err indicates the delay test itself timed out
+// (as opposed to an HTTP status mismatch reported by mihomo as 503).
+func isDelayTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || engine.IsGatewayTimeout(err) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // classifyDelayError turns a controller error into a probe status.
 func classifyDelayError(err error) probe.Status {
+	if isDelayTimeout(err) {
+		return probe.StatusTimeout
+	}
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "timeout") || strings.Contains(message, "deadline"):
@@ -886,9 +1061,6 @@ func exitProbeResult(node string, info probe.ExitInfo) api.ExitProbeResult {
 func (a *App) nodeProbeView(groupID, name string) (refused bool, httpStatus int, country, colo, ip string, warp bool, source string) {
 	a.mu.RLock()
 	result, ok := a.speedResults[groupID+"\x00"+name]
-	if !ok {
-		result, ok = a.speedResults[name]
-	}
 	a.mu.RUnlock()
 
 	if ok {

@@ -296,8 +296,8 @@ func TestDefaultSharedProbesAndLegacyMigration(t *testing.T) {
 	def := DefaultShared()
 	want := map[string]struct{ url, expected string }{
 		GroupAI:        {"https://api.openai.com/v1/models", "401"},
-		GroupStreaming: {"https://www.youtube.com/generate_204", "204"},
-		GroupDev:       {"https://github.com", "200"},
+		GroupStreaming: {"https://www.gstatic.com/generate_204", "204"},
+		GroupDev:       {"https://www.gstatic.com/generate_204", "204"},
 		GroupDefault:   {"https://www.gstatic.com/generate_204", "204"},
 	}
 	for _, g := range def.RouteGroups {
@@ -308,25 +308,44 @@ func TestDefaultSharedProbesAndLegacyMigration(t *testing.T) {
 		}
 	}
 
-	legacy := DefaultShared()
-	for i := range legacy.RouteGroups {
-		switch legacy.RouteGroups[i].ID {
-		case GroupAI:
-			legacy.RouteGroups[i].TargetURL = "https://api.openai.com"
-			legacy.RouteGroups[i].ExpectedStatus = ""
-		case GroupStreaming, GroupDev, GroupDefault:
-			legacy.RouteGroups[i].ExpectedStatus = ""
-		}
-	}
-	if err := legacy.Validate(); err != nil {
-		t.Fatalf("Validate legacy: %v", err)
-	}
-	for _, g := range legacy.RouteGroups {
-		if w, ok := want[g.ID]; ok {
-			if g.TargetURL != w.url || g.ExpectedStatus != w.expected {
-				t.Fatalf("migrated %s = (%q, %q), want (%q, %q)", g.ID, g.TargetURL, g.ExpectedStatus, w.url, w.expected)
+	// Both very old (empty expectedStatus) and previous (youtube/github) unmodified
+	// defaults migrate cleanly to gstatic.com/generate_204 + 204.
+	for _, tc := range []struct {
+		name              string
+		streamingExpected string
+		devExpected       string
+	}{
+		{name: "empty expectedStatus", streamingExpected: "", devExpected: ""},
+		{name: "previous defaults", streamingExpected: "204", devExpected: "200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := DefaultShared()
+			for i := range legacy.RouteGroups {
+				switch legacy.RouteGroups[i].ID {
+				case GroupAI:
+					legacy.RouteGroups[i].TargetURL = "https://api.openai.com"
+					legacy.RouteGroups[i].ExpectedStatus = ""
+				case GroupStreaming:
+					legacy.RouteGroups[i].TargetURL = "https://www.youtube.com/generate_204"
+					legacy.RouteGroups[i].ExpectedStatus = tc.streamingExpected
+				case GroupDev:
+					legacy.RouteGroups[i].TargetURL = "https://github.com"
+					legacy.RouteGroups[i].ExpectedStatus = tc.devExpected
+				case GroupDefault:
+					legacy.RouteGroups[i].ExpectedStatus = ""
+				}
 			}
-		}
+			if err := legacy.Validate(); err != nil {
+				t.Fatalf("Validate legacy: %v", err)
+			}
+			for _, g := range legacy.RouteGroups {
+				if w, ok := want[g.ID]; ok {
+					if g.TargetURL != w.url || g.ExpectedStatus != w.expected {
+						t.Fatalf("migrated %s = (%q, %q), want (%q, %q)", g.ID, g.TargetURL, g.ExpectedStatus, w.url, w.expected)
+					}
+				}
+			}
+		})
 	}
 
 	// Custom user URL/status must not be overwritten by migration.
@@ -347,7 +366,7 @@ func TestDefaultSharedProbesAndLegacyMigration(t *testing.T) {
 	if g, ok := custom.GroupByID(GroupAI); !ok || g.TargetURL != "https://custom.ai.example/health" || g.ExpectedStatus != "200" {
 		t.Fatalf("custom AI probe overwritten: %+v", g)
 	}
-	if g, ok := custom.GroupByID(GroupDev); !ok || g.ExpectedStatus != "200,302" {
-		t.Fatalf("custom Dev expectedStatus overwritten: %+v", g)
+	if g, ok := custom.GroupByID(GroupDev); !ok || g.TargetURL != "https://github.com" || g.ExpectedStatus != "200,302" {
+		t.Fatalf("custom Dev probe overwritten: %+v", g)
 	}
 }

@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.vane.data.Alert
+import dev.vane.data.BandwidthProbeStatus
 import dev.vane.data.Connection
 import dev.vane.data.ConnectionHistoryItem
 import dev.vane.data.ExitProbeResult
@@ -145,6 +148,9 @@ fun OverviewScreen(
     onProbeSpeed: (String?) -> Unit,
     onProbeExit: (String) -> Unit,
     onProbeExitBatch: (String?, Boolean) -> Unit,
+    onProbeBandwidthNode: (String) -> Unit,
+    onProbeBandwidthGroup: (String) -> Unit,
+    onCancelBandwidthProbe: () -> Unit,
     onOpenRoute: (String) -> Unit,
     onSelectTab: (VaneTab) -> Unit,
     onHandleAlert: (Alert) -> Unit,
@@ -326,6 +332,7 @@ fun OverviewScreen(
             exitProbes = state.exitProbes,
             probingNodes = state.probingNodes,
             batchProbing = state.batchProbing,
+            bandwidthProbe = state.snapshot.bandwidthProbe,
             busy = state.busy,
             onDismiss = { pickingRouteId = null },
             onSelectNode = { node -> onSelectNode(pickingRoute.id, node) },
@@ -334,6 +341,9 @@ fun OverviewScreen(
             onProbeSpeed = { onProbeSpeed(pickingRoute.id) },
             onProbeExit = onProbeExit,
             onProbeExitBatch = { onProbeExitBatch(pickingRoute.id, true) },
+            onProbeBandwidthNode = onProbeBandwidthNode,
+            onProbeBandwidthGroup = { onProbeBandwidthGroup(pickingRoute.id) },
+            onCancelBandwidthProbe = onCancelBandwidthProbe,
             onCopyIp = { ip -> clipboard.setText(AnnotatedString(ip)) },
             onManageRules = {
                 val id = pickingRoute.id
@@ -772,7 +782,13 @@ private fun RouteSummary(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun formatBandwidthText(bps: Long): String {
+    if (bps <= 0L) return ""
+    val mb = bps.toDouble() / (1024.0 * 1024.0)
+    return if (mb >= 1.0) "%.1f MB/s".format(mb) else "${bps / 1024} KB/s"
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun NodePickerBottomSheet(
     route: Route,
@@ -780,6 +796,7 @@ private fun NodePickerBottomSheet(
     exitProbes: Map<String, ExitProbeResult>,
     probingNodes: Set<String>,
     batchProbing: Boolean,
+    bandwidthProbe: BandwidthProbeStatus,
     busy: String?,
     onDismiss: () -> Unit,
     onSelectNode: (String) -> Unit,
@@ -788,6 +805,9 @@ private fun NodePickerBottomSheet(
     onProbeSpeed: () -> Unit,
     onProbeExit: (String) -> Unit,
     onProbeExitBatch: () -> Unit,
+    onProbeBandwidthNode: (String) -> Unit,
+    onProbeBandwidthGroup: () -> Unit,
+    onCancelBandwidthProbe: () -> Unit,
     onCopyIp: (String) -> Unit,
     onManageRules: () -> Unit,
 ) {
@@ -866,24 +886,42 @@ private fun NodePickerBottomSheet(
                     )
                 }
                 VaneButton(
-                    text = if (batchProbing) "验真中" else "批量验真",
-                    icon = VaneIcons.Globe,
-                    enabled = !batchProbing && route.nodes.isNotEmpty(),
-                    onClick = onProbeExitBatch,
+                    text = "规则",
+                    variant = VaneButtonVariant.Ghost,
+                    onClick = onManageRules,
                 )
-                Spacer(Modifier.width(6.dp))
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 VaneButton(
                     text = if (busy == "测速") "测速中" else "测速",
                     icon = VaneIcons.Refresh,
                     enabled = busy != "测速",
                     onClick = onProbeSpeed,
                 )
-                Spacer(Modifier.width(4.dp))
                 VaneButton(
-                    text = "规则",
-                    variant = VaneButtonVariant.Ghost,
-                    onClick = onManageRules,
+                    text = if (batchProbing) "验真中" else "批量验真",
+                    icon = VaneIcons.Globe,
+                    enabled = !batchProbing && route.nodes.isNotEmpty(),
+                    onClick = onProbeExitBatch,
                 )
+                if (bandwidthProbe.running) {
+                    VaneButton(
+                        text = "停止 ${bandwidthProbe.completed}/${bandwidthProbe.total}",
+                        icon = VaneIcons.Close,
+                        variant = VaneButtonVariant.Danger,
+                        onClick = onCancelBandwidthProbe,
+                    )
+                } else {
+                    VaneButton(
+                        text = "测带宽",
+                        icon = VaneIcons.Gauge,
+                        enabled = route.nodes.isNotEmpty(),
+                        onClick = onProbeBandwidthGroup,
+                    )
+                }
             }
 
             VaneSearchBar(
@@ -1085,13 +1123,43 @@ private fun NodePickerBottomSheet(
                                 }
                             }
                             Spacer(Modifier.width(6.dp))
+                            if (node.bandwidthProbing) {
+                                Text("测速中", style = VaneMono.copy(fontSize = 10.sp), color = colors.accent)
+                                Spacer(Modifier.width(4.dp))
+                            } else if (node.bandwidthBps > 0) {
+                                val mb = node.bandwidthBps.toDouble() / (1024.0 * 1024.0)
+                                val bwColor = when {
+                                    mb >= 10.0 -> colors.ok
+                                    mb >= 2.0 -> colors.warn
+                                    else -> colors.danger
+                                }
+                                Text(
+                                    formatBandwidthText(node.bandwidthBps),
+                                    style = VaneMono.copy(fontSize = 10.sp),
+                                    color = bwColor,
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
                             DelayBadge(node.delay, node.failed, node.refused, node.httpStatus)
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Box(
+                                Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !bandwidthProbe.running) { onProbeBandwidthNode(node.name) }
+                                    .padding(5.dp),
+                            ) {
+                                Icon(
+                                    VaneIcons.Gauge,
+                                    contentDescription = "测带宽",
+                                    tint = if (node.bandwidthProbing) colors.accent else colors.textMuted,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
                             Box(
                                 Modifier
                                     .clip(CircleShape)
                                     .clickable(enabled = !probing) { onProbeExit(node.name) }
-                                    .padding(6.dp),
+                                    .padding(5.dp),
                             ) {
                                 Icon(
                                     VaneIcons.Globe,

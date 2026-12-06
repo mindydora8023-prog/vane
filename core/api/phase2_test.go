@@ -321,7 +321,13 @@ func TestPhase2EndpointsRequireTheToken(t *testing.T) {
 
 	cases := []struct{ method, path, body string }{
 		{"POST", "/v1/probe/speed", ""},
+		{"POST", "/v1/probe/bandwidth", `{"node":"x"}`},
+		{"DELETE", "/v1/probe/bandwidth", ""},
 		{"POST", "/v1/probe/exit", `{"node":"x"}`},
+		{"POST", "/v1/cache/flush", ""},
+		{"POST", "/v1/assets/update", ""},
+		{"POST", "/v1/routes/block/reject-drop", `{"rejectDrop":true}`},
+		{"PATCH", "/v1/rules/block/r-1", `{"drop":true}`},
 		{"GET", "/v1/devnet", ""},
 		{"POST", "/v1/devnet/refresh", ""},
 		{"GET", "/v1/app-rules", ""},
@@ -334,6 +340,36 @@ func TestPhase2EndpointsRequireTheToken(t *testing.T) {
 			t.Errorf("%s %s without a token: want 401, got %d", tc.method, tc.path, resp.StatusCode)
 		}
 		resp.Body.Close()
+	}
+}
+
+func TestDailyExperienceEndpoints(t *testing.T) {
+	_, app, url := newTestServer(t)
+
+	for _, tc := range []struct {
+		method, path, body string
+		wantStatus         int
+		wantCall           string
+	}{
+		{"POST", "/v1/cache/flush", "", http.StatusOK, "FlushCache"},
+		{"POST", "/v1/assets/update", "", http.StatusOK, "UpdateRuleAssets"},
+		{"POST", "/v1/routes/block/reject-drop", `{"rejectDrop":true}`, http.StatusOK, "rejectdrop:block:true"},
+		{"PATCH", "/v1/rules/block/r-1", `{"drop":true}`, http.StatusOK, "ruledrop:block/r-1:true"},
+		{"POST", "/v1/probe/bandwidth", `{"node":"HK-01"}`, http.StatusOK, "ProbeBandwidth:HK-01|"},
+		{"POST", "/v1/probe/bandwidth", `{"node":"HK-01","groupId":"ai"}`, http.StatusBadRequest, ""},
+		{"DELETE", "/v1/probe/bandwidth", "", http.StatusOK, "CancelBandwidthProbe"},
+	} {
+		resp := do(t, tc.method, url+tc.path, "test-token", tc.body)
+		if resp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s %s: status = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.wantStatus)
+		}
+		resp.Body.Close()
+		if tc.wantCall != "" {
+			calls := app.callsSnapshot()
+			if len(calls) == 0 || calls[len(calls)-1] != tc.wantCall {
+				t.Fatalf("%s %s: last call = %v, want %q", tc.method, tc.path, calls, tc.wantCall)
+			}
+		}
 	}
 }
 

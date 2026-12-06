@@ -136,6 +136,100 @@ func TestControllerTestDelayCarriesExpectedStatus(t *testing.T) {
 	}
 }
 
+func TestControllerIsGatewayTimeout(t *testing.T) {
+	err504 := &errStatus{Code: http.StatusGatewayTimeout, Body: "Timeout"}
+	if !IsGatewayTimeout(err504) {
+		t.Fatal("IsGatewayTimeout(504) = false, want true")
+	}
+	err503 := &errStatus{Code: http.StatusServiceUnavailable, Body: "Status mismatch"}
+	if IsGatewayTimeout(err503) {
+		t.Fatal("IsGatewayTimeout(503) = true, want false")
+	}
+}
+
+func TestControllerTestGroupDelay(t *testing.T) {
+	var mode string
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		switch mode {
+		case "ok":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"HK-01":74,"JP-01":120}`)
+		case "504":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			io.WriteString(w, `{"message":"Timeout"}`)
+		case "503":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"message":"An error occurred in the delay test"}`)
+		case "404":
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewController(strings.TrimPrefix(srv.URL, "http://"), "")
+
+	mode = "ok"
+	delays, err := c.TestGroupDelay(t.Context(), "vane-default-auto", "https://www.gstatic.com/generate_204", 5*time.Second, "204")
+	if err != nil {
+		t.Fatalf("TestGroupDelay ok: %v", err)
+	}
+	if gotPath != "/group/vane-default-auto/delay" {
+		t.Fatalf("path = %q, want /group/vane-default-auto/delay", gotPath)
+	}
+	for _, want := range []string{"timeout=5000", "expected=204", "url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"} {
+		if !strings.Contains(gotQuery, want) {
+			t.Fatalf("query %q missing %q", gotQuery, want)
+		}
+	}
+	if delays["HK-01"] != 74 || delays["JP-01"] != 120 {
+		t.Fatalf("delays = %v, want HK-01:74 JP-01:120", delays)
+	}
+
+	for _, statusMode := range []string{"504", "503"} {
+		mode = statusMode
+		delays, err = c.TestGroupDelay(t.Context(), "vane-default-auto", "https://www.gstatic.com/generate_204", 5*time.Second, "204")
+		if err != nil {
+			t.Fatalf("TestGroupDelay %s: %v", statusMode, err)
+		}
+		if len(delays) != 0 {
+			t.Fatalf("TestGroupDelay %s = %v, want empty map", statusMode, delays)
+		}
+	}
+
+	mode = "404"
+	_, err = c.TestGroupDelay(t.Context(), "vane-default-auto", "https://www.gstatic.com/generate_204", 5*time.Second, "204")
+	if !IsNotFound(err) {
+		t.Fatalf("TestGroupDelay 404 = %v, want IsNotFound", err)
+	}
+}
+
+func TestControllerFlushCaches(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/cache/dns/flush" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c := NewController(strings.TrimPrefix(srv.URL, "http://"), "")
+	if err := c.FlushFakeIP(t.Context()); err != nil {
+		t.Fatalf("FlushFakeIP: %v", err)
+	}
+	if err := c.FlushDNS(t.Context()); !IsNotFound(err) {
+		t.Fatalf("FlushDNS 404 should be IsNotFound, got %v", err)
+	}
+	if len(got) != 2 || got[0] != "POST /cache/fakeip/flush" || got[1] != "POST /cache/dns/flush" {
+		t.Fatalf("requests: %v", got)
+	}
+}
+
 func TestControllerNotFoundIsDistinguishable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"message":"Resource not found"}`, http.StatusNotFound)

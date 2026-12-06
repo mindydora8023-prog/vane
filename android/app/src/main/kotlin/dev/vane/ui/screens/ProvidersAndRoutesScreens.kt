@@ -697,10 +697,12 @@ fun RoutesScreen(
     onSelectNode: (String, String) -> Unit,
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
+    onSetRejectDrop: (String, Boolean) -> Unit,
     onProbeSpeed: (String) -> Unit,
     onProbeExit: (String) -> Unit,
     onProbeExitBatch: (String?, Boolean) -> Unit,
-    onAddRule: (String, String) -> Unit,
+    onAddRule: (String, String, Boolean) -> Unit,
+    onSetRuleDrop: (String, String, Boolean) -> Unit,
     onDeleteRule: (String, String) -> Unit,
     onAddRuleSet: (String, String, String) -> Unit,
     onDeleteRuleSet: (String) -> Unit,
@@ -755,10 +757,12 @@ fun RoutesScreen(
                     onSelectNode = onSelectNode,
                     onSetPolicy = onSetPolicy,
                     onSetLock = onSetLock,
+                    onSetRejectDrop = onSetRejectDrop,
                     onProbeSpeed = onProbeSpeed,
                     onProbeExit = onProbeExit,
                     onProbeExitBatch = onProbeExitBatch,
                     onAddRule = onAddRule,
+                    onSetRuleDrop = onSetRuleDrop,
                     onDeleteRule = onDeleteRule,
                     onAddRuleSet = onAddRuleSet,
                     onDeleteRuleSet = onDeleteRuleSet,
@@ -794,10 +798,12 @@ fun RoutesScreen(
             onSelectNode = onSelectNode,
             onSetPolicy = onSetPolicy,
             onSetLock = onSetLock,
+            onSetRejectDrop = onSetRejectDrop,
             onProbeSpeed = onProbeSpeed,
             onProbeExit = onProbeExit,
             onProbeExitBatch = onProbeExitBatch,
             onAddRule = onAddRule,
+            onSetRuleDrop = onSetRuleDrop,
             onDeleteRule = onDeleteRule,
             onAddRuleSet = onAddRuleSet,
             onDeleteRuleSet = onDeleteRuleSet,
@@ -939,10 +945,12 @@ private fun RouteDetail(
     onSelectNode: (String, String) -> Unit,
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
+    onSetRejectDrop: (String, Boolean) -> Unit,
     onProbeSpeed: (String) -> Unit,
     onProbeExit: (String) -> Unit,
     onProbeExitBatch: (String?, Boolean) -> Unit,
-    onAddRule: (String, String) -> Unit,
+    onAddRule: (String, String, Boolean) -> Unit,
+    onSetRuleDrop: (String, String, Boolean) -> Unit,
     onDeleteRule: (String, String) -> Unit,
     onAddRuleSet: (String, String, String) -> Unit,
     onDeleteRuleSet: (String) -> Unit,
@@ -963,6 +971,7 @@ private fun RouteDetail(
     var nonCnOnly by remember(route.id) { mutableStateOf(false) }
 
     var newRule by remember(route.id) { mutableStateOf("") }
+    var newRuleDrop by remember(route.id) { mutableStateOf(false) }
     var newAppProc by remember(route.id) { mutableStateOf("") }
     var testHost by remember(route.id) { mutableStateOf("") }
     var testResult by remember(route.id) { mutableStateOf<RuleTest?>(null) }
@@ -1103,6 +1112,27 @@ private fun RouteDetail(
                                 Switch(
                                     checked = route.locked,
                                     onCheckedChange = { onSetLock(route.id, it) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = colors.warn,
+                                        uncheckedThumbColor = colors.textFaint,
+                                        uncheckedTrackColor = colors.raised,
+                                    ),
+                                )
+                            }
+                        } else if (route.action == "reject") {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("整组静音丢弃（REJECT-DROP）", style = VaneLabel, color = colors.text)
+                                    Text(
+                                        "适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。",
+                                        style = VaneCaption,
+                                        color = colors.textFaint,
+                                    )
+                                }
+                                Switch(
+                                    checked = route.rejectDrop,
+                                    onCheckedChange = { onSetRejectDrop(route.id, it) },
                                     colors = SwitchDefaults.colors(
                                         checkedThumbColor = Color.White,
                                         checkedTrackColor = colors.warn,
@@ -1322,7 +1352,13 @@ private fun RouteDetail(
                                 Text("还没有自定义规则", style = VaneCaption, color = colors.textFaint)
                             } else {
                                 route.rules.forEachIndexed { idx, rule ->
-                                    RuleRow(rule, onDelete = { onDeleteRule(route.id, rule.id) })
+                                    RuleRow(
+                                        rule = rule,
+                                        isRejectGroup = route.action == "reject",
+                                        groupRejectDrop = route.rejectDrop,
+                                        onToggleDrop = { onSetRuleDrop(route.id, rule.id, !rule.drop) },
+                                        onDelete = { onDeleteRule(route.id, rule.id) },
+                                    )
                                     if (idx < route.rules.lastIndex) VaneRule()
                                 }
                             }
@@ -1361,7 +1397,7 @@ private fun RouteDetail(
                                         onDone = {
                                             val text = newRule.trim()
                                             if (text.isNotEmpty()) {
-                                                onAddRule(route.id, text)
+                                                onAddRule(route.id, text, route.action == "reject" && newRuleDrop)
                                                 newRule = ""
                                             }
                                         },
@@ -1376,11 +1412,24 @@ private fun RouteDetail(
                                     onClick = {
                                         val text = newRule.trim()
                                         if (text.isNotEmpty()) {
-                                            onAddRule(route.id, text)
+                                            onAddRule(route.id, text, route.action == "reject" && newRuleDrop)
                                             newRule = ""
                                         }
                                     },
                                 )
+                            }
+                            if (route.action == "reject") {
+                                Row(
+                                    Modifier.clickable { newRuleDrop = !newRuleDrop },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(
+                                        checked = newRuleDrop,
+                                        onCheckedChange = { newRuleDrop = it },
+                                        colors = CheckboxDefaults.colors(checkedColor = colors.warn),
+                                    )
+                                    Text("新规则静音丢弃（REJECT-DROP）", style = VaneCaption, color = colors.textMuted)
+                                }
                             }
                         }
                     }
@@ -1918,7 +1967,13 @@ private fun readPickedFile(context: Context, uri: Uri): Pair<String, String> {
 }
 
 @Composable
-private fun RuleRow(rule: Rule, onDelete: () -> Unit) {
+private fun RuleRow(
+    rule: Rule,
+    isRejectGroup: Boolean = false,
+    groupRejectDrop: Boolean = false,
+    onToggleDrop: () -> Unit = {},
+    onDelete: () -> Unit,
+) {
     val colors = LocalVaneColors.current
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
@@ -1936,6 +1991,25 @@ private fun RuleRow(rule: Rule, onDelete: () -> Unit) {
                     color = colors.warn,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (isRejectGroup) {
+            Spacer(Modifier.width(6.dp))
+            if (groupRejectDrop) {
+                VaneBadge("跟随 DROP", colors.warn, colors.warnSoft)
+            } else {
+                val shape = RoundedCornerShape(6.dp)
+                Text(
+                    if (rule.drop) "DROP" else "REJECT",
+                    style = VaneMono.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+                    color = if (rule.drop) colors.warn else colors.textMuted,
+                    modifier = Modifier
+                        .clip(shape)
+                        .background(if (rule.drop) colors.warnSoft else colors.raised, shape)
+                        .border(1.dp, if (rule.drop) colors.warn.copy(alpha = 0.45f) else colors.border, shape)
+                        .clickable(onClick = onToggleDrop)
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
                 )
             }
         }

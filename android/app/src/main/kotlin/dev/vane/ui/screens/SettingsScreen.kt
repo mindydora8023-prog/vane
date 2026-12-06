@@ -8,6 +8,8 @@ package dev.vane.ui.screens
 //   - SyncSection supports testing unsaved drafts & clearing sync config
 //   - ProxySection includes tunStrictDns; GeneralSection includes local+shared theme & speedTestIntervalSec
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -121,6 +124,9 @@ fun SettingsScreen(
     onRefreshDevNet: () -> Unit,
     onPatchLocal: (JSONObject, String) -> Unit,
     onPatchShared: (JSONObject, String) -> Unit,
+    onFlushCache: () -> Unit,
+    onSetAutoStartOnBoot: (Boolean) -> Unit,
+    onUpdateRuleAssets: () -> Unit,
     onSaveTailnet: (Boolean, String, String) -> Unit,
     onSaveTailnetKey: (String) -> Unit,
     onClearTailnetKey: () -> Unit,
@@ -195,6 +201,9 @@ fun SettingsScreen(
                 onRefreshDevNet = onRefreshDevNet,
                 onPatchLocal = onPatchLocal,
                 onPatchShared = onPatchShared,
+                onFlushCache = onFlushCache,
+                onSetAutoStartOnBoot = onSetAutoStartOnBoot,
+                onUpdateRuleAssets = onUpdateRuleAssets,
                 onSaveTailnet = onSaveTailnet,
                 onSaveTailnetKey = onSaveTailnetKey,
                 onClearTailnetKey = onClearTailnetKey,
@@ -267,6 +276,9 @@ fun SettingsScreen(
                 onRefreshDevNet = onRefreshDevNet,
                 onPatchLocal = onPatchLocal,
                 onPatchShared = onPatchShared,
+                onFlushCache = onFlushCache,
+                onSetAutoStartOnBoot = onSetAutoStartOnBoot,
+                onUpdateRuleAssets = onUpdateRuleAssets,
                 onSaveTailnet = onSaveTailnet,
                 onSaveTailnetKey = onSaveTailnetKey,
                 onClearTailnetKey = onClearTailnetKey,
@@ -297,6 +309,9 @@ private fun SectionBody(
     onRefreshDevNet: () -> Unit,
     onPatchLocal: (JSONObject, String) -> Unit,
     onPatchShared: (JSONObject, String) -> Unit,
+    onFlushCache: () -> Unit,
+    onSetAutoStartOnBoot: (Boolean) -> Unit,
+    onUpdateRuleAssets: () -> Unit,
     onSaveTailnet: (Boolean, String, String) -> Unit,
     onSaveTailnetKey: (String) -> Unit,
     onClearTailnetKey: () -> Unit,
@@ -343,11 +358,17 @@ private fun SectionBody(
                 onUndo = onUndoSync,
             )
             SettingsSection.DevNet -> DevNetSection(state, onRefresh = onRefreshDevNet)
-            SettingsSection.Proxy -> ProxySection(state, onPatchLocal = onPatchLocal)
+            SettingsSection.Proxy -> ProxySection(
+                state = state,
+                onPatchLocal = onPatchLocal,
+                onFlushCache = onFlushCache,
+                onSetAutoStartOnBoot = onSetAutoStartOnBoot,
+            )
             SettingsSection.General -> GeneralSection(
                 state,
                 onPatchLocal = onPatchLocal,
                 onPatchShared = onPatchShared,
+                onUpdateRuleAssets = onUpdateRuleAssets,
             )
         }
         Spacer(Modifier.height(10.dp))
@@ -1238,8 +1259,14 @@ private fun DevNetSection(state: VaneUiState, onRefresh: () -> Unit) {
 // --- proxy -------------------------------------------------------------------
 
 @Composable
-private fun ProxySection(state: VaneUiState, onPatchLocal: (JSONObject, String) -> Unit) {
+private fun ProxySection(
+    state: VaneUiState,
+    onPatchLocal: (JSONObject, String) -> Unit,
+    onFlushCache: () -> Unit,
+    onSetAutoStartOnBoot: (Boolean) -> Unit,
+) {
     val colors = LocalVaneColors.current
+    val context = LocalContext.current
     var port by remember(state.settings.local.mixedPort) { mutableStateOf(state.settings.local.mixedPort.toString()) }
     val allowLan = state.settings.local.allowLan
     val strictDns = state.settings.local.tunStrictDns
@@ -1333,6 +1360,69 @@ private fun ProxySection(state: VaneUiState, onPatchLocal: (JSONObject, String) 
                     ),
                 )
             }
+
+            VaneRule()
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("清理 DNS 与 FakeIP 缓存", style = VaneBody, color = colors.text)
+                    Text("不断开现有连接，新请求按新规则重新解析", style = VaneCaption, color = colors.textFaint)
+                }
+                Spacer(Modifier.width(8.dp))
+                VaneButton(
+                    text = if (state.busy == "清理缓存") "清理中" else "立即清理",
+                    enabled = state.snapshot.takeover.engineRunning && state.busy == null,
+                    onClick = onFlushCache,
+                )
+            }
+        }
+    }
+
+    VaneCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("开机自启与常驻", style = VaneSubtitle, color = colors.text)
+                    Text("重启后自动恢复 VPN 接管；小米/HyperOS 请在系统设置开启「自启动」与省电无限制", style = VaneCaption, color = colors.textFaint)
+                }
+                VaneBadge("本机", colors.textMuted, colors.raised)
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("开机自动连接 VPN", style = VaneBody, color = colors.text)
+                    Text("需已授予过本机 VPN 权限", style = VaneCaption, color = colors.textFaint)
+                }
+                Switch(
+                    checked = state.autoStartOnBoot,
+                    onCheckedChange = onSetAutoStartOnBoot,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = colors.ok,
+                        uncheckedThumbColor = colors.textFaint,
+                        uncheckedTrackColor = colors.raised,
+                    ),
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("系统始终开启 VPN（Always-on）", style = VaneBody, color = colors.text)
+                    Text("在系统 VPN 设置中开启可由系统托管拉起，不依赖广播自启", style = VaneCaption, color = colors.textFaint)
+                }
+                Spacer(Modifier.width(8.dp))
+                VaneButton(
+                    text = "系统 VPN 设置",
+                    onClick = {
+                        try {
+                            context.startActivity(
+                                Intent(Settings.ACTION_VPN_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        } catch (_: Throwable) {
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -1344,6 +1434,7 @@ private fun GeneralSection(
     state: VaneUiState,
     onPatchLocal: (JSONObject, String) -> Unit,
     onPatchShared: (JSONObject, String) -> Unit,
+    onUpdateRuleAssets: () -> Unit,
 ) {
     val colors = LocalVaneColors.current
     val themeOverride = state.settings.local.themeOverride
@@ -1454,6 +1545,74 @@ private fun GeneralSection(
                     )
                 },
             )
+        }
+    }
+
+    val ruleAssets = state.snapshot.ruleAssets
+    VaneCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("内置规则数据（.mrs / GeoIP）", style = VaneSubtitle, color = colors.text)
+                    Text("从 MetaCubeX 官方仓库增量更新，离线保留 APK 内置兜底副本", style = VaneCaption, color = colors.textFaint)
+                }
+                when {
+                    ruleAssets.updating || state.busy == "更新规则库" ->
+                        VaneBadge("更新中", colors.accent, colors.accentSoft)
+                    ruleAssets.overrideCount > 0 ->
+                        VaneBadge("已更新 ${ruleAssets.overrideCount}/${ruleAssets.totalCount}", colors.ok, colors.okSoft)
+                    else ->
+                        VaneBadge("内置版本", colors.textMuted, colors.raised)
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("每周自动静默更新规则库", style = VaneBody, color = colors.text)
+                    Text("仅在 VPN 接管中且网络空闲时后台检查", style = VaneCaption, color = colors.textFaint)
+                }
+                Switch(
+                    checked = state.settings.general.autoUpdateAssets,
+                    onCheckedChange = { next ->
+                        onPatchShared(
+                            JSONObject().put("autoUpdateAssets", next),
+                            if (next) "已开启规则库每周自动更新" else "已关闭规则库自动更新",
+                        )
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = colors.ok,
+                        uncheckedThumbColor = colors.textFaint,
+                        uncheckedTrackColor = colors.raised,
+                    ),
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    val hint = when {
+                        ruleAssets.lastError.isNotEmpty() -> "上次异常：${ruleAssets.lastError}"
+                        ruleAssets.lastUpdatedAt > 0 -> "上次更新：${formatRelativeTime(ruleAssets.lastUpdatedAt)}"
+                        ruleAssets.lastCheckedAt > 0 -> "上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}（已是最新）"
+                        else -> "尚未在线检查过更新"
+                    }
+                    Text(
+                        hint,
+                        style = VaneCaption,
+                        color = if (ruleAssets.lastError.isNotEmpty()) colors.danger else colors.textFaint,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                VaneButton(
+                    text = if (ruleAssets.updating || state.busy == "更新规则库") "更新中" else "立即更新",
+                    icon = VaneIcons.Refresh,
+                    variant = VaneButtonVariant.Primary,
+                    enabled = !ruleAssets.updating && state.busy == null,
+                    onClick = onUpdateRuleAssets,
+                )
+            }
         }
     }
 

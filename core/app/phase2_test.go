@@ -8,13 +8,12 @@ package app
 
 import (
 	"context"
-	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -205,39 +204,32 @@ func TestRefusalCodesDefaultsTo403Only(t *testing.T) {
 	}
 }
 
-func TestProbeSpeedUsesIsolatedProbePortsAndGroupFilter(t *testing.T) {
+func TestProbeSpeedUsesControllerDelayAndGroupFilter(t *testing.T) {
 	var mu sync.Mutex
-	currentSlotNode := ""
-
-	// Fake HTTP proxy listener on probe port 0.
-	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		node := currentSlotNode
-		mu.Unlock()
-		switch node {
-		case "US-OK":
-			w.WriteHeader(http.StatusUnauthorized)
-		case "US-Refused":
-			w.WriteHeader(http.StatusForbidden)
-		default:
-			w.WriteHeader(http.StatusBadGateway)
-		}
-	}))
-	defer proxySrv.Close()
-	_, portStr, _ := net.SplitHostPort(proxySrv.Listener.Addr().String())
-	proxyPort, _ := strconv.Atoi(portStr)
+	var delayCalls []string
+	var selectorCalls int
 
 	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/proxies/"+routes.ProbeSelectorName(0):
-			var body struct {
-				Name string `json:"name"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/proxies/"):
 			mu.Lock()
-			currentSlotNode = body.Name
+			selectorCalls++
 			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/group/"+routes.OutboundAuto(config.GroupAI)+"/delay":
+			expected := r.URL.Query().Get("expected")
+			mu.Lock()
+			delayCalls = append(delayCalls, expected)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch expected {
+			case "401":
+				_, _ = w.Write([]byte(`{"US-OK":123}`))
+			case "403":
+				_, _ = w.Write([]byte(`{"US-Refused":145}`))
+			default:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"proxies":{}}`))
@@ -270,7 +262,7 @@ func TestProbeSpeedUsesIsolatedProbePortsAndGroupFilter(t *testing.T) {
 	slots <- 0
 	a.mu.Lock()
 	a.controller = engine.NewController(strings.TrimPrefix(ctrlSrv.URL, "http://"), "")
-	a.probePorts = []int{proxyPort}
+	a.probePorts = []int{19999}
 	a.probeSlots = slots
 	a.providerNodes = map[string][]string{"p1": {"US-OK", "US-Refused", "HK-Excluded"}}
 	a.mu.Unlock()
@@ -279,19 +271,174 @@ func TestProbeSpeedUsesIsolatedProbePortsAndGroupFilter(t *testing.T) {
 		t.Fatalf("ProbeSpeed: %v", err)
 	}
 
+	if selectorCalls != 0 {
+		t.Fatalf("selectorCalls = %d, want 0 (ProbeSpeed must not touch probePorts selectors)", selectorCalls)
+	}
+	if len(delayCalls) != 2 || delayCalls[0] != "401" || delayCalls[1] != "403" {
+		t.Fatalf("delayCalls = %v, want [401 403]", delayCalls)
+	}
+
 	a.mu.RLock()
 	okRes, hasOK := a.speedResults[config.GroupAI+"\x00US-OK"]
 	refRes, hasRef := a.speedResults[config.GroupAI+"\x00US-Refused"]
 	_, hasExcluded := a.speedResults[config.GroupAI+"\x00HK-Excluded"]
+	_, hasBareOK := a.speedResults["US-OK"]
+	_, hasBareRef := a.speedResults["US-Refused"]
 	a.mu.RUnlock()
 
-	if !hasOK || okRes.Status != probe.StatusOK || okRes.HTTPStatus != http.StatusUnauthorized {
-		t.Fatalf("US-OK = (%v, %+v), want StatusOK/401", hasOK, okRes)
+	if !hasOK || okRes.Status != probe.StatusOK || okRes.DelayMs != 123 || okRes.HTTPStatus != http.StatusUnauthorized {
+		t.Fatalf("US-OK = (%v, %+v), want StatusOK/123ms/401", hasOK, okRes)
 	}
-	if !hasRef || refRes.Status != probe.StatusRefused || refRes.HTTPStatus != http.StatusForbidden {
-		t.Fatalf("US-Refused = (%v, %+v), want StatusRefused/403", hasRef, refRes)
+	if !hasRef || refRes.Status != probe.StatusRefused || refRes.DelayMs != 145 || refRes.HTTPStatus != http.StatusForbidden {
+		t.Fatalf("US-Refused = (%v, %+v), want StatusRefused/145ms/403", hasRef, refRes)
 	}
 	if hasExcluded {
 		t.Fatalf("HK-Excluded should have been filtered out of AI ProbeSpeed")
+	}
+	if hasBareOK || hasBareRef {
+		t.Fatalf("bare node keys must not be written into speedResults: calls=%v", delayCalls)
+	}
+}
+
+func TestControllerProberSkipsRefusalOnGatewayTimeout(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusGatewayTimeout)
+		_, _ = w.Write([]byte(`{"message":"Timeout"}`))
+	}))
+	defer srv.Close()
+
+	prober := &controllerProber{
+		controller: engine.NewController(strings.TrimPrefix(srv.URL, "http://"), ""),
+		timeout:    2 * time.Second,
+	}
+	result := prober.probe(context.Background(), probe.Target{
+		Node:     "dead-01",
+		URL:      "https://api.openai.com/v1/models",
+		Expected: "401",
+	})
+	if result.Status != probe.StatusTimeout {
+		t.Fatalf("status = %q, want timeout (%+v)", result.Status, result)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("requests = %d, want 1 (504 timeout must not re-probe 403)", got)
+	}
+}
+
+func TestProbeSpeedDeduplicatesSharedTargetsAcrossGroups(t *testing.T) {
+	var mu sync.Mutex
+	var gstaticCalls []string
+
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/group/") && strings.HasSuffix(r.URL.Path, "/delay"):
+			testURL := r.URL.Query().Get("url")
+			expected := r.URL.Query().Get("expected")
+			if strings.Contains(testURL, "gstatic.com") {
+				mu.Lock()
+				gstaticCalls = append(gstaticCalls, r.URL.Path+"@"+expected)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				// DEAD-01 is omitted; generic gstatic must not trigger a 403 re-probe.
+				_, _ = w.Write([]byte(`{"HK-01":88,"JP-01":166}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"HK-01":190,"JP-01":210,"DEAD-01":220}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"proxies":{}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/providers/proxies":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"providers":{}}`))
+		default:
+			t.Fatalf("unexpected controller request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	a, _, _, _ := testApp(t)
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		c.Providers = []config.ProviderSpec{{ID: "p1", Name: "P1", Kind: config.ProviderSubscription, Enabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateShared: %v", err)
+	}
+	a.mu.Lock()
+	a.controller = engine.NewController(strings.TrimPrefix(ctrlSrv.URL, "http://"), "")
+	a.providerNodes = map[string][]string{"p1": {"HK-01", "JP-01", "DEAD-01"}}
+	a.mu.Unlock()
+
+	if err := a.ProbeSpeed(context.Background(), ""); err != nil {
+		t.Fatalf("ProbeSpeed: %v", err)
+	}
+
+	if len(gstaticCalls) != 1 {
+		t.Fatalf("gstatic group delay calls = %d (%v), want exactly 1 (dedup + no 403 re-probe)", len(gstaticCalls), gstaticCalls)
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, gid := range []string{config.GroupStreaming, config.GroupDev, config.GroupDefault} {
+		r1, ok1 := a.speedResults[gid+"\x00HK-01"]
+		r2, ok2 := a.speedResults[gid+"\x00JP-01"]
+		r3, ok3 := a.speedResults[gid+"\x00DEAD-01"]
+		if !ok1 || r1.DelayMs != 88 || r1.Status != probe.StatusOK {
+			t.Fatalf("%s HK-01 = (%v, %+v), want 88ms ok", gid, ok1, r1)
+		}
+		if !ok2 || r2.DelayMs != 166 || r2.Status != probe.StatusOK {
+			t.Fatalf("%s JP-01 = (%v, %+v), want 166ms ok", gid, ok2, r2)
+		}
+		if !ok3 || r3.Status != probe.StatusTimeout {
+			t.Fatalf("%s DEAD-01 = (%v, %+v), want timeout", gid, ok3, r3)
+		}
+	}
+}
+
+func TestProbeSpeedDoesNotStoreCancelledNodesAsTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var started atomic.Int32
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/group/") && strings.HasSuffix(r.URL.Path, "/delay"):
+			started.Add(1)
+			cancel()
+			<-r.Context().Done()
+		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"proxies":{}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/providers/proxies":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"providers":{}}`))
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	a, _, _, _ := testApp(t)
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		c.Providers = []config.ProviderSpec{{ID: "p1", Name: "P1", Kind: config.ProviderSubscription, Enabled: true}}
+		c.General.SpeedTestConcurrency = 1
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateShared: %v", err)
+	}
+	a.mu.Lock()
+	a.controller = engine.NewController(strings.TrimPrefix(ctrlSrv.URL, "http://"), "")
+	a.providerNodes = map[string][]string{"p1": {"HK-01", "HK-02", "HK-03"}}
+	a.mu.Unlock()
+
+	if err := a.ProbeSpeed(ctx, config.GroupDefault); err != nil {
+		t.Fatalf("ProbeSpeed: %v", err)
+	}
+	if started.Load() == 0 {
+		t.Fatal("expected at least one group delay request before cancellation")
+	}
+
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for _, node := range []string{"HK-01", "HK-02", "HK-03"} {
+		if res, ok := a.speedResults[config.GroupDefault+"\x00"+node]; ok {
+			t.Fatalf("cancelled ProbeSpeed stored %s = %+v, want omitted", node, res)
+		}
 	}
 }

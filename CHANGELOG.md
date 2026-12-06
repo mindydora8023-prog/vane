@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0] - 2026-12-06
+
+### Speed Test Overhaul
+- **Native Group Delay Probing**: Replaced isolated HTTP port `GET` probing and `/proxies/{node}/delay` (which 404s on `proxy-providers` leaf nodes) with mihomo's native `GET /group/{group}/delay` endpoint (`TestGroupDelay`), honouring `unified-delay`, true parallel probing inside mihomo, and live `url-test` cache updates; tightened per-node timeout to `5s`, widened batch speed-test budget to `3m`, prevented cancelled probes from storing false timeouts, and removed bare-key `speedResults` cross-group bleed.
+- **Lightweight Default Targets & Deduplication**: Unified `streaming`, `dev`, and `default` probe targets to `https://www.gstatic.com/generate_204` (`204`) with cross-group deduplication while keeping `ai` on `https://api.openai.com/v1/models` (`401` expected + `403` refusal detection), and migrated unmodified legacy defaults in `migrateBuiltinProbeDefaults`.
+
+### Features & Platform Improvements
+- **Probing, Assets & Cache Tools**: Added node bandwidth probing (`POST/DELETE /v1/probe/bandwidth`), online rule-asset updates (`POST /v1/assets/update`), DNS/Fake-IP cache flushing (`POST /v1/cache/flush`), `REJECT-DROP` rule support, automatic exit verification & bad-exit node avoidance, and live tick/snapshot node & delay synchronization.
+- **Android**: Added boot auto-start (`BootReceiver` / `BootPrefs`), extended `slowHttp` read timeout to `180s` for batch speed tests, and aligned UI/settings controls across Desktop and Android.
+
 ## [0.2.0] - 2026-12-06
 
 ### Version Management & Release Tooling

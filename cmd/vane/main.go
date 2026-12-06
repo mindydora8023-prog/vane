@@ -209,6 +209,10 @@ func run() error {
 		return cmdLogs(c, level, *asJSON)
 	case "probe":
 		return cmdProbe(c, rest, *asJSON)
+	case "flush-cache":
+		return cmdFlushCache(c, *asJSON)
+	case "assets":
+		return cmdAssets(c, rest, *asJSON)
 	case "devnet":
 		return cmdDevNet(c, rest, *asJSON)
 	case "sync":
@@ -229,7 +233,7 @@ func run() error {
 func knownCommand(command string) bool {
 	switch command {
 	case "status", "on", "off", "mode", "routes", "route", "providers", "rules",
-		"conns", "logs", "probe", "devnet", "sync", "mcp", "stop",
+		"conns", "logs", "probe", "flush-cache", "assets", "devnet", "sync", "mcp", "stop",
 		"help", "-h", "--help", "version":
 		return true
 	}
@@ -257,7 +261,11 @@ commands:
   conns                       list live connections
   logs [level]                show the engine's log
   probe speed [group]         measure the nodes of one group, or all of them
+  probe bandwidth [node | --group <id>]
+                              measure download throughput (10 MiB / 5 s cap)
   probe exit <node>           ask where a node appears from
+  flush-cache                 clear the DNS and fake-IP caches
+  assets update               refresh .mrs rule sets and geoip.metadb
   devnet [refresh]            show the machine's own network, or re-read it
   sync [status|now|resolve <local|remote>|undo]
                               the encrypted settings snapshot on WebDAV
@@ -700,7 +708,7 @@ func cmdLogs(c *client, level string, asJSON bool) error {
 
 func cmdProbe(c *client, args []string, asJSON bool) error {
 	if len(args) < 1 {
-		return usagef("usage: vane probe <speed [group]|exit <node>>")
+		return usagef("usage: vane probe <speed [group]|bandwidth <node|--group id>|exit <node>>")
 	}
 	switch args[0] {
 	case "speed":
@@ -753,8 +761,91 @@ func cmdProbe(c *client, args []string, asJSON bool) error {
 		}
 		fmt.Printf("%s: %s %s %s（%s）\n", result.Node, result.Country, result.Colo, result.IP, kind)
 		return nil
+
+	case "bandwidth":
+		var req map[string]string
+		switch {
+		case len(args) == 3 && args[1] == "--group" && strings.TrimSpace(args[2]) != "":
+			req = map[string]string{"groupId": strings.TrimSpace(args[2])}
+		case len(args) == 2 && !strings.HasPrefix(args[1], "--") && strings.TrimSpace(args[1]) != "":
+			req = map[string]string{"node": strings.TrimSpace(args[1])}
+		default:
+			return usagef("usage: vane probe bandwidth <node | --group <id>>")
+		}
+		c.http.Timeout = 15 * time.Minute
+		body, err := c.post("/v1/probe/bandwidth", req)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return printRawJSON(body)
+		}
+		var result struct {
+			Results []struct {
+				Node        string `json:"node"`
+				BytesPerSec int64  `json:"bytesPerSec"`
+				Error       string `json:"error"`
+			} `json:"results"`
+			Cancelled bool `json:"cancelled"`
+			Failed    int  `json:"failed"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			return err
+		}
+		for _, item := range result.Results {
+			if item.Error != "" {
+				fmt.Printf("%s: 失败 (%s)\n", item.Node, item.Error)
+			} else {
+				fmt.Printf("%s: %.2f MB/s\n", item.Node, float64(item.BytesPerSec)/(1024*1024))
+			}
+		}
+		if result.Cancelled {
+			fmt.Println("(已取消)")
+		}
+		return nil
 	}
 	return usagef("unknown probe command %q", args[0])
+}
+
+func cmdFlushCache(c *client, asJSON bool) error {
+	body, err := c.post("/v1/cache/flush", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(body)
+	}
+	fmt.Println("已清理 DNS 与 FakeIP 缓存")
+	return nil
+}
+
+func cmdAssets(c *client, args []string, asJSON bool) error {
+	if len(args) != 1 || args[0] != "update" {
+		return usagef("usage: vane assets update")
+	}
+	c.http.Timeout = 5 * time.Minute
+	body, err := c.post("/v1/assets/update", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(body)
+	}
+	var res struct {
+		Checked   int    `json:"checked"`
+		Updated   int    `json:"updated"`
+		Unchanged int    `json:"unchanged"`
+		Failed    int    `json:"failed"`
+		Error     string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		return err
+	}
+	fmt.Printf("规则库检查完成：更新 %d，未变 %d，失败 %d（共 %d）\n", res.Updated, res.Unchanged, res.Failed, res.Checked)
+	if res.Error != "" {
+		fmt.Println("错误:", res.Error)
+	}
+	return nil
 }
 
 func cmdDevNet(c *client, args []string, asJSON bool) error {

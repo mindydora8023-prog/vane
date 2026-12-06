@@ -138,6 +138,9 @@ type UserRule struct {
 	Resolve bool `json:"resolve,omitempty"`
 	// Disabled keeps the rule saved but out of the runtime config.
 	Disabled bool `json:"disabled,omitempty"`
+	// Drop compiles this rule to REJECT-DROP instead of REJECT. Only meaningful in a
+	// reject group; Validate clears it anywhere else.
+	Drop bool `json:"drop,omitempty"`
 }
 
 // RuleSetSpec is an external rule list Vane fetches and sanitises itself, then
@@ -170,6 +173,9 @@ type RouteGroupSpec struct {
 	// always recognise the traffic Vane's services describe.
 	Builtin bool   `json:"builtin,omitempty"`
 	Action  Action `json:"action"`
+	// RejectDrop makes a reject group's services and rule sets REJECT-DROP (silent
+	// discard) instead of REJECT (immediate refusal). Reject groups only.
+	RejectDrop bool `json:"rejectDrop,omitempty"`
 	// Policy applies to ActionProxy only.
 	Policy Policy `json:"policy,omitempty"`
 	// TargetURL is the probe address a speed test and an automatic group use
@@ -242,6 +248,8 @@ type GeneralPrefs struct {
 	LogLevel             string `json:"logLevel"`
 	Theme                string `json:"theme"`
 	Language             string `json:"language"`
+	// AutoUpdateAssets lets the core refresh the bundled rule data weekly, silently.
+	AutoUpdateAssets bool `json:"autoUpdateAssets"`
 }
 
 // SharedConfig is shared.json: everything that syncs.
@@ -311,7 +319,7 @@ func DefaultShared() SharedConfig {
 				Builtin:        true,
 				Action:         ActionProxy,
 				Policy:         PolicyAuto,
-				TargetURL:      "https://www.youtube.com/generate_204",
+				TargetURL:      "https://www.gstatic.com/generate_204",
 				ExpectedStatus: "204",
 				Services:       []ServiceRef{"youtube", "netflix", "disney", "spotify"},
 			},
@@ -321,8 +329,8 @@ func DefaultShared() SharedConfig {
 				Builtin:        true,
 				Action:         ActionProxy,
 				Policy:         PolicyAuto,
-				TargetURL:      "https://github.com",
-				ExpectedStatus: "200",
+				TargetURL:      "https://www.gstatic.com/generate_204",
+				ExpectedStatus: "204",
 				Services:       []ServiceRef{"github", "google"},
 			},
 			{
@@ -349,6 +357,7 @@ func DefaultShared() SharedConfig {
 			LogLevel:             "warning",
 			Theme:                "system",
 			Language:             "zh-Hans",
+			AutoUpdateAssets:     true,
 		},
 	}
 }
@@ -420,6 +429,12 @@ func (c *SharedConfig) Validate() error {
 			g.SelectionMode = SelectionAll
 		}
 		g.SelectedNodes = uniqueTrimmed(g.SelectedNodes)
+		if g.Action != ActionReject {
+			g.RejectDrop = false
+			for j := range g.Rules {
+				g.Rules[j].Drop = false
+			}
+		}
 		if g.ID == GroupDefault {
 			// The fallback group is last by definition: any rule inside it
 			// could never change an outcome, so it holds none.
@@ -491,12 +506,18 @@ func migrateBuiltinProbeDefaults(g *RouteGroupSpec) {
 			}
 		}
 	case GroupStreaming:
-		if g.TargetURL == "https://www.youtube.com/generate_204" && g.ExpectedStatus == "" {
+		if g.TargetURL == "https://www.youtube.com/generate_204" && (g.ExpectedStatus == "" || g.ExpectedStatus == "204") {
+			g.TargetURL = "https://www.gstatic.com/generate_204"
+			g.ExpectedStatus = "204"
+		} else if g.TargetURL == "https://www.gstatic.com/generate_204" && g.ExpectedStatus == "" {
 			g.ExpectedStatus = "204"
 		}
 	case GroupDev:
-		if g.TargetURL == "https://github.com" && g.ExpectedStatus == "" {
-			g.ExpectedStatus = "200"
+		if g.TargetURL == "https://github.com" && (g.ExpectedStatus == "" || g.ExpectedStatus == "200") {
+			g.TargetURL = "https://www.gstatic.com/generate_204"
+			g.ExpectedStatus = "204"
+		} else if g.TargetURL == "https://www.gstatic.com/generate_204" && g.ExpectedStatus == "" {
+			g.ExpectedStatus = "204"
 		}
 	case GroupDefault:
 		if g.TargetURL == "https://www.gstatic.com/generate_204" && g.ExpectedStatus == "" {

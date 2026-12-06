@@ -128,6 +128,10 @@ export interface NodeView {
   exitSource?: string
   /** True while an exit verification for this node is in flight. */
   exitProbing?: boolean
+  bandwidthBps?: number
+  bandwidthAt?: number
+  bandwidthError?: string
+  bandwidthProbing?: boolean
 }
 
 /** One built-in rule set a group uses. */
@@ -144,6 +148,7 @@ export interface RuleView {
   value: string
   resolve: boolean
   disabled: boolean
+  drop?: boolean
   shadowedReason?: string
 }
 
@@ -187,6 +192,7 @@ export interface RouteView {
   rules: RuleView[]
   ruleSets: RuleSetView[]
   builtin: boolean
+  rejectDrop?: boolean
   failedNodes: number
   /** "all" | "include" | "exclude": the primary node-picking model. */
   selectionMode: string
@@ -526,6 +532,8 @@ export interface Snapshot {
   lockEffective: boolean
   lockWarning: string
   importedRouting: string
+  ruleAssets: RuleAssetsView
+  bandwidthProbe: BandwidthProbeStatus
 }
 
 /** One route's live state, in a tick. */
@@ -668,6 +676,7 @@ export interface GeneralPrefs {
   logLevel: string
   theme: string
   language: string
+  autoUpdateAssets: boolean
 }
 
 /** The two settings files, as the settings page sees them. */
@@ -773,6 +782,69 @@ export interface ReorderRequest {
 export interface RuleRequest {
   groupId: string
   text: string
+  drop?: boolean
+}
+
+/** Changes one rule; only fields present are applied. */
+export interface RulePatchRequest {
+  drop?: boolean
+}
+
+/** Switches a reject group between REJECT and REJECT-DROP. */
+export interface RejectDropRequest {
+  rejectDrop: boolean
+}
+
+/** Online rule-data refresh status. */
+export interface RuleAssetsView {
+  totalCount: number
+  overrideCount: number
+  updating: boolean
+  lastCheckedAt: number
+  lastUpdatedAt: number
+  lastError?: string
+}
+
+/** Result of one rule-data refresh. */
+export interface RuleAssetsUpdateResult {
+  checked: number
+  updated: number
+  unchanged: number
+  failed: number
+  updatedAt: number
+  error?: string
+}
+
+/** Progress of the active bandwidth test. */
+export interface BandwidthProbeStatus {
+  running: boolean
+  groupId: string
+  current: string
+  completed: number
+  total: number
+}
+
+/** Starts a bandwidth test on one node or one route group. */
+export interface BandwidthProbeRequest {
+  node?: string
+  groupId?: string
+}
+
+/** One node's bandwidth measurement. */
+export interface BandwidthProbeItem {
+  node: string
+  bytesPerSec: number
+  bytes: number
+  durationMs: number
+  testedAt: number
+  error?: string
+}
+
+/** Summary of a finished or cancelled bandwidth test. */
+export interface BandwidthProbeResult {
+  results: BandwidthProbeItem[]
+  cancelled: boolean
+  failed: number
 }
 
 /** Asks where an address would go. */
@@ -808,6 +880,7 @@ export interface SharedSettingsPatch {
   logLevel?: string
   theme?: string
   language?: string
+  autoUpdateAssets?: boolean
 }
 
 /** Reply from sync exchange / conflict resolution. */

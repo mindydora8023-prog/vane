@@ -307,6 +307,14 @@ object VaneIcons {
         }
     }
 
+    val Gauge: ImageVector by lazy {
+        strokeIcon("Gauge") {
+            moveTo(12f, 14f); lineTo(16f, 10f)
+            moveTo(3.34f, 17f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 20.66f, 17f)
+        }
+    }
+
     val Shield: ImageVector by lazy {
         strokeIcon("Shield") {
             moveTo(12f, 22f); quadTo(20f, 18f, 20f, 11f); lineTo(20f, 5f); lineTo(12f, 2f); lineTo(4f, 5f); lineTo(4f, 11f); quadTo(4f, 18f, 12f, 22f); close()

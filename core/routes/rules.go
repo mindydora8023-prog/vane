@@ -318,7 +318,7 @@ func actionForTarget(target string) config.Action {
 	switch strings.ToUpper(target) {
 	case "DIRECT":
 		return config.ActionDirect
-	case "REJECT":
+	case "REJECT", "REJECT-DROP":
 		return config.ActionReject
 	}
 	return config.ActionProxy

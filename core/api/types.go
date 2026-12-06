@@ -151,6 +151,11 @@ type Snapshot struct {
 
 	// ImportedRouting names the provider whose routing is in use, or "".
 	ImportedRouting string `json:"importedRouting"`
+
+	// RuleAssets is the state of the online-refreshable rule data.
+	RuleAssets RuleAssetsView `json:"ruleAssets"`
+	// BandwidthProbe is the running download-bandwidth test, if any.
+	BandwidthProbe BandwidthProbeStatus `json:"bandwidthProbe"`
 }
 
 // AlertView is one thing worth telling the user.
@@ -264,6 +269,8 @@ type RouteView struct {
 	RuleSets []RuleSetView `json:"ruleSets"`
 	// Builtin marks the groups Vane ships with, which cannot be deleted.
 	Builtin bool `json:"builtin"`
+	// RejectDrop is true when a reject group discards silently (REJECT-DROP).
+	RejectDrop bool `json:"rejectDrop,omitempty"`
 	// FailedNodes is how many of its nodes are currently failing.
 	FailedNodes int `json:"failedNodes"`
 
@@ -314,6 +321,15 @@ type NodeView struct {
 	ExitSource  string `json:"exitSource,omitempty"`
 	// ExitProbing is true while an exit verification for this node is in flight.
 	ExitProbing bool `json:"exitProbing,omitempty"`
+
+	// BandwidthBps is the last measured download rate in bytes per second, 0 when none.
+	BandwidthBps int64 `json:"bandwidthBps,omitempty"`
+	// BandwidthAt is Unix milliseconds of that measurement.
+	BandwidthAt int64 `json:"bandwidthAt,omitempty"`
+	// BandwidthError is why the last measurement failed.
+	BandwidthError string `json:"bandwidthError,omitempty"`
+	// BandwidthProbing is true while this node is being measured.
+	BandwidthProbing bool `json:"bandwidthProbing,omitempty"`
 }
 
 // ServiceView is one built-in rule set a group uses.
@@ -331,6 +347,8 @@ type RuleView struct {
 	Value string `json:"value"`
 	Resolve  bool `json:"resolve"`
 	Disabled bool `json:"disabled"`
+	// Drop is true when the rule compiles to REJECT-DROP.
+	Drop bool `json:"drop,omitempty"`
 	// ShadowedReason is set when an earlier rule makes this one unreachable. An
 	// empty string means it can match.
 	ShadowedReason string `json:"shadowedReason,omitempty"`
@@ -762,6 +780,72 @@ type ReorderRequest struct {
 type RuleRequest struct {
 	GroupID string `json:"groupId"`
 	Text    string `json:"text"`
+	// Drop asks for REJECT-DROP; honoured only in a reject group.
+	Drop bool `json:"drop,omitempty"`
+}
+
+// RulePatchRequest changes one rule. Only the fields present are applied.
+type RulePatchRequest struct {
+	Drop *bool `json:"drop,omitempty"`
+}
+
+// RejectDropRequest sets a reject group's silent-discard switch.
+type RejectDropRequest struct {
+	RejectDrop bool `json:"rejectDrop"`
+}
+
+// RuleAssetsView is the rule data's update state, as the snapshot carries it.
+type RuleAssetsView struct {
+	// TotalCount is how many files can be refreshed; OverrideCount how many have been.
+	TotalCount    int `json:"totalCount"`
+	OverrideCount int `json:"overrideCount"`
+	Updating      bool `json:"updating"`
+	// LastCheckedAt and LastUpdatedAt are Unix milliseconds, 0 if never.
+	LastCheckedAt int64  `json:"lastCheckedAt"`
+	LastUpdatedAt int64  `json:"lastUpdatedAt"`
+	LastError     string `json:"lastError,omitempty"`
+}
+
+// RuleAssetsUpdateResult is one update run.
+type RuleAssetsUpdateResult struct {
+	Checked   int    `json:"checked"`
+	Updated   int    `json:"updated"`
+	Unchanged int    `json:"unchanged"`
+	Failed    int    `json:"failed"`
+	UpdatedAt int64  `json:"updatedAt"`
+	Error     string `json:"error,omitempty"`
+}
+
+// BandwidthProbeStatus is the running bandwidth test.
+type BandwidthProbeStatus struct {
+	Running   bool   `json:"running"`
+	GroupID   string `json:"groupId"`
+	Current   string `json:"current"`
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+}
+
+// BandwidthProbeRequest names one node or one group; exactly one is set.
+type BandwidthProbeRequest struct {
+	Node    string `json:"node,omitempty"`
+	GroupID string `json:"groupId,omitempty"`
+}
+
+// BandwidthProbeItem is one node's measurement.
+type BandwidthProbeItem struct {
+	Node        string `json:"node"`
+	BytesPerSec int64  `json:"bytesPerSec"`
+	Bytes       int64  `json:"bytes"`
+	DurationMs  int64  `json:"durationMs"`
+	TestedAt    int64  `json:"testedAt"`
+	Error       string `json:"error,omitempty"`
+}
+
+// BandwidthProbeResult is a finished (or cancelled) run.
+type BandwidthProbeResult struct {
+	Results   []BandwidthProbeItem `json:"results"`
+	Cancelled bool                 `json:"cancelled"`
+	Failed    int                  `json:"failed"`
 }
 
 // RuleTestRequest asks where an address would go.
@@ -800,6 +884,7 @@ type SharedSettingsPatch struct {
 	LogLevel             *string `json:"logLevel,omitempty"`
 	Theme                *string `json:"theme,omitempty"`
 	Language             *string `json:"language,omitempty"`
+	AutoUpdateAssets     *bool   `json:"autoUpdateAssets,omitempty"`
 }
 
 // ErrorResponse is what a failed request returns, so the UI can show the reason

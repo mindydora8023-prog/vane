@@ -7,6 +7,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -278,10 +279,31 @@ func (f *fakeApp) Reorder(ids []string) error {
 	f.record("reorder:" + strings.Join(ids, ","))
 	return nil
 }
-func (f *fakeApp) AddRule(groupID, text string) (RuleView, error) {
-	f.record("addrule:" + groupID)
-	return RuleView{ID: "r-1", Text: text, Type: "DOMAIN-SUFFIX", Value: "example.com"}, nil
+func (f *fakeApp) AddRule(groupID, text string, drop bool) (RuleView, error) {
+	f.record(fmt.Sprintf("addrule:%s:%v", groupID, drop))
+	return RuleView{ID: "r-1", Text: text, Type: "DOMAIN-SUFFIX", Value: "example.com", Drop: drop}, nil
 }
+func (f *fakeApp) SetRuleDrop(groupID, ruleID string, drop bool) error {
+	f.record(fmt.Sprintf("ruledrop:%s/%s:%v", groupID, ruleID, drop))
+	return nil
+}
+func (f *fakeApp) SetRejectDrop(groupID string, drop bool) error {
+	f.record(fmt.Sprintf("rejectdrop:%s:%v", groupID, drop))
+	return nil
+}
+func (f *fakeApp) FlushCache(_ context.Context) error {
+	f.record("FlushCache")
+	return nil
+}
+func (f *fakeApp) UpdateRuleAssets(_ context.Context) (RuleAssetsUpdateResult, error) {
+	f.record("UpdateRuleAssets")
+	return RuleAssetsUpdateResult{Checked: 16, Updated: 2, Unchanged: 14, UpdatedAt: 7}, nil
+}
+func (f *fakeApp) ProbeBandwidth(_ context.Context, req BandwidthProbeRequest) (BandwidthProbeResult, error) {
+	f.record("ProbeBandwidth:" + req.Node + "|" + req.GroupID)
+	return BandwidthProbeResult{Results: []BandwidthProbeItem{{Node: "HK-01", BytesPerSec: 1 << 20}}}, nil
+}
+func (f *fakeApp) CancelBandwidthProbe() { f.record("CancelBandwidthProbe") }
 func (f *fakeApp) RemoveRule(groupID, ruleID string) error {
 	f.record("delrule:" + groupID + "/" + ruleID)
 	return nil

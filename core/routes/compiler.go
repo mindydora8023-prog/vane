@@ -155,6 +155,9 @@ type CompileInput struct {
 	// AssetsDir holds the shipped rule data: geosite-*.mrs, geoip-*.mrs and
 	// geoip.metadb.
 	AssetsDir string
+	// AssetsOverrideDir holds rule data refreshed online. A file there wins over the
+	// bundled copy in AssetsDir; a missing one falls back to it.
+	AssetsOverrideDir string
 	// RuleSetsDir holds the rule sets Vane fetched itself. They are copied into
 	// the work directory so the engine reads only files it owns.
 	RuleSetsDir string
@@ -658,8 +661,12 @@ func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRu
 					fmt.Sprintf("%s：规则「%s」无法识别，已跳过。", g.Name, raw.Text))
 				continue
 			}
+			ruleTarget := target
+			if g.Action == config.ActionReject && r.Drop {
+				ruleTarget = "REJECT-DROP"
+			}
 			lines = append(lines, ruleLine{
-				Type: r.Type, Value: r.Value, Target: target,
+				Type: r.Type, Value: r.Value, Target: ruleTarget,
 				NoResolve: !r.Resolve, Source: "user",
 			})
 			counts[g.ID]++
@@ -898,6 +905,9 @@ func anyGroupLocked(shared config.SharedConfig) bool {
 func outboundFor(g config.RouteGroupSpec) string {
 	switch g.Action {
 	case config.ActionReject:
+		if g.RejectDrop {
+			return "REJECT-DROP"
+		}
 		return "REJECT"
 	case config.ActionDirect:
 		return "DIRECT"
@@ -1162,6 +1172,17 @@ func assetPath(assetsDir, file string) string {
 	return filepath.Join(assetsDir, file)
 }
 
+// resolveAssetPath prefers an online-refreshed copy over the bundled one.
+func resolveAssetPath(in CompileInput, file string) string {
+	if in.AssetsOverrideDir != "" {
+		p := assetPath(in.AssetsOverrideDir, file)
+		if st, err := os.Stat(p); err == nil && st.Size() > 0 {
+			return p
+		}
+	}
+	return assetPath(in.AssetsDir, file)
+}
+
 // stageRuleProviders copies every referenced rule asset into the work directory
 // and returns the rule-providers block.
 //
@@ -1179,7 +1200,7 @@ func stageRuleProviders(in CompileInput, stageRules bool) (map[string]any, []str
 	// The country database GEOIP rules read. It is memory-mapped, so it costs
 	// nothing until a rule needs a country. Both Vane's rules and an imported
 	// config's GEOIP rules need it.
-	if err := copyFile(assetPath(in.AssetsDir, "geoip.metadb"),
+	if err := copyFile(resolveAssetPath(in, "geoip.metadb"),
 		filepath.Join(in.WorkDir, "geoip.metadb")); err != nil {
 		return nil, nil, fmt.Errorf("routes: geoip.metadb: %w", err)
 	}
@@ -1210,7 +1231,7 @@ func stageRuleProviders(in CompileInput, stageRules bool) (map[string]any, []str
 	}
 
 	for file, behavior := range wanted {
-		src := assetPath(in.AssetsDir, file)
+		src := resolveAssetPath(in, file)
 		dst := filepath.Join(rulesDir, file)
 		if err := copyFile(src, dst); err != nil {
 			return nil, nil, fmt.Errorf("routes: rule data %s: %w", file, err)

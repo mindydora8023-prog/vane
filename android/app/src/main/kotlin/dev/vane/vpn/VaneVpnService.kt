@@ -254,11 +254,16 @@ class VaneVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START_VPN -> {
+            ACTION_START_VPN, SERVICE_INTERFACE, null -> {
+                if (prepare(this) != null) {
+                    Log.w(Tag, "start requested without VPN consent; stopping")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 val gen = vpnGen.incrementAndGet()
                 // Foreground first: the system allows seconds between startForegroundService
                 // and startForeground, and a start that waited for the engine to boot would
-                // miss that window on a cold launch.
+                // miss that window on a cold launch (or Always-on VPN launch).
                 startForegroundCompat()
                 postWorker { startVpn(gen) }
             }
@@ -268,9 +273,6 @@ class VaneVpnService : VpnService() {
             ACTION_REBUILD_VPN -> postWorker { rebuildTunnelInternal() }
 
             else -> {
-                // A restart after the process was killed: the tunnel may still exist from
-                // the platform's point of view, so the state is rebuilt from the store
-                // rather than assumed.
                 postWorker { ensureCore() }
             }
         }
