@@ -336,6 +336,7 @@ private fun Page(
             onSetPolicy = viewModel::setPolicy,
             onSetLock = viewModel::setLock,
             onSetRejectDrop = viewModel::setRejectDrop,
+            onSetServices = viewModel::setRouteServices,
             onAddRule = viewModel::addRule,
             onSetRuleDrop = viewModel::setRuleDrop,
             onDeleteRule = viewModel::deleteRule,

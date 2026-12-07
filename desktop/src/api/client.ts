@@ -34,6 +34,7 @@ import type {
   ProviderRequest,
   ProviderView,
   RejectDropRequest,
+  RouteServicesRequest,
   ReorderRequest,
   RouteFilterPreview,
   RouteFilterPreviewRequest,
@@ -234,6 +235,10 @@ export const api = {
     post<OKResponse>(`/v1/routes/${encodeURIComponent(groupId)}/reject-drop`, {
       rejectDrop,
     } satisfies RejectDropRequest),
+  setRouteServices: (groupId: string, services: string[]) =>
+    post<OKResponse>(`/v1/routes/${encodeURIComponent(groupId)}/services`, {
+      services,
+    } satisfies RouteServicesRequest),
 
   /** Rules and rule sets. */
   addRule: (groupId: string, text: string, drop = false) =>

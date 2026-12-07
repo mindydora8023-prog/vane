@@ -627,6 +627,11 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         successMessage = if (drop) "已开启整组静音丢弃（REJECT-DROP）" else "已切回普通拦截（REJECT）",
     ) { it.setRejectDrop(groupId, drop) }
 
+    fun setRouteServices(groupId: String, services: List<String>) = mutate(
+        label = "更新内置服务",
+        showToast = false,
+    ) { it.setRouteServices(groupId, services) }
+
     fun reorderRoutes(ids: List<String>) = mutate("调整路由优先级", showToast = false) { it.reorderRoutes(ids) }
 
     fun setRouteFilters(

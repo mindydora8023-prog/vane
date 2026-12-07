@@ -510,6 +510,7 @@ export interface Snapshot {
   entries: EntryView[]
   providers: ProviderView[]
   routes: RouteView[]
+  serviceCatalog: ServiceView[]
   counters: Counters
   speed: SpeedSample[]
   sync: SyncView
@@ -793,6 +794,11 @@ export interface RulePatchRequest {
 /** Switches a reject group between REJECT and REJECT-DROP. */
 export interface RejectDropRequest {
   rejectDrop: boolean
+}
+
+/** Replaces the built-in rule services attached to a route group. */
+export interface RouteServicesRequest {
+  services: string[]
 }
 
 /** Online rule-data refresh status. */

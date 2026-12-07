@@ -291,6 +291,10 @@ func (f *fakeApp) SetRejectDrop(groupID string, drop bool) error {
 	f.record(fmt.Sprintf("rejectdrop:%s:%v", groupID, drop))
 	return nil
 }
+func (f *fakeApp) SetRouteServices(groupID string, services []string) error {
+	f.record("SetRouteServices:" + groupID + ":" + strings.Join(services, ","))
+	return nil
+}
 func (f *fakeApp) FlushCache(_ context.Context) error {
 	f.record("FlushCache")
 	return nil

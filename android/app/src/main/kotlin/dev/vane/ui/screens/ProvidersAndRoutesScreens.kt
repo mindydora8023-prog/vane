@@ -86,6 +86,7 @@ import dev.vane.data.RouteFilterPreview
 import dev.vane.data.Rule
 import dev.vane.data.RuleSetItem
 import dev.vane.data.RuleTest
+import dev.vane.data.ServiceItem
 import dev.vane.data.VaneTickState
 import dev.vane.state.VaneUiState
 import dev.vane.ui.theme.DelayBadge
@@ -877,6 +878,7 @@ fun RoutesScreen(
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
     onSetRejectDrop: (String, Boolean) -> Unit,
+    onSetServices: (String, List<String>) -> Unit,
     onAddRule: (String, String, Boolean) -> Unit,
     onSetRuleDrop: (String, String, Boolean) -> Unit,
     onDeleteRule: (String, String) -> Unit,
@@ -933,6 +935,8 @@ fun RoutesScreen(
                     onSetPolicy = onSetPolicy,
                     onSetLock = onSetLock,
                     onSetRejectDrop = onSetRejectDrop,
+                    onSetServices = onSetServices,
+                    serviceCatalog = state.snapshot.serviceCatalog,
                     onAddRule = onAddRule,
                     onSetRuleDrop = onSetRuleDrop,
                     onDeleteRule = onDeleteRule,
@@ -970,6 +974,8 @@ fun RoutesScreen(
             onSetPolicy = onSetPolicy,
             onSetLock = onSetLock,
             onSetRejectDrop = onSetRejectDrop,
+            onSetServices = onSetServices,
+            serviceCatalog = state.snapshot.serviceCatalog,
             onAddRule = onAddRule,
             onSetRuleDrop = onSetRuleDrop,
             onDeleteRule = onDeleteRule,
@@ -1122,9 +1128,11 @@ private fun RouteList(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RouteDetail(
     route: Route,
+    serviceCatalog: List<ServiceItem>,
     tickFlow: StateFlow<VaneTickState>,
     appRules: List<AppRule>,
     exitProbes: Map<String, ExitProbeResult>,
@@ -1133,6 +1141,7 @@ private fun RouteDetail(
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
     onSetRejectDrop: (String, Boolean) -> Unit,
+    onSetServices: (String, List<String>) -> Unit,
     onAddRule: (String, String, Boolean) -> Unit,
     onSetRuleDrop: (String, String, Boolean) -> Unit,
     onDeleteRule: (String, String) -> Unit,
@@ -1423,14 +1432,90 @@ private fun RouteDetail(
                     }
                 }
 
-                if (route.services.isNotEmpty()) {
+                if (route.id != "default" && (serviceCatalog.isNotEmpty() || route.services.isNotEmpty())) {
                     item(key = "services_${route.id}") {
+                        var editingServices by remember(route.id) { mutableStateOf(false) }
                         VaneCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("内置服务规则集 (${route.services.size})", style = VaneLabel, color = colors.textMuted)
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    items(route.services, key = { it.id }) { svc ->
-                                        VaneBadge(svc.name.ifEmpty { svc.id }, colors.textMuted, colors.raised)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        "内置服务规则集 (${route.services.size})",
+                                        style = VaneLabel,
+                                        color = colors.textMuted,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (serviceCatalog.isNotEmpty()) {
+                                        val btnShape = RoundedCornerShape(8.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .height(30.dp)
+                                                .clip(btnShape)
+                                                .background(colors.raised, btnShape)
+                                                .border(1.dp, colors.borderStrong, btnShape)
+                                                .clickable { editingServices = !editingServices }
+                                                .padding(horizontal = 10.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                if (editingServices) "完成" else "编辑",
+                                                style = VaneCaption,
+                                                color = colors.text,
+                                            )
+                                        }
+                                    }
+                                }
+                                if (!editingServices) {
+                                    if (route.services.isEmpty()) {
+                                        Text("未绑定内置服务", style = VaneCaption, color = colors.textFaint)
+                                    } else {
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            items(route.services, key = { it.id }) { svc ->
+                                                VaneBadge(svc.name.ifEmpty { svc.id }, colors.textMuted, colors.raised)
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    val selectedIds = route.services.map { it.id }.toSet()
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        serviceCatalog.forEach { svc ->
+                                            val active = svc.id in selectedIds
+                                            val chipShape = RoundedCornerShape(8.dp)
+                                            Box(
+                                                modifier = Modifier
+                                                    .height(30.dp)
+                                                    .clip(chipShape)
+                                                    .background(
+                                                        if (active) colors.accentSoft else colors.raised,
+                                                        chipShape,
+                                                    )
+                                                    .border(
+                                                        1.dp,
+                                                        if (active) colors.accent else colors.borderStrong,
+                                                        chipShape,
+                                                    )
+                                                    .clickable {
+                                                        val next = selectedIds.toMutableSet()
+                                                        if (active) next.remove(svc.id) else next.add(svc.id)
+                                                        val ordered = serviceCatalog.map { it.id }.filter { it in next }
+                                                        onSetServices(route.id, ordered)
+                                                    }
+                                                    .padding(horizontal = 10.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Text(
+                                                    text = if (active) "✓ ${svc.name.ifEmpty { svc.id }}" else svc.name.ifEmpty { svc.id },
+                                                    style = VaneCaption,
+                                                    color = if (active) colors.accent else colors.textMuted,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

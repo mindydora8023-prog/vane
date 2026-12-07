@@ -102,6 +102,7 @@ var contractTypes = map[string]reflect.Type{
 	"RuleRequest":              reflect.TypeOf(RuleRequest{}),
 	"RulePatchRequest":         reflect.TypeOf(RulePatchRequest{}),
 	"RejectDropRequest":        reflect.TypeOf(RejectDropRequest{}),
+	"RouteServicesRequest":     reflect.TypeOf(RouteServicesRequest{}),
 	"RuleAssetsView":           reflect.TypeOf(RuleAssetsView{}),
 	"RuleAssetsUpdateResult":   reflect.TypeOf(RuleAssetsUpdateResult{}),
 	"BandwidthProbeStatus":     reflect.TypeOf(BandwidthProbeStatus{}),

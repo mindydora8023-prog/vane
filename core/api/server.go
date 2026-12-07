@@ -70,6 +70,8 @@ type App interface {
 	SetRuleDrop(groupID, ruleID string, drop bool) error
 	// SetRejectDrop switches a reject group between REJECT and REJECT-DROP.
 	SetRejectDrop(groupID string, drop bool) error
+	// SetRouteServices replaces the built-in services attached to one route group.
+	SetRouteServices(groupID string, services []string) error
 	// FlushCache clears the engine's DNS and fake-IP caches without closing connections.
 	FlushCache(ctx context.Context) error
 	// UpdateRuleAssets refreshes the rule data from the official source.
@@ -558,6 +560,21 @@ func (s *Server) handleRouteByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.app.SetRejectDrop(groupID, req.RejectDrop); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, OKResponse{OK: true})
+
+	case "services":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "use POST")
+			return
+		}
+		var req RouteServicesRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := s.app.SetRouteServices(groupID, req.Services); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

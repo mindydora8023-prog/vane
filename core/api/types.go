@@ -115,8 +115,11 @@ type Snapshot struct {
 	// Entries are how traffic reaches Vane, each measured.
 	Entries []EntryView `json:"entries"`
 
-	Providers []ProviderView `json:"providers"`
-	Routes    []RouteView    `json:"routes"`
+	Providers      []ProviderView `json:"providers"`
+	Routes         []RouteView    `json:"routes"`
+	// ServiceCatalog is the full list of built-in rule services Vane ships with,
+	// so the UI can let the user attach or remove them per route group.
+	ServiceCatalog []ServiceView  `json:"serviceCatalog"`
 
 	// Counters are today's totals and the live connection count.
 	Counters monitor.Counters `json:"counters"`
@@ -792,6 +795,11 @@ type RulePatchRequest struct {
 // RejectDropRequest sets a reject group's silent-discard switch.
 type RejectDropRequest struct {
 	RejectDrop bool `json:"rejectDrop"`
+}
+
+// RouteServicesRequest sets the built-in rule services attached to a route group.
+type RouteServicesRequest struct {
+	Services []string `json:"services"`
 }
 
 // RuleAssetsView is the rule data's update state, as the snapshot carries it.

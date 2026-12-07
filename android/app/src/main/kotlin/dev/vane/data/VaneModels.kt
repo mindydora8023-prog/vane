@@ -1072,6 +1072,7 @@ data class VaneSnapshot(
     val entries: List<Entry>,
     val providers: List<Provider>,
     val routes: List<Route>,
+    val serviceCatalog: List<ServiceItem> = emptyList(),
     val counters: Counters,
     val speed: List<SpeedSample>,
     val sync: SyncState,
@@ -1097,6 +1098,7 @@ data class VaneSnapshot(
             entries = emptyList(),
             providers = emptyList(),
             routes = emptyList(),
+            serviceCatalog = emptyList(),
             counters = Counters.zero,
             speed = emptyList(),
             sync = SyncState.empty,
@@ -1122,6 +1124,7 @@ data class VaneSnapshot(
             entries = json.optJSONArray("entries").objects { Entry.from(it) },
             providers = json.optJSONArray("providers").objects { Provider.from(it) },
             routes = json.optJSONArray("routes").objects { Route.from(it) },
+            serviceCatalog = json.optJSONArray("serviceCatalog").objects { ServiceItem.from(it) },
             counters = Counters.from(json.optJSONObject("counters")),
             speed = json.optJSONArray("speed").objects {
                 SpeedSample(it.optLong("ts", 0), it.optLong("downBps", 0), it.optLong("upBps", 0))

@@ -115,3 +115,36 @@ func TestRejectDropAndFlushCacheValidation(t *testing.T) {
 		t.Fatal("FlushCache without controller must fail")
 	}
 }
+
+func TestSetRouteServicesAndCatalog(t *testing.T) {
+	a, _, _, _ := testApp(t)
+	if err := a.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Shutdown(context.Background())
+
+	snap := a.Snapshot()
+	catalogIDs := map[string]bool{}
+	for _, svc := range snap.ServiceCatalog {
+		catalogIDs[svc.ID] = true
+	}
+	for _, want := range []string{"telegram", "steam", "apple", "microsoft"} {
+		if !catalogIDs[want] {
+			t.Fatalf("ServiceCatalog missing %q", want)
+		}
+	}
+
+	if err := a.SetRouteServices(config.GroupDefault, []string{"apple"}); err == nil {
+		t.Fatal("default group must refuse built-in services")
+	}
+	if err := a.SetRouteServices(config.GroupDirect, []string{"nonexistent"}); err == nil {
+		t.Fatal("unknown service must be rejected")
+	}
+	if err := a.SetRouteServices(config.GroupDirect, []string{"private", "cn", "apple", "microsoft", "apple"}); err != nil {
+		t.Fatalf("SetRouteServices direct: %v", err)
+	}
+	g, ok := a.Store().Shared().GroupByID(config.GroupDirect)
+	if !ok || len(g.Services) != 4 || g.Services[2] != "apple" || g.Services[3] != "microsoft" {
+		t.Fatalf("persisted direct services = %+v", g.Services)
+	}
+}

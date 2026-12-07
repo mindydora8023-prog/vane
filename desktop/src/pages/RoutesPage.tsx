@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   Compass,
   ExternalLink,
   Filter,
@@ -176,6 +177,7 @@ export function RoutesPage() {
   const [dragIdx, setDragIdx] = useState<number | null>(null)
   const [dropPos, setDropPos] = useState<{ index: number; after: boolean } | null>(null)
   const [servicesExpanded, setServicesExpanded] = useState(false)
+  const [servicesEditing, setServicesEditing] = useState(false)
 
   const [appRules, setAppRules] = useState<AppRule[]>([])
   const [appProcess, setAppProcess] = useState('')
@@ -281,6 +283,38 @@ export function RoutesPage() {
       showToast('ok', rejectDrop ? '已开启整组静音丢弃（REJECT-DROP）' : '已切回普通拦截（REJECT）')
     } catch (error) {
       showToast('error', error instanceof Error ? error.message : '切换失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const serviceCatalog = useSnapshotStore((s) => s.snapshot?.serviceCatalog ?? [])
+
+  useEffect(() => {
+    setServicesEditing(false)
+  }, [selected?.id])
+
+  const serviceOwnerMap = useMemo(() => {
+    const owners = new Map<string, string>()
+    for (const r of routes) {
+      if (r.id === selected?.id) continue
+      for (const s of r.services) {
+        if (!owners.has(s.id)) owners.set(s.id, r.name)
+      }
+    }
+    return owners
+  }, [routes, selected?.id])
+
+  const toggleRouteService = async (route: RouteView, serviceId: string) => {
+    const current = new Set(route.services.map((s) => s.id))
+    if (current.has(serviceId)) current.delete(serviceId)
+    else current.add(serviceId)
+    const ordered = serviceCatalog.map((s) => s.id).filter((id) => current.has(id))
+    setBusy(`services:${route.id}`)
+    try {
+      await api.setRouteServices(route.id, ordered)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '更新内置服务失败')
     } finally {
       setBusy(null)
     }
@@ -692,43 +726,106 @@ export function RoutesPage() {
             {/* Sub-Tab 2: Custom Rules + Builtin Services */}
             {effectiveSubTab === 'rules' ? (
               <div style={{ display: 'flex', flexDirection: 'column' }}>
-                {selected.services.length > 0 ? (
+                {selected.id !== 'default' && (serviceCatalog.length > 0 || selected.services.length > 0) ? (
                   <div
                     style={{
                       display: 'flex',
-                      alignItems: 'center',
+                      flexDirection: 'column',
                       gap: 10,
-                      flexWrap: 'wrap',
                       padding: '12px 18px',
                       borderBottom: '1px solid var(--border)',
                     }}
                   >
-                    <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>内置服务</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flex: 1 }}>
-                      {(servicesExpanded ? selected.services : selected.services.slice(0, 5)).map((service) => (
-                        <Pill key={service.id}>{service.name}</Pill>
-                      ))}
-                      {selected.services.length > 5 ? (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>内置服务</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flex: 1 }}>
+                        {!servicesEditing ? (
+                          selected.services.length > 0 ? (
+                            <>
+                              {(servicesExpanded ? selected.services : selected.services.slice(0, 5)).map((service) => (
+                                <Pill key={service.id}>{service.name}</Pill>
+                              ))}
+                              {selected.services.length > 5 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setServicesExpanded((v) => !v)}
+                                  title={
+                                    servicesExpanded
+                                      ? '收起内置服务集合'
+                                      : selected.services
+                                          .slice(5)
+                                          .map((s) => s.name)
+                                          .join(' · ')
+                                  }
+                                  className="v-btn v-btn-default v-btn-sm"
+                                  style={{ height: 22, padding: '0 8px', fontSize: 11, borderRadius: 999 }}
+                                >
+                                  <span className="v-text-cap">
+                                    {servicesExpanded ? '收起' : `+${selected.services.length - 5}`}
+                                  </span>
+                                </button>
+                              ) : null}
+                            </>
+                          ) : (
+                            <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>未绑定</span>
+                          )
+                        ) : (
+                          <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>
+                            点击增删该路由组使用的内置服务规则集
+                          </span>
+                        )}
+                      </div>
+                      {serviceCatalog.length > 0 ? (
                         <button
                           type="button"
-                          onClick={() => setServicesExpanded((v) => !v)}
-                          title={
-                            servicesExpanded
-                              ? '收起内置服务集合'
-                              : selected.services
-                                  .slice(5)
-                                  .map((s) => s.name)
-                                  .join(' · ')
-                          }
+                          onClick={() => setServicesEditing((v) => !v)}
                           className="v-btn v-btn-default v-btn-sm"
-                          style={{ height: 22, padding: '0 8px', fontSize: 11, borderRadius: 999 }}
+                          style={{ height: 28, padding: '0 10px', flex: 'none' }}
                         >
-                          <span className="v-text-cap">
-                            {servicesExpanded ? '收起' : `+${selected.services.length - 5}`}
-                          </span>
+                          <span className="v-text-cap">{servicesEditing ? '完成' : '编辑'}</span>
                         </button>
                       ) : null}
                     </div>
+                    {servicesEditing ? (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        {serviceCatalog.map((svc) => {
+                          const active = selected.services.some((s) => s.id === svc.id)
+                          const otherOwner = serviceOwnerMap.get(svc.id)
+                          return (
+                            <button
+                              key={svc.id}
+                              type="button"
+                              disabled={busy === `services:${selected.id}`}
+                              onClick={() => void toggleRouteService(selected, svc.id)}
+                              title={otherOwner ? `当前也在「${otherOwner}」组中` : undefined}
+                              style={{
+                                height: 28,
+                                padding: '0 10px',
+                                borderRadius: 6,
+                                fontSize: 12,
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                cursor: busy === `services:${selected.id}` ? 'wait' : 'pointer',
+                                background: active ? 'var(--accent-soft)' : 'var(--surface)',
+                                border: active ? '1px solid var(--accent)' : '1px solid var(--border-strong)',
+                                color: active ? 'var(--accent-ink)' : 'var(--text-muted)',
+                              }}
+                            >
+                              {active ? <Check size={12} style={{ flexShrink: 0 }} /> : null}
+                              <span className="v-text-cap">{svc.name}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 

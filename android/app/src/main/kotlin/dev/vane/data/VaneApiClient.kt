@@ -162,6 +162,10 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/routes/${enc(groupId)}/reject-drop", JSONObject().put("rejectDrop", rejectDrop))
     }
 
+    fun setRouteServices(groupId: String, services: List<String>) {
+        post("/v1/routes/${enc(groupId)}/services", JSONObject().put("services", JSONArray(services)))
+    }
+
     fun previewRouteFilter(
         groupId: String,
         selectionMode: String,

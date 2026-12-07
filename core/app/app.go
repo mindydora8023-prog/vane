@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -958,14 +959,18 @@ func (a *App) Snapshot() *api.Snapshot {
 		Health:        api.HealthUntaken,
 		Alerts:        []api.AlertView{},
 		Entries:       []api.EntryView{},
-		Providers:     []api.ProviderView{},
-		Routes:        []api.RouteView{},
+		Providers:      []api.ProviderView{},
+		Routes:         []api.RouteView{},
+		ServiceCatalog: make([]api.ServiceView, 0, len(routes.Catalog())),
 		Speed:         a.mon.Window(),
 		Counters:      a.mon.Counters(),
 		Sync:          a.SyncView(),
 		// Always a list, never nil: the UI reads it as an array on every paint, and nil
 		// would serialise as absent rather than empty.
 		MCPApprovals: a.MCPApprovalsView(),
+	}
+	for _, svc := range routes.Catalog() {
+		snap.ServiceCatalog = append(snap.ServiceCatalog, api.ServiceView{ID: svc.ID, Name: svc.Name})
 	}
 	if snap.Speed == nil {
 		snap.Speed = []monitor.Sample{}
@@ -1943,6 +1948,44 @@ func (a *App) SetRejectDrop(groupID string, drop bool) error {
 				return fmt.Errorf("app: %q 不是拦截组，没有静音丢弃选项", groupID)
 			}
 			c.RouteGroups[i].RejectDrop = drop
+			return nil
+		}
+		return fmt.Errorf("app: no route group %q", groupID)
+	}); err != nil {
+		return err
+	}
+	a.scheduleAutoSync()
+	if err := a.reloadBackground(); err != nil {
+		return err
+	}
+	a.broadcastSnapshot()
+	return nil
+}
+
+// SetRouteServices replaces the built-in services attached to one route group.
+func (a *App) SetRouteServices(groupID string, services []string) error {
+	if groupID == config.GroupDefault {
+		return fmt.Errorf("app: 兜底路由组不支持绑定内置服务")
+	}
+	cleaned := make([]config.ServiceRef, 0, len(services))
+	seen := make(map[string]bool, len(services))
+	for _, raw := range services {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		if !routes.KnownService(id) {
+			return fmt.Errorf("app: 未知内置服务 %q", id)
+		}
+		seen[id] = true
+		cleaned = append(cleaned, config.ServiceRef(id))
+	}
+	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
+		for i := range c.RouteGroups {
+			if c.RouteGroups[i].ID != groupID {
+				continue
+			}
+			c.RouteGroups[i].Services = cleaned
 			return nil
 		}
 		return fmt.Errorf("app: no route group %q", groupID)

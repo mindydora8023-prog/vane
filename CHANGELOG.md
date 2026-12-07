@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1] - 2026-12-07
+
+### Interactive Built-in Service Selector (Desktop + Android)
+- **Core & API (`core/api`, `core/app`)**: Exposed the full built-in rule catalog (`serviceCatalog`) in `Snapshot` and added `POST /v1/routes/{id}/services` to attach or remove built-in services per route group with validation, engine hot-reload, and auto-sync.
+- **Desktop & Android UI**: Upgraded the route group "内置服务" section from read-only pills to an interactive toggleable selector so users can freely enable/disable `Telegram`, `Steam`, `Apple`, `Microsoft`, and all other built-in rule sets on any non-default route group.
+
 ## [0.4.0] - 2026-12-07
 
 ### Unified Scheme A UI/UX & Architecture B (Desktop + Android)
