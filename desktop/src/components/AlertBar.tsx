@@ -112,7 +112,7 @@ export function AlertBar({ onPickRoute }: { onPickRoute?: (groupId?: string) => 
               display: 'flex',
               alignItems: 'center',
               gap: 9,
-              padding: '7px 20px',
+              padding: '7px 26px',
               background: t.bg,
               borderBottom: `1px solid ${t.border}`,
               fontSize: 12.5,

@@ -122,6 +122,35 @@ var catalog = []Service{
 		},
 	},
 	{
+		ID:   "telegram",
+		Name: "Telegram",
+		Assets: []Asset{
+			{File: "geosite-telegram.mrs", Behavior: BehaviorDomain},
+			{File: "geoip-telegram.mrs", Behavior: BehaviorIPCIDR},
+		},
+	},
+	{
+		ID:   "steam",
+		Name: "Steam",
+		Assets: []Asset{
+			{File: "geosite-steam.mrs", Behavior: BehaviorDomain},
+		},
+	},
+	{
+		ID:   "apple",
+		Name: "Apple",
+		Assets: []Asset{
+			{File: "geosite-apple.mrs", Behavior: BehaviorDomain},
+		},
+	},
+	{
+		ID:   "microsoft",
+		Name: "Microsoft",
+		Assets: []Asset{
+			{File: "geosite-microsoft.mrs", Behavior: BehaviorDomain},
+		},
+	},
+	{
 		ID:   "private",
 		Name: "局域网与私有地址",
 		Assets: []Asset{

@@ -1,6 +1,6 @@
 {
     "mihomoVersion":  "v1.19.33",
-    "generatedAt":  "2026-12-04T08:19:00Z",
+    "generatedAt":  "2026-12-07T07:23:30Z",
     "files":  [
                   {
                       "name":  "geoip.metadb",
@@ -26,12 +26,28 @@
                       "sha256":  "65027bee3076ec49024935c0eb9e4b85a447687db384d4b8d2763b6c2566ec1f"
                   },
                   {
+                      "name":  "geoip-telegram.mrs",
+                      "kind":  "geoip",
+                      "rule":  "telegram",
+                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geoip/telegram.mrs",
+                      "size":  145,
+                      "sha256":  "d121af95b9aeca3d8c29b2112d5e6685b2a6716383df8ae31b5fbb3408c527b3"
+                  },
+                  {
                       "name":  "geosite-anthropic.mrs",
                       "kind":  "geosite",
                       "rule":  "anthropic",
                       "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/anthropic.mrs",
                       "size":  356,
                       "sha256":  "fd237979b2ee3132ce2003fdca9331e2abcdbfed52d1e6bbebfe06432182ffc6"
+                  },
+                  {
+                      "name":  "geosite-apple.mrs",
+                      "kind":  "geosite",
+                      "rule":  "apple",
+                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/apple.mrs",
+                      "size":  16519,
+                      "sha256":  "bd54ab13897ee21d8f980bfa388a1c0d7a01043fda8340756b3e90607b872e4c"
                   },
                   {
                       "name":  "geosite-category-ads-all.mrs",
@@ -90,6 +106,14 @@
                       "sha256":  "99cdec803047d200ee14ad2ad7cc3d0389d265d710557ecf19c95cfbc8c14b2e"
                   },
                   {
+                      "name":  "geosite-microsoft.mrs",
+                      "kind":  "geosite",
+                      "rule":  "microsoft",
+                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/microsoft.mrs",
+                      "size":  8131,
+                      "sha256":  "06cff380c68739a6702a2e8f63cc97821291a3817fc8a1f580dedd7dbd884ab5"
+                  },
+                  {
                       "name":  "geosite-netflix.mrs",
                       "kind":  "geosite",
                       "rule":  "netflix",
@@ -120,6 +144,22 @@
                       "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/spotify.mrs",
                       "size":  429,
                       "sha256":  "a13485a346bf4add7f8d3859453b11c9a03f34e1bf047c991f13dbe57c2a7e3f"
+                  },
+                  {
+                      "name":  "geosite-steam.mrs",
+                      "kind":  "geosite",
+                      "rule":  "steam",
+                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/steam.mrs",
+                      "size":  889,
+                      "sha256":  "edfe30eb85f9e6b2b480b0a251bf4f72ace6a1b0d63aff584cb8f69698c7ee48"
+                  },
+                  {
+                      "name":  "geosite-telegram.mrs",
+                      "kind":  "geosite",
+                      "rule":  "telegram",
+                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/telegram.mrs",
+                      "size":  274,
+                      "sha256":  "ffa4d1d3e8649965e529c1c570d8add75a0d6f70aa8503ece8add841ce48c0e7"
                   },
                   {
                       "name":  "geosite-youtube.mrs",

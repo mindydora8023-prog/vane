@@ -47,10 +47,14 @@ $geositeNames = @(
     'spotify',
     'github',
     'google',
+    'telegram',
+    'steam',
+    'apple',
+    'microsoft',
     'cn',
     'private'
 )
-$geoipNames = @('cn', 'private')
+$geoipNames = @('cn', 'private', 'telegram')
 
 # Rule data is pinned to a commit, never to a branch or a release tag.
 #

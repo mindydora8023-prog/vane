@@ -36,8 +36,11 @@ func TestFilesURLs(t *testing.T) {
 	if got := byName["geoip-cn.mrs"].URL; !strings.HasSuffix(got, "/meta/geo/geoip/cn.mrs") {
 		t.Fatalf("geoip url = %s", got)
 	}
-	if len(byName) != 16 {
-		t.Fatalf("want 16 files, got %d", len(byName))
+	if got := byName["geoip-telegram.mrs"].URL; !strings.HasSuffix(got, "/meta/geo/geoip/telegram.mrs") {
+		t.Fatalf("telegram geoip url = %s", got)
+	}
+	if len(byName) != 21 {
+		t.Fatalf("want 21 files, got %d", len(byName))
 	}
 }
 
@@ -54,8 +57,9 @@ func TestUpdateWritesThenETagSkips(t *testing.T) {
 		_, _ = w.Write([]byte("rule-data-" + r.URL.Path))
 	})
 
+	total := len(u.Files())
 	res := u.Update(context.Background(), "")
-	if res.Updated != 16 || res.Failed != 0 {
+	if res.Updated != total || res.Failed != 0 {
 		t.Fatalf("first run: %+v", res)
 	}
 	got, err := os.ReadFile(filepath.Join(u.Dir(), "geo", "geoip.metadb"))
@@ -67,16 +71,16 @@ func TestUpdateWritesThenETagSkips(t *testing.T) {
 	}
 
 	res = u.Update(context.Background(), "")
-	if res.Unchanged != 16 || res.Updated != 0 || notModified.Load() != 16 {
+	if res.Unchanged != total || res.Updated != 0 || notModified.Load() != int32(total) {
 		t.Fatalf("second run: %+v, 304s=%d", res, notModified.Load())
 	}
 	st := u.State()
-	if st.Override != 16 || st.LastCheckedAt == 0 || st.LastUpdatedAt == 0 || st.LastError != "" {
+	if st.Override != total || st.LastCheckedAt == 0 || st.LastUpdatedAt == 0 || st.LastError != "" {
 		t.Fatalf("state: %+v", st)
 	}
 
 	// State survives a reopen.
-	if NewUpdater(u.Dir()).State().Override != 16 {
+	if NewUpdater(u.Dir()).State().Override != total {
 		t.Fatal("meta not persisted")
 	}
 }
@@ -92,8 +96,9 @@ func TestUpdateRejectsHTMLAndKeepsOldFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	total := len(u.Files())
 	res := u.Update(context.Background(), "")
-	if res.Failed != 16 || res.Updated != 0 || res.Error == "" {
+	if res.Failed != total || res.Updated != 0 || res.Error == "" {
 		t.Fatalf("result: %+v", res)
 	}
 	if b, _ := os.ReadFile(path); string(b) != "old" {
@@ -112,8 +117,9 @@ func TestUpdatePartialFailure(t *testing.T) {
 		}
 		_, _ = w.Write([]byte("ok"))
 	})
+	total := len(u.Files())
 	res := u.Update(context.Background(), "")
-	if res.Updated != 15 || res.Failed != 1 || !strings.Contains(res.Error, "geosite-netflix.mrs") {
+	if res.Updated != total-1 || res.Failed != 1 || !strings.Contains(res.Error, "geosite-netflix.mrs") {
 		t.Fatalf("result: %+v", res)
 	}
 	if u.State().LastCheckedAt == 0 {
@@ -124,8 +130,9 @@ func TestUpdatePartialFailure(t *testing.T) {
 func TestProxyFailureFallsBackToDirect(t *testing.T) {
 	u, _ := newServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
 	// Port 1 refuses connections, so the proxied attempt fails and the direct one runs.
+	total := len(u.Files())
 	res := u.Update(context.Background(), "127.0.0.1:1")
-	if res.Updated != 16 || res.Failed != 0 {
+	if res.Updated != total || res.Failed != 0 {
 		t.Fatalf("result: %+v", res)
 	}
 }

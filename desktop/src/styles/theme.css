@@ -1,11 +1,10 @@
 @import 'tailwindcss';
 
 /*
- * Vane's visual language: Surge / Raycast / OrbStack precision flagship aesthetic.
+ * Vane's visual language: Scheme A — OrbStack / Linear / Apple Paper-White & Polar Charcoal.
  *
- * Polar-night neutral charcoal / crisp paper-white layered surfaces, soft hairline
- * edge-luminance instead of heavy grid boxes, top-edge subtle specular highlights,
- * emerald & ice-blue restrained accents, and tabular numerals throughout.
+ * Calm neutral surface elevation steps, whisper-thin hairlines, restrained emerald signature
+ * accent (#059669 light / #10b981 dark), generous breathing room, and tabular numerals.
  */
 
 @theme {
@@ -17,77 +16,81 @@
 [data-theme='dark'] {
   color-scheme: dark;
 
-  --bg: #0c0d10;
-  --sidebar-bg: #101216;
-  --surface: #14171d;
-  --surface-raised: #1a1e26;
-  --surface-hover: #212630;
-  --surface-active: #272d39;
+  --bg: #0c0e12;
+  --sidebar-bg: #101319;
+  --surface: #151921;
+  --surface-raised: #1c212c;
+  --surface-hover: #232936;
+  --surface-active: #2a3140;
 
-  --border: rgb(255 255 255 / 0.065);
-  --border-strong: rgb(255 255 255 / 0.12);
-  --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.048);
+  --border: rgb(255 255 255 / 0.055);
+  --border-strong: rgb(255 255 255 / 0.11);
+  --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.04);
 
   --text: #f3f5f8;
-  --text-muted: #98a2b3;
-  --text-faint: #626c7d;
+  --text-muted: #8f99ab;
+  --text-faint: #5c6678;
 
-  --ok: #22c58b;
-  --ok-soft: rgb(34 197 139 / 0.14);
-  --warn: #f2a93b;
-  --warn-soft: rgb(242 169 59 / 0.14);
+  --ok: #10b981;
+  --ok-soft: rgb(16 185 129 / 0.13);
+  --info: #5294ff;
+  --info-soft: rgb(82 148 255 / 0.13);
+  --warn: #f59e0b;
+  --warn-soft: rgb(245 158 11 / 0.13);
   --danger: #f05d6c;
-  --danger-soft: rgb(240 93 108 / 0.14);
-  --accent: #5294ff;
-  --accent-hover: #69a3ff;
-  --accent-soft: rgb(82 148 255 / 0.14);
+  --danger-soft: rgb(240 93 108 / 0.13);
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-soft: rgb(16 185 129 / 0.13);
 
-  --node-active-bg: linear-gradient(155deg, rgb(34 197 139 / 0.13) 0%, rgb(20 23 29 / 0.96) 82%);
-  --node-active-border: rgb(34 197 139 / 0.42);
-  --dock-active-bg: linear-gradient(135deg, rgb(34 197 139 / 0.18) 0%, rgb(26 30 38 / 0.95) 95%);
+  --node-active-bg: linear-gradient(180deg, rgb(16 185 129 / 0.11) 0%, rgb(21 25 33 / 0.96) 100%);
+  --node-active-border: rgb(16 185 129 / 0.44);
+  --dock-active-bg: linear-gradient(155deg, rgb(16 185 129 / 0.13) 0%, rgb(21 25 33 / 0.96) 95%);
 
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.25);
-  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.24), 0 8px 24px rgb(0 0 0 / 0.16);
-  --shadow-lg: 0 22px 54px rgb(0 0 0 / 0.62);
-  --backdrop: rgb(0 0 0 / 0.52);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.22);
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.18), 0 6px 18px rgb(0 0 0 / 0.14);
+  --shadow-lg: 0 20px 48px rgb(0 0 0 / 0.56);
+  --backdrop: rgb(0 0 0 / 0.48);
 }
 
 [data-theme='light'] {
   color-scheme: light;
 
-  --bg: #f5f6f8;
-  --sidebar-bg: #edeff3;
+  --bg: #f7f8fa;
+  --sidebar-bg: #eef0f4;
   --surface: #ffffff;
-  --surface-raised: #f1f3f7;
-  --surface-hover: #e7ebf2;
-  --surface-active: #dde3ec;
+  --surface-raised: #f2f4f8;
+  --surface-hover: #eaedf3;
+  --surface-active: #e2e6ef;
 
-  --border: rgb(15 23 42 / 0.07);
-  --border-strong: rgb(15 23 42 / 0.13);
-  --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.85);
+  --border: rgb(15 23 42 / 0.065);
+  --border-strong: rgb(15 23 42 / 0.12);
+  --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.9);
 
   --text: #0f172a;
-  --text-muted: #525f73;
-  --text-faint: #8490a3;
+  --text-muted: #526071;
+  --text-faint: #8a96a8;
 
   --ok: #059669;
-  --ok-soft: rgb(5 150 105 / 0.10);
+  --ok-soft: rgb(5 150 105 / 0.09);
+  --info: #3b82f6;
+  --info-soft: rgb(59 130 246 / 0.09);
   --warn: #d97706;
-  --warn-soft: rgb(217 119 6 / 0.10);
+  --warn-soft: rgb(217 119 6 / 0.09);
   --danger: #dc2626;
   --danger-soft: rgb(220 38 38 / 0.09);
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-soft: rgb(37 99 235 / 0.09);
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-soft: rgb(5 150 105 / 0.09);
 
-  --node-active-bg: linear-gradient(155deg, rgb(5 150 105 / 0.10) 0%, rgb(255 255 255 / 0.98) 85%);
-  --node-active-border: rgb(5 150 105 / 0.40);
-  --dock-active-bg: linear-gradient(135deg, rgb(5 150 105 / 0.13) 0%, rgb(255 255 255 / 0.95) 95%);
+  --node-active-bg: linear-gradient(180deg, rgb(5 150 105 / 0.07) 0%, #ffffff 100%);
+  --node-active-border: rgb(5 150 105 / 0.42);
+  --dock-active-bg: linear-gradient(155deg, rgb(5 150 105 / 0.09) 0%, #ffffff 95%);
 
-  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.05);
-  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 4px 14px rgb(15 23 42 / 0.035);
-  --shadow-lg: 0 18px 44px rgb(15 23 42 / 0.15);
-  --backdrop: rgb(15 23 42 / 0.28);
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.04);
+  --shadow-card: 0 1px 3px rgb(15 23 42 / 0.045), 0 4px 14px rgb(15 23 42 / 0.025);
+  --shadow-lg: 0 16px 40px rgb(15 23 42 / 0.13);
+  --backdrop: rgb(15 23 42 / 0.24);
 }
 
 @layer base {
@@ -114,24 +117,44 @@
   }
 }
 
-.mono,
-.tnum {
+.mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-feature-settings: 'tnum' 1;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.01em;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+/* Optical vertical centering for single-line UI text in flex rows (Chromium/WebView2). */
+.v-text-cap {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+}
+
+.v-text-cap-ellipsis {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+  padding-block: 4px;
+  margin-block: -4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .selectable {
   user-select: text;
 }
 
-/* --- Layered Surfaces (borderless-feel with specular top edge) --- */
+/* --- Layered Surfaces (borderless-feel with whisper-thin hairlines) --- */
 .v-surface,
 .v-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 13px;
+  border-radius: 12px;
   box-shadow: var(--highlight-top), var(--shadow-card);
 }
 
@@ -139,6 +162,122 @@
   background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: 10px;
+}
+
+/* --- Sidebar Top Status Card --- */
+.v-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 9px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--highlight-top), var(--shadow-sm);
+  transition: background-color 130ms ease, border-color 130ms ease, box-shadow 130ms ease;
+}
+
+.v-status-card-active {
+  background: var(--dock-active-bg);
+  border-color: color-mix(in srgb, var(--ok) 32%, var(--border));
+}
+
+/* --- Collapsible Accordion Group (Proxies Page) --- */
+.v-accordion {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--highlight-top), var(--shadow-sm);
+  overflow: visible;
+}
+
+.v-accordion-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px;
+  padding: 10px 18px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.v-accordion-header:hover {
+  background: color-mix(in srgb, var(--surface-hover) 55%, transparent);
+}
+
+.v-accordion-open > .v-accordion-header {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* --- Option C: Ultra-Minimal Single-Line Node Card --- */
+.v-node-row-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    transform 90ms ease,
+    opacity 120ms ease;
+}
+
+[data-theme='light'] .v-node-row-card {
+  background: #ffffff;
+}
+
+.v-node-row-card:hover {
+  background: var(--surface-raised);
+  border-color: var(--border-strong);
+  transform: translateY(-0.5px);
+}
+
+.v-node-row-card:active {
+  transform: scale(0.992);
+}
+
+.v-node-row-card-active {
+  background: var(--node-active-bg) !important;
+  border-color: var(--node-active-border) !important;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ok) 14%, transparent);
+}
+
+.v-node-row-card-dim {
+  opacity: 0.54;
+}
+
+.v-node-row-card-dim:hover {
+  opacity: 0.85;
+}
+
+/* --- Floating Node Hover Tooltip --- */
+.v-node-tooltip {
+  position: fixed;
+  z-index: 88;
+  width: 288px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface) 97%, transparent);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--highlight-top), var(--shadow-lg);
+  pointer-events: none;
+  animation: vane-pop-in 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* --- OrbStack / macOS Grouped List --- */
@@ -176,6 +315,16 @@
 
 .v-row:hover {
   background: var(--surface-hover);
+}
+
+.v-row-hover-actions {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.v-row:hover .v-row-hover-actions,
+.v-row:focus-within .v-row-hover-actions {
+  opacity: 1;
 }
 
 .v-row-active {
@@ -216,14 +365,15 @@
 .v-titlebar-cmd {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 26px;
-  padding: 0 10px;
+  gap: 7px;
+  height: 28px;
+  padding: 0 8px 0 10px;
   border-radius: 7px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--text-muted);
   font-size: 11.5px;
+  line-height: 1.2;
   cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
@@ -336,8 +486,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 38px;
-  height: 30px;
+  width: 34px;
+  height: 28px;
   border-radius: 7px;
   border: none;
   background: transparent;
@@ -362,10 +512,11 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 31px;
+  height: 32px;
   padding: 0 12px;
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.2;
   border-radius: 8px;
   border: 1px solid transparent;
   cursor: pointer;
@@ -446,9 +597,9 @@
 }
 
 .v-btn-sm {
-  height: 27px;
+  height: 28px;
   padding: 0 10px;
-  font-size: 11.5px;
+  font-size: 12px;
   border-radius: 7px;
   gap: 5px;
 }
@@ -520,7 +671,7 @@
 /* --- Inputs & Selects --- */
 .v-input {
   width: 100%;
-  height: 31px;
+  height: 32px;
   padding: 0 10px;
   font-size: 12.5px;
   border-radius: 8px;
@@ -545,6 +696,12 @@
   color: var(--text-faint);
 }
 
+.v-input.mono::placeholder,
+.mono::placeholder {
+  font-family: var(--font-sans);
+  letter-spacing: normal;
+}
+
 textarea.v-input {
   height: auto;
   padding: 8px 10px;
@@ -559,12 +716,17 @@ textarea.v-input {
   display: inline-flex;
   align-items: center;
   width: 100%;
-  height: 31px;
+  height: 32px;
   border-radius: 8px;
   background: var(--bg);
   border: 1px solid var(--border);
   overflow: hidden;
   transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+
+.v-affix-wrap-sm {
+  height: 28px;
+  border-radius: 7px;
 }
 
 .v-affix-wrap:hover:not([data-disabled='true']) {
@@ -581,7 +743,8 @@ textarea.v-input {
   align-items: center;
   height: 100%;
   padding: 0 8px;
-  font-size: 11.5px;
+  font-size: 12.5px;
+  line-height: 1.2;
   color: var(--text-faint);
   white-space: nowrap;
   flex: none;
@@ -589,7 +752,7 @@ textarea.v-input {
 }
 
 .v-affix-prefix {
-  padding-right: 4px;
+  padding: 0 2px 0 9px;
 }
 
 .v-affix-suffix {
@@ -606,11 +769,17 @@ textarea.v-input {
   background: transparent;
   color: var(--text);
   font-size: 12.5px;
+  line-height: 1.2;
   font-family: inherit;
 }
 
+.v-affix-wrap-sm .v-affix-slot,
+.v-affix-wrap-sm .v-affix-input {
+  font-size: 12px;
+}
+
 .v-affix-input-has-prefix {
-  padding-left: 2px;
+  padding-left: 1px;
 }
 
 .v-affix-input-has-suffix {
@@ -637,6 +806,11 @@ textarea.v-input {
   transition: background-color 110ms ease, color 110ms ease;
 }
 
+.v-affix-wrap-sm .v-affix-icon-btn {
+  width: 24px;
+  height: 24px;
+}
+
 .v-affix-icon-btn:hover {
   background: var(--surface-hover);
   color: var(--text);
@@ -644,9 +818,10 @@ textarea.v-input {
 
 .v-select {
   appearance: none;
-  height: 31px;
+  height: 32px;
   padding: 0 28px 0 10px;
   font-size: 12.5px;
+  line-height: 1.2;
   border-radius: 8px;
   background: var(--bg);
   color: var(--text);
@@ -654,6 +829,13 @@ textarea.v-input {
   outline: none;
   cursor: pointer;
   transition: border-color 120ms ease;
+}
+
+.v-select-sm {
+  height: 28px;
+  padding: 0 26px 0 9px;
+  font-size: 12px;
+  border-radius: 7px;
 }
 
 .v-select:hover:not(:disabled) {
@@ -673,11 +855,18 @@ textarea.v-input {
 .v-seg {
   display: inline-flex;
   align-items: center;
+  height: 32px;
   padding: 2px;
   gap: 2px;
-  background: color-mix(in srgb, var(--bg) 75%, var(--surface));
+  background: color-mix(in srgb, var(--bg) 65%, var(--surface-raised));
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 8px;
+}
+
+.v-seg-sm {
+  height: 28px;
+  padding: 2px;
+  border-radius: 7px;
 }
 
 .v-seg-btn {
@@ -685,10 +874,12 @@ textarea.v-input {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 3px 10px;
+  height: 100%;
+  padding: 0 10px;
   font-size: 12px;
   font-weight: 500;
-  border-radius: 7px;
+  line-height: 1.2;
+  border-radius: 6px;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -697,9 +888,15 @@ textarea.v-input {
   transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
+.v-seg-sm .v-seg-btn {
+  padding: 0 9px;
+  font-size: 11.5px;
+  border-radius: 5px;
+}
+
 .v-seg-btn:hover:not(:disabled):not(.v-seg-btn-active) {
   color: var(--text);
-  background: color-mix(in srgb, var(--surface-hover) 70%, transparent);
+  background: color-mix(in srgb, var(--surface-hover) 65%, transparent);
 }
 
 .v-seg-btn:disabled {
@@ -711,7 +908,12 @@ textarea.v-input {
   background: var(--surface);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgb(15 23 42 / 0.12), inset 0 0 0 1px var(--border);
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.1), inset 0 0 0 1px var(--border);
+}
+
+.v-sidebar-footer .v-seg {
+  background: color-mix(in srgb, var(--text) 5.5%, var(--sidebar-bg));
+  border-color: color-mix(in srgb, var(--border-strong) 85%, transparent);
 }
 
 /* --- Switch & Checkbox --- */
@@ -719,25 +921,26 @@ textarea.v-input {
   position: relative;
   display: inline-flex;
   align-items: center;
-  width: 34px;
-  height: 19px;
+  width: 36px;
+  height: 20px;
   padding: 2px;
   border-radius: 999px;
-  border: 1px solid var(--border-strong);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
   background: var(--surface-raised);
   cursor: pointer;
   flex: none;
-  transition: background-color 140ms ease, border-color 140ms ease;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .v-switch-checked {
   background: var(--accent);
-  border-color: var(--accent);
+  box-shadow: none;
 }
 
 .v-switch-ok.v-switch-checked {
   background: var(--ok);
-  border-color: var(--ok);
+  box-shadow: none;
 }
 
 .v-switch:disabled {
@@ -746,17 +949,17 @@ textarea.v-input {
 }
 
 .v-switch-thumb {
-  width: 13px;
-  height: 13px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: #ffffff;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.22);
   transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
   transform: translateX(0);
 }
 
 .v-switch-checked .v-switch-thumb {
-  transform: translateX(15px);
+  transform: translateX(16px);
 }
 
 .v-checkbox {
@@ -780,7 +983,7 @@ textarea.v-input {
   border-color: var(--accent);
 }
 
-/* --- Sidebar Navigation (no noisy boxes) --- */
+/* --- Sidebar Navigation (OrbStack calm surface highlight) --- */
 .v-nav-item {
   position: relative;
   display: flex;
@@ -788,7 +991,7 @@ textarea.v-input {
   gap: 10px;
   width: 100%;
   height: 34px;
-  padding: 0 11px;
+  padding: 0 10px;
   border-radius: 8px;
   border: none;
   background: transparent;
@@ -801,30 +1004,19 @@ textarea.v-input {
 }
 
 .v-nav-item:hover {
-  background: color-mix(in srgb, var(--surface-hover) 72%, transparent);
+  background: color-mix(in srgb, var(--surface-hover) 68%, transparent);
   color: var(--text);
 }
 
 .v-nav-item-active {
-  background: var(--surface-raised);
+  background: var(--surface);
   color: var(--text);
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--border);
-}
-
-.v-nav-item-active::before {
-  content: '';
-  position: absolute;
-  left: 3px;
-  top: 8px;
-  bottom: 8px;
-  width: 3px;
-  border-radius: 999px;
-  background: var(--accent);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
 }
 
 .v-nav-item-active:hover {
-  background: var(--surface-raised);
+  background: var(--surface);
   color: var(--text);
 }
 
@@ -833,10 +1025,11 @@ textarea.v-input {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 8px;
+  height: 20px;
+  padding: 0 8px;
   border-radius: 999px;
   font-size: 11px;
-  line-height: 1.35;
+  line-height: 1.2;
   font-weight: 500;
   white-space: nowrap;
 }
@@ -917,9 +1110,13 @@ textarea.v-input {
 
 /* --- Ambient Mode Bar & Page Transitions --- */
 .v-ambient-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
   height: 2px;
-  width: 100%;
-  flex: none;
+  pointer-events: none;
+  z-index: 2;
   transition: background 240ms ease, opacity 240ms ease;
 }
 
@@ -1206,7 +1403,9 @@ textarea.v-input {
   border-radius: 5px;
   font-family: var(--font-mono);
   font-size: 10px;
-  color: var(--text-faint);
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--text-muted);
   background: var(--surface-raised);
   border: 1px solid var(--border);
 }
@@ -1218,4 +1417,42 @@ textarea.v-input {
 
 .v-drop-after {
   box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* --- Underline Sub-Tabs (Routes Detail Pane) --- */
+.v-tab-underline {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+
+.v-tab-underline:hover {
+  color: var(--text);
+}
+
+.v-tab-underline-active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.v-tab-underline-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
 }

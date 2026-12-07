@@ -10,6 +10,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Activity,
   Compass,
+  Globe,
   Layers,
   LayoutDashboard,
   Moon,
@@ -309,12 +310,22 @@ export function CommandPalette() {
         },
       },
       {
-        id: 'nav-overview',
+        id: 'nav-dashboard',
         group: '外观与导航',
-        title: '前往：总览与节点',
+        title: '前往：仪表盘',
         icon: <LayoutDashboard size={15} />,
         run: () => {
-          setTab('overview')
+          setTab('dashboard')
+          setOpen(false)
+        },
+      },
+      {
+        id: 'nav-proxies',
+        group: '外观与导航',
+        title: '前往：节点选择',
+        icon: <Globe size={15} />,
+        run: () => {
+          setTab('proxies')
           setOpen(false)
         },
       },
@@ -395,7 +406,7 @@ export function CommandPalette() {
           group: '切换节点',
           title: clean,
           subtitle: `${route.name}${selected ? ' · 当前使用中' : ''}`,
-          icon: <RegionFlag code={code} size={18} />,
+          icon: <RegionFlag code={code} size={17} />,
           trailing: (
             <DelayBadge
               delay={node.delay}
@@ -407,7 +418,7 @@ export function CommandPalette() {
           run: async () => {
             await api.selectNode(route.id, node.name)
             setFocusRouteId(route.id)
-            setTab('overview')
+            setTab('proxies')
             showToast('ok', `${route.name} 已切换至 ${clean}`)
             setOpen(false)
           },

@@ -249,7 +249,7 @@ export function WebDAVSyncCard() {
         <SettingRow label="WebDAV 服务器地址" hint="例如 Nextcloud / Alist / 坚果云 WebDAV 根目录">
           <input
             className="v-input"
-            style={{ width: 320 }}
+            style={{ width: 300 }}
             placeholder="https://dav.example.com/remote.php/dav/files/me"
             value={url}
             onChange={(event) => setUrl(event.target.value)}
@@ -259,7 +259,7 @@ export function WebDAVSyncCard() {
         <SettingRow label="远端文件路径">
           <input
             className="v-input mono"
-            style={{ width: 320 }}
+            style={{ width: 300 }}
             placeholder="/vane/shared.vane.enc"
             value={remotePath}
             onChange={(event) => setRemotePath(event.target.value)}
@@ -269,7 +269,7 @@ export function WebDAVSyncCard() {
         <SettingRow label="用户名">
           <input
             className="v-input"
-            style={{ width: 240 }}
+            style={{ width: 300 }}
             value={username}
             onChange={(event) => setUsername(event.target.value)}
           />
@@ -280,7 +280,7 @@ export function WebDAVSyncCard() {
           badge={config.hasPassword ? <Pill colour="var(--ok)">已存储 · 留空不改</Pill> : undefined}
         >
           <SecretInput
-            containerStyle={{ width: 252 }}
+            containerStyle={{ width: 300 }}
             autoComplete="off"
             placeholder={config.hasPassword ? '••••••••' : '输入 WebDAV 密码'}
             value={credential}
@@ -294,7 +294,7 @@ export function WebDAVSyncCard() {
           hint="所有设备需填写相同口令以加解密配置"
         >
           <SecretInput
-            containerStyle={{ width: 252 }}
+            containerStyle={{ width: 300 }}
             autoComplete="off"
             placeholder={config.hasPassphrase ? '••••••••' : '用于加密配置快照'}
             value={passphrase}

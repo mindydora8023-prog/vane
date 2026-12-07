@@ -100,12 +100,14 @@ export function countryName(code: string): string {
 }
 
 /**
- * Strip redundant regional-indicator flag emojis (e.g. 🇭🇰) for clean display next to
- * our crisp vector RegionFlag SVG, without mutating the underlying node identifier.
+ * Strip redundant regional-indicator flag emojis (e.g. 🇭🇰) and internal provider
+ * disambiguation suffixes (e.g. " · a7ca") for clean display, without mutating
+ * the underlying node identifier.
  */
 export function cleanNodeDisplayName(name: string): string {
   const cleaned = name
     .replace(/[\u{1F1E6}-\u{1F1FF}]{2}/gu, '')
+    .replace(/\s+·\s+[0-9a-f]{4,8}$/i, '')
     .replace(/^[\s|·\-–—/]+/, '')
     .replace(/\s{2,}/g, ' ')
     .trim()

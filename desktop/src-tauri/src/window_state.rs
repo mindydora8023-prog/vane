@@ -119,8 +119,8 @@ pub fn capture_and_save(window: &WebviewWindow) {
         let mut prev = read_from(&path).unwrap_or(WindowState {
             x: 120,
             y: 80,
-            width: 1260,
-            height: 780,
+            width: 1020,
+            height: 840,
             maximized: true,
         });
         prev.maximized = true;

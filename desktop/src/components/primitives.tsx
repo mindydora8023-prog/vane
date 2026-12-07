@@ -6,6 +6,7 @@
  */
 
 import {
+  Children,
   forwardRef,
   memo,
   useEffect,
@@ -114,7 +115,7 @@ export const StatusDot = memo(function StatusDot({
   )
 })
 
-/** Pill is a small semantic badge. */
+/** Pill is a small semantic tonal badge without heavy borders. */
 export function Pill({
   children,
   colour,
@@ -132,17 +133,16 @@ export function Pill({
       className="v-pill"
       style={{
         color: colour ?? 'var(--text-muted)',
-        background: colour ? `color-mix(in srgb, ${colour} 13%, transparent)` : 'var(--surface-raised)',
-        border: `1px solid ${colour ? `color-mix(in srgb, ${colour} 28%, transparent)` : 'var(--border)'}`,
+        background: colour ? `color-mix(in srgb, ${colour} 11%, transparent)` : 'var(--surface-raised)',
       }}
     >
       {icon}
-      {children}
+      <span className="v-text-cap">{children}</span>
     </span>
   )
 }
 
-/** DelayBadge renders a lightweight dot + tabular ms, keeping refused/failed crisp. */
+/** DelayBadge renders a minimal tabular ms readout (dot + number). */
 export function DelayBadge({
   delay,
   failed = false,
@@ -156,9 +156,21 @@ export function DelayBadge({
 }) {
   if (refused) {
     return (
-      <Pill colour="var(--warn)" title="站点拒绝该节点位置；节点本身可连通">
-        {httpStatus || 403} 拒绝
-      </Pill>
+      <span
+        className="tnum"
+        title="站点拒绝该节点位置；节点本身可连通"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          fontSize: 11.5,
+          fontWeight: 550,
+          lineHeight: 1.2,
+          color: 'var(--warn)',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        <span className="v-text-cap">{httpStatus || 403} 拒绝</span>
+      </span>
     )
   }
   if (failed) {
@@ -168,21 +180,31 @@ export function DelayBadge({
         style={{
           display: 'inline-flex',
           alignItems: 'center',
-          gap: 5,
-          fontSize: 11,
+          fontSize: 11.5,
           fontWeight: 500,
+          lineHeight: 1.2,
           color: 'var(--danger)',
+          whiteSpace: 'nowrap',
         }}
       >
-        <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--danger)', flex: 'none' }} />
-        超时
+        <span className="v-text-cap">超时</span>
       </span>
     )
   }
   if (delay <= 0) {
     return (
-      <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-        —
+      <span
+        className="tnum"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          fontSize: 11.5,
+          lineHeight: 1.2,
+          color: 'var(--text-faint)',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        <span className="v-text-cap">—</span>
       </span>
     )
   }
@@ -194,13 +216,15 @@ export function DelayBadge({
         display: 'inline-flex',
         alignItems: 'center',
         gap: 5,
-        fontSize: 11.5,
-        fontWeight: 500,
+        fontSize: 12,
+        fontWeight: 550,
+        lineHeight: 1.2,
         color: c,
+        whiteSpace: 'nowrap',
       }}
     >
-      <span style={{ width: 6, height: 6, borderRadius: '50%', background: c, flex: 'none' }} />
-      {delay}ms
+      <span style={{ width: 5, height: 5, borderRadius: '50%', background: c, flex: 'none' }} />
+      <span className="v-text-cap">{delay}ms</span>
     </span>
   )
 }
@@ -314,9 +338,9 @@ export const Sparkline = memo(function Sparkline({
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.26" />
-            <stop offset="85%" stopColor="var(--accent)" stopOpacity="0.02" />
-            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0" />
+            <stop offset="0%" stopColor="var(--ok)" stopOpacity="0.22" />
+            <stop offset="85%" stopColor="var(--ok)" stopOpacity="0.02" />
+            <stop offset="100%" stopColor="var(--ok)" stopOpacity="0" />
           </linearGradient>
         </defs>
         <line
@@ -340,7 +364,7 @@ export const Sparkline = memo(function Sparkline({
         <path
           d={upLine}
           fill="none"
-          stroke="var(--ok)"
+          stroke="var(--info)"
           strokeOpacity="0.55"
           strokeWidth={1.25}
           strokeDasharray="3 3"
@@ -348,12 +372,12 @@ export const Sparkline = memo(function Sparkline({
         <path
           d={downLine}
           fill="none"
-          stroke="var(--accent)"
+          stroke="var(--ok)"
           strokeWidth={1.8}
           strokeLinecap="round"
         />
-        <circle cx={lastDown.x} cy={lastDown.y} r={3} fill="var(--accent)" />
-        <circle cx={lastDown.x} cy={lastDown.y} r={6} fill="var(--accent)" fillOpacity="0.22" />
+        <circle cx={lastDown.x} cy={lastDown.y} r={3} fill="var(--ok)" />
+        <circle cx={lastDown.x} cy={lastDown.y} r={6} fill="var(--ok)" fillOpacity="0.2" />
       </svg>
       <span
         className="tnum"
@@ -412,7 +436,13 @@ export function Button({
         className={loading ? 'v-btn-content-hidden' : undefined}
         style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: small ? 5 : 6 }}
       >
-        {children}
+        {Children.map(children, (child) =>
+          typeof child === 'string' || typeof child === 'number' ? (
+            <span className="v-text-cap">{child}</span>
+          ) : (
+            child
+          ),
+        )}
       </span>
       {loading ? (
         <span className="v-btn-spinner" aria-hidden>
@@ -505,7 +535,7 @@ export function SegmentedControl<T extends string>({
   small?: boolean
 }) {
   return (
-    <div className="v-seg" style={fullWidth ? { display: 'flex', width: '100%' } : undefined}>
+    <div className={`v-seg ${small ? 'v-seg-sm' : ''}`} style={fullWidth ? { display: 'flex', width: '100%' } : undefined}>
       {options.map((opt) => {
         const active = value === opt.value
         return (
@@ -516,13 +546,12 @@ export function SegmentedControl<T extends string>({
             disabled={disabled}
             onClick={() => onChange(opt.value)}
             className={`v-seg-btn ${active ? 'v-seg-btn-active' : ''}`}
-            style={{
-              ...(fullWidth ? { flex: 1 } : {}),
-              ...(small ? { padding: '2px 8px', fontSize: 11.5 } : {}),
-            }}
+            style={fullWidth ? { flex: 1 } : undefined}
           >
-            {opt.icon}
-            {opt.label}
+            {opt.icon ? (
+              <span style={{ display: 'inline-flex', alignItems: 'center', flex: 'none' }}>{opt.icon}</span>
+            ) : null}
+            <span className="v-text-cap">{opt.label}</span>
           </button>
         )
       })}
@@ -540,10 +569,11 @@ export const SearchInput = forwardRef<
     style?: CSSProperties
     autoFocus?: boolean
     compact?: boolean
+    surface?: boolean
     shortcutTarget?: boolean
   }
 >(function SearchInput(
-  { value, onChange, placeholder = '搜索…', style, autoFocus = false, compact = false, shortcutTarget = true },
+  { value, onChange, placeholder = '搜索…', style, autoFocus = false, compact = false, surface = false, shortcutTarget = true },
   ref,
 ) {
   return (
@@ -572,6 +602,7 @@ export const SearchInput = forwardRef<
           paddingLeft: 29,
           paddingRight: value ? 26 : 10,
           fontSize: compact ? 12 : 12.5,
+          ...(surface ? { background: 'var(--surface)', borderColor: 'var(--border-strong)' } : {}),
         }}
       />
       {value ? (
@@ -604,12 +635,13 @@ export const SearchInput = forwardRef<
 /** Styled select dropdown matching Vane's token palette. */
 export function Select({
   style,
+  small = false,
   children,
   ...props
-}: SelectHTMLAttributes<HTMLSelectElement>) {
+}: SelectHTMLAttributes<HTMLSelectElement> & { small?: boolean }) {
   return (
     <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', ...style }}>
-      <select {...props} className="v-select" style={{ width: '100%' }}>
+      <select {...props} className={`v-select ${small ? 'v-select-sm' : ''}`} style={{ width: '100%' }}>
         {children}
       </select>
       <ChevronDown
@@ -662,20 +694,25 @@ export const AffixedInput = forwardRef<
     prefix?: ReactNode
     suffix?: ReactNode
     error?: boolean
+    small?: boolean
     containerStyle?: CSSProperties
     inputClassName?: string
   } & Omit<InputHTMLAttributes<HTMLInputElement>, 'prefix'>
 >(function AffixedInput(
-  { prefix, suffix, error = false, containerStyle, inputClassName, className, disabled, ...props },
+  { prefix, suffix, error = false, small = false, containerStyle, inputClassName, className, disabled, ...props },
   ref,
 ) {
   return (
     <div
-      className={`v-affix-wrap ${error ? 'v-input-error' : ''} ${className ?? ''}`}
+      className={`v-affix-wrap ${small ? 'v-affix-wrap-sm' : ''} ${error ? 'v-input-error' : ''} ${className ?? ''}`}
       data-disabled={disabled ? 'true' : undefined}
       style={containerStyle}
     >
-      {prefix ? <span className="v-affix-slot v-affix-prefix mono">{prefix}</span> : null}
+      {prefix ? (
+        <span className="v-affix-slot v-affix-prefix mono">
+          {typeof prefix === 'string' ? <span className="v-text-cap">{prefix}</span> : prefix}
+        </span>
+      ) : null}
       <input
         ref={ref}
         disabled={disabled}
@@ -689,7 +726,11 @@ export const AffixedInput = forwardRef<
           .filter(Boolean)
           .join(' ')}
       />
-      {suffix ? <span className="v-affix-slot v-affix-suffix">{suffix}</span> : null}
+      {suffix ? (
+        <span className="v-affix-slot v-affix-suffix">
+          {typeof suffix === 'string' ? <span className="v-text-cap">{suffix}</span> : suffix}
+        </span>
+      ) : null}
     </div>
   )
 })
@@ -1096,7 +1137,7 @@ export function SettingGroup({
 }) {
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-      <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 12, padding: '0 4px' }}>
+      <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 12, padding: '0 16px' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           <h3 style={{ margin: 0, fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{title}</h3>
           {subtitle ? <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>{subtitle}</span> : null}
@@ -1486,9 +1527,9 @@ export function ToastBanner({
             void Promise.resolve(act.onClick()).catch(() => {})
           }}
           className="v-btn v-btn-sm v-toggle-pill-active"
-          style={{ height: 23, padding: '0 8px', fontSize: 11, flex: 'none' }}
+          style={{ height: 24, padding: '0 8px', fontSize: 11, flex: 'none' }}
         >
-          {toast.action.label}
+          <span className="v-text-cap">{toast.action.label}</span>
         </button>
       ) : null}
     </div>

@@ -13,7 +13,6 @@ import {
   Compass,
   ExternalLink,
   Filter,
-  GripVertical,
   ListChecks,
   Lock,
   Plus,
@@ -77,71 +76,70 @@ const POLICIES: { value: Policy; label: string }[] = [
 
 const RULE_PREFIXES = ['DOMAIN-SUFFIX,', 'DOMAIN,', 'DOMAIN-KEYWORD,', 'IP-CIDR,']
 
-/** Leaf tick subscriber showing the active route's live node & delay in the list. */
-function RouteListLive({ route }: { route: RouteView }) {
-  const live = useTickStore((state) => state.routeNodes[route.id])
-  const nodeName = live?.node || route.currentNode
-  const delay = live?.delay ?? route.currentDelay
-  const matched = route.nodes.find((n) => n.name === nodeName)
-  const flagCode = resolveCountryCode({ name: nodeName, exitCountry: matched?.exitCountry })
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, marginTop: 1 }}>
-      {nodeName ? <RegionFlag code={flagCode} size={13} /> : null}
-      <span
-        title={nodeName || undefined}
-        style={{
-          fontSize: 11.5,
-          color: nodeName ? 'var(--text-muted)' : 'var(--text-faint)',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          flex: 1,
-          minWidth: 0,
-        }}
-      >
-        {nodeName ? cleanNodeDisplayName(nodeName) : '未选择节点'}
-      </span>
-      <DelayBadge delay={delay} />
-    </div>
-  )
+/** Concise, non-contradictory rule/service summary for the left priority list. */
+function formatRouteCount(route: RouteView): string {
+  if (route.rules.length > 0 && route.services.length > 0) {
+    return `${route.rules.length} 规则 · ${route.services.length} 集合`
+  }
+  if (route.rules.length > 0) return `${route.rules.length} 规则`
+  if (route.services.length > 0) return `内置 ${route.services.length} 集合`
+  if (route.ruleSets.length > 0) return `${route.ruleSets.length} 规则集`
+  return route.id === 'default' ? '兜底' : '0 规则'
 }
 
-/** Leaf tick subscriber for the right-hand route detail header. */
-function RouteHeaderLive({ route }: { route: RouteView }) {
+/** Leaf tick subscriber: clickable right-aligned current exit button in the route header. */
+function RouteHeaderExitButton({
+  route,
+  onOpenProxies,
+}: {
+  route: RouteView
+  onOpenProxies: () => void
+}) {
   const live = useTickStore((state) => state.routeNodes[route.id])
   const nodeName = live?.node || route.currentNode
   const delay = live?.delay ?? route.currentDelay
   const matched = route.nodes.find((n) => n.name === nodeName)
   const flagCode = resolveCountryCode({ name: nodeName, exitCountry: matched?.exitCountry })
-  if (!nodeName) return null
+
   return (
-    <span
-      style={{
-        display: 'inline-flex',
-        alignItems: 'center',
-        gap: 6,
-        fontSize: 12,
-        color: 'var(--text-muted)',
-        minWidth: 0,
-        maxWidth: 300,
-      }}
+    <button
+      type="button"
+      onClick={onOpenProxies}
+      title={nodeName ? `当前出口：${nodeName}（点击前往节点页切换）` : '前往节点页选择节点'}
+      className="v-btn v-btn-default v-btn-sm"
+      style={{ padding: '0 10px', gap: 10, maxWidth: 340 }}
     >
-      <span style={{ flex: 'none' }}>当前：</span>
-      <RegionFlag code={flagCode} size={15} />
-      <strong
-        title={nodeName}
-        style={{
-          color: 'var(--text)',
-          fontWeight: 550,
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-        }}
-      >
-        {cleanNodeDisplayName(nodeName)}
-      </strong>
-      <DelayBadge delay={delay} />
-    </span>
+      {nodeName ? (
+        <>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+            <RegionFlag code={flagCode} size={17} />
+            <span
+              className="v-text-cap-ellipsis"
+              style={{
+                fontSize: 12,
+                fontWeight: 550,
+                lineHeight: 1.2,
+                color: 'var(--text)',
+                maxWidth: 190,
+              }}
+            >
+              {cleanNodeDisplayName(nodeName)}
+            </span>
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+            <DelayBadge delay={delay} />
+            <ExternalLink size={12} style={{ color: 'var(--text-faint)', flex: 'none', display: 'block' }} />
+          </span>
+        </>
+      ) : (
+        <>
+          <span className="v-text-cap" style={{ fontSize: 12, lineHeight: 1.2 }}>
+            去节点页选节点
+          </span>
+          <ExternalLink size={12} style={{ color: 'var(--text-faint)', flex: 'none', display: 'block' }} />
+        </>
+      )}
+    </button>
   )
 }
 
@@ -343,12 +341,12 @@ export function RoutesPage() {
   }, [selected, ruleSearch])
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Top Address Rule Tester */}
       <div
         className="v-surface"
         style={{
-          padding: '10px 14px',
+          padding: '12px 18px',
           display: 'flex',
           flexDirection: 'column',
           gap: 8,
@@ -356,12 +354,12 @@ export function RoutesPage() {
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 550, color: 'var(--text-muted)' }}>
-            <Compass size={14} style={{ color: 'var(--accent)' }} />
-            分流诊断
+            <Compass size={14} style={{ color: 'var(--accent)', flex: 'none', display: 'block' }} />
+            <span className="v-text-cap" style={{ lineHeight: 1.2 }}>分流诊断</span>
           </span>
           <input
             className="v-input mono"
-            style={{ flex: '1 1 260px', maxWidth: 380, height: 30 }}
+            style={{ flex: '1 1 260px', maxWidth: 380 }}
             placeholder="输入域名或地址验证命中路由，例如 api.github.com:443"
             value={host}
             spellCheck={false}
@@ -370,7 +368,7 @@ export function RoutesPage() {
               if (event.key === 'Enter') void test()
             }}
           />
-          <Button small variant="primary" loading={testing} disabled={!host.trim()} onClick={() => void test()}>
+          <Button variant="primary" loading={testing} disabled={!host.trim()} onClick={() => void test()}>
             测试归属
           </Button>
           {result ? (
@@ -394,7 +392,7 @@ export function RoutesPage() {
               {result.note ? <span style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>{result.note}</span> : null}
             </div>
           ) : (
-            <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+            <span className="v-text-cap" style={{ fontSize: 11.5, lineHeight: 1.2, color: 'var(--text-faint)' }}>
               按当前优先级规则树模拟一次地址路由判断
             </span>
           )}
@@ -402,7 +400,7 @@ export function RoutesPage() {
       </div>
 
       {/* Master-Detail Split */}
-      <div style={{ display: 'grid', gridTemplateColumns: '252px 1fr', gap: 14, alignItems: 'start' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '256px 1fr', gap: 16, alignItems: 'start' }}>
         {/* Left: Priority List (supports drag-and-drop reordering) */}
         <Section
           title="匹配优先级"
@@ -452,22 +450,22 @@ export function RoutesPage() {
                     setDropPos(null)
                   }}
                   onClick={() => setSelectedId(route.id)}
-                  className={`v-row ${active ? 'v-row-active' : ''} ${dropClass} ${
+                  className={`v-row ${dropClass} ${
                     dragIdx !== null ? (dragIdx === index ? 'v-drag-origin' : 'v-drag-dim') : ''
                   }`}
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: '16px 16px 1fr auto',
-                    gap: 6,
+                    gridTemplateColumns: '18px 1fr auto',
+                    gap: 10,
                     alignItems: 'center',
-                    padding: '9px 10px',
+                    padding: '10px 12px',
+                    background: active ? 'var(--surface-raised)' : undefined,
                     borderBottom: index === routes.length - 1 ? 'none' : '1px solid var(--border)',
-                    boxShadow: active && !dropClass ? 'inset 3px 0 0 var(--accent)' : undefined,
-                    cursor: 'pointer',
+                    boxShadow: active && !dropClass ? `inset 2.5px 0 0 ${ACTION_COLOUR[route.action]}` : undefined,
+                    cursor: 'grab',
                   }}
                 >
-                  <GripVertical size={13} style={{ color: 'var(--text-faint)', cursor: 'grab' }} />
-                  <span className="tnum" style={{ fontSize: 11, color: 'var(--text-faint)' }}>
+                  <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-faint)', textAlign: 'center' }}>
                     {index + 1}
                   </span>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
@@ -483,9 +481,10 @@ export function RoutesPage() {
                       />
                       <span
                         style={{
-                          fontSize: 12.5,
-                          fontWeight: active ? 650 : 500,
-                          color: active ? 'var(--accent)' : 'var(--text)',
+                          fontSize: 13,
+                          fontWeight: active ? 650 : 550,
+                          lineHeight: 1.25,
+                          color: 'var(--text)',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
@@ -493,23 +492,30 @@ export function RoutesPage() {
                       >
                         {route.name}
                       </span>
-                    </div>
-                    {route.action === 'proxy' ? <RouteListLive route={route} /> : null}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-                        {route.action === 'proxy'
-                          ? `${ACTION_LABEL[route.action]} · ${POLICY_LABEL[route.policy]} · ${route.ruleCount} 规则`
-                          : `${ACTION_LABEL[route.action]} · ${route.ruleCount} 规则`}
-                      </span>
                       {route.locked ? (
                         <Lock
-                          size={10}
-                          style={{ color: route.lockEffective ? 'var(--ok)' : 'var(--warn)' }}
+                          size={11}
+                          style={{ color: route.lockEffective ? 'var(--ok)' : 'var(--warn)', flex: 'none' }}
                         />
                       ) : null}
                     </div>
+                    <span
+                      className="tnum"
+                      style={{
+                        fontSize: 11.5,
+                        lineHeight: 1.2,
+                        color: 'var(--text-faint)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {route.action === 'proxy'
+                        ? `${ACTION_LABEL[route.action]} · ${POLICY_LABEL[route.policy]} · ${formatRouteCount(route)}`
+                        : `${ACTION_LABEL[route.action]} · ${formatRouteCount(route)}`}
+                    </span>
                   </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div className="v-row-hover-actions" style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                     <button
                       type="button"
                       title="上移优先级"
@@ -543,54 +549,35 @@ export function RoutesPage() {
           )}
         </Section>
 
-        {/* Right: Selected Route Group Workspace */}
+        {/* Right: Unified Route Group Detail Card (strict 18px horizontal alignment grid) */}
         {selected ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
-            {/* Route Header Card */}
-            <div className="v-surface" style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="v-surface" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden' }}>
+            {/* Top Header Zone */}
+            <div style={{ padding: '16px 18px 14px', display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' }}>
-                  <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>{selected.name}</h2>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650, lineHeight: 1.2 }}>{selected.name}</h2>
                   <Pill colour={ACTION_COLOUR[selected.action]}>{ACTION_LABEL[selected.action]}</Pill>
                   {selected.builtin ? <Pill>内置分组</Pill> : null}
-                  {selected.action === 'proxy' ? <RouteHeaderLive route={selected} /> : null}
                 </div>
 
                 {selected.action === 'proxy' ? (
-                  <Button
-                    small
-                    onClick={() => {
+                  <RouteHeaderExitButton
+                    route={selected}
+                    onOpenProxies={() => {
                       setFocusRouteId(selected.id)
-                      setTab('overview')
+                      setTab('proxies')
                     }}
-                  >
-                    <ExternalLink size={12} />
-                    去总览选节点
-                  </Button>
-                ) : selected.action === 'reject' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
-                      </span>
-                    </div>
-                    <Switch
-                      checked={Boolean(selected.rejectDrop)}
-                      disabled={busy === `rejectdrop:${selected.id}`}
-                      ariaLabel="整组静音丢弃"
-                      onChange={(next) => void setRejectDrop(selected, next)}
-                    />
-                  </div>
-                </div>
-              ) : null}
+                  />
+                ) : null}
               </div>
 
               {selected.action === 'proxy' ? (
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>选路策略</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <span className="v-text-cap" style={{ fontSize: 12, lineHeight: 1.2, color: 'var(--text-muted)' }}>
+                      选路策略
+                    </span>
                     <SegmentedControl
                       small
                       value={selected.policy}
@@ -601,7 +588,7 @@ export function RoutesPage() {
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--text-muted)' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-muted)' }}>
                       {selected.locked ? <Lock size={12} /> : <Unlock size={12} />}
                       锁定出口
                     </span>
@@ -622,28 +609,26 @@ export function RoutesPage() {
                   </div>
                 </div>
               ) : selected.action === 'reject' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
-                      </span>
-                    </div>
-                    <Switch
-                      checked={Boolean(selected.rejectDrop)}
-                      disabled={busy === `rejectdrop:${selected.id}`}
-                      ariaLabel="整组静音丢弃"
-                      onChange={(next) => void setRejectDrop(selected, next)}
-                    />
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                      适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                    </span>
                   </div>
+                  <Switch
+                    checked={Boolean(selected.rejectDrop)}
+                    disabled={busy === `rejectdrop:${selected.id}`}
+                    ariaLabel="整组静音丢弃"
+                    onChange={(next) => void setRejectDrop(selected, next)}
+                  />
                 </div>
               ) : null}
 
               {selected.locked && !selected.lockEffective ? (
                 <div
                   style={{
-                    padding: '7px 10px',
+                    padding: '8px 12px',
                     borderRadius: 8,
                     background: 'var(--warn-soft)',
                     border: '1px solid color-mix(in srgb, var(--warn) 28%, transparent)',
@@ -656,44 +641,47 @@ export function RoutesPage() {
                     lockWarning ||
                     '系统代理模式下出口锁定无法阻止应用绕过代理直连；改为 TUN 模式后才会全量生效。'}
                 </div>
-              ) : selected.action === 'reject' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
-                      </span>
-                    </div>
-                    <Switch
-                      checked={Boolean(selected.rejectDrop)}
-                      disabled={busy === `rejectdrop:${selected.id}`}
-                      ariaLabel="整组静音丢弃"
-                      onChange={(next) => void setRejectDrop(selected, next)}
-                    />
-                  </div>
-                </div>
               ) : null}
+            </div>
 
-              {/* Sub-tab Switcher */}
-              <div style={{ paddingTop: 6, borderTop: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                <SegmentedControl
-                  value={effectiveSubTab}
-                  options={
-                    selected.action === 'proxy'
-                      ? [
-                          { value: 'rules', label: `分流规则 (${selected.rules.length})`, icon: <ListChecks size={12} /> },
-                          { value: 'pool', label: `节点池筛选 (${selected.matchedNodes})`, icon: <Filter size={12} /> },
-                          { value: 'apps', label: '进程与规则集', icon: <Sliders size={12} /> },
-                        ]
-                      : [
-                          { value: 'rules', label: `分流规则 (${selected.rules.length})`, icon: <ListChecks size={12} /> },
-                          { value: 'apps', label: '进程与规则集', icon: <Sliders size={12} /> },
-                        ]
-                  }
-                  onChange={setSubTab}
-                />
-              </div>
+            {/* Underline Sub-Tab Bar (fused directly above content, left-aligned at exact 18px) */}
+            <div
+              role="tablist"
+              style={{
+                padding: '0 18px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 22,
+                borderTop: '1px solid var(--border)',
+                borderBottom: '1px solid var(--border)',
+              }}
+            >
+              {(selected.action === 'proxy'
+                ? ([
+                    { value: 'rules' as const, label: `分流规则 (${selected.rules.length})`, icon: <ListChecks size={13} /> },
+                    { value: 'pool' as const, label: `节点池筛选 (${selected.matchedNodes})`, icon: <Filter size={13} /> },
+                    { value: 'apps' as const, label: '进程与规则集', icon: <Sliders size={13} /> },
+                  ])
+                : ([
+                    { value: 'rules' as const, label: `分流规则 (${selected.rules.length})`, icon: <ListChecks size={13} /> },
+                    { value: 'apps' as const, label: '进程与规则集', icon: <Sliders size={13} /> },
+                  ])
+              ).map((tabItem) => {
+                const active = effectiveSubTab === tabItem.value
+                return (
+                  <button
+                    key={tabItem.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setSubTab(tabItem.value)}
+                    className={`v-tab-underline ${active ? 'v-tab-underline-active' : ''}`}
+                  >
+                    {tabItem.icon}
+                    <span>{tabItem.label}</span>
+                  </button>
+                )
+              })}
             </div>
 
             {/* Sub-Tab 1: Node Pool Selection Editor */}
@@ -701,34 +689,22 @@ export function RoutesPage() {
               <NodeSelectionEditor key={selected.id} route={selected} />
             ) : null}
 
-            {/* Sub-Tab 3: Custom Rules + Builtin Services */}
+            {/* Sub-Tab 2: Custom Rules + Builtin Services */}
             {effectiveSubTab === 'rules' ? (
-              <Section
-                title={`分流规则（${selected.rules.length}）`}
-                subtitle="按列表顺序自上而下匹配，越靠前越优先"
-                right={
-                  <SearchInput
-                    compact
-                    value={ruleSearch}
-                    onChange={setRuleSearch}
-                    placeholder="搜索规则…"
-                    style={{ width: 200 }}
-                  />
-                }
-              >
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  {selected.services.length > 0 ? (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        flexWrap: 'wrap',
-                        paddingBottom: 8,
-                        borderBottom: '1px solid var(--border)',
-                      }}
-                    >
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>内置服务集合：</span>
+              <div style={{ display: 'flex', flexDirection: 'column' }}>
+                {selected.services.length > 0 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      padding: '12px 18px',
+                      borderBottom: '1px solid var(--border)',
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>内置服务</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flex: 1 }}>
                       {(servicesExpanded ? selected.services : selected.services.slice(0, 5)).map((service) => (
                         <Pill key={service.id}>{service.name}</Pill>
                       ))}
@@ -747,45 +723,30 @@ export function RoutesPage() {
                           className="v-btn v-btn-default v-btn-sm"
                           style={{ height: 22, padding: '0 8px', fontSize: 11, borderRadius: 999 }}
                         >
-                          {servicesExpanded ? '收起' : `+${selected.services.length - 5}`}
+                          <span className="v-text-cap">
+                            {servicesExpanded ? '收起' : `+${selected.services.length - 5}`}
+                          </span>
                         </button>
-                      ) : selected.action === 'reject' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
-                      </span>
+                      ) : null}
                     </div>
-                    <Switch
-                      checked={Boolean(selected.rejectDrop)}
-                      disabled={busy === `rejectdrop:${selected.id}`}
-                      ariaLabel="整组静音丢弃"
-                      onChange={(next) => void setRejectDrop(selected, next)}
-                    />
                   </div>
-                </div>
-              ) : null}
-                    </div>
-                  ) : selected.action === 'reject' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                ) : null}
+
+                <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {selected.rules.length > 0 ? (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                      <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>
+                        按列表顺序自上而下匹配，越靠前越优先
                       </span>
+                      <SearchInput
+                        compact
+                        value={ruleSearch}
+                        onChange={setRuleSearch}
+                        placeholder="搜索规则…"
+                        style={{ width: 200 }}
+                      />
                     </div>
-                    <Switch
-                      checked={Boolean(selected.rejectDrop)}
-                      disabled={busy === `rejectdrop:${selected.id}`}
-                      ariaLabel="整组静音丢弃"
-                      onChange={(next) => void setRejectDrop(selected, next)}
-                    />
-                  </div>
-                </div>
-              ) : null}
+                  ) : null}
 
                   {filteredRules.length === 0 ? (
                     <Empty>{selected.rules.length === 0 ? '还没有自定义分流规则。' : '没有匹配的规则。'}</Empty>
@@ -818,24 +779,7 @@ export function RoutesPage() {
                               <span style={{ fontSize: 11, color: 'var(--warn)' }}>
                                 被更靠前的规则覆盖：{rule.shadowedReason}
                               </span>
-                            ) : selected.action === 'reject' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
-                      </span>
-                    </div>
-                    <Switch
-                      checked={Boolean(selected.rejectDrop)}
-                      disabled={busy === `rejectdrop:${selected.id}`}
-                      ariaLabel="整组静音丢弃"
-                      onChange={(next) => void setRejectDrop(selected, next)}
-                    />
-                  </div>
-                </div>
-              ) : null}
+                            ) : null}
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                             {selected.action === 'reject' ? (
@@ -862,7 +806,7 @@ export function RoutesPage() {
                                     borderColor: rule.drop ? 'color-mix(in srgb, var(--warn) 45%, transparent)' : undefined,
                                   }}
                                 >
-                                  {rule.drop ? 'REJECT-DROP' : 'REJECT'}
+                                  <span className="v-text-cap">{rule.drop ? 'REJECT-DROP' : 'REJECT'}</span>
                                 </button>
                               )
                             ) : null}
@@ -896,33 +840,54 @@ export function RoutesPage() {
                     </div>
                   )}
 
-                  {/* Add Rule Bar + Prefix Chips */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingTop: 4 }}>
+                </div>
+
+                {/* Distinct Add-Rule Footer */}
+                <div
+                  style={{
+                    padding: '14px 18px',
+                    borderTop: '1px solid var(--border)',
+                    background: 'color-mix(in srgb, var(--bg) 55%, var(--surface))',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>快捷前缀</span>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>快捷前缀：</span>
                       {RULE_PREFIXES.map((prefix) => (
                         <button
                           key={prefix}
                           type="button"
                           onClick={() => {
                             setRuleDraft((prev) => {
-                              const stripped = prev.replace(/^(DOMAIN-SUFFIX|DOMAIN|DOMAIN-KEYWORD|IP-CIDR),/i, '')
+                              const stripped = prev.replace(/^(DOMAIN-SUFFIX|DOMAIN-KEYWORD|DOMAIN|IP-CIDR),/i, '')
                               return prefix + stripped
                             })
                             ruleInputRef.current?.focus()
                           }}
-                          className="v-btn v-btn-default v-btn-sm mono"
-                          style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                          className="v-btn v-btn-ghost v-btn-sm mono"
+                          style={{
+                            height: 22,
+                            fontSize: 10.5,
+                            padding: '0 7px',
+                            background: 'var(--surface)',
+                            borderColor: 'var(--border)',
+                            color: 'var(--text-muted)',
+                            fontWeight: 500,
+                          }}
                         >
-                          {prefix.replace(',', '')}
+                          <span className="v-text-cap">{prefix.replace(',', '')}</span>
                         </button>
                       ))}
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <input
-                        ref={ruleInputRef}
-                        className="v-input mono"
-                        style={{ flex: 1 }}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      ref={ruleInputRef}
+                      className="v-input mono"
+                      style={{ flex: 1, background: 'var(--surface)' }}
                         placeholder="DOMAIN-SUFFIX,example.com 或 DOMAIN,www.example.com"
                         value={ruleDraft}
                         spellCheck={false}
@@ -934,14 +899,14 @@ export function RoutesPage() {
                           void act(
                             'rule:add',
                             async () => {
-                              await api.addRule(selected.id, text, selected.action === 'reject' && ruleDropDraft)
+                              await api.addRule(selected.id, text, selected.action === 'reject' && !selected.rejectDrop && ruleDropDraft)
                               setRuleDraft('')
                             },
                             '已添加规则',
                           )
                         }}
                       />
-                      {selected.action === 'reject' ? (
+                      {selected.action === 'reject' && !selected.rejectDrop ? (
                         <label
                           style={{
                             display: 'inline-flex',
@@ -972,7 +937,7 @@ export function RoutesPage() {
                           void act(
                             'rule:add',
                             async () => {
-                              await api.addRule(selected.id, text, selected.action === 'reject' && ruleDropDraft)
+                              await api.addRule(selected.id, text, selected.action === 'reject' && !selected.rejectDrop && ruleDropDraft)
                               setRuleDraft('')
                             },
                             '已添加规则',
@@ -985,17 +950,21 @@ export function RoutesPage() {
                     </div>
                   </div>
                 </div>
-              </Section>
             ) : null}
 
-            {/* Sub-Tab 4: Per-App Rules & External Rule Sets */}
+            {/* Sub-Tab 3: Per-App Rules & External Rule Sets */}
             {effectiveSubTab === 'apps' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <Section
-                  title={`全局按进程分流（${appRules.length}）`}
-                  subtitle="按程序优先级在全局最高位命中（适用于所有路由组）"
-                  right={<Pill>仅本机 · 不参与同步</Pill>}
-                >
+              <div style={{ display: 'flex', flexDirection: 'column' }}>
+                <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontSize: 13, fontWeight: 600 }}>全局按进程分流（{appRules.length}）</span>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                        按程序优先级在全局最高位命中（适用于所有路由组）
+                      </span>
+                    </div>
+                    <Pill>仅本机 · 不参与同步</Pill>
+                  </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     {appRules.length === 0 ? (
                       <Empty>还没有按进程分流的规则；所有程序默认按域名规则匹配。</Empty>
@@ -1069,12 +1038,15 @@ export function RoutesPage() {
                       </Button>
                     </div>
                   </div>
-                </Section>
+                </div>
 
-                <Section
-                  title={`外部规则集（${selected.ruleSets.length}）`}
-                  subtitle="远程规则列表拉取后自动编译为高性能 .mrs 格式"
-                >
+                <div style={{ padding: '16px 18px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>外部规则集（{selected.ruleSets.length}）</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                      远程规则列表拉取后自动编译为高性能 .mrs 格式
+                    </span>
+                  </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                     {selected.ruleSets.length === 0 ? (
                       <Empty>当前路由组还没有外部规则集。</Empty>
@@ -1105,24 +1077,7 @@ export function RoutesPage() {
                                 <span className="selectable" style={{ fontSize: 11, color: 'var(--danger)' }}>
                                   {set.lastError}
                                 </span>
-                              ) : selected.action === 'reject' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                        适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
-                      </span>
-                    </div>
-                    <Switch
-                      checked={Boolean(selected.rejectDrop)}
-                      disabled={busy === `rejectdrop:${selected.id}`}
-                      ariaLabel="整组静音丢弃"
-                      onChange={(next) => void setRejectDrop(selected, next)}
-                    />
-                  </div>
-                </div>
-              ) : null}
+                              ) : null}
                             </div>
                             <Button
                               small
@@ -1206,7 +1161,7 @@ export function RoutesPage() {
                       </Button>
                     </div>
                   </div>
-                </Section>
+                </div>
               </div>
             ) : null}
           </div>
@@ -1326,9 +1281,8 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
   }
 
   return (
-    <Section title="节点池筛选" subtitle="决定哪些订阅节点可以进入这个路由组">
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+    <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <SegmentedControl
             value={mode}
             options={[
@@ -1431,16 +1385,15 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
                       }}
                     >
                       <Checkbox checked={isChecked} onChange={() => toggle(node.name)} />
-                      <RegionFlag code={code} size={15} />
+                      <RegionFlag code={code} size={17} />
                       <span
                         title={node.name}
-                        className="mono"
+                        className="v-text-cap-ellipsis"
                         style={{
-                          fontSize: 11.5,
+                          fontSize: 12,
+                          lineHeight: 1.2,
                           flex: 1,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          minWidth: 0,
                         }}
                       >
                         {cleanNodeDisplayName(node.name)}
@@ -1525,7 +1478,6 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
             </div>
           </div>
         ) : null}
-      </div>
-    </Section>
+    </div>
   )
 }

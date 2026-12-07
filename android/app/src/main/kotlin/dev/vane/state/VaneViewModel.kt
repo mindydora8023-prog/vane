@@ -48,9 +48,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-/** The five pages, matching Desktop navigation order. */
+/** The six pages, matching Desktop Architecture B navigation order. */
 enum class VaneTab(val label: String) {
-    Overview("总览"),
+    Dashboard("仪表盘"),
+    Proxies("节点"),
     Routes("路由"),
     Providers("订阅"),
     Activity("活动"),
@@ -83,9 +84,11 @@ data class VaneUiState(
     val appsLoaded: Boolean = false,
     val appsLoading: Boolean = false,
 
-    val tab: VaneTab = VaneTab.Overview,
+    val tab: VaneTab = VaneTab.Dashboard,
     val settingsSection: SettingsSection = SettingsSection.SplitTunnel,
     val selectedRouteId: String? = null,
+    val expandedProxyGroups: Map<String, Boolean> = emptyMap(),
+    val focusProxyGroupId: String? = null,
 
     /** Cached exit probes keyed by node name, merged cleanly into NodeCard/Picker. */
     val exitProbes: Map<String, ExitProbeResult> = emptyMap(),
@@ -493,6 +496,35 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         activityPollJob?.cancel()
         activityPollJob = null
         _state.update { it.copy(tab = VaneTab.Routes, selectedRouteId = id) }
+    }
+
+    /** Navigates to Proxies tab, expanding and focusing [groupId]. */
+    fun openProxyGroup(groupId: String) {
+        activityPollJob?.cancel()
+        activityPollJob = null
+        _state.update {
+            it.copy(
+                tab = VaneTab.Proxies,
+                expandedProxyGroups = it.expandedProxyGroups + (groupId to true),
+                focusProxyGroupId = groupId,
+            )
+        }
+    }
+
+    fun setProxyGroupExpanded(groupId: String, expanded: Boolean) {
+        _state.update { it.copy(expandedProxyGroups = it.expandedProxyGroups + (groupId to expanded)) }
+    }
+
+    fun setAllProxyGroupsExpanded(groupIds: List<String>, expanded: Boolean) {
+        _state.update {
+            val next = it.expandedProxyGroups.toMutableMap()
+            groupIds.forEach { id -> next[id] = expanded }
+            it.copy(expandedProxyGroups = next)
+        }
+    }
+
+    fun consumeFocusProxyGroup() {
+        _state.update { if (it.focusProxyGroupId != null) it.copy(focusProxyGroupId = null) else it }
     }
 
     fun selectRoute(id: String?) {

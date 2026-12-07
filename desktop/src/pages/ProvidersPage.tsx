@@ -5,12 +5,13 @@
  * and deletion uses a themed ConfirmDialog instead of window.confirm().
  */
 
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ClipboardPaste,
   Copy,
   FileUp,
   Layers,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   Route,
@@ -27,6 +28,7 @@ import {
   Field,
   Modal,
   Pill,
+  Select,
   Switch,
   formatBytes,
   formatExpiry,
@@ -64,11 +66,30 @@ function looksLikeNodes(text: string): boolean {
 
 const AUTO_UPDATE_PRESETS = [6, 12, 24, 72] as const
 
+/** Show only the host portion of a subscription URL so paths and tokens stay hidden on screen. */
+function formatMaskedHost(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.host) return parsed.host
+  } catch {
+    // Fallback for non-standard URLs.
+  }
+  return rawUrl.replace(/^[a-z]+:\/\//i, '').replace(/[/?#].*$/, '') || rawUrl
+}
+
 function QuotaBar({ used, total }: { used: number; total: number }) {
   if (total <= 0) {
     return (
-      <div style={{ fontSize: 11.5, color: 'var(--text-faint)', padding: '2px 0' }}>
-        该订阅源未提供流量配额信息
+      <div
+        style={{
+          fontSize: 11.5,
+          color: 'var(--text-faint)',
+          minHeight: 28,
+          display: 'flex',
+          alignItems: 'center',
+        }}
+      >
+        <span className="v-text-cap">该订阅源未提供流量配额信息</span>
       </div>
     )
   }
@@ -81,15 +102,17 @@ function QuotaBar({ used, total }: { used: number; total: number }) {
         : 'linear-gradient(90deg, var(--accent), var(--ok))'
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-      <div style={{ height: 6, borderRadius: 999, background: 'var(--surface-raised)', overflow: 'hidden' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+      <div style={{ height: 5, borderRadius: 999, background: 'var(--surface-raised)', overflow: 'hidden' }}>
         <div style={{ width: `${percent}%`, height: '100%', background: barColour, borderRadius: 999 }} />
       </div>
-      <div className="tnum" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-muted)' }}>
-        <span>
+      <div className="tnum" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-muted)' }}>
+        <span className="v-text-cap">
           已用 {formatBytes(used)} / {formatBytes(total)}（{percent}%）
         </span>
-        <span style={{ color: 'var(--text-faint)' }}>剩余 {formatBytes(Math.max(0, total - used))}</span>
+        <span className="v-text-cap" style={{ color: 'var(--text-faint)' }}>
+          剩余 {formatBytes(Math.max(0, total - used))}
+        </span>
       </div>
     </div>
   )
@@ -232,12 +255,12 @@ export function ProvidersPage() {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Top Toolbar */}
       <div
         className="v-surface"
         style={{
-          padding: '13px 16px',
+          padding: '14px 18px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -314,8 +337,8 @@ export function ProvidersPage() {
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(min(420px, 100%), 1fr))',
-            gap: 12,
+            gridTemplateColumns: 'repeat(auto-fill, minmax(min(360px, 100%), 1fr))',
+            gap: 14,
           }}
         >
           {providers.map((provider) => (
@@ -408,10 +431,10 @@ export function ProvidersPage() {
                 />
               </Field>
               <Field label="前置中转（可选）" hint="作为落地机时经由组拨号">
-                <select
-                  className="v-select"
+                <Select
                   value={dialerProxy}
                   onChange={(event) => setDialerProxy(event.target.value)}
+                  style={{ width: '100%' }}
                 >
                   <option value="">直连出站（无中转）</option>
                   {proxyRoutes.map((route) => (
@@ -419,7 +442,7 @@ export function ProvidersPage() {
                       经「{route.name}」组中转
                     </option>
                   ))}
-                </select>
+                </Select>
               </Field>
             </div>
           ) : (
@@ -455,19 +478,18 @@ export function ProvidersPage() {
                 <span style={{ fontSize: 12.5, fontWeight: 500 }}>自动更新订阅</span>
               </div>
               {autoUpdate ? (
-                <select
-                  className="v-select"
+                <Select
+                  small
                   aria-label="自动更新间隔"
                   value={updateHours}
                   onChange={(event) => setUpdateHours(Number(event.target.value) || 24)}
-                  style={{ height: 28, fontSize: 12, padding: '0 24px 0 10px' }}
                 >
                   {AUTO_UPDATE_PRESETS.map((h) => (
                     <option key={h} value={h}>
                       每 {h} 小时
                     </option>
                   ))}
-                </select>
+                </Select>
               ) : (
                 <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>仅手动刷新</span>
               )}
@@ -549,16 +571,40 @@ function ProviderCard({
   onRequestImported: () => void
 }) {
   const showToast = useUIStore((state) => state.showToast)
+  const menuBtnRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null)
 
-  const dialerLabel = useMemo(() => {
-    if (!provider.dialerProxy) return ''
-    if (provider.dialerProxy.startsWith('group:')) {
-      const gid = provider.dialerProxy.slice('group:'.length)
-      const hit = proxyRoutes.find((r) => r.id === gid)
-      return `经「${hit?.name ?? gid}」中转`
+  useEffect(() => {
+    if (!menuPos) return
+    const onDown = (event: MouseEvent) => {
+      const target = event.target as Node | null
+      if (menuRef.current?.contains(target) || menuBtnRef.current?.contains(target)) return
+      setMenuPos(null)
     }
-    return `经 ${provider.dialerProxy.replace(/^node:/, '')} 中转`
-  }, [provider.dialerProxy, proxyRoutes])
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuPos(null)
+    }
+    const onScroll = () => setMenuPos(null)
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [menuPos])
+
+  const updateHourOptions = useMemo(() => {
+    if (
+      provider.updateHours <= 0 ||
+      AUTO_UPDATE_PRESETS.includes(provider.updateHours as (typeof AUTO_UPDATE_PRESETS)[number])
+    ) {
+      return [...AUTO_UPDATE_PRESETS]
+    }
+    return [...AUTO_UPDATE_PRESETS, provider.updateHours].sort((a, b) => a - b)
+  }, [provider.updateHours])
 
   const copyUrl = async () => {
     if (!provider.url) return
@@ -570,48 +616,101 @@ function ProviderCard({
     }
   }
 
+  const toggleMenu = () => {
+    if (menuPos) {
+      setMenuPos(null)
+      return
+    }
+    const rect = menuBtnRef.current?.getBoundingClientRect()
+    if (!rect) return
+    const left = Math.min(window.innerWidth - 176, Math.max(10, rect.right - 168))
+    const top = rect.bottom + 6 + 130 > window.innerHeight ? Math.max(10, rect.top - 126) : rect.bottom + 6
+    setMenuPos({ top, left })
+  }
+
+  const hasSecondaryItems = Boolean(provider.url || provider.hasImportedRouting)
+
   return (
     <div
       className="v-surface"
       style={{
         display: 'flex',
         flexDirection: 'column',
-        gap: 12,
+        gap: 14,
         padding: '16px 18px',
         opacity: provider.enabled ? 1 : 0.68,
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, flex: 1 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+      {/* Header: Name + Kind + Primary Enable Switch */}
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0, flex: 1 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
             <span
               title={provider.name}
+              className="v-text-cap-ellipsis"
               style={{
                 fontSize: 14,
                 fontWeight: 650,
+                lineHeight: 1.2,
                 maxWidth: 220,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
               }}
             >
               {provider.name}
             </span>
             <Pill>{provider.kind === 'subscription' ? '订阅链接' : provider.kind === 'file' ? '本地文件' : '节点列表'}</Pill>
-            {dialerLabel ? <Pill colour="var(--accent)">中转→落地 · {dialerLabel}</Pill> : null}
             {!provider.enabled ? <Pill colour="var(--text-faint)">已停用</Pill> : null}
           </div>
-          <div className="tnum" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--text-faint)' }}>
-            <span>{provider.nodeCount} 个节点</span>
-            {provider.updateHours > 0 ? <span>· 每 {provider.updateHours}h 自动更新</span> : null}
+
+          <div
+            className="tnum"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 11.5,
+              color: 'var(--text-faint)',
+              minWidth: 0,
+            }}
+          >
+            <span className="v-text-cap" style={{ flex: 'none' }}>
+              {provider.nodeCount} 个节点
+            </span>
             {provider.usage.expireAt > 0 ? (
               <span
+                className="v-text-cap"
                 style={{
+                  flex: 'none',
                   color: provider.usage.expireAt - Date.now() < 3 * 86_400_000 ? 'var(--warn)' : 'var(--text-faint)',
                 }}
               >
                 · 到期 {formatExpiry(provider.usage.expireAt)}
               </span>
+            ) : null}
+            {provider.url ? (
+              <>
+                <span style={{ flex: 'none' }}>·</span>
+                <button
+                  type="button"
+                  onClick={() => void copyUrl()}
+                  title="点击复制完整订阅链接（界面隐藏路径与 Token）"
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    minWidth: 0,
+                    color: 'var(--text-faint)',
+                  }}
+                >
+                  <span className="mono v-text-cap-ellipsis" style={{ fontSize: 11, lineHeight: 1.2 }}>
+                    {formatMaskedHost(provider.url)}
+                  </span>
+                  <Copy size={11} style={{ flex: 'none', opacity: 0.75 }} />
+                </button>
+              </>
             ) : null}
           </div>
         </div>
@@ -631,45 +730,10 @@ function ProviderCard({
         />
       </div>
 
+      {/* Quota Progress */}
       <QuotaBar used={provider.usage.used} total={provider.usage.total} />
 
-      {provider.url ? (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            padding: '6px 9px',
-            borderRadius: 8,
-            background: 'color-mix(in srgb, var(--bg) 65%, var(--surface))',
-            border: '1px solid var(--border)',
-          }}
-        >
-          <span
-            className="mono selectable"
-            style={{
-              flex: 1,
-              fontSize: 11,
-              color: 'var(--text-faint)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-            title={provider.url}
-          >
-            {provider.url}
-          </span>
-          <button
-            type="button"
-            onClick={() => void copyUrl()}
-            title="复制订阅链接"
-            className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
-          >
-            <Copy size={12} />
-          </button>
-        </div>
-      ) : null}
-
+      {/* Last Fetch Error */}
       {provider.lastError ? (
         <div
           className="selectable"
@@ -687,18 +751,19 @@ function ProviderCard({
         </div>
       ) : null}
 
+      {/* Single-Line Footer: 28px Uniform Controls + Overflow Menu */}
       <div
         style={{
+          marginTop: 'auto',
+          paddingTop: 12,
+          borderTop: '1px solid var(--border)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 8,
-          paddingTop: 6,
-          borderTop: '1px solid var(--border)',
-          flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <Button
             small
             loading={busy}
@@ -707,54 +772,34 @@ function ProviderCard({
             <RefreshCw size={12} />
             刷新
           </Button>
+
           {provider.kind === 'subscription' ? (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '0 4px' }}>
-              <Switch
-                checked={provider.updateHours > 0}
-                disabled={busy}
-                ariaLabel={`自动更新 ${provider.name}`}
-                onChange={(next) =>
-                  void onAct(
-                    provider.id,
-                    () => api.patchProvider(provider.id, { updateHours: next ? 24 : 0 }),
-                    next ? '已开启自动更新（每 24 小时）' : '已关闭自动更新',
-                  )
-                }
-              />
-              <span style={{ fontSize: 11.5, color: provider.updateHours > 0 ? 'var(--text)' : 'var(--text-faint)' }}>
-                自动更新
-              </span>
-              {provider.updateHours > 0 ? (
-                <select
-                  className="v-select"
-                  disabled={busy}
-                  aria-label={`${provider.name} 自动更新间隔`}
-                  value={provider.updateHours}
-                  onChange={(event) => {
-                    const nextHours = Number(event.target.value) || 24
-                    void onAct(
-                      provider.id,
-                      () => api.patchProvider(provider.id, { updateHours: nextHours }),
-                      `已设为每 ${nextHours} 小时自动更新`,
-                    )
-                  }}
-                  style={{ height: 27, fontSize: 11.5, padding: '0 22px 0 8px' }}
-                >
-                  {(AUTO_UPDATE_PRESETS.includes(provider.updateHours as (typeof AUTO_UPDATE_PRESETS)[number])
-                    ? AUTO_UPDATE_PRESETS
-                    : [...AUTO_UPDATE_PRESETS, provider.updateHours].sort((a, b) => a - b)
-                  ).map((h) => (
-                    <option key={h} value={h}>
-                      每 {h}h
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-            </div>
+            <Select
+              small
+              disabled={busy}
+              aria-label={`${provider.name} 自动更新周期`}
+              value={provider.updateHours}
+              onChange={(event) => {
+                const nextHours = Number(event.target.value) || 0
+                void onAct(
+                  provider.id,
+                  () => api.patchProvider(provider.id, { updateHours: nextHours }),
+                  nextHours > 0 ? `已设为每 ${nextHours} 小时自动更新` : '已关闭自动更新',
+                )
+              }}
+            >
+              <option value={0}>手动更新</option>
+              {updateHourOptions.map((h) => (
+                <option key={h} value={h}>
+                  每 {h}h 更新
+                </option>
+              ))}
+            </Select>
           ) : null}
+
           {proxyRoutes.length > 0 ? (
-            <select
-              className="v-select"
+            <Select
+              small
               disabled={busy}
               title="设置链式代理（前置中转路由组），用于机场中转落地"
               value={provider.dialerProxy ?? ''}
@@ -766,7 +811,7 @@ function ProviderCard({
                   next ? '已更新前置中转设置' : '已取消链式代理',
                 )
               }}
-              style={{ height: 27, fontSize: 11.5, padding: '0 24px 0 8px' }}
+              style={{ maxWidth: 138 }}
             >
               <option value="">出站：直连</option>
               {proxyRoutes.map((route) => (
@@ -774,25 +819,76 @@ function ProviderCard({
                   中转：{route.name}
                 </option>
               ))}
-            </select>
-          ) : null}
-          {provider.hasImportedRouting ? (
-            <Button
-              small
-              disabled={busy}
-              title="使用该订阅自带的分流规则替换当前路由配置"
-              onClick={onRequestImported}
-            >
-              <Route size={12} />
-              使用自带路由
-            </Button>
+            </Select>
           ) : null}
         </div>
-        <Button small variant="danger" disabled={busy} onClick={onRequestDelete}>
-          <Trash2 size={12} />
-          删除
-        </Button>
+
+        <button
+          ref={menuBtnRef}
+          type="button"
+          title="更多操作"
+          aria-haspopup="menu"
+          aria-expanded={Boolean(menuPos)}
+          disabled={busy}
+          onClick={toggleMenu}
+          className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+          style={{ width: 28, height: 28, flex: 'none' }}
+        >
+          <MoreHorizontal size={14} />
+        </button>
       </div>
+
+      {menuPos ? (
+        <div
+          ref={menuRef}
+          role="menu"
+          className="v-popover-menu"
+          style={{ top: menuPos.top, left: menuPos.left, minWidth: 164 }}
+        >
+          {provider.url ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="v-context-item"
+              onClick={() => {
+                setMenuPos(null)
+                void copyUrl()
+              }}
+            >
+              <Copy size={13} />
+              复制订阅链接
+            </button>
+          ) : null}
+          {provider.hasImportedRouting ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="v-context-item"
+              onClick={() => {
+                setMenuPos(null)
+                onRequestImported()
+              }}
+            >
+              <Route size={13} />
+              使用自带路由
+            </button>
+          ) : null}
+          {hasSecondaryItems ? <div style={{ height: 1, background: 'var(--border)', margin: '4px 6px' }} /> : null}
+          <button
+            type="button"
+            role="menuitem"
+            className="v-context-item"
+            style={{ color: 'var(--danger)' }}
+            onClick={() => {
+              setMenuPos(null)
+              onRequestDelete()
+            }}
+          >
+            <Trash2 size={13} />
+            删除订阅源
+          </button>
+        </div>
+      ) : null}
     </div>
   )
 }

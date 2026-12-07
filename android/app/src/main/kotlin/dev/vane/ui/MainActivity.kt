@@ -29,11 +29,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -62,8 +62,9 @@ import dev.vane.state.VaneTab
 import dev.vane.state.VaneUiState
 import dev.vane.state.VaneViewModel
 import dev.vane.ui.screens.ActivityScreen
-import dev.vane.ui.screens.OverviewScreen
+import dev.vane.ui.screens.DashboardScreen
 import dev.vane.ui.screens.ProvidersScreen
+import dev.vane.ui.screens.ProxiesScreen
 import dev.vane.ui.screens.RoutesScreen
 import dev.vane.ui.screens.SettingsScreen
 import dev.vane.ui.theme.FoldLayoutMode
@@ -188,7 +189,8 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun tabIcon(tab: VaneTab): ImageVector = when (tab) {
-    VaneTab.Overview -> VaneIcons.Overview
+    VaneTab.Dashboard -> VaneIcons.Overview
+    VaneTab.Proxies -> VaneIcons.Globe
     VaneTab.Routes -> VaneIcons.Routes
     VaneTab.Providers -> VaneIcons.Providers
     VaneTab.Activity -> VaneIcons.Activity
@@ -208,8 +210,8 @@ private fun VaneRoot(
         when (alert.action) {
             "open_providers" -> viewModel.selectTab(VaneTab.Providers)
             "pick_node" -> {
-                if (alert.groupId.isNotEmpty()) viewModel.openRoute(alert.groupId)
-                else viewModel.selectTab(VaneTab.Routes)
+                if (alert.groupId.isNotEmpty()) viewModel.openProxyGroup(alert.groupId)
+                else viewModel.selectTab(VaneTab.Proxies)
             }
             "restart_engine" -> {
                 if (state.tunnelActive) viewModel.rebuildTunnel() else onRequestStart()
@@ -221,8 +223,7 @@ private fun VaneRoot(
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
-            .background(colors.bg)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .background(colors.bg),
     ) {
         val mode = foldLayoutMode(maxWidth, maxHeight)
         val compact = mode == FoldLayoutMode.CompactPortrait
@@ -265,7 +266,7 @@ private fun VaneRoot(
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     TopBar(state = state, tickFlow = tickFlow, compact = false)
                     Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
-                    Box(Modifier.weight(1f)) {
+                    Box(Modifier.weight(1f).navigationBarsPadding()) {
                         Page(
                             state = state,
                             tickFlow = tickFlow,
@@ -293,7 +294,7 @@ private fun Page(
     onHandleAlert: (Alert) -> Unit,
 ) {
     when (state.tab) {
-        VaneTab.Overview -> OverviewScreen(
+        VaneTab.Dashboard -> DashboardScreen(
             state = state,
             tickFlow = tickFlow,
             layoutMode = layoutMode,
@@ -301,6 +302,14 @@ private fun Page(
                 if (state.tunnelActive) viewModel.stopTunnel() else onRequestStart()
             },
             onSetMode = viewModel::setMode,
+            onOpenProxyGroup = viewModel::openProxyGroup,
+            onSelectTab = viewModel::selectTab,
+            onHandleAlert = onHandleAlert,
+        )
+        VaneTab.Proxies -> ProxiesScreen(
+            state = state,
+            tickFlow = tickFlow,
+            layoutMode = layoutMode,
             onSelectNode = viewModel::selectNode,
             onSetPolicy = viewModel::setPolicy,
             onSetLock = viewModel::setLock,
@@ -310,23 +319,23 @@ private fun Page(
             onProbeBandwidthNode = viewModel::probeBandwidthNode,
             onProbeBandwidthGroup = viewModel::probeBandwidthGroup,
             onCancelBandwidthProbe = viewModel::cancelBandwidthProbe,
+            onSetGroupExpanded = viewModel::setProxyGroupExpanded,
+            onSetAllGroupsExpanded = viewModel::setAllProxyGroupsExpanded,
+            onConsumeFocus = viewModel::consumeFocusProxyGroup,
             onOpenRoute = viewModel::openRoute,
             onSelectTab = viewModel::selectTab,
-            onHandleAlert = onHandleAlert,
+            onCopied = { viewModel.toast("已复制：$it") },
         )
         VaneTab.Routes -> RoutesScreen(
             state = state,
             tickFlow = tickFlow,
             layoutMode = layoutMode,
             onOpen = viewModel::selectRoute,
+            onOpenProxyGroup = viewModel::openProxyGroup,
             onReorder = viewModel::reorderRoutes,
-            onSelectNode = viewModel::selectNode,
             onSetPolicy = viewModel::setPolicy,
             onSetLock = viewModel::setLock,
             onSetRejectDrop = viewModel::setRejectDrop,
-            onProbeSpeed = viewModel::probeSpeed,
-            onProbeExit = viewModel::probeExit,
-            onProbeExitBatch = viewModel::probeExitBatch,
             onAddRule = viewModel::addRule,
             onSetRuleDrop = viewModel::setRuleDrop,
             onDeleteRule = viewModel::deleteRule,
@@ -400,54 +409,60 @@ private fun TopBar(
     compact: Boolean,
 ) {
     val colors = LocalVaneColors.current
-    Row(
+    Box(
         Modifier
             .fillMaxWidth()
-            .height(if (compact) 44.dp else 46.dp)
             .background(colors.surface)
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .statusBarsPadding()
+            .height(44.dp),
     ) {
-        if (compact) {
-            VaneLogo(size = 22.dp)
-            Spacer(Modifier.width(8.dp))
-            Text(
-                "Vane",
-                style = VaneBody.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.3.sp),
-                color = colors.text,
-            )
-            Spacer(Modifier.width(8.dp))
-        } else {
-            Text(
-                state.tab.label,
-                style = VaneBody.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.text,
-            )
-            Spacer(Modifier.width(10.dp))
-        }
-
         Row(
             Modifier
-                .background(colors.raised, RoundedCornerShape(999.dp))
-                .border(1.dp, colors.border, RoundedCornerShape(999.dp))
-                .padding(horizontal = 8.dp, vertical = 3.dp),
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(state.snapshot.health, size = 6.dp)
-            Spacer(Modifier.width(5.dp))
-            Text(healthLabel(state.snapshot.health), style = VaneCaption, color = colors.textMuted)
-        }
+            if (compact) {
+                VaneLogo(size = 20.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (state.tab == VaneTab.Dashboard) "Vane" else state.tab.label,
+                    style = VaneBody.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.2.sp),
+                    color = colors.text,
+                )
+                Spacer(Modifier.width(8.dp))
+            } else {
+                Text(
+                    state.tab.label,
+                    style = VaneBody.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.text,
+                )
+                Spacer(Modifier.width(10.dp))
+            }
 
-        Spacer(Modifier.weight(1f))
+            Row(
+                Modifier
+                    .background(colors.raised, RoundedCornerShape(999.dp))
+                    .border(1.dp, colors.border, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot(state.snapshot.health, size = 6.dp)
+                Spacer(Modifier.width(5.dp))
+                Text(healthLabel(state.snapshot.health), style = VaneCaption, color = colors.textMuted)
+            }
 
-        if (state.tunnelActive && (!compact || (state.coreReady && state.busy == null))) {
-            TopBarRateReadout(tickFlow)
-            Spacer(Modifier.width(8.dp))
-        }
-        if (!state.coreReady) {
-            VaneBadge("核心未就绪", colors.warn, colors.warnSoft)
-        } else if (state.busy != null) {
-            VaneBadge(state.busy.orEmpty(), colors.accent, colors.accentSoft)
+            Spacer(Modifier.weight(1f))
+
+            if (state.tunnelActive && state.tab != VaneTab.Dashboard && (!compact || (state.coreReady && state.busy == null))) {
+                TopBarRateReadout(tickFlow)
+                Spacer(Modifier.width(8.dp))
+            }
+            if (!state.coreReady) {
+                VaneBadge("核心未就绪", colors.warn, colors.warnSoft)
+            } else if (state.busy != null) {
+                VaneBadge(state.busy.orEmpty(), colors.accent, colors.accentSoft)
+            }
         }
     }
 }
@@ -480,14 +495,16 @@ private fun TabRail(
     val colors = LocalVaneColors.current
     Column(
         Modifier
-            .width(if (tight) 74.dp else 72.dp)
+            .width(74.dp)
             .fillMaxHeight()
             .background(colors.sidebar)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .padding(vertical = 10.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(if (tight) 3.dp else 5.dp),
+        verticalArrangement = Arrangement.spacedBy(if (tight) 2.dp else 4.dp),
     ) {
-        VaneLogo(size = 28.dp)
+        VaneLogo(size = 26.dp)
         Spacer(Modifier.height(4.dp))
 
         VaneTab.entries.forEach { tab ->
@@ -499,7 +516,7 @@ private fun TabRail(
                     .clip(shape)
                     .background(if (active) colors.accentSoft else Color.Transparent, shape)
                     .clickable { onSelect(tab) }
-                    .padding(vertical = if (tight) 7.dp else 9.dp),
+                    .padding(vertical = if (tight) 6.dp else 8.dp),
             ) {
                 Column(
                     Modifier.fillMaxWidth(),
@@ -543,7 +560,7 @@ private fun TabRail(
         val powerShape = RoundedCornerShape(10.dp)
         Box(
             Modifier
-                .size(42.dp)
+                .size(40.dp)
                 .clip(powerShape)
                 .background(if (up) colors.ok else colors.raised, powerShape)
                 .border(1.dp, if (up) colors.ok else colors.border, powerShape)
@@ -584,9 +601,10 @@ private fun TabBar(
     Row(
         Modifier
             .fillMaxWidth()
-            .height(58.dp)
             .background(colors.surface)
-            .padding(vertical = 5.dp, horizontal = 6.dp),
+            .navigationBarsPadding()
+            .height(58.dp)
+            .padding(vertical = 5.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         VaneTab.entries.forEach { tab ->
@@ -624,11 +642,12 @@ private fun TabBar(
                 Text(
                     tab.label,
                     style = VaneCaption.copy(
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                     ),
                     color = if (active) colors.accent else colors.textMuted,
                     maxLines = 1,
+                    softWrap = false,
                 )
             }
         }

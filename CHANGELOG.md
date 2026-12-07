@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.0] - 2026-12-07
+
+### Unified Scheme A UI/UX & Architecture B (Desktop + Android)
+- **Visual Language**: Unified Windows Desktop and Android (Xiaomi 18 Fold 3 postures) on Scheme A (OrbStack / Linear paper-white & polar charcoal surfaces, restrained emerald `#059669` / `#10B981` accent, crisp even-height controls, tabular numerals, and clean light-mode contrast).
+- **Architecture B Navigation**: Split dedicated **Dashboard** (`仪表盘`) and **Proxies** (`节点`) workspaces across both platforms (6-tab navigation: Dashboard, Proxies, Routes, Providers, Activity, Settings).
+- **Proxies Overhaul**: Implemented vertically stacked collapsible route group accordions (Layout B) with ultra-minimal single-line node cards (Option C), responsive 1/2/3-column layouts on Android, and long-press/hover inspection.
+- **Craft & Alignment Polish**: Fixed Edge-to-Edge system bar continuity on Android, replaced bulky inputs with flat `38dp` `VaneTextField` / `VaneSwitch`, unified 2-line equal-height route cards with centered enlarged latency in portrait mode, masked subscription token URLs to host-only with single-line card footers, cleaned internal node hashes from connection chains, and fixed export-lock status messaging.
+- **Built-in Rule Catalog**: Added built-in `Telegram` (domain + GeoIP), `Steam`, `Apple`, and `Microsoft` rule services with pinned `.mrs` offline assets synced across Windows and Android.
+
 ## [0.3.2] - 2026-12-06
 
 ### Subscription Auto-Update

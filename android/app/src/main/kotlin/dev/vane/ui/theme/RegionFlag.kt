@@ -132,6 +132,7 @@ fun cleanNodeDisplayName(name: String): String {
         i += count
     }
     return sb.toString()
+        .replace(Regex("\\s+·\\s+[0-9a-f]{4,8}$", RegexOption.IGNORE_CASE), "")
         .replace(Regex("^[\\s|·\\-–—/]+"), "")
         .replace(Regex("\\s{2,}"), " ")
         .trim()

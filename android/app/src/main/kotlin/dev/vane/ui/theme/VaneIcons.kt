@@ -419,4 +419,75 @@ object VaneIcons {
             moveTo(3f, 3f); lineTo(21f, 21f)
         }
     }
+
+    val ChevronDown: ImageVector by lazy {
+        strokeIcon("ChevronDown") {
+            moveTo(6f, 9f); lineTo(12f, 15f); lineTo(18f, 9f)
+        }
+    }
+
+    val MoreHorizontal: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "MoreHorizontal",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).path(
+            fill = SolidColor(Color.Black),
+            stroke = null,
+        ) {
+            listOf(5f, 12f, 19f).forEach { cx ->
+                moveTo(cx + 1.6f, 12f)
+                arcTo(1.6f, 1.6f, 0f, isMoreThanHalf = true, isPositiveArc = true, cx - 1.6f, 12f)
+                arcTo(1.6f, 1.6f, 0f, isMoreThanHalf = true, isPositiveArc = true, cx + 1.6f, 12f)
+                close()
+            }
+        }.build()
+    }
+
+    val Ban: ImageVector by lazy {
+        strokeIcon("Ban") {
+            moveTo(12f, 22f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 2f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 22f)
+            moveTo(4.93f, 4.93f); lineTo(19.07f, 19.07f)
+        }
+    }
+
+    val ArrowUpRight: ImageVector by lazy {
+        strokeIcon("ArrowUpRight") {
+            moveTo(7f, 17f); lineTo(17f, 7f)
+            moveTo(7f, 7f); lineTo(17f, 7f); lineTo(17f, 17f)
+        }
+    }
+
+    val ArrowDownUp: ImageVector by lazy {
+        strokeIcon("ArrowDownUp") {
+            moveTo(3f, 16f); lineTo(7f, 20f); lineTo(11f, 16f)
+            moveTo(7f, 20f); lineTo(7f, 4f)
+            moveTo(21f, 8f); lineTo(17f, 4f); lineTo(13f, 8f)
+            moveTo(17f, 4f); lineTo(17f, 20f)
+        }
+    }
+
+    val Crosshair: ImageVector by lazy {
+        strokeIcon("Crosshair") {
+            moveTo(12f, 22f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 2f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 22f)
+            moveTo(22f, 12f); lineTo(18f, 12f)
+            moveTo(6f, 12f); lineTo(2f, 12f)
+            moveTo(12f, 6f); lineTo(12f, 2f)
+            moveTo(12f, 22f); lineTo(12f, 18f)
+        }
+    }
+
+    val CheckCircle: ImageVector by lazy {
+        strokeIcon("CheckCircle") {
+            moveTo(22f, 11.08f); lineTo(22f, 12f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 16.07f, 2.86f)
+            moveTo(22f, 4f); lineTo(12f, 14.01f); lineTo(9f, 11.01f)
+        }
+    }
 }

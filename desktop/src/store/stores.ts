@@ -154,7 +154,7 @@ export const useTickStore = create<TickState>((set) => ({
   reset: () => set({ counters: null, speedRing: [], routeNodes: {}, lastTickAt: 0 }),
 }))
 
-export type Tab = 'overview' | 'activity' | 'providers' | 'routes' | 'settings'
+export type Tab = 'dashboard' | 'proxies' | 'routes' | 'providers' | 'activity' | 'settings'
 
 export interface ToastAction {
   label: string
@@ -174,8 +174,10 @@ interface UIState {
   theme: 'light' | 'dark'
   /** False while the window is hidden in the tray. */
   visible: boolean
-  /** Optional route group id to focus when navigating to Overview. */
+  /** Optional route group id to focus when navigating to Proxies. */
   focusRouteId: string | null
+  /** Persisted expanded/collapsed state of collapsible route group accordions on Proxies page. */
+  expandedProxyGroups: Record<string, boolean>
   /** Optional route group id to pre-select when navigating to RoutesPage. */
   selectedRouteId: string | null
   /** Whether the global Raycast-style command palette (Ctrl+K) is open. */
@@ -190,6 +192,8 @@ interface UIState {
   setTheme: (theme: 'light' | 'dark') => void
   setVisible: (visible: boolean) => void
   setFocusRouteId: (id: string | null) => void
+  setProxyGroupExpanded: (id: string, open: boolean) => void
+  setAllProxyGroupsExpanded: (ids: string[], open: boolean) => void
   setSelectedRouteId: (id: string | null) => void
   setCommandOpen: (open: boolean) => void
   recordExitProbe: (result: ExitProbeResult) => void
@@ -199,11 +203,12 @@ interface UIState {
 }
 
 export const useUIStore = create<UIState>((set) => ({
-  tab: 'overview',
+  tab: 'dashboard',
   themePreference: 'system',
   theme: 'dark',
   visible: true,
   focusRouteId: null,
+  expandedProxyGroups: {},
   selectedRouteId: null,
   commandOpen: false,
   exitProbes: {},
@@ -214,6 +219,16 @@ export const useUIStore = create<UIState>((set) => ({
   setTheme: (theme) => set({ theme }),
   setVisible: (visible) => set({ visible }),
   setFocusRouteId: (focusRouteId) => set({ focusRouteId }),
+  setProxyGroupExpanded: (id, open) =>
+    set((state) => ({
+      expandedProxyGroups: { ...state.expandedProxyGroups, [id]: open },
+    })),
+  setAllProxyGroupsExpanded: (ids, open) =>
+    set((state) => {
+      const next = { ...state.expandedProxyGroups }
+      for (const id of ids) next[id] = open
+      return { expandedProxyGroups: next }
+    }),
   setSelectedRouteId: (selectedRouteId) => set({ selectedRouteId }),
   setCommandOpen: (commandOpen) => set({ commandOpen }),
   recordExitProbe: (result) =>

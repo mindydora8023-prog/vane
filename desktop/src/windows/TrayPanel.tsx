@@ -1,9 +1,11 @@
 /**
- * The tray popover: 360x500 logical box anchored above the tray icon.
+ * Slim 1-second tray popover: 360x500 logical box anchored above the tray icon.
  *
- * Mirrors the main window's polar-night / crisp paper-white aesthetic with:
- * takeover toggle + System Proxy <-> TUN quick switch + mode + live metrics +
- * route group pills + vector-flagged node selector.
+ * Three focused zones:
+ *  1. Header: status dot + status + clickable method tag (TUN / 系统代理) + emerald switch,
+ *     with Rule / Global / Direct segmented control directly beneath.
+ *  2. Body: route group pill strip + quick test/search + compact Auto/Fallback + single-row nodes.
+ *  3. Footer: compact live down/up rate on left, "主窗口" & "退出" ghost actions on right.
  */
 
 import { useEffect, useMemo, useState } from 'react'
@@ -33,9 +35,7 @@ import {
   StatusDot,
   Switch,
   ToastBanner,
-  formatBytes,
   formatRate,
-  healthLabel,
 } from '../components/primitives'
 
 const MODES: { value: ProxyMode; label: string }[] = [
@@ -44,17 +44,12 @@ const MODES: { value: ProxyMode; label: string }[] = [
   { value: 'direct', label: '直连' },
 ]
 
-const METHODS: { value: TakeoverMethod; label: string }[] = [
-  { value: 'system-proxy', label: '系统代理' },
-  { value: 'tun', label: 'TUN' },
-]
-
 function callingShell(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-/** Leaf tick subscriber inside the tray popover. */
-function TrayLiveMetrics() {
+/** Leaf tick subscriber inside the tray popover footer. */
+function TrayLiveRate() {
   const down = useTickStore((state) => {
     const last = state.speedRing[state.speedRing.length - 1]
     return last?.downBps ?? 0
@@ -63,42 +58,27 @@ function TrayLiveMetrics() {
     const last = state.speedRing[state.speedRing.length - 1]
     return last?.upBps ?? 0
   })
-  const counters = useTickStore((state) => state.counters)
 
   return (
     <div
+      className="tnum"
       style={{
-        display: 'grid',
-        gridTemplateColumns: '1fr 1fr 1fr',
-        borderBottom: '1px solid var(--border)',
-        background: 'var(--surface)',
-        flex: 'none',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        fontSize: 11,
+        color: 'var(--text-muted)',
+        minWidth: 0,
       }}
     >
-      {[
-        { label: '下载', value: formatRate(down), icon: <ArrowDown size={10} style={{ color: 'var(--accent)' }} /> },
-        { label: '上传', value: formatRate(up), icon: <ArrowUp size={10} style={{ color: 'var(--ok)' }} /> },
-        { label: '今日已用', value: formatBytes(counters?.downToday ?? 0), icon: null },
-      ].map((cell, index) => (
-        <div
-          key={cell.label}
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 2,
-            padding: '7px 10px',
-            borderRight: index < 2 ? '1px solid var(--border)' : undefined,
-          }}
-        >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10, color: 'var(--text-faint)' }}>
-            {cell.icon}
-            {cell.label}
-          </span>
-          <span className="tnum" style={{ fontSize: 12, fontWeight: 600 }}>
-            {cell.value}
-          </span>
-        </div>
-      ))}
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap' }}>
+        <ArrowDown size={11} style={{ color: 'var(--ok)', flex: 'none' }} />
+        {formatRate(down)}
+      </span>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap' }}>
+        <ArrowUp size={11} style={{ color: 'var(--info)', flex: 'none' }} />
+        {formatRate(up)}
+      </span>
     </div>
   )
 }
@@ -106,6 +86,7 @@ function TrayLiveMetrics() {
 export function TrayPanel() {
   const snapshot = useSnapshotStore((state) => state.snapshot)
   const connected = useSnapshotStore((state) => state.connected)
+  const exitProbes = useUIStore((state) => state.exitProbes)
   const toast = useUIStore((state) => state.toast)
   const clearToast = useUIStore((state) => state.clearToast)
   const showToast = useUIStore((state) => state.showToast)
@@ -214,6 +195,16 @@ export function TrayPanel() {
   }
 
   const { takeover, mode, health } = snapshot
+  const nextMethod: TakeoverMethod = takeover.method === 'tun' ? 'system-proxy' : 'tun'
+  const statusLabel = !connected
+    ? '核心中断'
+    : !takeover.enabled
+      ? '未接管'
+      : health === 'error'
+        ? '运行异常'
+        : health === 'degraded'
+          ? '状态降级'
+          : '已接管'
 
   return (
     <div
@@ -232,83 +223,71 @@ export function TrayPanel() {
         overflow: 'hidden',
       }}
     >
-      {/* Header: Health + Takeover Switch */}
-      <div
-        style={{
-          flex: 'none',
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          padding: '10px 12px',
-          borderBottom: '1px solid var(--border)',
-          background: 'var(--surface)',
-        }}
-      >
-        <StatusDot health={connected ? health : 'degraded'} size={8} pulse={connected} />
-        <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-          <span style={{ fontSize: 13, fontWeight: 650, lineHeight: 1.2, color: connected ? undefined : 'var(--warn)' }}>
-            {connected ? healthLabel(health) : '核心连接中断'}
-          </span>
-          <span className="tnum" style={{ fontSize: 10.5, color: 'var(--text-faint)' }}>
-            {!connected
-              ? '正在重连…'
-              : `:${takeover.mixedPort} · ${takeover.method === 'tun' ? 'TUN 虚拟网卡' : '系统代理'}`}
-          </span>
-        </div>
-        {takeover.noSystemProxy ? (
-          <Pill colour="var(--warn)" icon={<ShieldAlert size={10} />} title="安全调试：不改本机系统代理">
-            调试
-          </Pill>
-        ) : null}
-        <span style={{ flex: '1 1 auto' }} />
-        <Switch
-          tone="ok"
-          checked={takeover.enabled}
-          disabled={busyKeys.has('takeover')}
-          ariaLabel="切换流量接管"
-          onChange={(next) =>
-            void act('takeover', () => api.setTakeover(next, takeover.method))
-          }
-        />
-      </div>
-
-      <TrayLiveMetrics />
-
-      {/* Method + Mode Switchers */}
+      {/* Zone 1: Clean Header (Status + Method Pill + Switch) + Mode Control */}
       <div
         style={{
           flex: 'none',
           display: 'flex',
           flexDirection: 'column',
-          gap: 6,
-          padding: '8px 10px',
+          gap: 9,
+          padding: '10px 12px',
           borderBottom: '1px solid var(--border)',
           background: 'var(--surface)',
         }}
       >
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.35fr', gap: 6 }}>
-          <SegmentedControl
-            fullWidth
-            small
-            value={takeover.method}
-            options={METHODS}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <StatusDot health={connected ? health : 'degraded'} size={7} pulse={connected && takeover.enabled} />
+          <span
+            style={{
+              fontSize: 12.5,
+              fontWeight: 650,
+              color: connected ? 'var(--text)' : 'var(--warn)',
+            }}
+          >
+            {statusLabel}
+          </span>
+          <button
+            type="button"
             disabled={busyKeys.has('method')}
-            onChange={(next) =>
-              void act('method', () => api.setTakeover(takeover.enabled, next))
+            onClick={() =>
+              void act(
+                'method',
+                () => api.setTakeover(takeover.enabled, nextMethod),
+                nextMethod === 'tun' ? '已切换为 TUN' : '已切换为系统代理',
+              )
             }
-          />
-          <SegmentedControl
-            fullWidth
-            small
-            value={mode}
-            options={MODES}
-            disabled={[...busyKeys].some((k) => k.startsWith('mode:'))}
-            onChange={(next) => void act(`mode:${next}`, () => api.setMode(next))}
+            title={`点击切换为${nextMethod === 'tun' ? ' TUN 虚拟网卡' : '系统代理'}`}
+            className="v-btn v-btn-sm v-btn-default"
+            style={{ height: 22, padding: '0 7px', fontSize: 10.5, borderRadius: 6 }}
+          >
+            <span className="v-text-cap">{takeover.method === 'tun' ? 'TUN' : '系统代理'}</span>
+          </button>
+          {takeover.noSystemProxy ? (
+            <Pill colour="var(--warn)" icon={<ShieldAlert size={10} />} title="安全调试：不改本机系统代理">
+              调试
+            </Pill>
+          ) : null}
+          <span style={{ flex: '1 1 auto' }} />
+          <Switch
+            tone="ok"
+            checked={takeover.enabled}
+            disabled={busyKeys.has('takeover')}
+            ariaLabel="切换流量接管"
+            onChange={(next) => void act('takeover', () => api.setTakeover(next, takeover.method))}
           />
         </div>
+
+        <SegmentedControl
+          fullWidth
+          small
+          value={mode}
+          options={MODES}
+          disabled={[...busyKeys].some((k) => k.startsWith('mode:'))}
+          onChange={(next) => void act(`mode:${next}`, () => api.setMode(next))}
+        />
       </div>
 
-      {/* Route Group Switcher + Node List */}
+      {/* Zone 2: Route Group Strip + Ultra-Minimal Node List */}
       <div style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         {group ? (
           <>
@@ -346,7 +325,7 @@ export function TrayPanel() {
                       className={`v-route-pill ${active ? 'v-route-pill-active' : ''}`}
                       style={{ height: 24, padding: '0 9px', fontSize: 11 }}
                     >
-                      {r.name}
+                      <span className="v-text-cap">{r.name}</span>
                     </button>
                   )
                 })}
@@ -393,7 +372,7 @@ export function TrayPanel() {
                   display: 'grid',
                   gridTemplateColumns: '1fr 1fr',
                   gap: 6,
-                  padding: '7px 10px',
+                  padding: '6px 10px',
                   borderBottom: '1px solid var(--border)',
                 }}
               >
@@ -414,12 +393,12 @@ export function TrayPanel() {
                         alignItems: 'center',
                         justifyContent: 'center',
                         gap: 5,
-                        padding: '5px 8px',
+                        padding: '4px 8px',
                         borderRadius: 7,
-                        fontSize: 11.5,
+                        fontSize: 11,
                         fontWeight: active ? 600 : 500,
                         color: active ? 'var(--accent)' : 'var(--text-muted)',
-                        border: `1px solid ${active ? 'color-mix(in srgb, var(--accent) 40%, transparent)' : 'var(--border)'}`,
+                        border: `1px solid ${active ? 'color-mix(in srgb, var(--accent) 36%, transparent)' : 'var(--border)'}`,
                         cursor: 'pointer',
                       }}
                     >
@@ -432,7 +411,14 @@ export function TrayPanel() {
 
               {filteredNodes.map((node) => {
                 const active = group.currentNode === node.name || node.selected
-                const code = resolveCountryCode(node)
+                const cached = exitProbes[node.name]
+                const country = (cached?.country ?? node.exitCountry ?? '').toUpperCase()
+                const verified = cached?.source === 'probe' || node.exitSource === 'probe'
+                const guess = resolveCountryCode({ name: node.name })
+                const code = resolveCountryCode({ name: node.name, exitCountry: country })
+                const isCn = verified && country === 'CN'
+                const isSpoof = Boolean(verified && guess && country && guess !== country)
+
                 return (
                   <button
                     key={node.name}
@@ -446,34 +432,46 @@ export function TrayPanel() {
                       justifyContent: 'space-between',
                       gap: 8,
                       width: '100%',
-                      padding: '7px 11px',
+                      padding: '8px 12px',
                       textAlign: 'left',
                       border: 'none',
                       borderBottom: '1px solid var(--border)',
-                      boxShadow: active ? 'inset 3px 0 0 var(--ok)' : undefined,
-                      background: active ? 'color-mix(in srgb, var(--ok) 9%, transparent)' : undefined,
+                      boxShadow: active ? 'inset 2.5px 0 0 var(--ok)' : undefined,
+                      background: active ? 'color-mix(in srgb, var(--ok) 8%, transparent)' : undefined,
                       cursor: 'pointer',
-                      opacity: node.failed && !active ? 0.56 : 1,
+                      opacity: node.failed && !active ? 0.54 : 1,
                     }}
                   >
                     <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                      <RegionFlag code={code} size={18} />
+                      <RegionFlag code={code} size={17} />
                       <span
                         title={node.name}
+                        className="v-text-cap-ellipsis"
                         style={{
                           fontSize: 12,
                           fontWeight: active ? 600 : 450,
+                          lineHeight: 1.2,
                           color: active ? 'var(--text)' : node.failed ? 'var(--text-faint)' : 'var(--text)',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
                         }}
                       >
                         {cleanNodeDisplayName(node.name)}
                       </span>
                       {active ? <Check size={12} strokeWidth={2.5} style={{ color: 'var(--ok)', flex: 'none' }} /> : null}
                     </span>
-                    <DelayBadge delay={node.delay} failed={node.failed} refused={node.refused} httpStatus={node.httpStatus} />
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                      {isCn || isSpoof ? (
+                        <span
+                          title={isCn ? '实测出口位于中国大陆 (CN)' : `节点名称标称 ${guess}，实测 ${country}`}
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: isCn ? 'var(--danger)' : 'var(--warn)',
+                          }}
+                        />
+                      ) : null}
+                      <DelayBadge delay={node.delay} failed={node.failed} refused={node.refused} httpStatus={node.httpStatus} />
+                    </span>
                   </button>
                 )
               })}
@@ -492,27 +490,30 @@ export function TrayPanel() {
         )}
       </div>
 
-      {/* Footer */}
+      {/* Zone 3: Minimal Footer (Live Speed + Main Window / Quit) */}
       <div
         style={{
           flex: 'none',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          gap: 6,
+          gap: 8,
           padding: '8px 11px',
           borderTop: '1px solid var(--border)',
           background: 'var(--surface)',
         }}
       >
-        <Button small onClick={openMain} disabled={!callingShell()} title={callingShell() ? undefined : '仅在桌面应用中可用'}>
-          <ExternalLink size={12} />
-          打开主窗口
-        </Button>
-        <Button small variant="ghost" onClick={quit} disabled={!callingShell()} title={callingShell() ? undefined : '仅在桌面应用中可用'}>
-          <LogOut size={12} />
-          退出
-        </Button>
+        <TrayLiveRate />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 2, flex: 'none' }}>
+          <Button small variant="ghost" onClick={openMain} disabled={!callingShell()} title={callingShell() ? undefined : '仅在桌面应用中可用'}>
+            <ExternalLink size={12} />
+            主窗口
+          </Button>
+          <Button small variant="ghost" onClick={quit} disabled={!callingShell()} title={callingShell() ? undefined : '仅在桌面应用中可用'}>
+            <LogOut size={12} />
+            退出
+          </Button>
+        </div>
       </div>
       <ToastBanner compact toast={toast} onClear={clearToast} />
     </div>

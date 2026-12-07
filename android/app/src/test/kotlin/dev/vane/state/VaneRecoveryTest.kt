@@ -54,7 +54,7 @@ class VaneRecoveryTest {
         )
         assertFalse(
             "another page must not trigger the scan",
-            shouldRescanAppsOnResume(VaneTab.Overview, installedAppsEmpty = true, loading = false),
+            shouldRescanAppsOnResume(VaneTab.Dashboard, installedAppsEmpty = true, loading = false),
         )
         assertFalse(
             "a loaded list must not be rescanned on every resume",

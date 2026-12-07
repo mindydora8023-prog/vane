@@ -275,9 +275,10 @@ export function SettingsPage() {
                 }
               >
                 <AffixedInput
+                  small
                   prefix="127.0.0.1:"
                   containerStyle={{ width: 162 }}
-                  inputClassName="tnum"
+                  inputClassName="mono"
                   error={Boolean(portError)}
                   value={draftPort}
                   onChange={(event) => setDraftPort(event.target.value.replace(/[^0-9]/g, ''))}
@@ -424,11 +425,15 @@ export function SettingsPage() {
                       type="button"
                       disabled={!inTauri() || busy === 'hotkeys'}
                       onClick={() => setRecordingKey(rec ? null : item.key)}
-                      className={`v-btn v-btn-sm mono ${rec ? 'v-btn-primary' : 'v-btn-default'}`}
-                      style={{ minWidth: 146, justifyContent: 'center' }}
+                      className={`v-btn v-btn-sm ${val && !rec ? 'mono' : ''} ${rec ? 'v-btn-primary' : 'v-btn-default'}`}
+                      style={{
+                        minWidth: 146,
+                        justifyContent: 'center',
+                        color: !val && !rec ? 'var(--text-muted)' : undefined,
+                      }}
                       title={rec ? '按下组合键（如 Ctrl+Alt+T），Esc 取消' : '点击录制全局快捷键'}
                     >
-                      {rec ? '请按下组合键…' : val || '未设置（点击录制）'}
+                      <span className="v-text-cap">{rec ? '请按下组合键…' : val || '未设置 · 点击录制'}</span>
                     </button>
                     {val ? (
                       <Button
@@ -844,6 +849,7 @@ function NumberSettingRow({
       }
     >
       <AffixedInput
+        small
         suffix={suffix}
         error={invalid}
         containerStyle={{ width: suffix ? 114 : 96 }}

@@ -68,9 +68,15 @@ function isIPAddress(host: string): boolean {
   return /^(\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':')
 }
 
-function matches(item: { host: string; destIp?: string; process?: string; routeGroup?: string; chains: string[]; rule: string; error?: string }, query: string): boolean {
+function matches(
+  item: { host: string; destIp?: string; process?: string; routeGroup?: string; chains: string[]; rule: string; error?: string },
+  query: string,
+  routeNameMap: Map<string, string>,
+): boolean {
   const trimmed = query.trim().toLowerCase()
   if (!trimmed) return true
+
+  const routeLabel = item.routeGroup ? (routeNameMap.get(item.routeGroup) ?? item.routeGroup) : ''
 
   const field = /^(app|route|host):(.*)$/.exec(trimmed)
   if (field) {
@@ -81,7 +87,11 @@ function matches(item: { host: string; destIp?: string; process?: string; routeG
       case 'app':
         return (item.process ?? '').toLowerCase().includes(needle)
       case 'route':
-        return (item.routeGroup ?? '').toLowerCase().includes(needle) || item.chains.join(' ').toLowerCase().includes(needle)
+        return (
+          (item.routeGroup ?? '').toLowerCase().includes(needle) ||
+          routeLabel.toLowerCase().includes(needle) ||
+          item.chains.join(' ').toLowerCase().includes(needle)
+        )
       case 'host':
         return item.host.toLowerCase().includes(needle) || (item.destIp ?? '').toLowerCase().includes(needle)
       default:
@@ -94,6 +104,7 @@ function matches(item: { host: string; destIp?: string; process?: string; routeG
     (item.destIp ?? '').toLowerCase().includes(trimmed) ||
     (item.process ?? '').toLowerCase().includes(trimmed) ||
     (item.routeGroup ?? '').toLowerCase().includes(trimmed) ||
+    routeLabel.toLowerCase().includes(trimmed) ||
     item.chains.join(' ').toLowerCase().includes(trimmed) ||
     item.rule.toLowerCase().includes(trimmed) ||
     (item.error ?? '').toLowerCase().includes(trimmed)
@@ -289,8 +300,17 @@ export function ActivityPage() {
     inspectorItem && (inspectorItem.active === false || (!liveMatch && subTab === 'connections')),
   )
 
+  const routeNameMap = useMemo(() => new Map(routes.map((r) => [r.id, r.name])), [routes])
+  const resolveRouteLabel = useCallback(
+    (routeGroup?: string, chains?: string[]) => {
+      if (routeGroup) return routeNameMap.get(routeGroup) ?? routeGroup
+      return chains?.slice(0, 2).join(' → ') || '—'
+    },
+    [routeNameMap],
+  )
+
   const filtered = useMemo(() => {
-    let list = connections.filter((item) => matches(item, query))
+    let list = connections.filter((item) => matches(item, query, routeNameMap))
     if (connFilter !== 'all') {
       list = list.filter((item) => classifyChain(item) === connFilter)
     }
@@ -302,17 +322,17 @@ export function ActivityPage() {
       list = [...list].sort((a, b) => a.host.localeCompare(b.host))
     }
     return list
-  }, [connections, query, connFilter, connSort])
+  }, [connections, query, connFilter, connSort, routeNameMap])
 
   const filteredHistory = useMemo(() => {
-    let list = history.filter((item) => matches(item, query))
+    let list = history.filter((item) => matches(item, query, routeNameMap))
     if (histFilter === 'error') {
       list = list.filter((item) => Boolean(item.error))
     } else if (histFilter !== 'all') {
       list = list.filter((item) => classifyChain(item) === histFilter)
     }
     return list
-  }, [history, query, histFilter])
+  }, [history, query, histFilter, routeNameMap])
 
   const filteredLogs = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -335,8 +355,8 @@ export function ActivityPage() {
       acc.count += 1
       acc.download += item.download
       acc.upload += item.upload
-      const routeName = item.routeGroup || item.chains[0]
-      if (routeName) acc.routes.add(routeName)
+      const routeName = resolveRouteLabel(item.routeGroup, item.chains)
+      if (routeName && routeName !== '—') acc.routes.add(routeName)
     }
     const ruleMap = new Map(appRules.map((r) => [r.process.toLowerCase(), r]))
     return Array.from(map.values())
@@ -349,7 +369,7 @@ export function ActivityPage() {
         existingRule: ruleMap.get(entry.process.toLowerCase()),
       }))
       .sort((a, b) => b.download + b.upload - (a.download + a.upload))
-  }, [filtered, appRules])
+  }, [filtered, appRules, resolveRouteLabel])
 
   const bindProcessRoute = async (process: string, groupId: string) => {
     if (!groupId || process === '未知进程') return
@@ -442,161 +462,7 @@ export function ActivityPage() {
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, height: '100%', minHeight: 0 }}>
-      {/* Top Toolbar */}
-      <div
-        className="v-surface"
-        style={{
-          padding: '10px 14px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: 10,
-          flexWrap: 'wrap',
-          flex: 'none',
-        }}
-      >
-        <SegmentedControl
-          value={subTab}
-          options={[
-            { value: 'connections', label: '活动连接', icon: <Activity size={13} /> },
-            { value: 'history', label: '最近历史', icon: <Clock size={13} /> },
-            { value: 'logs', label: '运行日志', icon: <Terminal size={13} /> },
-          ]}
-          onChange={(next) => {
-            setSubTab(next)
-            setQuery('')
-          }}
-        />
-
-        <SearchInput
-          compact
-          value={query}
-          onChange={setQuery}
-          placeholder={subTab === 'logs' ? '筛选日志关键字…' : '筛选 host:  app:  route:  或关键词'}
-          style={{ flex: '1 1 200px', maxWidth: 320 }}
-        />
-
-        {subTab === 'connections' ? (
-          <>
-            <SegmentedControl
-              small
-              value={connView}
-              options={[
-                { value: 'list', label: '明细', icon: <List size={12} /> },
-                { value: 'process', label: '按进程', icon: <Layers size={12} /> },
-              ]}
-              onChange={setConnView}
-            />
-            <SegmentedControl
-              small
-              value={connFilter}
-              options={[
-                { value: 'all', label: '全部' },
-                { value: 'proxy', label: '代理' },
-                { value: 'direct', label: '直连' },
-                { value: 'reject', label: '拒绝' },
-              ]}
-              onChange={setConnFilter}
-            />
-            <Select value={connSort} onChange={(e) => setConnSort(e.target.value as ConnSort)} style={{ width: 108 }}>
-              <option value="traffic">流量最高</option>
-              <option value="recent">最近建立</option>
-              <option value="host">按目标名</option>
-            </Select>
-          </>
-        ) : subTab === 'history' ? (
-          <SegmentedControl
-            small
-            value={histFilter}
-            options={[
-              { value: 'all', label: '全部' },
-              { value: 'proxy', label: '代理' },
-              { value: 'direct', label: '直连' },
-              { value: 'reject', label: '拒绝' },
-              { value: 'error', label: '失败' },
-            ]}
-            onChange={setHistFilter}
-          />
-        ) : (
-          <SegmentedControl
-            small
-            value={level}
-            options={LOG_LEVELS.map((l) => ({ value: l, label: l === 'all' ? '全部' : l }))}
-            onChange={setLevel}
-          />
-        )}
-
-        <span style={{ flex: '1 1 auto' }} />
-
-        {subTab === 'connections' ? (
-          <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            {filtered.length} / {connections.length} · ↑ {formatBytes(upTotal)} ↓ {formatBytes(downTotal)}
-          </span>
-        ) : subTab === 'history' ? (
-          <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            近 {filteredHistory.length} / {history.length} 条
-          </span>
-        ) : (
-          <Button small onClick={() => void copyText(filteredLogs.map((l) => `[${shortTime(l.ts)}] ${l.level} ${l.payload}`).join('\n'), '日志')}>
-            <Copy size={12} />
-            复制日志
-          </Button>
-        )}
-
-        <Button
-          small
-          variant={paused ? 'primary' : 'default'}
-          onClick={() => setPaused((v) => !v)}
-          title={paused ? '继续刷新' : '暂停实时刷新'}
-        >
-          {paused ? <Play size={12} /> : <Pause size={12} />}
-          {paused ? '继续' : '暂停'}
-        </Button>
-
-        {subTab === 'connections' ? (
-          <Button
-            small
-            variant="danger"
-            disabled={connections.length === 0}
-            onClick={() => setConfirmCloseAll(true)}
-          >
-            <Trash2 size={12} />
-            全部断开
-          </Button>
-        ) : subTab === 'history' ? (
-          <Button
-            small
-            variant="danger"
-            loading={clearingHistory}
-            disabled={history.length === 0}
-            onClick={() => void clearHistory()}
-          >
-            <Trash2 size={12} />
-            清空历史
-          </Button>
-        ) : (
-          <Button
-            small
-            variant={autoScroll ? 'primary' : 'default'}
-            onClick={() => {
-              const next = !autoScroll
-              setAutoScroll(next)
-              if (next && listScrollRef.current) {
-                listScrollRef.current.scrollTop = listScrollRef.current.scrollHeight
-              }
-            }}
-          >
-            {autoScroll ? '自动滚底' : '回到底部'}
-          </Button>
-        )}
-
-        {!polling ? (
-          <Pill colour="var(--warn)">
-            {!visible ? '窗口隐藏已暂停' : !connected ? '未连接核心' : '已暂停'}
-          </Pill>
-        ) : null}
-      </div>
-
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, height: '100%', minHeight: 0 }}>
       {error ? (
         <div
           className="selectable"
@@ -606,18 +472,208 @@ export function ActivityPage() {
             background: 'var(--danger-soft)',
             color: 'var(--danger)',
             fontSize: 12,
+            flex: 'none',
           }}
         >
           {error}
         </div>
       ) : null}
 
-      {/* Main List + Side Inspector Drawer */}
+      {/* Main Unified Card + Side Inspector Drawer */}
       <div style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', gap: 12 }}>
         <div
           className="v-surface"
           style={{ flex: '1 1 auto', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
         >
+          {/* Tier 1: Underline Main Sub-Tabs + Pinned Top-Right Actions (never jumps across tabs) */}
+          <div
+            style={{
+              height: 44,
+              padding: '0 18px',
+              borderBottom: '1px solid var(--border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flex: 'none',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 18, height: '100%' }}>
+              {(
+                [
+                  { value: 'connections', label: '活动连接', icon: <Activity size={13} style={{ display: 'block' }} /> },
+                  { value: 'history', label: '最近历史', icon: <Clock size={13} style={{ display: 'block' }} /> },
+                  { value: 'logs', label: '运行日志', icon: <Terminal size={13} style={{ display: 'block' }} /> },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.value}
+                  type="button"
+                  onClick={() => {
+                    setSubTab(t.value)
+                    setQuery('')
+                  }}
+                  className={`v-tab-underline ${subTab === t.value ? 'v-tab-underline-active' : ''}`}
+                  style={{ height: '100%' }}
+                >
+                  {t.icon}
+                  <span className="v-text-cap">{t.label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+              {subTab === 'connections' ? (
+                <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                  {filtered.length} / {connections.length} · ↓ {formatBytes(downTotal)} ↑ {formatBytes(upTotal)}
+                </span>
+              ) : subTab === 'history' ? (
+                <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                  近 {filteredHistory.length} / {history.length} 条
+                </span>
+              ) : (
+                <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                  共 {filteredLogs.length} 条
+                </span>
+              )}
+
+              {!polling ? (
+                <Pill colour="var(--warn)">
+                  {!visible ? '窗口隐藏已暂停' : !connected ? '未连接核心' : '已暂停'}
+                </Pill>
+              ) : null}
+
+              {subTab === 'logs' ? (
+                <Button small onClick={() => void copyText(filteredLogs.map((l) => `[${shortTime(l.ts)}] ${l.level} ${l.payload}`).join('\n'), '日志')}>
+                  <Copy size={12} />
+                  复制日志
+                </Button>
+              ) : null}
+
+              <Button
+                small
+                variant={paused ? 'primary' : 'default'}
+                onClick={() => setPaused((v) => !v)}
+                title={paused ? '继续刷新' : '暂停实时刷新'}
+              >
+                {paused ? <Play size={12} /> : <Pause size={12} />}
+                {paused ? '继续' : '暂停'}
+              </Button>
+
+              {subTab === 'connections' ? (
+                <Button
+                  small
+                  variant="danger"
+                  disabled={connections.length === 0}
+                  onClick={() => setConfirmCloseAll(true)}
+                >
+                  <Trash2 size={12} />
+                  全部断开
+                </Button>
+              ) : subTab === 'history' ? (
+                <Button
+                  small
+                  variant="danger"
+                  loading={clearingHistory}
+                  disabled={history.length === 0}
+                  onClick={() => void clearHistory()}
+                >
+                  <Trash2 size={12} />
+                  清空历史
+                </Button>
+              ) : (
+                <Button
+                  small
+                  variant={autoScroll ? 'primary' : 'default'}
+                  onClick={() => {
+                    const next = !autoScroll
+                    setAutoScroll(next)
+                    if (next && listScrollRef.current) {
+                      listScrollRef.current.scrollTop = listScrollRef.current.scrollHeight
+                    }
+                  }}
+                >
+                  {autoScroll ? '自动滚底' : '回到底部'}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {/* Tier 2: Single-Line Filter Bar (never wraps at 1020px) */}
+          <div
+            style={{
+              padding: '10px 18px',
+              borderBottom: '1px solid var(--border)',
+              background: 'color-mix(in srgb, var(--bg) 55%, var(--surface))',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              flex: 'none',
+            }}
+          >
+            <SearchInput
+              compact
+              surface
+              value={query}
+              onChange={setQuery}
+              placeholder={subTab === 'logs' ? '筛选日志关键字…' : '筛选 host: app: route: 或关键词'}
+              style={{ flex: '1 1 180px', maxWidth: 270 }}
+            />
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
+              {subTab === 'connections' ? (
+                <>
+                  <SegmentedControl
+                    small
+                    value={connView}
+                    options={[
+                      { value: 'list', label: '明细', icon: <List size={12} /> },
+                      { value: 'process', label: '按进程', icon: <Layers size={12} /> },
+                    ]}
+                    onChange={setConnView}
+                  />
+                  <SegmentedControl
+                    small
+                    value={connFilter}
+                    options={[
+                      { value: 'all', label: '全部' },
+                      { value: 'proxy', label: '代理' },
+                      { value: 'direct', label: '直连' },
+                      { value: 'reject', label: '拒绝' },
+                    ]}
+                    onChange={setConnFilter}
+                  />
+                  <Select small value={connSort} onChange={(e) => setConnSort(e.target.value as ConnSort)} style={{ width: 100 }}>
+                    <option value="traffic">流量最高</option>
+                    <option value="recent">最近建立</option>
+                    <option value="host">按目标名</option>
+                  </Select>
+                </>
+              ) : subTab === 'history' ? (
+                <SegmentedControl
+                  small
+                  value={histFilter}
+                  options={[
+                    { value: 'all', label: '全部' },
+                    { value: 'proxy', label: '代理' },
+                    { value: 'direct', label: '直连' },
+                    { value: 'reject', label: '拒绝' },
+                    { value: 'error', label: '失败' },
+                  ]}
+                  onChange={setHistFilter}
+                />
+              ) : (
+                <SegmentedControl
+                  small
+                  value={level}
+                  options={LOG_LEVELS.map((l) => ({ value: l, label: l === 'all' ? '全部' : l }))}
+                  onChange={setLevel}
+                />
+              )}
+            </div>
+          </div>
+
           <div
             ref={listScrollRef}
             onScroll={(event) => {
@@ -645,17 +701,17 @@ export function ActivityPage() {
                 data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'minmax(130px, 1.2fr) 62px minmax(100px, 1fr) 116px 210px',
+                  gridTemplateColumns: 'minmax(160px, 1.3fr) 58px minmax(110px, 1fr) 128px 206px',
                   gap: 10,
-                  padding: '9px 14px',
+                  padding: '9px 18px',
                   borderBottom: '1px solid var(--border)',
                   fontSize: 11,
                   fontWeight: 500,
                   color: 'var(--text-faint)',
                 }}
               >
-                <span>进程名（点击查看明细）</span>
-                <span>连接数</span>
+                <span>进程名</span>
+                <span style={{ textAlign: 'right' }}>连接数</span>
                 <span>当前命中路由</span>
                 <span style={{ textAlign: 'right' }}>汇总流量</span>
                 <span style={{ textAlign: 'right' }}>一键进程分流</span>
@@ -673,6 +729,7 @@ export function ActivityPage() {
                 return (
                   <div
                     key={pg.process}
+                    title={pg.process !== '未知进程' ? '点击查看该进程的活动连接' : undefined}
                     onClick={() => {
                       if (pg.process !== '未知进程') {
                         setQuery(`app:${pg.process}`)
@@ -682,10 +739,10 @@ export function ActivityPage() {
                     className="v-row"
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'minmax(130px, 1.2fr) 62px minmax(100px, 1fr) 116px 210px',
+                      gridTemplateColumns: 'minmax(160px, 1.3fr) 58px minmax(110px, 1fr) 128px 206px',
                       gap: 10,
                       alignItems: 'center',
-                      padding: '9px 14px',
+                      padding: '9px 18px',
                       borderBottom: '1px solid var(--border)',
                       cursor: pg.process !== '未知进程' ? 'pointer' : 'default',
                     }}
@@ -699,7 +756,7 @@ export function ActivityPage() {
                       </span>
                       {existingGroupName ? <Pill colour="var(--ok)">已绑定 {existingGroupName}</Pill> : null}
                     </div>
-                    <span className="tnum" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    <span className="tnum" style={{ fontSize: 12, textAlign: 'right', color: 'var(--text-muted)' }}>
                       {pg.count} 条
                     </span>
                     <span
@@ -724,6 +781,7 @@ export function ActivityPage() {
                       {pg.process !== '未知进程' && routes.length > 0 ? (
                         <>
                           <Select
+                            small
                             value={defaultGroup}
                             onChange={(e) =>
                               setProcTargets((prev) => ({ ...prev, [pg.process]: e.target.value }))
@@ -761,9 +819,9 @@ export function ActivityPage() {
                 data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'minmax(140px, 1.5fr) minmax(84px, 0.8fr) minmax(100px, 1fr) minmax(90px, 0.9fr) 78px 66px 26px',
-                  gap: 8,
-                  padding: '8px 14px',
+                  gridTemplateColumns: 'minmax(160px, 1.55fr) minmax(96px, 0.9fr) minmax(76px, 0.65fr) minmax(110px, 1fr) 82px 68px 28px',
+                  gap: 10,
+                  padding: '8px 18px',
                   borderBottom: '1px solid var(--border)',
                   fontSize: 11,
                   fontWeight: 500,
@@ -775,7 +833,7 @@ export function ActivityPage() {
                 <span>路由 / 链路</span>
                 <span>命中规则</span>
                 <span style={{ textAlign: 'right' }}>上下行流量</span>
-                <span>建立时间</span>
+                <span style={{ textAlign: 'right' }}>建立时间</span>
                 <span />
               </div>
 
@@ -793,22 +851,28 @@ export function ActivityPage() {
                     className={`v-row ${isSelected ? 'v-row-active' : ''}`}
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'minmax(140px, 1.5fr) minmax(84px, 0.8fr) minmax(100px, 1fr) minmax(90px, 0.9fr) 78px 66px 26px',
-                      gap: 8,
+                      gridTemplateColumns: 'minmax(160px, 1.55fr) minmax(96px, 0.9fr) minmax(76px, 0.65fr) minmax(110px, 1fr) 82px 68px 28px',
+                      gap: 10,
                       alignItems: 'center',
-                      padding: '8px 14px',
+                      padding: '8px 18px',
                       borderBottom: '1px solid var(--border)',
                       boxShadow: isSelected ? 'inset 3px 0 0 var(--accent)' : undefined,
                       cursor: 'pointer',
                     }}
                   >
-                    <MiddleTruncate
-                      text={hostWithPort}
-                      tailChars={14}
+                    <span
                       className="tnum selectable"
-                      style={{ fontSize: 12, fontWeight: 500 }}
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 500,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
                       title={`${hostWithPort} (${item.network})`}
-                    />
+                    >
+                      {hostWithPort}
+                    </span>
                     <span
                       style={{
                         fontSize: 11.5,
@@ -831,15 +895,21 @@ export function ActivityPage() {
                       }}
                       title={item.chains.join(' → ')}
                     >
-                      {item.routeGroup ?? (item.chains.slice(0, 2).join(' → ') || '—')}
+                      {resolveRouteLabel(item.routeGroup, item.chains)}
                     </span>
-                    <MiddleTruncate
-                      text={ruleText}
-                      tailChars={14}
+                    <span
                       className="selectable"
-                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
+                      style={{
+                        fontSize: 11,
+                        color: 'var(--text-faint)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
                       title={`${item.rule} ${item.rulePayload}`.trim()}
-                    />
+                    >
+                      {ruleText}
+                    </span>
                     <span className="tnum" style={{ fontSize: 11, textAlign: 'right', color: 'var(--text-muted)', lineHeight: 1.35 }}>
                       {formatBytes(item.download)} ↓
                       <br />
@@ -848,7 +918,7 @@ export function ActivityPage() {
                     <span
                       className="tnum"
                       title={new Date(item.started).toLocaleString('zh-CN')}
-                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
+                      style={{ fontSize: 11, textAlign: 'right', color: 'var(--text-faint)', whiteSpace: 'nowrap' }}
                     >
                       {formatRelativeTime(item.started, nowTick)}
                     </span>
@@ -860,6 +930,7 @@ export function ActivityPage() {
                         void closeOne(item.id)
                       }}
                       className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+                      style={{ width: 28, height: 28 }}
                     >
                       <X size={13} />
                     </button>
@@ -882,9 +953,9 @@ export function ActivityPage() {
                 data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: '64px minmax(140px, 1.5fr) 74px minmax(100px, 1fr) minmax(95px, 0.9fr) 68px 66px',
-                  gap: 8,
-                  padding: '8px 14px',
+                  gridTemplateColumns: '62px minmax(160px, 1.55fr) minmax(100px, 0.95fr) minmax(72px, 0.6fr) minmax(100px, 0.95fr) 74px 66px',
+                  gap: 10,
+                  padding: '8px 18px',
                   borderBottom: '1px solid var(--border)',
                   fontSize: 11,
                   fontWeight: 500,
@@ -897,7 +968,7 @@ export function ActivityPage() {
                 <span>路由 / 链路</span>
                 <span>命中规则</span>
                 <span style={{ textAlign: 'right' }}>耗时/流量</span>
-                <span>发生时间</span>
+                <span style={{ textAlign: 'right' }}>发生时间</span>
               </div>
               {filteredHistory.map((item) => {
                 const isSelected = selected?.id === item.id
@@ -919,10 +990,10 @@ export function ActivityPage() {
                     className={`v-row ${isSelected ? 'v-row-active' : ''}`}
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '64px minmax(140px, 1.5fr) 74px minmax(100px, 1fr) minmax(95px, 0.9fr) 68px 66px',
-                      gap: 8,
+                      gridTemplateColumns: '62px minmax(160px, 1.55fr) minmax(100px, 0.95fr) minmax(72px, 0.6fr) minmax(100px, 0.95fr) 74px 66px',
+                      gap: 10,
                       alignItems: 'center',
-                      padding: '8px 14px',
+                      padding: '8px 18px',
                       borderBottom: '1px solid var(--border)',
                       boxShadow: isSelected ? 'inset 3px 0 0 var(--accent)' : undefined,
                       cursor: 'pointer',
@@ -944,13 +1015,19 @@ export function ActivityPage() {
                       )}
                     </span>
                     <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-                      <MiddleTruncate
-                        text={hostWithPort}
-                        tailChars={14}
+                      <span
                         className="tnum selectable"
-                        style={{ fontSize: 12, fontWeight: 500 }}
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 500,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
                         title={`${hostWithPort} (${item.network})`}
-                      />
+                      >
+                        {hostWithPort}
+                      </span>
                       {item.destIp && item.host && item.destIp !== item.host ? (
                         <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-faint)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           IP {item.destIp}
@@ -983,15 +1060,21 @@ export function ActivityPage() {
                       }}
                       title={item.chains.join(' → ')}
                     >
-                      {item.routeGroup || item.chains.slice(0, 2).join(' → ') || '—'}
+                      {resolveRouteLabel(item.routeGroup, item.chains)}
                     </span>
-                    <MiddleTruncate
-                      text={ruleText}
-                      tailChars={14}
+                    <span
                       className="selectable"
-                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
+                      style={{
+                        fontSize: 11,
+                        color: 'var(--text-faint)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
                       title={`${item.rule} ${item.rulePayload}`.trim()}
-                    />
+                    >
+                      {ruleText}
+                    </span>
                     <span className="tnum" style={{ fontSize: 11, textAlign: 'right', color: 'var(--text-muted)', lineHeight: 1.35 }}>
                       {item.durationMs > 0 ? formatDuration(item.durationMs) : item.source === 'log' ? '瞬时' : '—'}
                       {item.download + item.upload > 0 ? (
@@ -1004,7 +1087,7 @@ export function ActivityPage() {
                     <span
                       className="tnum"
                       title={new Date(item.started).toLocaleString('zh-CN')}
-                      style={{ fontSize: 11, color: 'var(--text-faint)' }}
+                      style={{ fontSize: 11, textAlign: 'right', color: 'var(--text-faint)', whiteSpace: 'nowrap' }}
                     >
                       {formatRelativeTime(item.started, nowTick)}
                     </span>
@@ -1028,7 +1111,7 @@ export function ActivityPage() {
                   display: 'grid',
                   gridTemplateColumns: '64px 58px 1fr',
                   gap: 10,
-                  padding: '3px 14px',
+                  padding: '3px 18px',
                   fontSize: 11.5,
                   lineHeight: 1.5,
                 }}
@@ -1203,6 +1286,7 @@ export function ActivityPage() {
                 )}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <Select
+                    small
                     value={targetGroup || routes.find((r) => r.action === 'proxy')?.id || routes[0]?.id || ''}
                     onChange={(e) => setTargetGroup(e.target.value)}
                     style={{ flex: 1, minWidth: 0 }}

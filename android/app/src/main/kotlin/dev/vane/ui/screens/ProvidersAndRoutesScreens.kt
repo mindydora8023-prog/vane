@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
@@ -45,6 +46,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -105,9 +108,13 @@ import dev.vane.ui.theme.VaneRule
 import dev.vane.ui.theme.VaneSearchBar
 import dev.vane.ui.theme.VaneSegmentedControl
 import dev.vane.ui.theme.VaneSubtitle
+import dev.vane.ui.theme.VaneTextField
+import dev.vane.ui.theme.VaneTnumCaption
+import dev.vane.ui.theme.VaneTnumLabel
 import dev.vane.ui.theme.cleanNodeDisplayName
 import dev.vane.ui.theme.formatBytes
 import dev.vane.ui.theme.formatExpiry
+import dev.vane.ui.theme.formatMaskedHost
 import dev.vane.ui.theme.middleTruncate
 import dev.vane.ui.theme.resolveCountryCode
 import kotlinx.coroutines.Dispatchers
@@ -170,27 +177,33 @@ fun ProvidersScreen(
         }
     }
 
+    val totalNodes = remember(state.snapshot.providers) {
+        state.snapshot.providers.filter { it.enabled }.sumOf { it.nodeCount }
+    }
+
     Column(modifier.fillMaxSize()) {
         Row(
             Modifier
                 .fillMaxWidth()
+                .height(44.dp)
                 .background(colors.surface)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Column(Modifier.weight(1f)) {
-                Text("订阅源", style = VaneSubtitle, color = colors.text)
-                Text(
-                    "${state.snapshot.providers.size} 个来源",
-                    style = VaneCaption,
-                    color = colors.textFaint,
-                )
-            }
+            Text(
+                "${state.snapshot.providers.size} 个来源 · 启用 $totalNodes 节点",
+                style = VaneTnumCaption,
+                color = colors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             VaneButton(
                 text = if (refreshAllBusy) "刷新中" else "刷新",
                 icon = VaneIcons.Refresh,
-                variant = VaneButtonVariant.Ghost,
+                variant = VaneButtonVariant.Secondary,
+                compact = true,
                 enabled = state.snapshot.providers.isNotEmpty() && !refreshAllBusy,
                 onClick = onRefreshAll,
             )
@@ -198,6 +211,7 @@ fun ProvidersScreen(
                 text = "导入",
                 icon = VaneIcons.Upload,
                 variant = VaneButtonVariant.Secondary,
+                compact = true,
                 enabled = !refreshAllBusy,
                 onClick = { picker.launch(arrayOf("*/*")) },
             )
@@ -205,6 +219,7 @@ fun ProvidersScreen(
                 text = "添加",
                 icon = VaneIcons.Plus,
                 variant = VaneButtonVariant.Primary,
+                compact = true,
                 enabled = !refreshAllBusy,
                 onClick = { adding = true },
             )
@@ -346,7 +361,6 @@ private fun dialerLabel(dialerProxy: String, proxyGroups: List<Route>): String {
 
 private val AUTO_UPDATE_PRESETS = listOf(6, 12, 24, 72)
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProviderCard(
     provider: Provider,
@@ -364,6 +378,10 @@ private fun ProviderCard(
     val chainTarget = remember(provider.dialerProxy, proxyGroups) {
         dialerLabel(provider.dialerProxy, proxyGroups)
     }
+    var updateMenuOpen by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
+    val maskedHost = remember(provider.url) { formatMaskedHost(provider.url) }
+
     VaneCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -386,19 +404,46 @@ private fun ProviderCard(
                             colors.textMuted,
                             colors.raised,
                         )
+                        if (!provider.enabled) {
+                            VaneBadge("已停用", colors.textFaint, colors.raised)
+                        }
                     }
                     Spacer(Modifier.height(3.dp))
-                    Text(
-                        buildString {
-                            append("${provider.nodeCount} 个节点")
-                            if (provider.updateHours > 0) append(" · 每 ${provider.updateHours}h 更新")
-                        },
-                        style = VaneMono.copy(fontSize = 11.sp),
-                        color = colors.textFaint,
-                    )
-                    if (chainTarget.isNotEmpty()) {
-                        Spacer(Modifier.height(4.dp))
-                        VaneBadge("经 $chainTarget 中转", colors.accent, colors.accentSoft)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            "${provider.nodeCount} 个节点",
+                            style = VaneTnumCaption,
+                            color = colors.textFaint,
+                            maxLines = 1,
+                        )
+                        if (maskedHost.isNotEmpty()) {
+                            Text("·", style = VaneCaption, color = colors.textFaint)
+                            Row(
+                                Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable(onClick = onCopyUrl),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    maskedHost,
+                                    style = VaneMono.copy(fontSize = 11.sp),
+                                    color = colors.textFaint,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Icon(
+                                    VaneIcons.Copy,
+                                    contentDescription = "复制订阅地址",
+                                    tint = colors.textFaint,
+                                    modifier = Modifier.size(11.dp),
+                                )
+                            }
+                        }
                     }
                 }
                 Switch(
@@ -410,6 +455,7 @@ private fun ProviderCard(
                         checkedTrackColor = colors.ok,
                         uncheckedThumbColor = colors.textFaint,
                         uncheckedTrackColor = colors.raised,
+                        uncheckedBorderColor = colors.borderStrong,
                     ),
                 )
             }
@@ -425,7 +471,7 @@ private fun ProviderCard(
                     val barColor = when {
                         provider.quotaFraction > 0.9f -> colors.danger
                         provider.quotaFraction > 0.75f -> colors.warn
-                        else -> colors.accent
+                        else -> colors.ok
                     }
                     Box(
                         Modifier
@@ -438,13 +484,13 @@ private fun ProviderCard(
                 Row {
                     Text(
                         "${formatBytes(provider.used)} / ${formatBytes(provider.total)}",
-                        style = VaneMono.copy(fontSize = 11.sp),
+                        style = VaneTnumCaption,
                         color = colors.textMuted,
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
                         formatExpiry(provider.expireAt),
-                        style = VaneMono.copy(fontSize = 11.sp),
+                        style = VaneTnumCaption,
                         color = colors.textFaint,
                     )
                 }
@@ -463,109 +509,158 @@ private fun ProviderCard(
                 )
             }
 
-            if (provider.kind == "subscription") {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "自动更新",
-                        style = VaneCaption,
-                        color = colors.textMuted,
-                    )
-                    Switch(
-                        checked = provider.updateHours > 0,
-                        onCheckedChange = { next -> onPatchUpdateHours(if (next) 24 else 0) },
-                        enabled = !busy,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = colors.accent,
-                            uncheckedThumbColor = colors.textFaint,
-                            uncheckedTrackColor = colors.raised,
-                        ),
-                    )
-                    if (provider.updateHours > 0) {
-                        val presets = remember(provider.updateHours) {
-                            if (AUTO_UPDATE_PRESETS.contains(provider.updateHours)) {
-                                AUTO_UPDATE_PRESETS
-                            } else {
-                                (AUTO_UPDATE_PRESETS + provider.updateHours).sorted()
-                            }
-                        }
-                        LazyRow(
-                            Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            items(presets, key = { it }) { h ->
-                                val active = provider.updateHours == h
-                                VaneButton(
-                                    text = "${h}h",
-                                    variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                                    enabled = !busy,
-                                    onClick = { if (!active) onPatchUpdateHours(h) },
-                                )
-                            }
-                        }
-                    } else {
-                        Spacer(Modifier.weight(1f))
-                        Text("仅手动", style = VaneCaption, color = colors.textFaint)
-                    }
-                }
-            }
-
             Spacer(Modifier.height(10.dp))
             VaneRule()
             Spacer(Modifier.height(8.dp))
-            FlowRow(
+
+            // Single-line Scheme A footer: uniform 30dp controls + Overflow menu with icons
+            Row(
                 Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 VaneButton(
                     text = "刷新",
                     icon = VaneIcons.Refresh,
                     variant = VaneButtonVariant.Secondary,
+                    compact = true,
                     enabled = !busy,
                     onClick = onRefresh,
                 )
-                VaneButton(
-                    text = if (chainTarget.isEmpty()) "链式中转" else "改中转",
-                    icon = VaneIcons.Link,
-                    variant = if (chainTarget.isNotEmpty()) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                    enabled = !busy && proxyGroups.isNotEmpty(),
-                    onClick = onEditDialer,
-                )
-                if (provider.url.isNotEmpty()) {
-                    Box(
-                        Modifier
-                            .clip(CircleShape)
-                            .clickable(onClick = onCopyUrl)
-                            .padding(7.dp),
-                    ) {
-                        Icon(VaneIcons.Copy, contentDescription = "复制订阅地址", tint = colors.textMuted, modifier = Modifier.size(15.dp))
+
+                if (provider.kind == "subscription") {
+                    Box {
+                        val cycleText = if (provider.updateHours > 0) "每 ${provider.updateHours}h" else "手动"
+                        val pillShape = RoundedCornerShape(8.dp)
+                        Row(
+                            Modifier
+                                .height(30.dp)
+                                .clip(pillShape)
+                                .background(colors.raised, pillShape)
+                                .border(1.dp, if (colors.isDark) colors.border else colors.borderStrong, pillShape)
+                                .clickable(enabled = !busy) { updateMenuOpen = true }
+                                .padding(horizontal = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(cycleText, style = VaneTnumLabel.copy(fontSize = 11.5.sp), color = colors.text, maxLines = 1)
+                            Icon(VaneIcons.ChevronDown, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(12.dp))
+                        }
+                        DropdownMenu(
+                            expanded = updateMenuOpen,
+                            onDismissRequest = { updateMenuOpen = false },
+                            containerColor = colors.surface,
+                        ) {
+                            val presets = remember(provider.updateHours) {
+                                val base = listOf(0) + AUTO_UPDATE_PRESETS
+                                if (provider.updateHours in base) base else (base + provider.updateHours).sorted()
+                            }
+                            presets.forEach { h ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                if (h == 0) "手动更新" else "每 $h 小时自动更新",
+                                                style = VaneTnumLabel,
+                                                color = if (provider.updateHours == h) colors.accent else colors.text,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (provider.updateHours == h) {
+                                                Icon(VaneIcons.Check, contentDescription = null, tint = colors.accent, modifier = Modifier.size(13.dp))
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        updateMenuOpen = false
+                                        if (provider.updateHours != h) onPatchUpdateHours(h)
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                VaneButton(
-                    text = "删除",
-                    icon = VaneIcons.Trash,
-                    variant = VaneButtonVariant.Danger,
-                    enabled = !busy,
-                    onClick = onDelete,
-                )
-            }
 
-            if (provider.hasImportedRouting) {
-                Spacer(Modifier.height(6.dp))
-                VaneButton(
-                    text = "应用该订阅自带路由规则",
-                    variant = VaneButtonVariant.Ghost,
-                    enabled = !busy,
-                    onClick = onUseImported,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (proxyGroups.isNotEmpty()) {
+                    val pillShape = RoundedCornerShape(8.dp)
+                    Row(
+                        Modifier
+                            .height(30.dp)
+                            .clip(pillShape)
+                            .background(if (chainTarget.isNotEmpty()) colors.accentSoft else colors.raised, pillShape)
+                            .border(
+                                1.dp,
+                                if (chainTarget.isNotEmpty()) colors.accent.copy(alpha = 0.4f)
+                                else if (colors.isDark) colors.border else colors.borderStrong,
+                                pillShape,
+                            )
+                            .clickable(enabled = !busy, onClick = onEditDialer)
+                            .padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            if (chainTarget.isEmpty()) "直连" else "中转:$chainTarget",
+                            style = VaneLabel.copy(fontSize = 11.5.sp),
+                            color = if (chainTarget.isNotEmpty()) colors.accent else colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            VaneIcons.ChevronDown,
+                            contentDescription = null,
+                            tint = if (chainTarget.isNotEmpty()) colors.accent else colors.textMuted,
+                            modifier = Modifier.size(12.dp),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                Box {
+                    Box(
+                        Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !busy) { moreMenuOpen = true },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(VaneIcons.MoreHorizontal, contentDescription = "更多操作", tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                    }
+                    DropdownMenu(
+                        expanded = moreMenuOpen,
+                        onDismissRequest = { moreMenuOpen = false },
+                        containerColor = colors.surface,
+                    ) {
+                        if (provider.url.isNotEmpty()) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(VaneIcons.Copy, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(14.dp)) },
+                                text = { Text("复制订阅链接", style = VaneLabel, color = colors.text) },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    onCopyUrl()
+                                },
+                            )
+                        }
+                        if (provider.hasImportedRouting) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(VaneIcons.Routes, contentDescription = null, tint = colors.accent, modifier = Modifier.size(14.dp)) },
+                                text = { Text("应用订阅自带路由规则", style = VaneLabel, color = colors.accent) },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    onUseImported()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(VaneIcons.Trash, contentDescription = null, tint = colors.danger, modifier = Modifier.size(14.dp)) },
+                            text = { Text("删除订阅源", style = VaneLabel, color = colors.danger) },
+                            onClick = {
+                                moreMenuOpen = false
+                                onDelete()
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -777,14 +872,11 @@ fun RoutesScreen(
     tickFlow: StateFlow<VaneTickState>,
     layoutMode: FoldLayoutMode,
     onOpen: (String?) -> Unit,
+    onOpenProxyGroup: (String) -> Unit,
     onReorder: (List<String>) -> Unit,
-    onSelectNode: (String, String) -> Unit,
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
     onSetRejectDrop: (String, Boolean) -> Unit,
-    onProbeSpeed: (String) -> Unit,
-    onProbeExit: (String) -> Unit,
-    onProbeExitBatch: (String?, Boolean) -> Unit,
     onAddRule: (String, String, Boolean) -> Unit,
     onSetRuleDrop: (String, String, Boolean) -> Unit,
     onDeleteRule: (String, String) -> Unit,
@@ -818,6 +910,7 @@ fun RoutesScreen(
                 tickFlow = tickFlow,
                 exitProbes = state.exitProbes,
                 selectedId = selected?.id,
+                compactPane = true,
                 onOpen = onOpen,
                 onMove = onMoveRoute,
                 modifier = Modifier.width(260.dp).fillMaxHeight(),
@@ -835,16 +928,11 @@ fun RoutesScreen(
                     tickFlow = tickFlow,
                     appRules = state.settings.local.appRules.filter { it.groupId == selected.id },
                     exitProbes = state.exitProbes,
-                    probingNodes = state.probingNodes,
-                    batchProbing = state.batchProbing,
                     tunnelActive = state.tunnelActive,
-                    onSelectNode = onSelectNode,
+                    onOpenProxyGroup = { onOpenProxyGroup(selected.id) },
                     onSetPolicy = onSetPolicy,
                     onSetLock = onSetLock,
                     onSetRejectDrop = onSetRejectDrop,
-                    onProbeSpeed = onProbeSpeed,
-                    onProbeExit = onProbeExit,
-                    onProbeExitBatch = onProbeExitBatch,
                     onAddRule = onAddRule,
                     onSetRuleDrop = onSetRuleDrop,
                     onDeleteRule = onDeleteRule,
@@ -866,6 +954,7 @@ fun RoutesScreen(
             tickFlow = tickFlow,
             exitProbes = state.exitProbes,
             selectedId = null,
+            compactPane = false,
             onOpen = onOpen,
             onMove = onMoveRoute,
             modifier = modifier.fillMaxSize(),
@@ -876,16 +965,11 @@ fun RoutesScreen(
             tickFlow = tickFlow,
             appRules = state.settings.local.appRules.filter { it.groupId == selected.id },
             exitProbes = state.exitProbes,
-            probingNodes = state.probingNodes,
-            batchProbing = state.batchProbing,
             tunnelActive = state.tunnelActive,
-            onSelectNode = onSelectNode,
+            onOpenProxyGroup = { onOpenProxyGroup(selected.id) },
             onSetPolicy = onSetPolicy,
             onSetLock = onSetLock,
             onSetRejectDrop = onSetRejectDrop,
-            onProbeSpeed = onProbeSpeed,
-            onProbeExit = onProbeExit,
-            onProbeExitBatch = onProbeExitBatch,
             onAddRule = onAddRule,
             onSetRuleDrop = onSetRuleDrop,
             onDeleteRule = onDeleteRule,
@@ -909,6 +993,7 @@ private fun RouteList(
     tickFlow: StateFlow<VaneTickState>,
     exitProbes: Map<String, ExitProbeResult>,
     selectedId: String?,
+    compactPane: Boolean = false,
     onOpen: (String?) -> Unit,
     onMove: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
@@ -930,9 +1015,9 @@ private fun RouteList(
             val eff = currentObj?.let { effectiveExitOf(it, exitProbes) }
             val flagCode = eff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
             val policyText = when (route.policy) {
-                "auto" -> "自动"
+                "auto" -> "自动优选"
                 "fallback" -> "故障转移"
-                "fixed" -> "固定"
+                "fixed" -> "固定节点"
                 else -> route.policy
             }
 
@@ -943,47 +1028,67 @@ private fun RouteList(
                     .background(if (active) colors.accentSoft else colors.surface, shape)
                     .border(1.dp, if (active) colors.accent.copy(alpha = 0.4f) else colors.border, shape)
                     .clickable { onOpen(route.id) }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (route.isProxy && flagCode.isNotEmpty()) {
-                    RegionFlag(code = flagCode, width = 18.dp)
-                    Spacer(Modifier.width(9.dp))
+                Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) {
+                    if (route.isProxy && flagCode.isNotEmpty()) {
+                        RegionFlag(code = flagCode, width = 18.dp)
+                    } else if (route.action == "reject") {
+                        Icon(VaneIcons.Ban, contentDescription = null, tint = colors.danger, modifier = Modifier.size(15.dp))
+                    } else {
+                        Icon(VaneIcons.ArrowUpRight, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(15.dp))
+                    }
                 }
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
                         Text(
                             route.name,
-                            style = VaneBody.copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
+                            style = VaneBody.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
                             color = if (active) colors.accent else colors.text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f, fill = false),
                         )
-                        if (route.isProxy) {
-                            DelayBadge(liveDelay)
+                        if (route.isProxy && !compactPane) {
+                            Text(
+                                policyText,
+                                style = VaneCaption.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                                color = colors.textMuted,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .background(colors.raised, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
                         }
                     }
-                    if (route.isProxy) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" }),
-                            style = VaneCaption.copy(fontSize = 11.5.sp),
-                            color = if (liveNode.isNotEmpty()) colors.textMuted else colors.textFaint,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Spacer(Modifier.height(2.dp))
                     Text(
-                        (if (route.isProxy) "$policyText · ${route.ruleCount} 规则" else "${route.action.uppercase()} · ${route.ruleCount} 规则") +
-                            if (route.failedNodes > 0) " · ${route.failedNodes} 失效" else "",
-                        style = VaneMono.copy(fontSize = 10.sp),
-                        color = if (route.failedNodes > 0) colors.warn else colors.textFaint,
+                        if (route.isProxy) {
+                            val nodeText = cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" })
+                            if (compactPane) nodeText else "$nodeText · ${route.ruleCount} 规则"
+                        } else {
+                            "${route.ruleCount} 规则"
+                        },
+                        style = VaneTnumCaption.copy(fontSize = 11.5.sp),
+                        color = if (route.isProxy && liveNode.isNotEmpty()) colors.textMuted else colors.textFaint,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Spacer(Modifier.width(4.dp))
+                if (route.isProxy) {
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier.widthIn(min = if (compactPane) 52.dp else 66.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        DelayBadge(delay = liveDelay, large = !compactPane)
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Box(
                         Modifier
@@ -1023,16 +1128,11 @@ private fun RouteDetail(
     tickFlow: StateFlow<VaneTickState>,
     appRules: List<AppRule>,
     exitProbes: Map<String, ExitProbeResult>,
-    probingNodes: Set<String>,
-    batchProbing: Boolean,
     tunnelActive: Boolean,
-    onSelectNode: (String, String) -> Unit,
+    onOpenProxyGroup: () -> Unit,
     onSetPolicy: (String, String) -> Unit,
     onSetLock: (String, Boolean) -> Unit,
     onSetRejectDrop: (String, Boolean) -> Unit,
-    onProbeSpeed: (String) -> Unit,
-    onProbeExit: (String) -> Unit,
-    onProbeExitBatch: (String?, Boolean) -> Unit,
     onAddRule: (String, String, Boolean) -> Unit,
     onSetRuleDrop: (String, String, Boolean) -> Unit,
     onDeleteRule: (String, String) -> Unit,
@@ -1048,11 +1148,7 @@ private fun RouteDetail(
     onBack: (() -> Unit)? = null,
 ) {
     val colors = LocalVaneColors.current
-    var subTab by remember(route.id) { mutableStateOf(if (route.isProxy) 0 else 2) }
-    var nodeSearch by remember(route.id) { mutableStateOf("") }
-    var sortByDelay by remember(route.id) { mutableStateOf(false) }
-    var hideFailed by remember(route.id) { mutableStateOf(false) }
-    var nonCnOnly by remember(route.id) { mutableStateOf(false) }
+    var subTab by remember(route.id) { mutableStateOf(0) } // 0: rules, 1: node pool
 
     var newRule by remember(route.id) { mutableStateOf("") }
     var newRuleDrop by remember(route.id) { mutableStateOf(false) }
@@ -1162,35 +1258,50 @@ private fun RouteDetail(
                                 )
                             }
                             if (route.isProxy) {
-                                DelayBadge(liveDelay)
-                                Spacer(Modifier.width(6.dp))
-                                VaneButton(
-                                    text = "测速",
-                                    icon = VaneIcons.Refresh,
-                                    onClick = { onProbeSpeed(route.id) },
-                                )
+                                val exitShape = RoundedCornerShape(8.dp)
+                                Row(
+                                    Modifier
+                                        .clip(exitShape)
+                                        .background(colors.raised, exitShape)
+                                        .border(1.dp, if (colors.isDark) colors.border else colors.borderStrong, exitShape)
+                                        .clickable(onClick = onOpenProxyGroup)
+                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                ) {
+                                    DelayBadge(liveDelay)
+                                    Box(Modifier.width(1.dp).height(12.dp).background(colors.borderStrong))
+                                    Text("切节点", style = VaneCaption.copy(fontWeight = FontWeight.Medium), color = colors.accent)
+                                    Icon(VaneIcons.ChevronRight, contentDescription = null, tint = colors.accent, modifier = Modifier.size(13.dp))
+                                }
                             }
                         }
 
                         if (route.isProxy) {
                             VaneSegmentedControl(
                                 selected = route.policy,
-                                options = listOf("auto" to "自动", "fallback" to "故障转移", "fixed" to "固定"),
+                                options = listOf("auto" to "自动优选", "fallback" to "故障转移", "fixed" to "固定节点"),
                                 onSelect = { onSetPolicy(route.id, it) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
 
+                            val lockDesc = when {
+                                !route.locked -> "开启后仅允许经当前策略组代理，断开时不回落直连"
+                                route.lockEffective -> "VPN 下强制执行，不会回落直连"
+                                else -> route.lockWarning.ifEmpty { "未接管时锁定不拦截流量" }
+                            }
+                            val lockDescColor = when {
+                                !route.locked -> colors.textFaint
+                                route.lockEffective -> colors.ok
+                                else -> colors.warn
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text("出口锁定", style = VaneLabel, color = colors.text)
                                     Text(
-                                        if (route.lockEffective) {
-                                            "VPN 下强制执行，不会回落直连"
-                                        } else {
-                                            route.lockWarning.ifEmpty { "未接管时锁定不拦截流量" }
-                                        },
+                                        lockDesc,
                                         style = VaneCaption,
-                                        color = if (route.lockEffective) colors.ok else colors.warn,
+                                        color = lockDescColor,
                                     )
                                 }
                                 Switch(
@@ -1234,109 +1345,10 @@ private fun RouteDetail(
                 item(key = "subtabs_${route.id}") {
                     VaneSegmentedControl(
                         selected = subTab,
-                        options = listOf(0 to "节点 (${route.nodes.size})", 1 to "节点池", 2 to "规则 (${route.rules.size})"),
+                        options = listOf(0 to "规则 (${route.rules.size})", 1 to "节点池 (${route.nodes.size})"),
                         onSelect = { subTab = it },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                }
-            }
-
-            if (subTab == 0 && route.isProxy) {
-                val nodes = route.nodes
-                    .let { if (hideFailed) it.filter { n -> !n.failed } else it }
-                    .let {
-                        if (nonCnOnly) {
-                            it.filter { n ->
-                                val eff = effectiveExitOf(n, exitProbes)
-                                !eff.isCn && !eff.isSpoof
-                            }
-                        } else {
-                            it
-                        }
-                    }
-                    .let {
-                        if (nodeSearch.isNotBlank()) {
-                            val needle = nodeSearch.trim()
-                            it.filter { n -> n.name.contains(needle, ignoreCase = true) }
-                        } else {
-                            it
-                        }
-                    }
-                    .let {
-                        if (sortByDelay) {
-                            it.sortedWith(
-                                compareBy<Node>(
-                                    { n -> if (n.failed) 2 else if (n.delay > 0) 0 else 1 },
-                                    { n -> if (n.delay > 0) n.delay else Int.MAX_VALUE },
-                                    { n -> n.name },
-                                ),
-                            )
-                        } else {
-                            it
-                        }
-                    }
-
-                item(key = "node_toolbar") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        VaneSearchBar(
-                            value = nodeSearch,
-                            onValueChange = { nodeSearch = it },
-                            placeholder = "搜索节点名…",
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            item {
-                                VaneButton(
-                                    text = if (sortByDelay) "延迟↑ ✓" else "按延迟",
-                                    icon = VaneIcons.Sort,
-                                    variant = if (sortByDelay) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                                    onClick = { sortByDelay = !sortByDelay },
-                                )
-                            }
-                            item {
-                                VaneButton(
-                                    text = if (hideFailed) "仅可用 ✓" else "滤超时",
-                                    variant = if (hideFailed) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                                    onClick = { hideFailed = !hideFailed },
-                                )
-                            }
-                            item {
-                                VaneButton(
-                                    text = if (nonCnOnly) "非送中 ✓" else "非送中",
-                                    variant = if (nonCnOnly) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
-                                    onClick = { nonCnOnly = !nonCnOnly },
-                                )
-                            }
-                            item {
-                                VaneButton(
-                                    text = if (batchProbing) "验真中…" else "批量验真",
-                                    icon = VaneIcons.Globe,
-                                    variant = VaneButtonVariant.Secondary,
-                                    enabled = !batchProbing && route.nodes.isNotEmpty(),
-                                    onClick = { onProbeExitBatch(route.id, true) },
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (nodes.isEmpty()) {
-                    item(key = "nodes_empty") {
-                        VaneCard(Modifier.fillMaxWidth()) {
-                            VaneEmptyState(icon = VaneIcons.Search, title = "没有可用节点")
-                        }
-                    }
-                } else {
-                    val keyedNodes = nodes.withStableKeys("n") { it.name }
-                    items(keyedNodes, key = { it.first }) { (_, node) ->
-                        NodeRowCard(
-                            node = node,
-                            selected = if (liveNode.isNotEmpty()) node.name == liveNode else node.selected,
-                            exitProbes = exitProbes,
-                            probing = node.exitProbing || node.name in probingNodes,
-                            onSelect = { onSelectNode(route.id, node.name) },
-                            onProbeExit = { onProbeExit(node.name) },
-                        )
-                    }
                 }
             }
 
@@ -1367,18 +1379,16 @@ private fun RouteDetail(
                 )
             }
 
-            if (subTab == 2 || !route.isProxy) {
+            if (subTab == 0 || !route.isProxy) {
                 item(key = "rule_tester") {
                     VaneCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("分流诊断测试", style = VaneLabel, color = colors.textMuted)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
+                                VaneTextField(
                                     value = testHost,
                                     onValueChange = { testHost = it },
-                                    singleLine = true,
-                                    placeholder = { Text("example.com", style = VaneMono, color = colors.textFaint) },
-                                    textStyle = VaneMono,
+                                    placeholder = "example.com",
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                     keyboardActions = KeyboardActions(
                                         onDone = { if (testHost.isNotBlank()) onTestAddress(testHost.trim()) { testResult = it } },
@@ -1420,7 +1430,7 @@ private fun RouteDetail(
                                 Text("内置服务规则集 (${route.services.size})", style = VaneLabel, color = colors.textMuted)
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     items(route.services, key = { it.id }) { svc ->
-                                        VaneBadge(svc.name.ifEmpty { svc.id }, colors.accent, colors.accentSoft)
+                                        VaneBadge(svc.name.ifEmpty { svc.id }, colors.textMuted, colors.raised)
                                     }
                                 }
                             }
@@ -1468,14 +1478,10 @@ private fun RouteDetail(
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
+                                VaneTextField(
                                     value = newRule,
                                     onValueChange = { newRule = it },
-                                    singleLine = true,
-                                    placeholder = {
-                                        Text("DOMAIN-SUFFIX,example.com", style = VaneMono.copy(fontSize = 11.sp), color = colors.textFaint)
-                                    },
-                                    textStyle = VaneMono.copy(fontSize = 11.5.sp),
+                                    placeholder = "DOMAIN-SUFFIX,example.com",
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                     keyboardActions = KeyboardActions(
                                         onDone = {
@@ -1567,12 +1573,10 @@ private fun RouteDetail(
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
+                                VaneTextField(
                                     value = newAppProc,
                                     onValueChange = { newAppProc = it },
-                                    singleLine = true,
-                                    placeholder = { Text("com.example.app", style = VaneMono.copy(fontSize = 11.sp), color = colors.textFaint) },
-                                    textStyle = VaneMono.copy(fontSize = 11.5.sp),
+                                    placeholder = "com.example.app",
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                     keyboardActions = KeyboardActions(
                                         onDone = {
