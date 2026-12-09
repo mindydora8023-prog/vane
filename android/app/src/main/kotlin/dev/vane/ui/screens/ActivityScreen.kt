@@ -431,7 +431,7 @@ fun ActivityScreen(
                                         Spacer(Modifier.height(2.dp))
                                         Text(
                                             "${item.count} 次连接 · ↓${formatBytes(item.down)} ↑${formatBytes(item.up)}",
-                                            style = VaneMono.copy(fontSize = 10.5.sp),
+                                            style = VaneTnumCaption.copy(fontSize = 10.5.sp),
                                             color = colors.textFaint,
                                         )
                                     }
@@ -762,7 +762,7 @@ private fun HistoryRow(row: ConnectionHistoryItem, onClick: () -> Unit) {
             Column(horizontalAlignment = Alignment.End) {
                 Text(
                     if (row.durationMs > 0) formatDurationMs(row.durationMs) else if (row.active) "进行中" else "—",
-                    style = VaneMono.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
+                    style = VaneTnumCaption.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
                     color = colors.textMuted,
                 )
                 Text(

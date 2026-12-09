@@ -352,11 +352,30 @@ object VaneIcons {
     }
 
     val Warning: ImageVector by lazy {
-        strokeIcon("Warning") {
-            moveTo(12f, 3f); lineTo(22f, 20f); lineTo(2f, 20f); close()
-            moveTo(12f, 9f); lineTo(12f, 14f)
-            moveTo(12f, 17f); lineTo(12.01f, 17f)
-        }
+        ImageVector.Builder(
+            name = "Warning",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(12f, 3f); lineTo(22f, 20f); lineTo(2f, 20f); close()
+                moveTo(12f, 9f); lineTo(12f, 13.5f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 15.8f)
+                arcTo(1.2f, 1.2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 18.2f)
+                arcTo(1.2f, 1.2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 15.8f)
+                close()
+            }
+        }.build()
     }
 
     val Compass: ImageVector by lazy {

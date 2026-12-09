@@ -319,6 +319,13 @@ func (f *fakeApp) TestAddress(host string) (RuleTestResult, error) {
 		Matched: &RuleTestHit{Rule: "DOMAIN-SUFFIX,example.com,vane-ai", Source: "user"},
 	}, nil
 }
+func (f *fakeApp) QueryDNS(_ context.Context, name, qtype string) (DNSQueryResult, error) {
+	return DNSQueryResult{
+		Name: name, Type: qtype, Status: 0,
+		Answers: []DNSQueryRecord{{Name: name, Type: 1, TTL: 60, Data: "198.18.0.42"}},
+		IsFakeIP: true,
+	}, nil
+}
 func (f *fakeApp) Store() *config.Store      { return f.store }
 func (f *fakeApp) Controller() *engine.Controller { return nil }
 func (f *fakeApp) Reload() error             { f.calls = append(f.calls, "reload"); return nil }

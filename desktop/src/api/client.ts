@@ -16,6 +16,7 @@ import type {
   BandwidthProbeResult,
   ConnectionHistoryView,
   ConnectionsView,
+  DNSQueryResult,
   DevNetView,
   Event,
   ExitBatchRequest,
@@ -42,6 +43,7 @@ import type {
   RuleAssetsUpdateResult,
   RulePatchRequest,
   RuleRequest,
+  RuleSetPatch,
   RuleSetRequest,
   RuleSetView,
   RuleTestResult,
@@ -249,8 +251,12 @@ export const api = {
     del<OKResponse>(`/v1/rules/${encodeURIComponent(groupId)}/${encodeURIComponent(ruleId)}`),
   testAddress: (host: string) => post<RuleTestResult>('/v1/rules/test', { host }),
   addRuleSet: (body: RuleSetRequest) => post<RuleSetView>('/v1/rulesets', body),
+  patchRuleSet: (id: string, body: RuleSetPatch) =>
+    patch<OKResponse>(`/v1/rulesets/${encodeURIComponent(id)}`, body),
   deleteRuleSet: (id: string) => del<OKResponse>(`/v1/rulesets/${encodeURIComponent(id)}`),
   refreshRuleSet: (id: string) => post<RuleSetView>(`/v1/rulesets/${encodeURIComponent(id)}/refresh`),
+  queryDns: (name: string, type = 'A') =>
+    get<DNSQueryResult>(`/v1/dns/query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`),
 
   /** Connections and logs. */
   connectionHistory: () => get<ConnectionHistoryView>('/v1/connections/history'),

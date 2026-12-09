@@ -141,8 +141,22 @@ func (s *BandwidthStore) Set(node string, info BandwidthInfo) {
 	if os.MkdirAll(filepath.Dir(s.path), 0o700) != nil {
 		return
 	}
-	tmp := s.path + ".tmp"
-	if os.WriteFile(tmp, b, 0o600) == nil {
-		_ = os.Rename(tmp, s.path)
+	dir := filepath.Dir(s.path)
+	tmp, err := os.CreateTemp(dir, ".bandwidth-cache-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
+		_ = os.Remove(tmpName)
 	}
 }

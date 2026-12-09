@@ -61,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -333,17 +334,17 @@ fun DelayBadge(
     when {
         refused -> Text(
             text = "${if (httpStatus > 0) httpStatus else 403} 拒绝",
-            style = VaneMono.copy(fontSize = statusSize, fontWeight = weight),
+            style = VaneTnumLabel.copy(fontSize = statusSize, fontWeight = weight),
             color = colors.warn,
             maxLines = 1,
         )
         failed -> Text(
             text = "超时",
-            style = VaneMono.copy(fontSize = statusSize, fontWeight = weight),
+            style = VaneTnumLabel.copy(fontSize = statusSize, fontWeight = weight),
             color = colors.danger,
             maxLines = 1,
         )
-        delay <= 0 -> Text("—", style = VaneMono.copy(fontSize = statusSize), color = colors.textFaint)
+        delay <= 0 -> Text("—", style = VaneTnumLabel.copy(fontSize = statusSize), color = colors.textFaint)
         else -> {
             val fg = when {
                 delay < 150 -> colors.ok
@@ -891,7 +892,6 @@ fun VaneKeyValue(
             color = colors.textMuted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
         )
         Text(
             value,
@@ -899,6 +899,8 @@ fun VaneKeyValue(
             color = valueColor ?: colors.text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
         )
     }
 }

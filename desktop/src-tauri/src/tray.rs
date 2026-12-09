@@ -8,7 +8,10 @@
 //!   * The right-click menu offers 打开快捷面板, 打开主界面, live takeover readout, and 退出 Vane.
 //!   * The tray icon dynamically renders a crisp status badge (off / sysproxy / TUN / degraded / error).
 
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -29,6 +32,7 @@ pub struct TrayState {
     status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     last_hidden_at: Mutex<Option<Instant>>,
     base_icon: Mutex<Option<(Vec<u8>, u32, u32)>>,
+    has_live_status: AtomicBool,
 }
 
 impl TrayState {
@@ -37,6 +41,7 @@ impl TrayState {
             status_item: Mutex::new(None),
             last_hidden_at: Mutex::new(None),
             base_icon: Mutex::new(None),
+            has_live_status: AtomicBool::new(false),
         }
     }
 }
@@ -225,6 +230,7 @@ pub fn update_status(app: &AppHandle, health: &str, method: &str, enabled: bool)
     };
 
     if let Some(state) = app.try_state::<TrayState>() {
+        state.has_live_status.store(true, Ordering::Relaxed);
         if let Ok(slot) = state.status_item.lock() {
             if let Some(item) = slot.as_ref() {
                 let _ = item.set_text(label);
@@ -243,10 +249,13 @@ pub fn update_status(app: &AppHandle, health: &str, method: &str, enabled: bool)
     }
 }
 
-/// refresh_status re-reads local.json and updates the greyed status line.
+/// refresh_status re-reads local.json before the first live status push arrives.
 fn refresh_status(app: &AppHandle) {
-    let label = takeover_label();
     if let Some(state) = app.try_state::<TrayState>() {
+        if state.has_live_status.load(Ordering::Relaxed) {
+            return;
+        }
+        let label = takeover_label();
         if let Ok(slot) = state.status_item.lock() {
             if let Some(item) = slot.as_ref() {
                 let _ = item.set_text(label);

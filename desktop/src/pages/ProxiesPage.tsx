@@ -236,11 +236,16 @@ export function ProxiesPage() {
   const recordExitProbes = useUIStore((state) => state.recordExitProbes)
   const showToast = useUIStore((state) => state.showToast)
 
-  const [filter, setFilter] = useState('')
-  const [regionFilter, setRegionFilter] = useState<string>('all')
-  const [sortByDelay, setSortByDelay] = useState(false)
-  const [hideFailed, setHideFailed] = useState(false)
-  const [onlyNonCn, setOnlyNonCn] = useState(false)
+  const filter = useUIStore((state) => state.proxyFilter)
+  const setFilter = useUIStore((state) => state.setProxyFilter)
+  const regionFilter = useUIStore((state) => state.proxyRegionFilter)
+  const setRegionFilter = useUIStore((state) => state.setProxyRegionFilter)
+  const sortMode = useUIStore((state) => state.proxySortMode)
+  const setSortMode = useUIStore((state) => state.setProxySortMode)
+  const hideFailed = useUIStore((state) => state.proxyHideFailed)
+  const setHideFailed = useUIStore((state) => state.setProxyHideFailed)
+  const onlyNonCn = useUIStore((state) => state.proxyOnlyNonCn)
+  const setOnlyNonCn = useUIStore((state) => state.setProxyOnlyNonCn)
 
   const [probingAll, setProbingAll] = useState(false)
   const [probingGroupId, setProbingGroupId] = useState<string | null>(null)
@@ -448,12 +453,19 @@ export function ProxiesPage() {
         )
       })
     }
-    if (sortByDelay) {
+    if (sortMode === 'delay') {
       list = [...list].sort((a, b) => {
         const aRank = a.failed ? 2 : a.delay > 0 ? 0 : 1
         const bRank = b.failed ? 2 : b.delay > 0 ? 0 : 1
         if (aRank !== bRank) return aRank - bRank
         if (aRank === 0) return a.delay - b.delay
+        return a.name.localeCompare(b.name)
+      })
+    } else if (sortMode === 'bandwidth') {
+      list = [...list].sort((a, b) => {
+        const ab = a.bandwidthBps ?? 0
+        const bb = b.bandwidthBps ?? 0
+        if (ab !== bb) return bb - ab
         return a.name.localeCompare(b.name)
       })
     }
@@ -667,7 +679,7 @@ export function ProxiesPage() {
     setHoverInfo(null)
   }
 
-  const hasActiveFilters = sortByDelay || hideFailed || onlyNonCn || effectiveRegion !== 'all'
+  const hasActiveFilters = sortMode !== 'default' || hideFailed || onlyNonCn || effectiveRegion !== 'all'
   const allExpanded = proxyRoutes.length > 0 && proxyRoutes.every((r) => isGroupExpanded(r.id))
   const visibleNodeNames = Array.from(
     new Set(proxyRoutes.flatMap((r) => filterNodes(r).map((n) => n.name))),
@@ -700,14 +712,14 @@ export function ProxiesPage() {
                   </span>
                 </button>
               ) : null}
-              {sortByDelay ? (
+              {sortMode !== 'default' ? (
                 <button
                   type="button"
-                  onClick={() => setSortByDelay(false)}
+                  onClick={() => setSortMode('default')}
                   className="v-btn v-btn-sm v-toggle-pill-active"
-                  title="点击取消延迟排序"
+                  title="点击恢复默认排序"
                 >
-                  <span className="v-text-cap">按延迟 ×</span>
+                  <span className="v-text-cap">{sortMode === 'bandwidth' ? '按带宽 ×' : '按延迟 ×'}</span>
                 </button>
               ) : null}
               {hideFailed ? (
@@ -1012,6 +1024,23 @@ export function ProxiesPage() {
                               </div>
 
                               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                                {(node.bandwidthBps ?? 0) > 0 ? (
+                                  <span
+                                    className="tnum v-text-cap"
+                                    title={`实测下行带宽 ${formatBandwidth(node.bandwidthBps ?? 0)}`}
+                                    style={{
+                                      fontSize: 10.5,
+                                      fontWeight: 550,
+                                      color: 'var(--info)',
+                                      background: 'var(--info-soft)',
+                                      padding: '2px 5px',
+                                      borderRadius: 5,
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {formatBandwidth(node.bandwidthBps ?? 0)}
+                                  </span>
+                                ) : null}
                                 {probingExit || node.bandwidthProbing ? (
                                   <span
                                     className="v-pulse"
@@ -1073,17 +1102,30 @@ export function ProxiesPage() {
           <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--text-faint)' }}>
             排序与过滤
           </div>
-          <button type="button" className="v-context-item" onClick={() => setSortByDelay((v) => !v)}>
-            <ArrowDownUp size={13} style={{ color: sortByDelay ? 'var(--ok)' : 'var(--text-muted)' }} />
+          <button
+            type="button"
+            className="v-context-item"
+            onClick={() => setSortMode(sortMode === 'delay' ? 'default' : 'delay')}
+          >
+            <ArrowDownUp size={13} style={{ color: sortMode === 'delay' ? 'var(--ok)' : 'var(--text-muted)' }} />
             <span style={{ flex: 1 }}>按延迟从低到高</span>
-            {sortByDelay ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
+            {sortMode === 'delay' ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
           </button>
-          <button type="button" className="v-context-item" onClick={() => setHideFailed((v) => !v)}>
+          <button
+            type="button"
+            className="v-context-item"
+            onClick={() => setSortMode(sortMode === 'bandwidth' ? 'default' : 'bandwidth')}
+          >
+            <Gauge size={13} style={{ color: sortMode === 'bandwidth' ? 'var(--ok)' : 'var(--text-muted)' }} />
+            <span style={{ flex: 1 }}>按实测带宽从高到低</span>
+            {sortMode === 'bandwidth' ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
+          </button>
+          <button type="button" className="v-context-item" onClick={() => setHideFailed(!hideFailed)}>
             <EyeOff size={13} style={{ color: hideFailed ? 'var(--ok)' : 'var(--text-muted)' }} />
             <span style={{ flex: 1 }}>隐藏超时节点</span>
             {hideFailed ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
           </button>
-          <button type="button" className="v-context-item" onClick={() => setOnlyNonCn((v) => !v)}>
+          <button type="button" className="v-context-item" onClick={() => setOnlyNonCn(!onlyNonCn)}>
             <Filter size={13} style={{ color: onlyNonCn ? 'var(--ok)' : 'var(--text-muted)' }} />
             <span style={{ flex: 1 }}>仅看非送中 (CN)</span>
             {onlyNonCn ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
@@ -1100,7 +1142,7 @@ export function ProxiesPage() {
                   type="button"
                   onClick={() => setRegionFilter('all')}
                   className={`v-btn v-btn-sm ${effectiveRegion === 'all' ? 'v-toggle-pill-active' : 'v-btn-default'}`}
-                  style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                  style={{ height: 28, padding: '0 8px', fontSize: 11.5 }}
                 >
                   <span className="v-text-cap">全部</span>
                 </button>
@@ -1112,9 +1154,9 @@ export function ProxiesPage() {
                       type="button"
                       onClick={() => setRegionFilter(active ? 'all' : chip.code)}
                       className={`v-btn v-btn-sm ${active ? 'v-toggle-pill-active' : 'v-btn-default'}`}
-                      style={{ height: 24, padding: '0 8px', fontSize: 11, gap: 4 }}
+                      style={{ height: 28, padding: '0 8px', fontSize: 11.5, gap: 5 }}
                     >
-                      <RegionFlag code={chip.code === 'OTHER' ? '' : chip.code} size={12} />
+                      <RegionFlag code={chip.code === 'OTHER' ? '' : chip.code} size={17} />
                       <span className="v-text-cap">{chip.code === 'OTHER' ? '其他' : countryName(chip.code)}</span>
                     </button>
                   )

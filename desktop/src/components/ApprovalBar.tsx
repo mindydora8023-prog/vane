@@ -75,7 +75,7 @@ export function ApprovalBar() {
           alignItems: 'center',
           gap: 10,
           flexWrap: 'wrap',
-          padding: '8px 26px',
+          padding: '8px max(26px, calc((100% - 1286px) / 2))',
           background: 'var(--accent-soft)',
           borderBottom: '1px solid color-mix(in srgb, var(--accent) 22%, transparent)',
           fontSize: 12.5,

@@ -41,6 +41,7 @@
   --danger-soft: rgb(240 93 108 / 0.13);
   --accent: #10b981;
   --accent-hover: #34d399;
+  --accent-ink: #34d399;
   --accent-soft: rgb(16 185 129 / 0.13);
 
   --node-active-bg: linear-gradient(180deg, rgb(16 185 129 / 0.11) 0%, rgb(21 25 33 / 0.96) 100%);
@@ -63,13 +64,13 @@
   --surface-hover: #eaedf3;
   --surface-active: #e2e6ef;
 
-  --border: rgb(15 23 42 / 0.065);
-  --border-strong: rgb(15 23 42 / 0.12);
+  --border: rgb(15 23 42 / 0.085);
+  --border-strong: rgb(15 23 42 / 0.16);
   --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.9);
 
   --text: #0f172a;
-  --text-muted: #526071;
-  --text-faint: #8a96a8;
+  --text-muted: #475569;
+  --text-faint: #64748b;
 
   --ok: #059669;
   --ok-soft: rgb(5 150 105 / 0.09);
@@ -81,6 +82,7 @@
   --danger-soft: rgb(220 38 38 / 0.09);
   --accent: #059669;
   --accent-hover: #047857;
+  --accent-ink: #047857;
   --accent-soft: rgb(5 150 105 / 0.09);
 
   --node-active-bg: linear-gradient(180deg, rgb(5 150 105 / 0.07) 0%, #ffffff 100%);
@@ -160,7 +162,7 @@
 
 .v-card-raised {
   background: var(--surface-raised);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 10px;
 }
 
@@ -244,7 +246,6 @@
 .v-node-row-card:hover {
   background: var(--surface-raised);
   border-color: var(--border-strong);
-  transform: translateY(-0.5px);
 }
 
 .v-node-row-card:active {
@@ -611,8 +612,8 @@
 }
 
 .v-btn-sm.v-btn-icon {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
 }
 
 .v-btn-default {
@@ -858,8 +859,8 @@ textarea.v-input {
   height: 32px;
   padding: 2px;
   gap: 2px;
-  background: color-mix(in srgb, var(--bg) 65%, var(--surface-raised));
-  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 52%, var(--surface-raised));
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
 }
 
@@ -1308,7 +1309,7 @@ textarea.v-input {
   font-size: 11px;
   line-height: 1.45;
   background: var(--surface-raised);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   color: var(--text);
 }
 
@@ -1407,7 +1408,7 @@ textarea.v-input {
   line-height: 1.2;
   color: var(--text-muted);
   background: var(--surface-raised);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
 }
 
 /* --- Route Priority Drag Insertion Indicator --- */

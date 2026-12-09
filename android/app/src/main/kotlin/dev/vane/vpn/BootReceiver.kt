@@ -13,7 +13,8 @@ import androidx.core.content.ContextCompat
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != Intent.ACTION_BOOT_COMPLETED) return
+        val action = intent?.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         if (!BootPrefs.isAutoStartEnabled(context)) {
             Log.d(Tag, "boot completed; auto-start is disabled")
             return

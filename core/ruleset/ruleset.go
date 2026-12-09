@@ -19,10 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -144,6 +146,29 @@ func Fetch(rawURL string) ([]byte, error) {
 
 // FetchContext is Fetch bounded by ctx, so one unreachable list does not hold a sync.
 func FetchContext(ctx context.Context, rawURL string) ([]byte, error) {
+	return fetchWithClient(ctx, rawURL, &http.Client{Timeout: 30 * time.Second})
+}
+
+// FetchWithFallback tries the local mixed proxy first and falls back to a direct
+// connection if the proxy cannot reach the host (or is not carrying traffic yet).
+func FetchWithFallback(ctx context.Context, rawURL, proxyAddr string) ([]byte, error) {
+	if strings.TrimSpace(proxyAddr) == "" {
+		return FetchContext(ctx, rawURL)
+	}
+	proxyURL := &url.URL{Scheme: "http", Host: proxyAddr}
+	proxyClient := &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+		},
+	}
+	if body, err := fetchWithClient(ctx, rawURL, proxyClient); err == nil {
+		return body, nil
+	}
+	return FetchContext(ctx, rawURL)
+}
+
+func fetchWithClient(ctx context.Context, rawURL string, client *http.Client) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -155,7 +180,6 @@ func FetchContext(ctx context.Context, rawURL string) ([]byte, error) {
 		return nil, fmt.Errorf("ruleset: %q is not an http(s) URL", parsed.Scheme)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("ruleset: build request: %w", err)
@@ -228,30 +252,51 @@ func Load(dir, fileName string) ([]string, error) {
 	return doc.Payload, nil
 }
 
-// Matches reports whether a host matches any line of a set, for "test an
-// address" to look inside a set the way the engine would. Address and country
-// rules are skipped: an address matters only against the connection's real
-// address, and a country needs the core's database.
+// Matches reports whether a host (domain or literal IP) matches any line of a set,
+// for "test an address" to look inside a set the way the engine would.
 func Matches(lines []string, host string) (matched bool, by string) {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	rawHost := strings.TrimSpace(host)
+	host = strings.ToLower(strings.TrimSuffix(rawHost, "."))
+	ip := net.ParseIP(rawHost)
 	for _, line := range lines {
-		typ, value, ok := strings.Cut(line, ",")
+		typ, rest, ok := strings.Cut(line, ",")
 		if !ok {
 			continue
 		}
-		value = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
-		switch strings.ToUpper(typ) {
+		// Strip optional trailing options like ",no-resolve".
+		valRaw, _, _ := strings.Cut(rest, ",")
+		valTrim := strings.TrimSpace(valRaw)
+		value := strings.ToLower(strings.TrimSuffix(valTrim, "."))
+		switch strings.ToUpper(strings.TrimSpace(typ)) {
 		case "DOMAIN":
-			if host == value {
+			if ip == nil && host == value {
 				return true, line
 			}
 		case "DOMAIN-SUFFIX":
-			if host == value || strings.HasSuffix(host, "."+value) {
+			if ip == nil && (host == value || strings.HasSuffix(host, "."+value)) {
 				return true, line
 			}
 		case "DOMAIN-KEYWORD":
-			if strings.Contains(host, value) {
+			if ip == nil && strings.Contains(host, value) {
 				return true, line
+			}
+		case "DOMAIN-REGEX":
+			if ip == nil {
+				if re, err := regexp.Compile(valTrim); err == nil && re.MatchString(host) {
+					return true, line
+				}
+			}
+		case "IP-CIDR":
+			if ip != nil && ip.To4() != nil {
+				if _, network, err := net.ParseCIDR(valTrim); err == nil && network.Contains(ip) {
+					return true, line
+				}
+			}
+		case "IP-CIDR6":
+			if ip != nil && ip.To4() == nil {
+				if _, network, err := net.ParseCIDR(valTrim); err == nil && network.Contains(ip) {
+					return true, line
+				}
 			}
 		}
 	}

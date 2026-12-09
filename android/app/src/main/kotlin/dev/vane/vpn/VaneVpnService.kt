@@ -324,6 +324,11 @@ class VaneVpnService : VpnService() {
         } catch (_: RejectedExecutionException) {
         }
         worker.shutdown()
+        try {
+            worker.awaitTermination(2, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         super.onDestroy()
     }
 
@@ -366,17 +371,21 @@ class VaneVpnService : VpnService() {
         }
     }
 
-    /** Waits for the core, briefly, so a start does not race the boot. */
+    /** Waits for the core, briefly, so a start does not race the boot. Retries once if a prior boot failed. */
     private fun awaitCore(): Boolean {
         if (coreReady) {
             return true
         }
-        return try {
+        val ready = try {
             coreReadyLatch.await(CoreReadyTimeoutMs, TimeUnit.MILLISECONDS) && coreReady
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
             false
         }
+        if (ready) return true
+        // Retry once if an earlier transient error counted down the latch without starting the core.
+        ensureCore()
+        return coreReady
     }
 
     // --- Tunnel ----------------------------------------------------------------
@@ -455,6 +464,7 @@ class VaneVpnService : VpnService() {
             }
             Log.i(Tag, "the tunnel is up")
             tunnelActive = true
+            publishNetworks()
             syncTile(this)
         } finally {
             starting.set(false)
@@ -614,6 +624,7 @@ class VaneVpnService : VpnService() {
                 return
             }
             tunnelActive = true
+            publishNetworks()
             syncTile(this)
             Log.i(Tag, "the tunnel is up again")
         } finally {
@@ -794,12 +805,17 @@ class VaneVpnService : VpnService() {
      * interface that is gone.
      */
     private fun orderedNetworks(): List<Network> {
-        val active = runCatching { connectivity.activeNetwork }.getOrNull()
+        val rawActive = runCatching { connectivity.activeNetwork }.getOrNull()
+        val activeCaps = rawActive?.let { runCatching { connectivity.getNetworkCapabilities(it) }.getOrNull() }
+        // Ignore the VPN itself when ranking physical underlying networks.
+        val active = if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) null else rawActive
         return synchronized(underlying) {
             val all = LinkedHashSet<Network>(underlying.keys.size + networkCaps.keys.size)
             all.addAll(underlying.keys)
             all.addAll(networkCaps.keys)
-            all.sortedWith(
+            all.filter { net ->
+                networkCaps[net]?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true
+            }.sortedWith(
                 compareByDescending<Network> { net ->
                     val caps = networkCaps[net]
                     val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
@@ -933,11 +949,23 @@ class VaneVpnService : VpnService() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val stop = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, VaneVpnService::class.java).setAction(ACTION_STOP_VPN),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopAction = Notification.Action.Builder(
+            null,
+            getString(R.string.vpn_notification_stop),
+            stop,
+        ).build()
         return Notification.Builder(this, NotificationChannelId)
             .setContentTitle(getString(R.string.vpn_notification_title))
             .setContentText(getString(R.string.vpn_notification_text))
             .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentIntent(open)
+            .addAction(stopAction)
             .setOngoing(true)
             .setShowWhen(false)
             .build()

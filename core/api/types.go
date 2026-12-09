@@ -871,6 +871,29 @@ type RuleSetRequest struct {
 	Enabled bool   `json:"enabled"`
 }
 
+// RuleSetPatch updates a rule set's metadata or enabled flag.
+type RuleSetPatch struct {
+	Name    *string `json:"name,omitempty"`
+	Enabled *bool   `json:"enabled,omitempty"`
+}
+
+// DNSQueryRecord is one answer returned by the engine's DNS resolver.
+type DNSQueryRecord struct {
+	Name string `json:"name"`
+	Type int    `json:"type"`
+	TTL  int    `json:"ttl"`
+	Data string `json:"data"`
+}
+
+// DNSQueryResult is the response of GET /v1/dns/query.
+type DNSQueryResult struct {
+	Name     string           `json:"name"`
+	Type     string           `json:"type"`
+	Status   int              `json:"status"`
+	Answers  []DNSQueryRecord `json:"answers"`
+	IsFakeIP bool             `json:"isFakeIp"`
+}
+
 // LocalSettingsPatch changes the device-only settings. Only the fields present
 // are applied, which is what lets a settings page save one field at a time.
 type LocalSettingsPatch struct {
@@ -893,6 +916,7 @@ type SharedSettingsPatch struct {
 	Theme                *string `json:"theme,omitempty"`
 	Language             *string `json:"language,omitempty"`
 	AutoUpdateAssets     *bool   `json:"autoUpdateAssets,omitempty"`
+	AutoAvoidBadExit     *string `json:"autoAvoidBadExit,omitempty"`
 }
 
 // ErrorResponse is what a failed request returns, so the UI can show the reason

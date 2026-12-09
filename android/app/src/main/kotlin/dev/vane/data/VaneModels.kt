@@ -709,6 +709,7 @@ data class GeneralPrefs(
     val theme: String,
     val language: String,
     val autoUpdateAssets: Boolean = true,
+    val autoAvoidBadExit: String = "",
 ) {
     companion object {
         val defaults = GeneralPrefs(
@@ -718,6 +719,7 @@ data class GeneralPrefs(
             theme = "system",
             language = "zh-Hans",
             autoUpdateAssets = true,
+            autoAvoidBadExit = "",
         )
 
         fun from(json: JSONObject?): GeneralPrefs {
@@ -729,6 +731,7 @@ data class GeneralPrefs(
                 theme = json.optString("theme", "system"),
                 language = json.optString("language", "zh-Hans"),
                 autoUpdateAssets = json.optBoolean("autoUpdateAssets", true),
+                autoAvoidBadExit = json.optString("autoAvoidBadExit", ""),
             )
         }
     }

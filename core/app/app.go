@@ -239,6 +239,11 @@ type App struct {
 	providersAutoAttempt  map[string]time.Time
 	providerFetchFn       func(ctx context.Context, rawURL, proxyAddr string) ([]byte, provider.Usage, error)
 	nowFn                 func() time.Time
+
+	// trafficSaveAt throttles persisting today's cumulative counters to traffic-stats.json.
+	trafficSaveAt   time.Time
+	trafficSavedUp  int64
+	trafficSavedDn  int64
 }
 
 // New loads the settings and prepares the run, without starting the engine.
@@ -302,6 +307,7 @@ func New(opts Options) (*App, error) {
 		todayAnchor:   time.Now(),
 	}
 	a.normalisePlatformTakeover()
+	a.mon.LoadToday(a.trafficStatsPath(), a.todayAnchor.Format("2006-01-02"))
 	a.assetsUpdater = assets.NewUpdater(filepath.Join(opts.DataDir, "assets-override"))
 	a.bandwidthStore = probe.NewBandwidthStore(filepath.Join(opts.DataDir, "bandwidth-cache.json"))
 	a.initPhase2()
@@ -643,6 +649,10 @@ func (a *App) tick(now time.Time) {
 		now.Year() != a.todayAnchor.Year() {
 		a.mon.ResetToday()
 		a.todayAnchor = now
+		a.mon.SaveToday(a.trafficStatsPath(), now.Format("2006-01-02"))
+		a.trafficSaveAt = now
+		a.trafficSavedUp = 0
+		a.trafficSavedDn = 0
 	}
 
 	a.mu.RLock()
@@ -737,6 +747,13 @@ func (a *App) tick(now time.Time) {
 	a.mon.SetActive(conns)
 
 	counters := a.mon.Counters()
+	if now.Sub(a.trafficSaveAt) >= 30*time.Second &&
+		(counters.UpToday != a.trafficSavedUp || counters.DownToday != a.trafficSavedDn) {
+		a.mon.SaveToday(a.trafficStatsPath(), a.todayAnchor.Format("2006-01-02"))
+		a.trafficSaveAt = now
+		a.trafficSavedUp = counters.UpToday
+		a.trafficSavedDn = counters.DownToday
+	}
 	sample := monitor.Sample{TS: now.UnixMilli(), UpBps: upBps, DownBps: downBps}
 	a.mon.PushSample(now, upBps, downBps)
 
@@ -1102,8 +1119,9 @@ func (a *App) Snapshot() *api.Snapshot {
 	for _, g := range shared.RouteGroups {
 		shadowed[g.ID] = routes.FindShadowed(g.Rules)
 	}
+	rsMetas, _ := ruleset.LoadMeta(a.opts.DataDir)
 	for _, g := range shared.RouteGroups {
-		snap.Routes = append(snap.Routes, a.routeView(g, proxies, shadowed[g.ID], res, providerNodes))
+		snap.Routes = append(snap.Routes, a.routeView(g, proxies, shadowed[g.ID], res, providerNodes, rsMetas))
 	}
 
 	// Which groups have no working node, for the status light.
@@ -1115,8 +1133,17 @@ func (a *App) Snapshot() *api.Snapshot {
 		}
 	}
 	for _, p := range snap.Providers {
-		if p.Usage.ExpireAt > 0 && time.Until(time.UnixMilli(p.Usage.ExpireAt)) < 72*time.Hour {
-			expiring = append(expiring, p.ID)
+		if !p.Enabled {
+			continue
+		}
+		expiringSoon := p.Usage.ExpireAt > 0 && time.Until(time.UnixMilli(p.Usage.ExpireAt)) < 72*time.Hour
+		lowQuota := p.Usage.Total > 0 && p.Usage.Remaining*10 <= p.Usage.Total
+		if expiringSoon || lowQuota {
+			label := p.Name
+			if label == "" {
+				label = p.ID
+			}
+			expiring = append(expiring, label)
 		}
 	}
 
@@ -1131,7 +1158,7 @@ func (a *App) Snapshot() *api.Snapshot {
 	}
 
 	decision := monitor.Decide(monitor.Input{
-		TakeoverEnabled:   local.TakeoverEnabled,
+		TakeoverEnabled:   snap.Takeover.Enabled,
 		EngineRunning:     controller != nil && engineErr == "",
 		EngineError:       engineErr,
 		SysProxyStatus:    sysStatus,
@@ -1148,7 +1175,7 @@ func (a *App) Snapshot() *api.Snapshot {
 
 // routeView builds one route's row.
 func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
-	shadowed map[string]string, res *routes.CompileResult, providerNodes map[string][]string) api.RouteView {
+	shadowed map[string]string, res *routes.CompileResult, providerNodes map[string][]string, rsMetas map[string]ruleset.Meta) api.RouteView {
 
 	shared := a.store.Shared()
 	view := api.RouteView{
@@ -1221,7 +1248,6 @@ func (a *App) routeView(g config.RouteGroupSpec, proxies engine.Proxies,
 	}
 
 	// The external rule sets belonging to this group.
-	rsMetas, _ := ruleset.LoadMeta(a.opts.DataDir)
 	for _, rs := range a.store.Shared().RuleSets {
 		if rs.GroupID != g.ID {
 			continue
@@ -1791,6 +1817,7 @@ func (a *App) SetPolicy(groupID string, policy config.Policy) error {
 		}
 	}
 
+	a.scheduleAutoSync()
 	a.broadcastSnapshot()
 	return nil
 }
@@ -1898,13 +1925,14 @@ func (a *App) Reorder(ids []string) error {
 	if err := a.reloadBackground(); err != nil {
 		return err
 	}
+	a.broadcastSnapshot()
 	return nil
 }
 
 // AddRule adds a rule to a group.
 func (a *App) AddRule(groupID, text string, drop bool) (api.RuleView, error) {
-	id := "r-" + shortHash(text+groupID)
-	rule, err := routes.NewUserRule(id, text)
+	baseID := "r-" + shortHash(text+groupID)
+	rule, err := routes.NewUserRule(baseID, text)
 	if err != nil {
 		return api.RuleView{}, err
 	}
@@ -1916,6 +1944,24 @@ func (a *App) AddRule(groupID, text string, drop bool) (api.RuleView, error) {
 	if err := a.store.UpdateShared(func(c *config.SharedConfig) error {
 		for i := range c.RouteGroups {
 			if c.RouteGroups[i].ID == groupID {
+				// Avoid ID collisions if identical rule text is added twice.
+				exists := func(candidate string) bool {
+					for _, existing := range c.RouteGroups[i].Rules {
+						if existing.ID == candidate {
+							return true
+						}
+					}
+					return false
+				}
+				if exists(rule.ID) {
+					for n := 2; ; n++ {
+						cand := fmt.Sprintf("%s-%d", baseID, n)
+						if !exists(cand) {
+							rule.ID = cand
+							break
+						}
+					}
+				}
 				// REJECT-DROP only exists in a reject group; elsewhere the flag is ignored.
 				rule.Drop = drop && c.RouteGroups[i].Action == config.ActionReject
 				c.RouteGroups[i].Rules = append(c.RouteGroups[i].Rules, rule)
@@ -2083,17 +2129,22 @@ func (a *App) RemoveRule(groupID, ruleID string) error {
 	if err := a.reloadBackground(); err != nil {
 		return err
 	}
+	a.broadcastSnapshot()
 	return nil
 }
 
 // TestAddress answers where a host would go, using the same rule order the
-// compiler produces.
+// compiler produces (including DevNet, Tailnet, custom rule sets, and default fallback).
 func (a *App) TestAddress(host string) (api.RuleTestResult, error) {
 	shared := a.store.Shared()
 	local := a.store.Local()
 	local.MixedPort = a.mixedPort()
 
-	result := routes.ExplainHost(shared, local, host)
+	a.mu.RLock()
+	devnetRules := a.devnetOverlay.Rules
+	a.mu.RUnlock()
+
+	result := routes.ExplainHostFull(shared, local, devnetRules, a.tailnetEgress(), filepath.Join(a.opts.DataDir, "rulesets"), host)
 	out := api.RuleTestResult{
 		Host: host, GroupID: result.GroupID, GroupName: result.GroupName,
 		Action: result.Action, Outbound: result.Outbound, Note: result.Note,
@@ -2102,6 +2153,48 @@ func (a *App) TestAddress(host string) (api.RuleTestResult, error) {
 		out.Matched = &api.RuleTestHit{Rule: result.Matched.Rule, Source: result.Matched.Source}
 	}
 	return out, nil
+}
+
+// QueryDNS resolves a host through the running engine's DNS resolver and flags Fake-IP answers.
+func (a *App) QueryDNS(ctx context.Context, name, qtype string) (api.DNSQueryResult, error) {
+	a.mu.RLock()
+	controller := a.controller
+	engineErr := a.engineErr
+	a.mu.RUnlock()
+	if controller == nil || engineErr != "" {
+		return api.DNSQueryResult{}, errors.New("app: 内核未运行，无法查询 DNS")
+	}
+	if qtype == "" {
+		qtype = "A"
+	}
+	ans, err := controller.QueryDNS(ctx, name, qtype)
+	if err != nil {
+		return api.DNSQueryResult{}, err
+	}
+	_, fakeNet, _ := net.ParseCIDR("198.18.0.0/16")
+	records := make([]api.DNSQueryRecord, 0, len(ans.Answer))
+	isFake := false
+	for _, r := range ans.Answer {
+		records = append(records, api.DNSQueryRecord{
+			Name: r.Name, Type: r.Type, TTL: r.TTL, Data: r.Data,
+		})
+		if fakeNet != nil {
+			if ip := net.ParseIP(r.Data); ip != nil && fakeNet.Contains(ip) {
+				isFake = true
+			}
+		}
+	}
+	return api.DNSQueryResult{
+		Name:     name,
+		Type:     qtype,
+		Status:   ans.Status,
+		Answers:  records,
+		IsFakeIP: isFake,
+	}, nil
+}
+
+func (a *App) trafficStatsPath() string {
+	return filepath.Join(a.opts.DataDir, "traffic-stats.json")
 }
 
 // reload recompiles and applies the config, keeping the controller address and
@@ -2296,6 +2389,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 		// A pending automatic sync is cancelled before anything else: it would write to
 		// a data directory that is being torn down.
 		a.stopAutoSync()
+		a.mon.SaveToday(a.trafficStatsPath(), a.todayAnchor.Format("2006-01-02"))
 
 		a.lifecycleMu.Lock()
 		defer a.lifecycleMu.Unlock()

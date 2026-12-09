@@ -8,18 +8,21 @@
  *  3. Footer: compact live down/up rate on left, "主窗口" & "退出" ghost actions on right.
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
+  Eraser,
   ExternalLink,
   LogOut,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
+  Terminal,
   Zap,
 } from 'lucide-react'
 import { TargetAuto, TargetFallback, type ProxyMode, type RouteView, type TakeoverMethod } from '../api/types'
@@ -73,11 +76,11 @@ function TrayLiveRate() {
     >
       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap' }}>
         <ArrowDown size={11} style={{ color: 'var(--ok)', flex: 'none' }} />
-        {formatRate(down)}
+        <span className="v-text-cap">{formatRate(down)}</span>
       </span>
       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, whiteSpace: 'nowrap' }}>
         <ArrowUp size={11} style={{ color: 'var(--info)', flex: 'none' }} />
-        {formatRate(up)}
+        <span className="v-text-cap">{formatRate(up)}</span>
       </span>
     </div>
   )
@@ -96,21 +99,9 @@ export function TrayPanel() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [filter, setFilter] = useState('')
   const [testing, setTesting] = useState(false)
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      if (searchOpen) {
-        setSearchOpen(false)
-        setFilter('')
-      } else if (callingShell()) {
-        void invoke('hide_tray_window')
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [searchOpen])
+  const [focusIdx, setFocusIdx] = useState(-1)
+  const activeNodeRef = useRef<HTMLButtonElement | null>(null)
+  const visible = useUIStore((state) => state.visible)
 
   const proxyRoutes = useMemo<RouteView[]>(
     () => (snapshot?.routes ?? []).filter((route) => route.action === 'proxy'),
@@ -132,6 +123,48 @@ export function TrayPanel() {
     if (!needle) return group.nodes
     return group.nodes.filter((n) => n.name.toLowerCase().includes(needle))
   }, [group, filter])
+
+  // Auto-scroll active node into view whenever tray opens or group changes.
+  useEffect(() => {
+    if (!visible) return
+    setFocusIdx(-1)
+    const timer = window.setTimeout(() => {
+      activeNodeRef.current?.scrollIntoView({ block: 'nearest' })
+    }, 30)
+    return () => window.clearTimeout(timer)
+  }, [visible, group?.id])
+
+  // Keyboard navigation inside the tray popover: Esc, ArrowUp/ArrowDown, Enter.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        if (searchOpen) {
+          setSearchOpen(false)
+          setFilter('')
+        } else if (callingShell()) {
+          void invoke('hide_tray_window')
+        }
+        return
+      }
+      if (!group || filteredNodes.length === 0) return
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        setFocusIdx((prev) => (prev + 1) % filteredNodes.length)
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        setFocusIdx((prev) => (prev <= 0 ? filteredNodes.length - 1 : prev - 1))
+      } else if (event.key === 'Enter' && focusIdx >= 0 && focusIdx < filteredNodes.length) {
+        const picked = filteredNodes[focusIdx]
+        if (picked) {
+          event.preventDefault()
+          void act(picked.name, () => api.selectNode(group.id, picked.name))
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [searchOpen, group, filteredNodes, focusIdx])
 
   const act = async (key: string, action: () => Promise<unknown>, ok?: string) => {
     if (busyKeys.has(key)) return
@@ -236,8 +269,9 @@ export function TrayPanel() {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <StatusDot health={connected ? health : 'degraded'} size={7} pulse={connected && takeover.enabled} />
+          <StatusDot health={connected ? health : 'degraded'} size={8} pulse={connected && takeover.enabled} />
           <span
+            className="v-text-cap"
             style={{
               fontSize: 12.5,
               fontWeight: 650,
@@ -258,7 +292,7 @@ export function TrayPanel() {
             }
             title={`点击切换为${nextMethod === 'tun' ? ' TUN 虚拟网卡' : '系统代理'}`}
             className="v-btn v-btn-sm v-btn-default"
-            style={{ height: 22, padding: '0 7px', fontSize: 10.5, borderRadius: 6 }}
+            style={{ height: 24, padding: '0 8px', fontSize: 11, borderRadius: 6 }}
           >
             <span className="v-text-cap">{takeover.method === 'tun' ? 'TUN' : '系统代理'}</span>
           </button>
@@ -286,6 +320,61 @@ export function TrayPanel() {
           onChange={(next) => void act(`mode:${next}`, () => api.setMode(next))}
         />
       </div>
+
+      {/* Inline Alert Banner when degraded / error / MCP waiting */}
+      {snapshot.alerts.length > 0 || snapshot.mcpApprovals.length > 0 ? (
+        <div
+          style={{
+            flex: 'none',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '6px 12px',
+            borderBottom: '1px solid var(--border)',
+            background:
+              snapshot.alerts[0]?.severity === 'critical'
+                ? 'var(--danger-soft)'
+                : snapshot.mcpApprovals.length > 0 && snapshot.alerts.length === 0
+                  ? 'var(--accent-soft)'
+                  : 'var(--warn-soft)',
+            fontSize: 11.5,
+          }}
+        >
+          <AlertTriangle
+            size={12}
+            style={{
+              flex: 'none',
+              color:
+                snapshot.alerts[0]?.severity === 'critical'
+                  ? 'var(--danger)'
+                  : snapshot.mcpApprovals.length > 0 && snapshot.alerts.length === 0
+                    ? 'var(--accent)'
+                    : 'var(--warn)',
+            }}
+          />
+          <span
+            className="v-text-cap-ellipsis"
+            style={{ flex: 1, minWidth: 0, color: 'var(--text)' }}
+            title={snapshot.alerts[0]?.message || `${snapshot.mcpApprovals.length} 条 MCP 请求等待审批`}
+          >
+            {snapshot.alerts[0]?.message || `${snapshot.mcpApprovals.length} 条 MCP 请求等待审批`}
+          </span>
+          {snapshot.alerts[0]?.action === 'repair_sysproxy' || snapshot.alerts[0]?.action === 'restart_engine' ? (
+            <Button
+              small
+              variant={snapshot.alerts[0]?.severity === 'critical' ? 'danger' : 'default'}
+              loading={busyKeys.has('repair')}
+              onClick={() => void act('repair', () => api.repair(), '已执行修复')}
+            >
+              修复
+            </Button>
+          ) : (
+            <Button small variant="default" onClick={openMain}>
+              查看
+            </Button>
+          )}
+        </div>
+      ) : null}
 
       {/* Zone 2: Route Group Strip + Ultra-Minimal Node List */}
       <div style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
@@ -380,7 +469,7 @@ export function TrayPanel() {
                   { target: TargetAuto, name: '自动测速', icon: <Zap size={12} /> },
                   { target: TargetFallback, name: '故障转移', icon: <ShieldCheck size={12} /> },
                 ].map((item) => {
-                  const active = group.currentNode === item.target
+                  const active = group.policy === item.target
                   return (
                     <button
                       key={item.target}
@@ -393,9 +482,10 @@ export function TrayPanel() {
                         alignItems: 'center',
                         justifyContent: 'center',
                         gap: 5,
-                        padding: '4px 8px',
+                        height: 28,
+                        padding: '0 8px',
                         borderRadius: 7,
-                        fontSize: 11,
+                        fontSize: 11.5,
                         fontWeight: active ? 600 : 500,
                         color: active ? 'var(--accent)' : 'var(--text-muted)',
                         border: `1px solid ${active ? 'color-mix(in srgb, var(--accent) 36%, transparent)' : 'var(--border)'}`,
@@ -403,14 +493,15 @@ export function TrayPanel() {
                       }}
                     >
                       {item.icon}
-                      {item.name}
+                      <span className="v-text-cap">{item.name}</span>
                     </button>
                   )
                 })}
               </div>
 
-              {filteredNodes.map((node) => {
+              {filteredNodes.map((node, idx) => {
                 const active = group.currentNode === node.name || node.selected
+                const kbFocused = idx === focusIdx
                 const cached = exitProbes[node.name]
                 const country = (cached?.country ?? node.exitCountry ?? '').toUpperCase()
                 const verified = cached?.source === 'probe' || node.exitSource === 'probe'
@@ -422,6 +513,7 @@ export function TrayPanel() {
                 return (
                   <button
                     key={node.name}
+                    ref={active ? activeNodeRef : undefined}
                     type="button"
                     disabled={busyKeys.has(node.name)}
                     onClick={() => void act(node.name, () => api.selectNode(group.id, node.name))}
@@ -436,8 +528,12 @@ export function TrayPanel() {
                       textAlign: 'left',
                       border: 'none',
                       borderBottom: '1px solid var(--border)',
-                      boxShadow: active ? 'inset 2.5px 0 0 var(--ok)' : undefined,
-                      background: active ? 'color-mix(in srgb, var(--ok) 8%, transparent)' : undefined,
+                      boxShadow: active ? 'inset 2px 0 0 var(--ok)' : undefined,
+                      background: active
+                        ? 'color-mix(in srgb, var(--ok) 8%, transparent)'
+                        : kbFocused
+                          ? 'var(--surface-hover)'
+                          : undefined,
                       cursor: 'pointer',
                       opacity: node.failed && !active ? 0.54 : 1,
                     }}
@@ -505,6 +601,32 @@ export function TrayPanel() {
       >
         <TrayLiveRate />
         <div style={{ display: 'flex', alignItems: 'center', gap: 2, flex: 'none' }}>
+          <Button
+            small
+            iconOnly
+            variant="ghost"
+            title="复制终端代理命令 (PowerShell)"
+            onClick={() => {
+              const p = takeover.mixedPort
+              const cmd = `$env:HTTP_PROXY="http://127.0.0.1:${p}"; $env:HTTPS_PROXY="http://127.0.0.1:${p}"; $env:ALL_PROXY="socks5h://127.0.0.1:${p}"`
+              void navigator.clipboard.writeText(cmd).then(
+                () => showToast('ok', '已复制终端代理命令'),
+                () => showToast('error', '复制失败'),
+              )
+            }}
+          >
+            <Terminal size={12} />
+          </Button>
+          <Button
+            small
+            iconOnly
+            variant="ghost"
+            title="清理 DNS 与 Fake-IP 缓存"
+            disabled={busyKeys.has('flush')}
+            onClick={() => void act('flush', () => api.flushCache(), '已清理 DNS / Fake-IP 缓存')}
+          >
+            <Eraser size={12} />
+          </Button>
           <Button small variant="ghost" onClick={openMain} disabled={!callingShell()} title={callingShell() ? undefined : '仅在桌面应用中可用'}>
             <ExternalLink size={12} />
             主窗口

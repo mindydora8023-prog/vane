@@ -103,6 +103,7 @@ import dev.vane.ui.theme.VaneConfirmDialog
 import dev.vane.ui.theme.VaneEmptyState
 import dev.vane.ui.theme.VaneIconTouchButton
 import dev.vane.ui.theme.VaneIcons
+import dev.vane.ui.theme.VaneSwitch
 import dev.vane.ui.theme.VaneLabel
 import dev.vane.ui.theme.VaneMono
 import dev.vane.ui.theme.VaneRule
@@ -585,6 +586,7 @@ private fun ProviderCard(
                     val pillShape = RoundedCornerShape(8.dp)
                     Row(
                         Modifier
+                            .weight(1f, fill = false)
                             .height(30.dp)
                             .clip(pillShape)
                             .background(if (chainTarget.isNotEmpty()) colors.accentSoft else colors.raised, pillShape)
@@ -605,6 +607,7 @@ private fun ProviderCard(
                             color = if (chainTarget.isNotEmpty()) colors.accent else colors.text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         Icon(
                             VaneIcons.ChevronDown,
@@ -1004,125 +1007,208 @@ private fun RouteList(
     onMove: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val colors = LocalVaneColors.current
-    val tick by tickFlow.collectAsState()
     LazyColumn(
         modifier,
         contentPadding = PaddingValues(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         itemsIndexed(routes, key = { _, r -> r.id }) { index, route ->
-            val active = route.id == selectedId
-            val shape = RoundedCornerShape(10.dp)
-            val live = tick.routeNodes[route.id]
-            val liveNode = live?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
-            val liveDelay = live?.delay ?: route.currentDelay
-            val currentObj = route.nodes.firstOrNull { it.name == liveNode || (liveNode.isEmpty() && it.selected) }
-            val eff = currentObj?.let { effectiveExitOf(it, exitProbes) }
-            val flagCode = eff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
-            val policyText = when (route.policy) {
-                "auto" -> "自动优选"
-                "fallback" -> "故障转移"
-                "fixed" -> "固定节点"
-                else -> route.policy
-            }
+            RouteListRow(
+                route = route,
+                index = index,
+                lastIndex = routes.lastIndex,
+                active = route.id == selectedId,
+                compactPane = compactPane,
+                tickFlow = tickFlow,
+                exitProbes = exitProbes,
+                onOpen = { onOpen(route.id) },
+                onMove = onMove,
+            )
+        }
+    }
+}
 
+/** Leaf tick subscriber for a single route group row so the list never recomposes wholesale at 1Hz. */
+@Composable
+private fun RouteListRow(
+    route: Route,
+    index: Int,
+    lastIndex: Int,
+    active: Boolean,
+    compactPane: Boolean,
+    tickFlow: StateFlow<VaneTickState>,
+    exitProbes: Map<String, ExitProbeResult>,
+    onOpen: () -> Unit,
+    onMove: (Int, Int) -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
+    val shape = RoundedCornerShape(10.dp)
+    val live = tick.routeNodes[route.id]
+    val liveNode = live?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
+    val liveDelay = live?.delay ?: route.currentDelay
+    val currentObj = route.nodes.firstOrNull { it.name == liveNode || (liveNode.isEmpty() && it.selected) }
+    val eff = currentObj?.let { effectiveExitOf(it, exitProbes) }
+    val flagCode = eff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
+    val policyText = when (route.policy) {
+        "auto" -> "自动优选"
+        "fallback" -> "故障转移"
+        "fixed" -> "固定节点"
+        else -> route.policy
+    }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (active) colors.accentSoft else colors.surface, shape)
+            .border(1.dp, if (active) colors.accent.copy(alpha = 0.4f) else colors.border, shape)
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) {
+            if (route.isProxy && flagCode.isNotEmpty()) {
+                RegionFlag(code = flagCode, width = 18.dp)
+            } else if (route.action == "reject") {
+                Icon(VaneIcons.Ban, contentDescription = null, tint = colors.danger, modifier = Modifier.size(15.dp))
+            } else {
+                Icon(VaneIcons.ArrowUpRight, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(15.dp))
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(shape)
-                    .background(if (active) colors.accentSoft else colors.surface, shape)
-                    .border(1.dp, if (active) colors.accent.copy(alpha = 0.4f) else colors.border, shape)
-                    .clickable { onOpen(route.id) }
-                    .padding(horizontal = 12.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) {
-                    if (route.isProxy && flagCode.isNotEmpty()) {
-                        RegionFlag(code = flagCode, width = 18.dp)
-                    } else if (route.action == "reject") {
-                        Icon(VaneIcons.Ban, contentDescription = null, tint = colors.danger, modifier = Modifier.size(15.dp))
-                    } else {
-                        Icon(VaneIcons.ArrowUpRight, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(15.dp))
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        Text(
-                            route.name,
-                            style = VaneBody.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
-                            color = if (active) colors.accent else colors.text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (route.isProxy && !compactPane) {
-                            Text(
-                                policyText,
-                                style = VaneCaption.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
-                                color = colors.textMuted,
-                                maxLines = 1,
-                                modifier = Modifier
-                                    .background(colors.raised, RoundedCornerShape(6.dp))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
+                Text(
+                    route.name,
+                    style = VaneBody.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                    color = if (active) colors.accent else colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (route.isProxy && !compactPane) {
                     Text(
-                        if (route.isProxy) {
-                            val nodeText = cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" })
-                            if (compactPane) nodeText else "$nodeText · ${route.ruleCount} 规则"
-                        } else {
-                            "${route.ruleCount} 规则"
-                        },
-                        style = VaneTnumCaption.copy(fontSize = 11.5.sp),
-                        color = if (route.isProxy && liveNode.isNotEmpty()) colors.textMuted else colors.textFaint,
+                        policyText,
+                        style = VaneCaption.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                        color = colors.textMuted,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .background(colors.raised, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
+            }
+            Text(
                 if (route.isProxy) {
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        Modifier.widthIn(min = if (compactPane) 52.dp else 66.dp),
-                        contentAlignment = Alignment.CenterEnd,
-                    ) {
-                        DelayBadge(delay = liveDelay, large = !compactPane)
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Box(
-                        Modifier
-                            .clip(CircleShape)
-                            .clickable(enabled = index > 0) { onMove(index, index - 1) }
-                            .padding(3.dp),
-                    ) {
-                        Icon(
-                            VaneIcons.ArrowUp,
-                            contentDescription = "上移",
-                            tint = if (index > 0) colors.textMuted else colors.borderStrong,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                    Box(
-                        Modifier
-                            .clip(CircleShape)
-                            .clickable(enabled = index < routes.lastIndex) { onMove(index, index + 1) }
-                            .padding(3.dp),
-                    ) {
-                        Icon(
-                            VaneIcons.ArrowDown,
-                            contentDescription = "下移",
-                            tint = if (index < routes.lastIndex) colors.textMuted else colors.borderStrong,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
-                }
+                    val nodeText = cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" })
+                    if (compactPane) nodeText else "$nodeText · ${route.ruleCount} 规则"
+                } else {
+                    "${route.ruleCount} 规则"
+                },
+                style = VaneTnumCaption.copy(fontSize = 11.5.sp),
+                color = if (route.isProxy && liveNode.isNotEmpty()) colors.textMuted else colors.textFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (route.isProxy) {
+            Spacer(Modifier.width(8.dp))
+            Box(
+                Modifier.widthIn(min = if (compactPane) 52.dp else 66.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                DelayBadge(delay = liveDelay, large = !compactPane)
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = index > 0) { onMove(index, index - 1) }
+                    .padding(3.dp),
+            ) {
+                Icon(
+                    VaneIcons.ArrowUp,
+                    contentDescription = "上移",
+                    tint = if (index > 0) colors.textMuted else colors.borderStrong,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = index < lastIndex) { onMove(index, index + 1) }
+                    .padding(3.dp),
+            ) {
+                Icon(
+                    VaneIcons.ArrowDown,
+                    contentDescription = "下移",
+                    tint = if (index < lastIndex) colors.textMuted else colors.borderStrong,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Leaf tick subscriber for RouteDetail's top header row so rules & forms never recompose at 1Hz. */
+@Composable
+private fun RouteDetailHeaderLiveRow(
+    route: Route,
+    tickFlow: StateFlow<VaneTickState>,
+    exitProbes: Map<String, ExitProbeResult>,
+    onOpenProxyGroup: () -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
+    val live = tick.routeNodes[route.id]
+    val liveNode = live?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
+    val liveDelay = live?.delay ?: route.currentDelay
+    val currentObj = route.nodes.firstOrNull { it.name == liveNode || (liveNode.isEmpty() && it.selected) }
+    val currentEff = currentObj?.let { effectiveExitOf(it, exitProbes) }
+    val headerFlag = currentEff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (route.isProxy && headerFlag.isNotEmpty()) {
+            RegionFlag(code = headerFlag, width = 20.dp)
+            Spacer(Modifier.width(9.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(route.name, style = VaneSubtitle, color = colors.text)
+            Text(
+                if (route.isProxy) {
+                    cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" })
+                } else {
+                    route.outbound.ifEmpty { route.action }
+                },
+                style = if (route.isProxy) VaneTnumCaption.copy(fontSize = 11.5.sp) else VaneMono.copy(fontSize = 11.sp),
+                color = colors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (route.isProxy) {
+            val exitShape = RoundedCornerShape(8.dp)
+            Row(
+                Modifier
+                    .height(30.dp)
+                    .clip(exitShape)
+                    .background(colors.raised, exitShape)
+                    .border(1.dp, if (colors.isDark) colors.border else colors.borderStrong, exitShape)
+                    .clickable(onClick = onOpenProxyGroup)
+                    .padding(horizontal = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                DelayBadge(liveDelay)
+                Box(Modifier.width(1.dp).height(12.dp).background(colors.borderStrong))
+                Text("切节点", style = VaneCaption.copy(fontWeight = FontWeight.Medium), color = colors.accent)
+                Icon(VaneIcons.ChevronRight, contentDescription = null, tint = colors.accent, modifier = Modifier.size(13.dp))
             }
         }
     }
@@ -1231,14 +1317,6 @@ private fun RouteDetail(
             VaneRule()
         }
 
-        val tick by tickFlow.collectAsState()
-        val live = tick.routeNodes[route.id]
-        val liveNode = live?.node?.takeIf { it.isNotEmpty() } ?: route.currentNode
-        val liveDelay = live?.delay ?: route.currentDelay
-        val currentObj = route.nodes.firstOrNull { it.name == liveNode || (liveNode.isEmpty() && it.selected) }
-        val currentEff = currentObj?.let { effectiveExitOf(it, exitProbes) }
-        val headerFlag = currentEff?.flagCode ?: if (liveNode.isNotEmpty()) resolveCountryCode(liveNode, "") else ""
-
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(14.dp),
@@ -1247,44 +1325,12 @@ private fun RouteDetail(
             item(key = "header_${route.id}") {
                 VaneCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (route.isProxy && headerFlag.isNotEmpty()) {
-                                RegionFlag(code = headerFlag, width = 20.dp)
-                                Spacer(Modifier.width(9.dp))
-                            }
-                            Column(Modifier.weight(1f)) {
-                                Text(route.name, style = VaneSubtitle, color = colors.text)
-                                Text(
-                                    if (route.isProxy) {
-                                        cleanNodeDisplayName(liveNode.ifEmpty { "未选择节点" })
-                                    } else {
-                                        route.outbound.ifEmpty { route.action }
-                                    },
-                                    style = VaneMono.copy(fontSize = 11.sp),
-                                    color = colors.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (route.isProxy) {
-                                val exitShape = RoundedCornerShape(8.dp)
-                                Row(
-                                    Modifier
-                                        .clip(exitShape)
-                                        .background(colors.raised, exitShape)
-                                        .border(1.dp, if (colors.isDark) colors.border else colors.borderStrong, exitShape)
-                                        .clickable(onClick = onOpenProxyGroup)
-                                        .padding(horizontal = 9.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                ) {
-                                    DelayBadge(liveDelay)
-                                    Box(Modifier.width(1.dp).height(12.dp).background(colors.borderStrong))
-                                    Text("切节点", style = VaneCaption.copy(fontWeight = FontWeight.Medium), color = colors.accent)
-                                    Icon(VaneIcons.ChevronRight, contentDescription = null, tint = colors.accent, modifier = Modifier.size(13.dp))
-                                }
-                            }
-                        }
+                        RouteDetailHeaderLiveRow(
+                            route = route,
+                            tickFlow = tickFlow,
+                            exitProbes = exitProbes,
+                            onOpenProxyGroup = onOpenProxyGroup,
+                        )
 
                         if (route.isProxy) {
                             VaneSegmentedControl(
@@ -1304,7 +1350,7 @@ private fun RouteDetail(
                                 route.lockEffective -> colors.ok
                                 else -> colors.warn
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(Modifier.weight(1f)) {
                                     Text("出口锁定", style = VaneLabel, color = colors.text)
                                     Text(
@@ -1313,19 +1359,13 @@ private fun RouteDetail(
                                         color = lockDescColor,
                                     )
                                 }
-                                Switch(
+                                VaneSwitch(
                                     checked = route.locked,
                                     onCheckedChange = { onSetLock(route.id, it) },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = Color.White,
-                                        checkedTrackColor = colors.warn,
-                                        uncheckedThumbColor = colors.textFaint,
-                                        uncheckedTrackColor = colors.raised,
-                                    ),
                                 )
                             }
                         } else if (route.action == "reject") {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Column(Modifier.weight(1f)) {
                                     Text("整组静音丢弃（REJECT-DROP）", style = VaneLabel, color = colors.text)
                                     Text(
@@ -1334,15 +1374,9 @@ private fun RouteDetail(
                                         color = colors.textFaint,
                                     )
                                 }
-                                Switch(
+                                VaneSwitch(
                                     checked = route.rejectDrop,
                                     onCheckedChange = { onSetRejectDrop(route.id, it) },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = Color.White,
-                                        checkedTrackColor = colors.warn,
-                                        uncheckedThumbColor = colors.textFaint,
-                                        uncheckedTrackColor = colors.raised,
-                                    ),
                                 )
                             }
                         }

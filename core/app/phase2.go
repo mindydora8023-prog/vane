@@ -73,7 +73,9 @@ func (a *App) startPhase2(ctx context.Context) {
 	// the system proxy's bypass list does, and a tailnet that is up right now belongs in
 	// both.
 	a.syncDevNet(ctx)
-	go a.phase2Loop()
+	if !a.isAndroid() {
+		go a.phase2Loop()
+	}
 }
 
 // phase2Loop refreshes the cached state that Snapshot reads.

@@ -81,6 +81,8 @@ type App interface {
 	// CancelBandwidthProbe stops a running bandwidth test.
 	CancelBandwidthProbe()
 	TestAddress(host string) (RuleTestResult, error)
+	// QueryDNS resolves a host through the engine's DNS resolver and reports Fake-IP hits.
+	QueryDNS(ctx context.Context, name, qtype string) (DNSQueryResult, error)
 
 	Store() *config.Store
 	Controller() *engine.Controller
@@ -242,6 +244,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/v1/settings/", s.auth(s.handleSettingsByScope))
 	mux.HandleFunc("/v1/shutdown", s.auth(s.handleShutdown))
 	mux.HandleFunc("/v1/cache/flush", s.auth(s.handleCacheFlush))
+	mux.HandleFunc("/v1/dns/query", s.auth(s.handleDNSQuery))
 	mux.HandleFunc("/v1/assets/update", s.auth(s.handleAssetsUpdate))
 	mux.HandleFunc("/v1/probe/bandwidth", s.auth(s.handleProbeBandwidth))
 
@@ -876,6 +879,37 @@ func (s *Server) handleSettingsByScope(w http.ResponseWriter, r *http.Request) {
 		s.app.ScheduleAutoSync()
 	}
 	writeJSON(w, settingsView(s.app))
+}
+
+// handleDNSQuery resolves a name through the running engine's DNS resolver.
+func (s *Server) handleDNSQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	qtype := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("type")))
+	if qtype == "" {
+		qtype = "A"
+	}
+	switch qtype {
+	case "A", "AAAA", "CNAME", "TXT", "HTTPS":
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported query type")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	res, err := s.app.QueryDNS(ctx, name, qtype)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	writeJSON(w, res)
 }
 
 // handleShutdown stops the core. It answers before shutting down, so the caller

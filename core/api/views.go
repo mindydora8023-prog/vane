@@ -136,6 +136,13 @@ func patchShared(a App, patch SharedSettingsPatch) error {
 			return fmt.Errorf("invalid theme %q", *patch.Theme)
 		}
 	}
+	if patch.AutoAvoidBadExit != nil {
+		switch *patch.AutoAvoidBadExit {
+		case "", "strict", "cn-only", "off":
+		default:
+			return fmt.Errorf("invalid autoAvoidBadExit %q", *patch.AutoAvoidBadExit)
+		}
+	}
 	return a.Store().UpdateShared(func(c *config.SharedConfig) error {
 		if patch.SpeedTestIntervalSec != nil {
 			c.General.SpeedTestIntervalSec = *patch.SpeedTestIntervalSec
@@ -156,6 +163,9 @@ func patchShared(a App, patch SharedSettingsPatch) error {
 		}
 		if patch.AutoUpdateAssets != nil {
 			c.General.AutoUpdateAssets = *patch.AutoUpdateAssets
+		}
+		if patch.AutoAvoidBadExit != nil {
+			c.General.AutoAvoidBadExit = *patch.AutoAvoidBadExit
 		}
 		return nil
 	})

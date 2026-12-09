@@ -3,6 +3,8 @@ package routes
 import (
 	"fmt"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/vane-proxy/vane/core/config"
@@ -214,20 +216,12 @@ func addressMatches(r ruleLine, host string) (matched bool, decided bool) {
 		return network.Contains(ip), true
 
 	case "IP-SUFFIX":
-		// A suffix is matched bit by bit; for the tester, treat a plain address
-		// as a /32 and a prefix-length form as the CIDR it describes.
-		if strings.Contains(value, "/") {
-			_, network, err := net.ParseCIDR(value)
-			if err != nil {
-				return false, true
-			}
-			ip := net.ParseIP(host)
-			if ip == nil {
-				return false, true
-			}
-			return network.Contains(ip), true
+		// An IP-SUFFIX matches the least-significant N bits (e.g. 0.0.0.1/8 matches *.1).
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return false, true
 		}
-		return false, true
+		return ipSuffixContains(value, ip), true
 
 	case "GEOIP":
 		// Country lookups need the metadb, which mihomo owns. Vane says it does
@@ -251,8 +245,67 @@ func addressMatches(r ruleLine, host string) (matched bool, decided bool) {
 			return false, true
 		}
 		return strings.Contains(strings.ToLower(host), strings.ToLower(value)), true
+
+	case "DOMAIN-REGEX":
+		if net.ParseIP(host) != nil {
+			return false, true
+		}
+		re, err := regexp.Compile(r.Value)
+		if err != nil {
+			return false, true
+		}
+		return re.MatchString(strings.ToLower(strings.TrimSuffix(host, "."))), true
 	}
 	return false, false
+}
+
+// ipSuffixContains checks whether ip matches a mihomo IP-SUFFIX spec ("ip/bits").
+func ipSuffixContains(spec string, ip net.IP) bool {
+	addrStr, bitsStr, ok := strings.Cut(spec, "/")
+	if !ok {
+		target := net.ParseIP(spec)
+		return target != nil && target.Equal(ip)
+	}
+	bits, err := strconv.Atoi(bitsStr)
+	if err != nil || bits < 0 {
+		return false
+	}
+	target := net.ParseIP(addrStr)
+	if target == nil {
+		return false
+	}
+	if t4, i4 := target.To4(), ip.To4(); t4 != nil && i4 != nil {
+		if bits > 32 {
+			return false
+		}
+		return suffixBitsEqual(t4, i4, bits)
+	}
+	if target.To4() == nil && ip.To4() == nil {
+		if bits > 128 {
+			return false
+		}
+		return suffixBitsEqual(target.To16(), ip.To16(), bits)
+	}
+	return false
+}
+
+func suffixBitsEqual(a, b []byte, bits int) bool {
+	rem := bits
+	for i := len(a) - 1; i >= 0 && rem > 0; i-- {
+		if rem >= 8 {
+			if a[i] != b[i] {
+				return false
+			}
+			rem -= 8
+		} else {
+			mask := byte((1 << rem) - 1)
+			if (a[i] & mask) != (b[i] & mask) {
+				return false
+			}
+			rem = 0
+		}
+	}
+	return true
 }
 
 // TestResult is the answer to "where would this address go".
@@ -281,15 +334,47 @@ type TestHit struct {
 	Source string `json:"source"`
 }
 
+// RuleSetMatcher evaluates a RULE-SET provider name locally (used for user rule sets).
+type RuleSetMatcher func(providerName, host string) (matched bool, by string, known bool)
+
 // Test walks the compiled rules in order for one host and reports the first
 // match. It is the local half of "test an address": GEOIP rules, which need
 // mihomo's country database, are reported as undecided instead of guessed.
 func Test(lines []ruleLine, groups map[string]config.RouteGroupSpec, target string) TestResult {
+	return testWithMatcher(lines, groups, target, nil, nil)
+}
+
+func testWithMatcher(lines []ruleLine, groups map[string]config.RouteGroupSpec, target string, matchRS RuleSetMatcher, fallback *config.RouteGroupSpec) TestResult {
 	res := TestResult{Host: target}
+	var skippedBuiltin []string
+	seenBuiltin := map[string]bool{}
 	for _, line := range lines {
+		if line.Type == "RULE-SET" {
+			if matchRS != nil {
+				if matched, by, known := matchRS(line.Value, target); known {
+					if !matched {
+						continue
+					}
+					hitRule := line.String()
+					if by != "" {
+						hitRule = fmt.Sprintf("%s (%s)", by, line.Source)
+					}
+					res.Matched = &TestHit{Rule: hitRule, Source: line.Source}
+					fillTestTarget(&res, groups, line.Target)
+					return res
+				}
+			}
+			// Built-in binary .mrs rule sets are evaluated inside mihomo; record them so the
+			// note stays honest if nothing explicit matches above them.
+			if line.Source != "" && !seenBuiltin[line.Source] {
+				seenBuiltin[line.Source] = true
+				skippedBuiltin = append(skippedBuiltin, line.Source)
+			}
+			continue
+		}
 		matched, decided := addressMatches(line, target)
 		if !decided {
-			if line.Type == "GEOIP" {
+			if line.Type == "GEOIP" && res.Note == "" {
 				res.Note = "GEOIP 规则需要内核的国家库，Vane 自己无法判定；这一条之后的结果仅供参考。"
 			}
 			continue
@@ -298,19 +383,33 @@ func Test(lines []ruleLine, groups map[string]config.RouteGroupSpec, target stri
 			continue
 		}
 		res.Matched = &TestHit{Rule: line.String(), Source: line.Source}
-		if g, ok := groups[line.Target]; ok {
-			res.GroupID = g.ID
-			res.GroupName = g.Name
-			res.Action = g.Action
-		} else {
-			// A compiled target that is not a group id is an outbound name:
-			// DIRECT, REJECT or a group Vane wrote for a built-in.
-			res.Action = actionForTarget(line.Target)
-		}
-		res.Outbound = line.Target
+		fillTestTarget(&res, groups, line.Target)
 		return res
 	}
+	if fallback != nil {
+		res.Matched = &TestHit{Rule: "MATCH," + outboundFor(*fallback), Source: "default"}
+		res.GroupID = fallback.ID
+		res.GroupName = fallback.Name
+		res.Action = fallback.Action
+		res.Outbound = outboundFor(*fallback)
+		if res.Note == "" && len(skippedBuiltin) > 0 {
+			res.Note = "未命中显式规则，按兜底路由组处理（内置二进制 .mrs 服务规则由内核实时判定）。"
+		}
+	}
 	return res
+}
+
+func fillTestTarget(res *TestResult, groups map[string]config.RouteGroupSpec, target string) {
+	if g, ok := groups[target]; ok {
+		res.GroupID = g.ID
+		res.GroupName = g.Name
+		res.Action = g.Action
+	} else {
+		// A compiled target that is not a group id is an outbound name:
+		// DIRECT, REJECT or a group Vane wrote for a built-in.
+		res.Action = actionForTarget(target)
+	}
+	res.Outbound = target
 }
 
 // actionForTarget maps a bare outbound name back to an action.
@@ -358,6 +457,8 @@ func FindShadowed(rules []config.UserRule) map[string]string {
 			case s.typ == "DOMAIN-SUFFIX" && r.Type == "DOMAIN" &&
 				(value == s.value || strings.HasSuffix(value, "."+s.value)):
 				reason = fmt.Sprintf("已被上一条 DOMAIN-SUFFIX,%s 覆盖", s.value)
+			case s.typ == "DOMAIN-SUFFIX" && r.Type == "DOMAIN-SUFFIX" && value == s.value:
+				reason = "与上一条规则完全相同"
 			case s.typ == "DOMAIN-SUFFIX" && r.Type == "DOMAIN-SUFFIX" &&
 				value != s.value && strings.HasSuffix(value, "."+s.value):
 				reason = fmt.Sprintf("已被上一条 DOMAIN-SUFFIX,%s 覆盖", s.value)

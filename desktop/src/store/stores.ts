@@ -155,6 +155,8 @@ export const useTickStore = create<TickState>((set) => ({
 }))
 
 export type Tab = 'dashboard' | 'proxies' | 'routes' | 'providers' | 'activity' | 'settings'
+export type SettingsCategory = 'proxy' | 'general' | 'network' | 'sync' | 'mcp'
+export type ProxySortMode = 'default' | 'delay' | 'bandwidth'
 
 export interface ToastAction {
   label: string
@@ -169,6 +171,8 @@ export interface ToastState {
 
 interface UIState {
   tab: Tab
+  /** Active category on SettingsPage, addressable from Dashboard and CommandPalette. */
+  settingsCategory: SettingsCategory
   /** "system" follows the OS and is resolved into `theme`. */
   themePreference: 'system' | 'light' | 'dark'
   theme: 'light' | 'dark'
@@ -178,22 +182,36 @@ interface UIState {
   focusRouteId: string | null
   /** Persisted expanded/collapsed state of collapsible route group accordions on Proxies page. */
   expandedProxyGroups: Record<string, boolean>
+  /** Persisted Proxies page search/filter/sort controls across tab switches. */
+  proxyFilter: string
+  proxyRegionFilter: string
+  proxySortMode: ProxySortMode
+  proxyHideFailed: boolean
+  proxyOnlyNonCn: boolean
   /** Optional route group id to pre-select when navigating to RoutesPage. */
   selectedRouteId: string | null
   /** Whether the global Raycast-style command palette (Ctrl+K) is open. */
   commandOpen: boolean
   /** Session cache of measured Cloudflare exit probes keyed by node name. */
   exitProbes: Record<string, ExitProbeResult>
-  /** A one-line message, shown and cleared by the shell. */
+  /** A one-line message, shown and cleared by the shell (with FIFO queue). */
   toast: ToastState | null
+  toastQueue: ToastState[]
 
   setTab: (tab: Tab) => void
+  setSettingsCategory: (category: SettingsCategory) => void
+  openSettingsCategory: (category: SettingsCategory) => void
   setThemePreference: (preference: 'system' | 'light' | 'dark') => void
   setTheme: (theme: 'light' | 'dark') => void
   setVisible: (visible: boolean) => void
   setFocusRouteId: (id: string | null) => void
   setProxyGroupExpanded: (id: string, open: boolean) => void
   setAllProxyGroupsExpanded: (ids: string[], open: boolean) => void
+  setProxyFilter: (value: string) => void
+  setProxyRegionFilter: (value: string) => void
+  setProxySortMode: (mode: ProxySortMode) => void
+  setProxyHideFailed: (value: boolean) => void
+  setProxyOnlyNonCn: (value: boolean) => void
   setSelectedRouteId: (id: string | null) => void
   setCommandOpen: (open: boolean) => void
   recordExitProbe: (result: ExitProbeResult) => void
@@ -204,17 +222,26 @@ interface UIState {
 
 export const useUIStore = create<UIState>((set) => ({
   tab: 'dashboard',
+  settingsCategory: 'proxy',
   themePreference: 'system',
   theme: 'dark',
   visible: true,
   focusRouteId: null,
   expandedProxyGroups: {},
+  proxyFilter: '',
+  proxyRegionFilter: 'all',
+  proxySortMode: 'default',
+  proxyHideFailed: false,
+  proxyOnlyNonCn: false,
   selectedRouteId: null,
   commandOpen: false,
   exitProbes: {},
   toast: null,
+  toastQueue: [],
 
   setTab: (tab) => set({ tab }),
+  setSettingsCategory: (settingsCategory) => set({ settingsCategory }),
+  openSettingsCategory: (settingsCategory) => set({ tab: 'settings', settingsCategory }),
   setThemePreference: (themePreference) => set({ themePreference }),
   setTheme: (theme) => set({ theme }),
   setVisible: (visible) => set({ visible }),
@@ -229,6 +256,11 @@ export const useUIStore = create<UIState>((set) => ({
       for (const id of ids) next[id] = open
       return { expandedProxyGroups: next }
     }),
+  setProxyFilter: (proxyFilter) => set({ proxyFilter }),
+  setProxyRegionFilter: (proxyRegionFilter) => set({ proxyRegionFilter }),
+  setProxySortMode: (proxySortMode) => set({ proxySortMode }),
+  setProxyHideFailed: (proxyHideFailed) => set({ proxyHideFailed }),
+  setProxyOnlyNonCn: (proxyOnlyNonCn) => set({ proxyOnlyNonCn }),
   setSelectedRouteId: (selectedRouteId) => set({ selectedRouteId }),
   setCommandOpen: (commandOpen) => set({ commandOpen }),
   recordExitProbe: (result) =>
@@ -244,8 +276,26 @@ export const useUIStore = create<UIState>((set) => ({
       }
       return { exitProbes: next }
     }),
-  showToast: (kind, text, action) => set({ toast: { kind, text, action } }),
-  clearToast: () => set({ toast: null }),
+  showToast: (kind, text, action) =>
+    set((state) => {
+      const next: ToastState = { kind, text, action }
+      // Avoid stacking identical messages; immediately display actions (like Undo).
+      if (!state.toast || action) {
+        return { toast: next }
+      }
+      if (state.toast.text === text && state.toast.kind === kind) {
+        return {}
+      }
+      return { toastQueue: [...state.toastQueue.slice(-3), next] }
+    }),
+  clearToast: () =>
+    set((state) => {
+      if (state.toastQueue.length > 0) {
+        const [head, ...rest] = state.toastQueue
+        return { toast: head, toastQueue: rest }
+      }
+      return { toast: null }
+    }),
 }))
 
 /** applyEvent routes one socket frame to the store that owns it. */

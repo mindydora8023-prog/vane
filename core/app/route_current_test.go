@@ -67,7 +67,7 @@ func TestResolveCurrentNodeNestedAutoAndDirect(t *testing.T) {
 			break
 		}
 	}
-	view := a.routeView(aiSpec, proxies, map[string]string{}, nil, map[string][]string{})
+	view := a.routeView(aiSpec, proxies, map[string]string{}, nil, map[string][]string{}, nil)
 	if view.CurrentNode != "JP-01" || view.CurrentDelay != 68 {
 		t.Fatalf("routeView = (%q, %d), want (JP-01, 68)", view.CurrentNode, view.CurrentDelay)
 	}

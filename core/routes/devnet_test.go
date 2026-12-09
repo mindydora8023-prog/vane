@@ -337,3 +337,60 @@ func TestCompiledTUNConfigLoadsFromAFile(t *testing.T) {
 	}
 	runMihomoTest(t, in, res)
 }
+
+func TestExplainHostFullCoversRulesAndFallback(t *testing.T) {
+	shared := config.DefaultShared()
+	rsDir := t.TempDir()
+	rsBody := "payload:\n  - 'DOMAIN-SUFFIX,custom-lab.org'\n"
+	if err := os.WriteFile(filepath.Join(rsDir, "rs-lab.yaml"), []byte(rsBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shared.RuleSets = []config.RuleSetSpec{{
+		ID: "lab", Name: "实验室", FileName: "rs-lab.yaml", GroupID: config.GroupDev, Enabled: true,
+	}}
+	// Add DOMAIN-REGEX and IP-SUFFIX rules.
+	for i := range shared.RouteGroups {
+		if shared.RouteGroups[i].ID == config.GroupAI {
+			shared.RouteGroups[i].Rules = append(shared.RouteGroups[i].Rules,
+				config.UserRule{ID: "r-re", Text: `DOMAIN-REGEX,^chat-[0-9]+\.ai\.example$`, Type: "DOMAIN-REGEX", Value: `^chat-[0-9]+\.ai\.example$`},
+				config.UserRule{ID: "r-suf", Text: "IP-SUFFIX,0.0.0.42/8", Type: "IP-SUFFIX", Value: "0.0.0.42/8"},
+			)
+		}
+	}
+	local := config.NewLocal()
+	devOverlay := devnet.Build(devnet.Env{}, devnet.Options{Extra: []string{"10.77.0.0/16"}})
+
+	// 1. Custom rule set hit
+	r1 := ExplainHostFull(shared, local, devOverlay.Rules, nil, rsDir, "sub.custom-lab.org")
+	if r1.GroupID != config.GroupDev {
+		t.Fatalf("custom ruleset hit: got %+v, want dev", r1)
+	}
+	// 2. DOMAIN-REGEX hit
+	r2 := ExplainHostFull(shared, local, devOverlay.Rules, nil, rsDir, "chat-9.ai.example")
+	if r2.GroupID != config.GroupAI {
+		t.Fatalf("DOMAIN-REGEX hit: got %+v, want ai", r2)
+	}
+	// 3. IP-SUFFIX bit-suffix hit (*.42 matches 203.0.113.42, not 203.0.113.43)
+	r3 := ExplainHostFull(shared, local, devOverlay.Rules, nil, rsDir, "203.0.113.42")
+	if r3.GroupID != config.GroupAI {
+		t.Fatalf("IP-SUFFIX hit: got %+v, want ai", r3)
+	}
+	// 4. DevNet rule hit
+	r4 := ExplainHostFull(shared, local, devOverlay.Rules, nil, rsDir, "10.77.1.5")
+	if r4.Action != config.ActionDirect {
+		t.Fatalf("DevNet hit: got %+v, want direct", r4)
+	}
+	// 5. Fallback to default route group
+	r5 := ExplainHostFull(shared, local, devOverlay.Rules, nil, rsDir, "unlisted.example.org")
+	if r5.GroupID != config.GroupDefault || r5.Matched == nil {
+		t.Fatalf("MATCH fallback: got %+v, want default", r5)
+	}
+	// 6. FindShadowed detects exact duplicate DOMAIN-SUFFIX
+	dups := FindShadowed([]config.UserRule{
+		{ID: "a", Text: "example.com", Type: "DOMAIN-SUFFIX", Value: "example.com"},
+		{ID: "b", Text: "example.com", Type: "DOMAIN-SUFFIX", Value: "example.com"},
+	})
+	if dups["b"] == "" {
+		t.Fatalf("FindShadowed missed identical DOMAIN-SUFFIX duplicate")
+	}
+}

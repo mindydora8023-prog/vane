@@ -357,7 +357,7 @@ fun ProxiesScreen(
                     Text(
                         "测带宽 ${bwStatus.completed}/${bwStatus.total}" +
                             if (bwStatus.current.isNotEmpty()) " · ${cleanNodeDisplayName(bwStatus.current)}" else "",
-                        style = VaneMono.copy(fontSize = 11.sp),
+                        style = VaneTnumCaption.copy(fontSize = 11.sp),
                         color = colors.text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -366,6 +366,7 @@ fun ProxiesScreen(
                     VaneButton(
                         text = "停止",
                         variant = VaneButtonVariant.Danger,
+                        compact = true,
                         onClick = onCancelBandwidthProbe,
                     )
                 }
@@ -594,7 +595,7 @@ fun ProxiesScreen(
                         } else if (node.bandwidthBps > 0L) {
                             Text(
                                 "实测下行带宽：${formatBandwidthText(node.bandwidthBps)}",
-                                style = VaneMono.copy(fontSize = 11.5.sp),
+                                style = VaneTnumCaption.copy(fontSize = 11.5.sp),
                                 color = colors.textMuted,
                             )
                         }

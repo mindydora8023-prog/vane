@@ -9,6 +9,11 @@
 package monitor
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -182,10 +187,14 @@ func Decide(in Input) Decision {
 		})
 	}
 
-	for range in.ExpiringProviders {
+	for _, name := range in.ExpiringProviders {
+		msg := "有订阅即将到期或流量将尽。"
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			msg = fmt.Sprintf("订阅「%s」即将到期或流量不足。", trimmed)
+		}
 		alerts = append(alerts, Alert{
 			Code: "provider_expiring", Severity: SeverityInfo,
-			Message: "有订阅即将到期或流量将尽。", Action: ActionOpenProviders,
+			Message: msg, Action: ActionOpenProviders,
 		})
 	}
 
@@ -348,4 +357,74 @@ func (m *Monitor) ResetRun() {
 	defer m.mu.Unlock()
 	m.counters.UpRun = 0
 	m.counters.DownRun = 0
+}
+
+type persistedTraffic struct {
+	Day       string `json:"day"`
+	UpToday   int64  `json:"upToday"`
+	DownToday int64  `json:"downToday"`
+}
+
+// LoadToday restores today's cumulative counters if the saved file matches todayKey ("2006-01-02").
+func (m *Monitor) LoadToday(path, todayKey string) {
+	if path == "" || todayKey == "" {
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var saved persistedTraffic
+	if err := json.Unmarshal(b, &saved); err != nil || saved.Day != todayKey {
+		return
+	}
+	if saved.UpToday < 0 {
+		saved.UpToday = 0
+	}
+	if saved.DownToday < 0 {
+		saved.DownToday = 0
+	}
+	m.mu.Lock()
+	m.counters.UpToday = saved.UpToday
+	m.counters.DownToday = saved.DownToday
+	m.mu.Unlock()
+}
+
+// SaveToday atomically persists today's cumulative counters so restarts keep today's ledger.
+func (m *Monitor) SaveToday(path, todayKey string) {
+	if path == "" || todayKey == "" {
+		return
+	}
+	m.mu.Lock()
+	saved := persistedTraffic{
+		Day:       todayKey,
+		UpToday:   m.counters.UpToday,
+		DownToday: m.counters.DownToday,
+	}
+	m.mu.Unlock()
+	b, err := json.Marshal(saved)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	if os.MkdirAll(dir, 0o700) != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".traffic-stats-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+	}
 }

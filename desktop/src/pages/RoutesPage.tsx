@@ -26,6 +26,7 @@ import {
 import {
   type Action,
   type AppRule,
+  type DNSQueryResult,
   type Policy,
   type RouteFilterPreview,
   type RouteView,
@@ -166,6 +167,8 @@ export function RoutesPage() {
   const [host, setHost] = useState('')
   const [result, setResult] = useState<RuleTestResult | null>(null)
   const [testing, setTesting] = useState(false)
+  const [dnsResult, setDnsResult] = useState<DNSQueryResult | null>(null)
+  const [dnsLoading, setDnsLoading] = useState(false)
 
   const [ruleSearch, setRuleSearch] = useState('')
   const [ruleDraft, setRuleDraft] = useState('')
@@ -237,6 +240,19 @@ export function RoutesPage() {
       setResult(null)
     } finally {
       setTesting(false)
+    }
+  }
+
+  const queryDns = async () => {
+    const raw = host.trim().replace(/^https?:\/\//i, '').split('/')[0]?.split(':')[0] ?? ''
+    if (!raw) return
+    setDnsLoading(true)
+    try {
+      setDnsResult(await api.queryDns(raw, 'A'))
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : 'DNS 查询失败')
+    } finally {
+      setDnsLoading(false)
     }
   }
 
@@ -405,6 +421,9 @@ export function RoutesPage() {
           <Button variant="primary" loading={testing} disabled={!host.trim()} onClick={() => void test()}>
             测试归属
           </Button>
+          <Button variant="default" loading={dnsLoading} disabled={!host.trim()} onClick={() => void queryDns()} title="通过内核解析该域名并检测是否命中 Fake-IP">
+            DNS 解析
+          </Button>
           {result ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
               <span style={{ color: 'var(--text-faint)' }}>→</span>
@@ -417,20 +436,81 @@ export function RoutesPage() {
                 <Pill colour="var(--warn)">未命中显式规则</Pill>
               )}
               <Pill colour={ACTION_COLOUR[result.action]}>{ACTION_LABEL[result.action]}</Pill>
-              {result.groupName ? <span style={{ fontWeight: 600 }}>{result.groupName}</span> : null}
+              {result.groupName ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (result.groupId) setSelectedId(result.groupId)
+                  }}
+                  title="点击跳转到该路由组"
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    fontWeight: 600,
+                    color: 'var(--text)',
+                    cursor: result.groupId ? 'pointer' : 'default',
+                    textDecoration: result.groupId ? 'underline' : 'none',
+                    textUnderlineOffset: 3,
+                  }}
+                >
+                  {result.groupName}
+                </button>
+              ) : null}
               {result.outbound ? (
                 <span className="mono selectable" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
                   ({result.outbound})
                 </span>
               ) : null}
+              {selected && selected.id !== 'default' ? (
+                <Button
+                  small
+                  variant="ghost"
+                  onClick={() => {
+                    const cleanHost = result.host.replace(/^https?:\/\//i, '').split('/')[0]?.split(':')[0] ?? result.host
+                    setSubTab('rules')
+                    setRuleDraft(`DOMAIN-SUFFIX,${cleanHost}`)
+                    window.setTimeout(() => ruleInputRef.current?.focus(), 30)
+                  }}
+                >
+                  <Plus size={12} />
+                  加入「{selected.name}」规则
+                </Button>
+              ) : null}
               {result.note ? <span style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>{result.note}</span> : null}
             </div>
           ) : (
             <span className="v-text-cap" style={{ fontSize: 11.5, lineHeight: 1.2, color: 'var(--text-faint)' }}>
-              按当前优先级规则树模拟一次地址路由判断
+              按当前优先级规则树模拟一次地址路由判断，或查询内核 DNS / Fake-IP
             </span>
           )}
         </div>
+        {dnsResult ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+              paddingTop: 6,
+              borderTop: '1px solid var(--border)',
+              fontSize: 11.5,
+            }}
+          >
+            <span style={{ color: 'var(--text-muted)', fontWeight: 550 }}>DNS ({dnsResult.type})</span>
+            <span className="mono selectable" style={{ color: 'var(--text)' }}>{dnsResult.name}</span>
+            {dnsResult.isFakeIp ? <Pill colour="var(--info)">Fake-IP</Pill> : null}
+            {dnsResult.answers.length === 0 ? (
+              <span style={{ color: 'var(--warn)' }}>无解析记录（status={dnsResult.status}）</span>
+            ) : (
+              dnsResult.answers.slice(0, 6).map((ans, idx) => (
+                <Pill key={`${ans.data}-${idx}`} title={`TTL ${ans.ttl}s`}>
+                  <span className="mono selectable">{ans.data}</span>
+                </Pill>
+              ))
+            )}
+          </div>
+        ) : null}
       </div>
 
       {/* Master-Detail Split */}
@@ -495,7 +575,7 @@ export function RoutesPage() {
                     padding: '10px 12px',
                     background: active ? 'var(--surface-raised)' : undefined,
                     borderBottom: index === routes.length - 1 ? 'none' : '1px solid var(--border)',
-                    boxShadow: active && !dropClass ? `inset 2.5px 0 0 ${ACTION_COLOUR[route.action]}` : undefined,
+                    boxShadow: active && !dropClass ? `inset 2px 0 0 ${ACTION_COLOUR[route.action]}` : undefined,
                     cursor: 'grab',
                   }}
                 >
@@ -712,7 +792,7 @@ export function RoutesPage() {
                     className={`v-tab-underline ${active ? 'v-tab-underline-active' : ''}`}
                   >
                     {tabItem.icon}
-                    <span>{tabItem.label}</span>
+                    <span className="v-text-cap">{tabItem.label}</span>
                   </button>
                 )
               })}

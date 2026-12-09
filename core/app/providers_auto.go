@@ -178,6 +178,17 @@ func (a *App) maybeAutoUpdateProviders(ctx context.Context) {
 		meta.Fetched = now
 		meta.LastError = ""
 		metas[spec.ID] = meta
+		if spec.HasImportedRouting != inspected.HasImportedRouting {
+			_ = a.store.UpdateShared(func(c *config.SharedConfig) error {
+				for i := range c.Providers {
+					if c.Providers[i].ID == spec.ID {
+						c.Providers[i].HasImportedRouting = inspected.HasImportedRouting
+						break
+					}
+				}
+				return nil
+			})
+		}
 		if err := provider.SaveMeta(a.opts.DataDir, metas); err != nil {
 			a.opts.Log.Printf("provider auto-update %s (%s): save meta: %v", spec.Name, spec.ID, err)
 		} else {

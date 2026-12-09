@@ -102,6 +102,21 @@ var tools = []Tool{
 		Default:     PolicyAllow,
 	},
 	{
+		Name:        "vane_conn_history",
+		Description: "Recent connection history ledger (up to 100 entries, including short-lived connections). Read-only.",
+		InputSchema: objectSchema(map[string]any{}),
+		Default:     PolicyAllow,
+	},
+	{
+		Name:        "vane_query_dns",
+		Description: "Resolve a domain through the running engine's DNS resolver and report whether Fake-IP answered. Read-only.",
+		InputSchema: objectSchema(map[string]any{
+			"host": stringProp("Domain name to resolve, e.g. api.openai.com"),
+			"type": stringProp("DNS record type: A, AAAA, CNAME, TXT, HTTPS. Defaults to A."),
+		}, "host"),
+		Default: PolicyAllow,
+	},
+	{
 		Name:        "vane_get_logs",
 		Description: "The engine's recent log lines. Read-only.",
 		InputSchema: objectSchema(map[string]any{

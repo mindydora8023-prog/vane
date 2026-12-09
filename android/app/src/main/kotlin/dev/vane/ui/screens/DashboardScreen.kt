@@ -142,6 +142,8 @@ fun DashboardScreen(
                 TunnelStatusCard(
                     snapshot = snapshot,
                     tunnelActive = state.tunnelActive,
+                    coreReady = state.coreReady,
+                    coreError = state.coreError,
                     busy = state.busy == "切换接管",
                     onToggle = onToggleTunnel,
                 )
@@ -278,6 +280,8 @@ private fun CompactTunnelControl(
 private fun TunnelStatusCard(
     snapshot: VaneSnapshot,
     tunnelActive: Boolean,
+    coreReady: Boolean,
+    coreError: String?,
     busy: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
@@ -309,25 +313,22 @@ private fun TunnelStatusCard(
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    if (up) "$modeLabel · 本地直连防环路已开启" else "核心已就绪，开启右侧开关启动隧道",
+                    when {
+                        up -> "$modeLabel · 本地直连防环路已开启"
+                        !coreReady -> coreError ?: "正在连接核心服务…"
+                        else -> "核心已就绪，开启右侧开关启动隧道"
+                    },
                     style = VaneCaption,
-                    color = colors.textMuted,
+                    color = if (!up && coreError != null) colors.danger else colors.textMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
             Spacer(Modifier.width(10.dp))
-            Switch(
+            VaneSwitch(
                 checked = up,
                 onCheckedChange = { onToggle() },
                 enabled = !busy,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = colors.ok,
-                    uncheckedThumbColor = colors.textFaint,
-                    uncheckedTrackColor = colors.raised,
-                    uncheckedBorderColor = colors.borderStrong,
-                ),
             )
         }
     }
@@ -764,7 +765,6 @@ private fun HealthStatusRow(
             color = colors.text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
         )
         Text(
             detail,
@@ -772,6 +772,8 @@ private fun HealthStatusRow(
             color = detailColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            modifier = Modifier.weight(1f),
         )
     }
 }

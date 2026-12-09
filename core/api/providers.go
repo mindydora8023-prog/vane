@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -307,9 +308,11 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 		writeJSON(w, OKResponse{OK: true})
 
 	case http.MethodDelete:
+		var removedFile string
 		if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
 			for i := range c.Providers {
 				if c.Providers[i].ID == id {
+					removedFile = c.Providers[i].FileName
 					c.Providers = append(c.Providers[:i], c.Providers[i+1:]...)
 					// A provider whose routing was in use takes that choice with it.
 					if c.ImportedRoutingProviderID == id {
@@ -322,6 +325,15 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 		}); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		// Clean up cached provider YAML and metadata so deleted providers leave no orphans.
+		storeDir := s.app.Store().Dir()
+		if removedFile != "" {
+			_ = os.Remove(filepath.Join(storeDir, "providers", removedFile))
+		}
+		if metas, err := provider.LoadMeta(storeDir); err == nil {
+			delete(metas, id)
+			_ = provider.SaveMeta(storeDir, metas)
 		}
 		// Removing a provider removes its nodes from the compiled config.
 		s.app.ScheduleAutoSync()
@@ -385,6 +397,18 @@ func (s *Server) refreshProvider(id string) (ProviderView, error) {
 		meta.ImportedGroupNames = inspected.ImportedGroupNames
 		meta.Fetched = nowTime()
 		meta.LastError = ""
+		if spec.HasImportedRouting != inspected.HasImportedRouting {
+			spec.HasImportedRouting = inspected.HasImportedRouting
+			_ = s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
+				for i := range c.Providers {
+					if c.Providers[i].ID == id {
+						c.Providers[i].HasImportedRouting = inspected.HasImportedRouting
+						break
+					}
+				}
+				return nil
+			})
+		}
 	}
 
 	metas[id] = meta

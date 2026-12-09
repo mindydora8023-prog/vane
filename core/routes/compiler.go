@@ -11,6 +11,7 @@ import (
 
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/devnet"
+	"github.com/vane-proxy/vane/core/ruleset"
 )
 
 // Outbound names Vane writes for a route group. A proxied group gets a selector
@@ -241,17 +242,22 @@ type CompileResult struct {
 // --- YAML shapes -----------------------------------------------------------
 
 type outbound struct {
-	Name           string   `yaml:"name"`
-	Type           string   `yaml:"type"`
-	Proxies        []string `yaml:"proxies,omitempty"`
-	Use            []string `yaml:"use,omitempty"`
-	URL            string   `yaml:"url,omitempty"`
-	Interval       int      `yaml:"interval,omitempty"`
-	Lazy           *bool    `yaml:"lazy,omitempty"`
-	Filter         string   `yaml:"filter,omitempty"`
+	Name                string   `yaml:"name"`
+	Type                string   `yaml:"type"`
+	Proxies             []string `yaml:"proxies,omitempty"`
+	Use                 []string `yaml:"use,omitempty"`
+	URL                 string   `yaml:"url,omitempty"`
+	Interval            int      `yaml:"interval,omitempty"`
+	Lazy                *bool    `yaml:"lazy,omitempty"`
+	Filter              string   `yaml:"filter,omitempty"`
 	// ExcludeFilter is the group-level 排除 list: nodes it matches are dropped.
-	ExcludeFilter  string   `yaml:"exclude-filter,omitempty"`
-	ExpectedStatus string   `yaml:"expected-status,omitempty"`
+	ExcludeFilter       string   `yaml:"exclude-filter,omitempty"`
+	IncludeAll          bool     `yaml:"include-all,omitempty"`
+	IncludeAllProxies   bool     `yaml:"include-all-proxies,omitempty"`
+	IncludeAllProviders bool     `yaml:"include-all-providers,omitempty"`
+	Strategy            string   `yaml:"strategy,omitempty"`
+	DisableUDP          bool     `yaml:"disable-udp,omitempty"`
+	ExpectedStatus      string   `yaml:"expected-status,omitempty"`
 	// EmptyFallback keeps a group of zero nodes from being an error. DIRECT is
 	// honest when nothing is locked; REJECT when the user asked for a lock.
 	EmptyFallback string `yaml:"empty-fallback,omitempty"`
@@ -595,6 +601,18 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		}
 	}
 
+	// Rule data is staged before building Vane's routing so ruleLinesFor only emits
+	// RULE-SET entries whose providers actually exist on disk (preventing mihomo from
+	// rejecting a config after a partial sync hydration).
+	rp, staged, err := stageRuleProviders(in, !importedOK)
+	if err != nil {
+		return nil, err
+	}
+	res.StagedAssets = staged
+	if len(rp) > 0 && cfg.RuleProviders == nil {
+		cfg.RuleProviders = rp
+	}
+
 	if importedOK {
 		// An imported routing replaces Vane's rules, but not the switch the user flipped
 		// on this phone: a tailnet the app enrolled into and then silently stopped
@@ -610,22 +628,9 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		res.RuleCount = len(cfg.Rules)
 		appendProbeListeners(&cfg, in.ProbePorts, mapKeysSorted(cfg.ProxyProviders), importedProxyNames(cfg.Proxies))
 	} else {
-		if err := buildVaneRouting(in, &cfg, res, tailnetRulesFor(tailnet)); err != nil {
+		if err := buildVaneRouting(in, &cfg, res, tailnetRulesFor(tailnet), rp); err != nil {
 			return nil, err
 		}
-	}
-
-	// Rule data is staged before the YAML is written, so a missing asset is an
-	// error the user can act on rather than a config the engine refuses. An
-	// imported config brings its own rule providers, so only the country
-	// database is staged for it.
-	rp, staged, err := stageRuleProviders(in, !importedOK)
-	if err != nil {
-		return nil, err
-	}
-	res.StagedAssets = staged
-	if len(rp) > 0 && cfg.RuleProviders == nil {
-		cfg.RuleProviders = rp
 	}
 
 	body, err := yaml.Marshal(cfg)
@@ -642,7 +647,7 @@ func Compile(in CompileInput) (*CompileResult, error) {
 //
 // The compiler and the address test both go through it, so what "test an address" walks
 // is exactly the order the engine was given.
-func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRules []devnet.Rule, tailnetRules []ruleLine) (lines []ruleLine, counts map[string]int, warnings []string) {
+func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRules []devnet.Rule, tailnetRules []ruleLine, stagedRuleProviders map[string]any) (lines []ruleLine, counts map[string]int, warnings []string) {
 	counts = map[string]int{}
 	for _, g := range shared.RouteGroups {
 		counts[g.ID] = 0
@@ -692,8 +697,16 @@ func ruleLinesFor(shared config.SharedConfig, local config.LocalConfig, devnetRu
 			if rs.GroupID != g.ID || !rs.Enabled || rs.FileName == "" {
 				continue
 			}
+			providerName := RuleSetProviderName(rs.ID)
+			if stagedRuleProviders != nil {
+				if _, ok := stagedRuleProviders[providerName]; !ok {
+					warnings = append(warnings,
+						fmt.Sprintf("%s：外部规则集「%s」尚未下载到本地，已暂时跳过。", g.Name, rs.Name))
+					continue
+				}
+			}
 			lines = append(lines, ruleLine{
-				Type: "RULE-SET", Value: RuleSetProviderName(rs.ID), Target: target,
+				Type: "RULE-SET", Value: providerName, Target: target,
 				NoResolve: true, Source: rs.Name,
 			})
 			counts[g.ID]++
@@ -831,7 +844,7 @@ func ExplainHost(shared config.SharedConfig, local config.LocalConfig, host stri
 // an address in 100.64.0.0/10 goes to the tailnet, and an explanation that said otherwise
 // would send the user looking for a node problem that does not exist.
 func ExplainHostWith(shared config.SharedConfig, local config.LocalConfig, tailnet *TailscaleEgress, host string) TestResult {
-	lines, _, _ := ruleLinesFor(shared, local, nil, tailnetRulesFor(tailnet))
+	lines, _, _ := ruleLinesFor(shared, local, nil, tailnetRulesFor(tailnet), nil)
 	groups := map[string]config.RouteGroupSpec{}
 	for _, g := range shared.RouteGroups {
 		groups[OutboundSelector(g.ID)] = g
@@ -839,8 +852,47 @@ func ExplainHostWith(shared config.SharedConfig, local config.LocalConfig, tailn
 	return Test(lines, groups, host)
 }
 
+// ExplainHostFull evaluates the full rule order including DevNet, Android Tailnet,
+// local custom rule sets, and the catch-all default route group.
+func ExplainHostFull(shared config.SharedConfig, local config.LocalConfig, devnetRules []devnet.Rule, tailnet *TailscaleEgress, ruleSetsDir, host string) TestResult {
+	lines, _, _ := ruleLinesFor(shared, local, devnetRules, tailnetRulesFor(tailnet), nil)
+	groups := map[string]config.RouteGroupSpec{}
+	var defGroup *config.RouteGroupSpec
+	for i := range shared.RouteGroups {
+		g := shared.RouteGroups[i]
+		groups[OutboundSelector(g.ID)] = g
+		if g.ID == config.GroupDefault {
+			gc := g
+			defGroup = &gc
+		}
+	}
+
+	rsByProvider := map[string]config.RuleSetSpec{}
+	for _, rs := range shared.RuleSets {
+		if rs.Enabled && rs.FileName != "" {
+			rsByProvider[RuleSetProviderName(rs.ID)] = rs
+		}
+	}
+	var matchRS RuleSetMatcher
+	if ruleSetsDir != "" && len(rsByProvider) > 0 {
+		matchRS = func(providerName, h string) (bool, string, bool) {
+			rs, ok := rsByProvider[providerName]
+			if !ok {
+				return false, "", false
+			}
+			rsLines, err := ruleset.Load(ruleSetsDir, rs.FileName)
+			if err != nil {
+				return false, "", false
+			}
+			hit, by := ruleset.Matches(rsLines, h)
+			return hit, by, true
+		}
+	}
+	return testWithMatcher(lines, groups, host, matchRS, defGroup)
+}
+
 // buildVaneRouting writes Vane's own outbounds and rules, in group order.
-func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult, tailnetRules []ruleLine) error {
+func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult, tailnetRules []ruleLine, stagedRuleProviders map[string]any) error {
 	shared := in.Shared
 
 	// Providers first: their node names are needed to order a fallback group.
@@ -852,7 +904,7 @@ func buildVaneRouting(in CompileInput, cfg *runtimeConfig, res *CompileResult, t
 		cfg.ProxyProviders = providers
 	}
 
-	lines, counts, warnings := ruleLinesFor(shared, in.Local, in.DevNet.Rules, tailnetRules)
+	lines, counts, warnings := ruleLinesFor(shared, in.Local, in.DevNet.Rules, tailnetRules, stagedRuleProviders)
 	res.Warnings = append(res.Warnings, warnings...)
 
 	cfg.ProxyGroups = nil
@@ -1266,7 +1318,7 @@ func stageRuleProviders(in CompileInput, stageRules bool) (map[string]any, []str
 			staged = append(staged, rs.FileName)
 			out[RuleSetProviderName(rs.ID)] = map[string]any{
 				"type":     "file",
-				"behavior": "domain",
+				"behavior": "classical",
 				"path":     "./rulesets/" + rs.FileName,
 			}
 		}
@@ -1330,10 +1382,12 @@ func applyImportedRouting(in CompileInput, cfg *runtimeConfig) string {
 		return fmt.Sprintf("订阅自带路由：%s 没有自带的代理组或规则，已退回 Vane 的路由。", spec.Name)
 	}
 
-	// The config's nodes go at the top level under their own names: a group's
-	// `proxies:` cannot name a provider's nodes. Unchanged names also mean no group
-	// reference has to be rewritten.
-	cfg.Proxies = imported.Proxies
+	// Preserve any platform-injected proxies (e.g. Android's built-in vane-tailnet)
+	// before appending the imported provider's nodes so rules referencing them stay valid.
+	existing := cfg.Proxies
+	cfg.Proxies = make([]map[string]any, 0, len(existing)+len(imported.Proxies))
+	cfg.Proxies = append(cfg.Proxies, existing...)
+	cfg.Proxies = append(cfg.Proxies, imported.Proxies...)
 
 	cfg.ProxyGroups = nil
 	for _, g := range imported.ProxyGroups {
@@ -1376,8 +1430,36 @@ func outboundFromMap(m map[string]any) outbound {
 	if url, ok := m["url"].(string); ok {
 		g.URL = url
 	}
+	if interval, ok := m["interval"].(int); ok && interval > 0 {
+		g.Interval = interval
+	}
+	if lazy, ok := m["lazy"].(bool); ok {
+		b := lazy
+		g.Lazy = &b
+	}
+	if tol, ok := m["tolerance"].(int); ok && tol > 0 {
+		g.Tolerance = tol
+	}
 	if f, ok := m["filter"].(string); ok {
 		g.Filter = f
+	}
+	if ef, ok := m["exclude-filter"].(string); ok {
+		g.ExcludeFilter = ef
+	}
+	if v, ok := m["include-all"].(bool); ok {
+		g.IncludeAll = v
+	}
+	if v, ok := m["include-all-proxies"].(bool); ok {
+		g.IncludeAllProxies = v
+	}
+	if v, ok := m["include-all-providers"].(bool); ok {
+		g.IncludeAllProviders = v
+	}
+	if strat, ok := m["strategy"].(string); ok {
+		g.Strategy = strat
+	}
+	if v, ok := m["disable-udp"].(bool); ok {
+		g.DisableUDP = v
 	}
 	if es, ok := m["expected-status"].(string); ok {
 		g.ExpectedStatus = es

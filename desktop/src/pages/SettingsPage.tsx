@@ -104,6 +104,8 @@ function toThemeChoice(value: string): ThemeChoice {
 export function SettingsPage() {
   const showToast = useUIStore((state) => state.showToast)
   const themePreference = useUIStore((state) => state.themePreference)
+  const category = useUIStore((state) => state.settingsCategory)
+  const setCategory = useUIStore((state) => state.setSettingsCategory)
   const liveMethod = useSnapshotStore((state) => state.snapshot?.takeover.method)
   const serviceReady = useSnapshotStore((state) => state.snapshot?.service?.pipeReady ?? false)
   const serviceInstalled = useSnapshotStore((state) => state.snapshot?.service?.installed ?? false)
@@ -112,7 +114,6 @@ export function SettingsPage() {
   const pendingMcp = useSnapshotStore((state) => state.snapshot?.mcpApprovals?.length ?? 0)
   const hasConflict = useSnapshotStore((state) => Boolean(state.snapshot?.sync?.conflict))
 
-  const [category, setCategory] = useState<SettingsCategory>('proxy')
   const [settings, setSettings] = useState<SettingsView | null>(null)
   const [draftPort, setDraftPort] = useState('')
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -223,7 +224,7 @@ export function SettingsPage() {
               className={`v-nav-item ${active ? 'v-nav-item-active' : ''}`}
             >
               <span style={{ display: 'inline-flex', opacity: active ? 1 : 0.78 }}>{item.icon}</span>
-              <span style={{ flex: 1 }}>{item.label}</span>
+              <span className="v-text-cap" style={{ flex: 1 }}>{item.label}</span>
               {dot ? (
                 <span
                   style={{
@@ -435,18 +436,20 @@ export function SettingsPage() {
                     >
                       <span className="v-text-cap">{rec ? '请按下组合键…' : val || '未设置 · 点击录制'}</span>
                     </button>
-                    {val ? (
-                      <Button
-                        small
-                        iconOnly
-                        variant="ghost"
-                        title="清除此快捷键"
-                        disabled={busy === 'hotkeys'}
-                        onClick={() => void commitHotkeys({ ...hotkeys, [item.key]: '' })}
-                      >
-                        <X size={13} />
-                      </Button>
-                    ) : null}
+                    <span style={{ width: 28, height: 28, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none' }}>
+                      {val ? (
+                        <Button
+                          small
+                          iconOnly
+                          variant="ghost"
+                          title="清除此快捷键"
+                          disabled={busy === 'hotkeys'}
+                          onClick={() => void commitHotkeys({ ...hotkeys, [item.key]: '' })}
+                        >
+                          <X size={13} />
+                        </Button>
+                      ) : null}
+                    </span>
                   </SettingRow>
                 )
               })}
@@ -569,6 +572,21 @@ export function SettingsPage() {
                     { value: 'error', label: 'error' },
                   ]}
                   onChange={(value) => void saveShared({ logLevel: value }, '已保存日志级别')}
+                />
+              </SettingRow>
+              <SettingRow
+                label="异常出口自动避险"
+                hint="自动验证活跃节点实测出口，避开送中 (CN) 或名称伪装节点（CDN/Anycast 节点可选仅避送中）"
+              >
+                <SegmentedControl
+                  small
+                  value={settings.general.autoAvoidBadExit || 'strict'}
+                  options={[
+                    { value: 'strict', label: '全部避险' },
+                    { value: 'cn-only', label: '仅避送中' },
+                    { value: 'off', label: '关闭' },
+                  ]}
+                  onChange={(value) => void saveShared({ autoAvoidBadExit: value }, '已保存出口避险策略')}
                 />
               </SettingRow>
             </SettingGroup>

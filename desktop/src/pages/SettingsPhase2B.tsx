@@ -329,16 +329,23 @@ export function WebDAVSyncCard() {
         }
       >
         <SettingRow
-          label={config.configured ? (sync?.status ?? '已配置') : '未配置'}
-          hint={sync?.lastMessage || '备份仅上传本机配置；恢复前可先对比云端与本机的差异'}
+          label="连接与保存"
+          hint="修改服务器地址、账号或加密口令后先保存或测试连接"
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
             <Button small disabled={!url.trim() || busy !== null} loading={busy === '保存'} onClick={() => void save()}>
               保存设置
             </Button>
             <Button small disabled={!url.trim() || busy !== null} loading={busy === '测试连接'} onClick={() => void test()}>
               测试连接
             </Button>
+          </div>
+        </SettingRow>
+        <SettingRow
+          label={config.configured ? (sync?.status ?? '已配置') : '未配置'}
+          hint={sync?.lastMessage || '备份仅上传本机配置；恢复前可先对比云端与本机的差异'}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
             <Button small variant="primary" disabled={!config.configured || busy !== null} loading={busy === '备份'} onClick={() => void backup()}>
               <Upload size={12} />
               备份到云端
@@ -350,7 +357,7 @@ export function WebDAVSyncCard() {
             {sync?.canUndo ? (
               <Button small disabled={busy !== null} onClick={() => void undo()}>
                 <Undo2 size={12} />
-                撤销上次恢复
+                撤销恢复
               </Button>
             ) : null}
             {config.configured ? (
@@ -423,7 +430,7 @@ export function WebDAVSyncCard() {
                   loading={busy === '兼容恢复'}
                   onClick={() => void restore('merge')}
                 >
-                  兼容恢复（合并）
+                  兼容合并恢复
                 </Button>
               </div>
             </div>
@@ -614,6 +621,24 @@ export function MCPPolicyCard() {
         title="MCP 智能体工具权限"
         subtitle="控制外部 AI Agent 通过 vane mcp 调用内核接口时的审批策略（只读默认允许，变更操作默认询问）"
       >
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'minmax(150px, 1fr) minmax(160px, 1.3fr) auto 46px',
+            gap: 12,
+            padding: '7px 16px',
+            borderBottom: '1px solid var(--border)',
+            background: 'color-mix(in srgb, var(--bg) 55%, var(--surface))',
+            fontSize: 11,
+            fontWeight: 600,
+            color: 'var(--text-faint)',
+          }}
+        >
+          <span>工具标识</span>
+          <span>作用说明</span>
+          <span>当前策略</span>
+          <span style={{ textAlign: 'right' }}>默认</span>
+        </div>
         {tools.map((tool) => (
           <div
             key={tool.name}

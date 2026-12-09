@@ -572,7 +572,11 @@ type StreamFunc func(payload json.RawMessage) error
 func (c *Controller) stream(ctx context.Context, path string, fn StreamFunc) error {
 	wsURL := "ws://" + c.endpoint + path
 	if c.secret != "" {
-		wsURL += "?token=" + url.QueryEscape(c.secret)
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		wsURL += sep + "token=" + url.QueryEscape(c.secret)
 	}
 	return dialStream(ctx, wsURL, c.secret, fn)
 }

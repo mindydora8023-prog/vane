@@ -407,9 +407,12 @@ fn find_core_exe() -> Result<PathBuf, String> {
             candidates.push(dir.join("bin").join("vane-core.exe"));
         }
     }
-    // A development run: the workspace's own build output.
-    candidates.push(PathBuf::from(r"E:\vane\desktop\src-tauri\bin\vane-core.exe"));
-    candidates.push(PathBuf::from(r"E:\vane\resources\bin\vane-core.exe"));
+    #[cfg(debug_assertions)]
+    {
+        // A development run: the workspace's own build output.
+        candidates.push(PathBuf::from(r"E:\vane\desktop\src-tauri\bin\vane-core.exe"));
+        candidates.push(PathBuf::from(r"E:\vane\resources\bin\vane-core.exe"));
+    }
 
     for candidate in candidates {
         if candidate.is_file() {
@@ -436,7 +439,10 @@ fn find_assets_dir(core_exe: &Path) -> PathBuf {
             candidates.push(dir.join("resources"));
         }
     }
-    candidates.push(PathBuf::from(r"E:\vane\resources"));
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(PathBuf::from(r"E:\vane\resources"));
+    }
 
     for candidate in candidates {
         if candidate.join("bin").join("mihomo.exe").is_file()

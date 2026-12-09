@@ -50,7 +50,7 @@ func TestRejectDropTargets(t *testing.T) {
 			if err := shared.Validate(); err != nil {
 				t.Fatal(err)
 			}
-			lines, _, _ := ruleLinesFor(shared, config.NewLocal(), nil, nil)
+			lines, _, _ := ruleLinesFor(shared, config.NewLocal(), nil, nil, nil)
 			got := targetsOf(lines)
 			if len(got["user"]) != 1 || got["user"][0] != tc.wantRule {
 				t.Fatalf("user rule target = %v, want %s", got["user"], tc.wantRule)

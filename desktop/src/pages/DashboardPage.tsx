@@ -52,7 +52,7 @@ const ACTION_LABEL: Record<Action, string> = {
 }
 
 /** Leaf tick subscriber: live throughput sparkline card. */
-const ThroughputCard = memo(function ThroughputCard({ paused }: { paused: boolean }) {
+const ThroughputCard = memo(function ThroughputCard({ paused: _paused }: { paused: boolean }) {
   const ring = useTickStore((state) => state.speedRing)
   const last = ring.length > 0 ? ring[ring.length - 1] : undefined
 
@@ -88,7 +88,7 @@ const ThroughputCard = memo(function ThroughputCard({ paused }: { paused: boolea
           </span>
         </div>
       </div>
-      <Sparkline points={paused ? [] : ring} width={360} height={86} fullWidth />
+      <Sparkline points={ring} width={360} height={86} fullWidth />
     </section>
   )
 })
@@ -240,8 +240,9 @@ const RouteOverviewLiveRow = memo(function RouteOverviewLiveRow({
       className="v-group-row v-group-row-interactive"
       style={{
         width: '100%',
-        border: 'none',
-        borderBottom: '1px solid var(--border)',
+        borderLeft: 'none',
+        borderRight: 'none',
+        borderTop: 'none',
         background: 'transparent',
         textAlign: 'left',
         cursor: 'pointer',
@@ -447,17 +448,19 @@ export function DashboardPage() {
                         </span>
                       </div>
                     </div>
-                    <div
-                      style={{
-                        width: '100%',
-                        height: 4,
-                        borderRadius: 999,
-                        background: 'var(--surface-raised)',
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <div style={{ width: `${percent}%`, height: '100%', background: barColour, borderRadius: 999 }} />
-                    </div>
+                    {provider.usage.total > 0 ? (
+                      <div
+                        style={{
+                          width: '100%',
+                          height: 4,
+                          borderRadius: 999,
+                          background: 'var(--surface-raised)',
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <div style={{ width: `${percent}%`, height: '100%', background: barColour, borderRadius: 999 }} />
+                      </div>
+                    ) : null}
                     <div
                       className="tnum"
                       style={{
@@ -479,9 +482,21 @@ export function DashboardPage() {
                 )
               })}
               {enabledProviders.length > 3 ? (
-                <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>
-                  另有 {enabledProviders.length - 3} 个已启用订阅源…
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setTab('providers')}
+                  style={{
+                    alignSelf: 'flex-start',
+                    padding: 0,
+                    border: 'none',
+                    background: 'transparent',
+                    fontSize: 11.5,
+                    color: 'var(--accent)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  另有 {enabledProviders.length - 3} 个已启用订阅源 →
+                </button>
               ) : null}
             </div>
           )}
@@ -531,8 +546,8 @@ export function DashboardPage() {
                       ) : (
                         <span
                           style={{
-                            width: 7,
-                            height: 7,
+                            width: 6,
+                            height: 6,
                             borderRadius: '50%',
                             background: 'var(--text-faint)',
                           }}
@@ -589,21 +604,40 @@ export function DashboardPage() {
                   内置规则库（{snapshot.ruleAssets.totalCount} 项）
                 </span>
               </div>
-              <span
-                className="tnum v-text-cap"
+              <button
+                type="button"
+                disabled={snapshot.ruleAssets.updating}
+                onClick={() => {
+                  void api.updateRuleAssets().then(
+                    (res) =>
+                      showToast(
+                        'ok',
+                        res.updated > 0 ? `内置规则库已更新 ${res.updated} 项` : '内置规则库已是最新',
+                      ),
+                    (err) => showToast('error', err instanceof Error ? err.message : '更新规则库失败'),
+                  )
+                }}
+                title="点击立即检查并更新内置规则库"
+                className="tnum"
                 style={{
+                  border: 'none',
+                  background: 'transparent',
+                  padding: 0,
+                  cursor: snapshot.ruleAssets.updating ? 'wait' : 'pointer',
                   fontSize: 11.5,
                   lineHeight: 1.2,
-                  color: snapshot.ruleAssets.lastError ? 'var(--warn)' : 'var(--text-faint)',
+                  color: snapshot.ruleAssets.lastError ? 'var(--warn)' : 'var(--accent)',
                   flex: 'none',
                 }}
               >
-                {snapshot.ruleAssets.updating
-                  ? '更新中…'
-                  : snapshot.ruleAssets.lastUpdatedAt
-                    ? `同步于 ${formatRelativeTime(snapshot.ruleAssets.lastUpdatedAt)}`
-                    : '内置就绪'}
-              </span>
+                <span className="v-text-cap">
+                  {snapshot.ruleAssets.updating
+                    ? '更新中…'
+                    : snapshot.ruleAssets.lastUpdatedAt
+                      ? `同步于 ${formatRelativeTime(snapshot.ruleAssets.lastUpdatedAt)} · 检查更新`
+                      : '内置就绪 · 检查更新'}
+                </span>
+              </button>
             </div>
 
             <div
@@ -625,28 +659,45 @@ export function DashboardPage() {
                   ) : snapshot.service.installed ? (
                     <AlertTriangle size={13} style={{ color: 'var(--warn)' }} />
                   ) : (
-                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--text-faint)' }} />
+                    <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--text-faint)' }} />
                   )}
                 </span>
                 <span className="v-text-cap" style={{ fontWeight: 500, lineHeight: 1.2, color: 'var(--text)' }}>
                   TUN 系统服务
                 </span>
               </div>
-              <span
-                className="v-text-cap"
-                style={{
-                  fontSize: 11.5,
-                  lineHeight: 1.2,
-                  color: snapshot.service.pipeReady ? 'var(--ok)' : 'var(--text-faint)',
-                  flex: 'none',
-                }}
-              >
-                {snapshot.service.pipeReady
-                  ? `就绪${snapshot.service.version ? ` (${snapshot.service.version})` : ''}`
-                  : snapshot.service.installed
-                    ? '已安装未运行'
-                    : '未安装（可在设置开启）'}
-              </span>
+              {snapshot.service.pipeReady ? (
+                <span
+                  className="v-text-cap"
+                  style={{
+                    fontSize: 11.5,
+                    lineHeight: 1.2,
+                    color: 'var(--ok)',
+                    flex: 'none',
+                  }}
+                >
+                  {`就绪${snapshot.service.version ? ` (${snapshot.service.version})` : ''}`}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => useUIStore.getState().openSettingsCategory('network')}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    padding: 0,
+                    cursor: 'pointer',
+                    fontSize: 11.5,
+                    lineHeight: 1.2,
+                    color: snapshot.service.installed ? 'var(--warn)' : 'var(--accent)',
+                    flex: 'none',
+                  }}
+                >
+                  <span className="v-text-cap">
+                    {snapshot.service.installed ? '已安装未运行 · 前往设置' : '未安装 · 前往设置'}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         </section>

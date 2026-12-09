@@ -154,8 +154,9 @@ class VaneApiClient(endpoint: String, private val token: String) {
         post("/v1/routes/${enc(groupId)}/policy", JSONObject().put("policy", policy))
     }
 
-    fun setLock(groupId: String, locked: Boolean) {
-        post("/v1/routes/${enc(groupId)}/lock", JSONObject().put("locked", locked))
+    fun setLock(groupId: String, locked: Boolean): String {
+        val resp = post("/v1/routes/${enc(groupId)}/lock", JSONObject().put("locked", locked))
+        return resp.optString("warning", "")
     }
 
     fun setRejectDrop(groupId: String, rejectDrop: Boolean) {

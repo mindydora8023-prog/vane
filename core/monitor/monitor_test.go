@@ -275,3 +275,26 @@ func TestMonitorIsSafeForConcurrentUse(t *testing.T) {
 	}
 	<-done
 }
+
+func TestTodayTrafficPersistence(t *testing.T) {
+	path := t.TempDir() + "/traffic-stats.json"
+	m := New()
+	m.AddTraffic(1234, 5678)
+	m.SaveToday(path, "2026-12-09")
+
+	// Same day restores persisted counters.
+	m2 := New()
+	m2.LoadToday(path, "2026-12-09")
+	c := m2.Counters()
+	if c.UpToday != 1234 || c.DownToday != 5678 {
+		t.Fatalf("restored counters = %+v, want Up=1234 Down=5678", c)
+	}
+
+	// Next day starts fresh from zero.
+	m3 := New()
+	m3.LoadToday(path, "2026-12-10")
+	c3 := m3.Counters()
+	if c3.UpToday != 0 || c3.DownToday != 0 {
+		t.Fatalf("next-day counters should start at 0, got %+v", c3)
+	}
+}

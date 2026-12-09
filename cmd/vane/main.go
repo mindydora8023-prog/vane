@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vane-proxy/vane/core/api"
 	"github.com/vane-proxy/vane/core/mcp"
 	"github.com/vane-proxy/vane/core/runtimeinfo"
 )
@@ -211,6 +212,8 @@ func run() error {
 		return cmdProbe(c, rest, *asJSON)
 	case "flush-cache":
 		return cmdFlushCache(c, *asJSON)
+	case "dns":
+		return cmdDNS(c, rest, *asJSON)
 	case "assets":
 		return cmdAssets(c, rest, *asJSON)
 	case "devnet":
@@ -233,7 +236,7 @@ func run() error {
 func knownCommand(command string) bool {
 	switch command {
 	case "status", "on", "off", "mode", "routes", "route", "providers", "rules",
-		"conns", "logs", "probe", "flush-cache", "assets", "devnet", "sync", "mcp", "stop",
+		"conns", "logs", "probe", "flush-cache", "dns", "assets", "devnet", "sync", "mcp", "stop",
 		"help", "-h", "--help", "version":
 		return true
 	}
@@ -258,6 +261,7 @@ commands:
   providers remove <id>       forget one provider
   rules add <group> <rule>    add a rule to a group
   rules test <host>           show where a host would go
+  dns <host> [A|AAAA|...]     resolve a host through the engine's DNS resolver
   conns                       list live connections
   logs [level]                show the engine's log
   probe speed [group]         measure the nodes of one group, or all of them
@@ -1036,6 +1040,41 @@ func cmdStop(c *client, asJSON bool) error {
 		return printRawJSON(body)
 	}
 	fmt.Println("stopping")
+	return nil
+}
+
+func cmdDNS(c *client, args []string, asJSON bool) error {
+	if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+		return usagef("usage: vane dns <host> [A|AAAA|CNAME|TXT|HTTPS]")
+	}
+	host := strings.TrimSpace(args[0])
+	qtype := "A"
+	if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {
+		qtype = strings.ToUpper(strings.TrimSpace(args[1]))
+	}
+	path := "/v1/dns/query?name=" + url.QueryEscape(host) + "&type=" + url.QueryEscape(qtype)
+	body, err := c.do("GET", path, nil)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printRawJSON(body)
+	}
+	var res api.DNSQueryResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return err
+	}
+	if len(res.Answers) == 0 {
+		fmt.Printf("%s (%s): no answers (status=%d)\n", res.Name, res.Type, res.Status)
+		return nil
+	}
+	for _, a := range res.Answers {
+		tag := ""
+		if res.IsFakeIP {
+			tag = " [fake-ip]"
+		}
+		fmt.Printf("%s  TTL=%ds  %s%s\n", a.Name, a.TTL, a.Data, tag)
+	}
 	return nil
 }
 

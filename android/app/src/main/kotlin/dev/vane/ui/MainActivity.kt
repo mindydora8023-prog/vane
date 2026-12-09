@@ -102,6 +102,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notificationPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* Foreground VPN works regardless; permission simply makes the status notification visible on Android 13+. */ }
+
+    private fun ensureNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(
@@ -158,12 +174,14 @@ class MainActivity : ComponentActivity() {
         )
 
         handleIntent(intent)
+        ensureNotificationPermission()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIntent(intent)
+        ensureNotificationPermission()
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -672,6 +690,7 @@ private fun Toast(state: VaneUiState, viewModel: VaneViewModel, compact: Boolean
     Box(
         Modifier
             .fillMaxSize()
+            .navigationBarsPadding()
             .padding(start = 16.dp, end = 16.dp, bottom = if (compact) 68.dp else 16.dp),
         contentAlignment = Alignment.BottomCenter,
     ) {

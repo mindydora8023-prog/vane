@@ -590,6 +590,7 @@ func (a *App) scheduleAutoSync() {
 		pulled, err := manager.Sync(ctx)
 		if err != nil {
 			a.opts.Log.Printf("sync: automatic sync failed: %v", err)
+			a.broadcastSnapshot()
 			return
 		}
 		a.afterSyncChange(ctx, pulled)
@@ -770,6 +771,20 @@ func (a *App) runMCPTool(ctx context.Context, tool string, args map[string]any) 
 
 	case "vane_list_connections":
 		return a.mcpConnections(ctx)
+
+	case "vane_conn_history":
+		return map[string]any{"items": a.mon.ConnHistory(100)}, nil
+
+	case "vane_query_dns":
+		host := stringArg(args, "host")
+		if host == "" {
+			return nil, errors.New("app: vane_query_dns needs a host")
+		}
+		qtype := stringArg(args, "type")
+		if qtype == "" {
+			qtype = "A"
+		}
+		return a.QueryDNS(ctx, host, qtype)
 
 	case "vane_get_logs":
 		level := stringArg(args, "level")

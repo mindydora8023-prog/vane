@@ -118,11 +118,24 @@ function classifyChain(item: { routeGroup?: string; chains: string[] }): 'direct
   return 'proxy'
 }
 
-/** Extracts root domain suffix for quick rule creation, e.g. api.github.com -> github.com. */
+const MULTI_PART_TLDS = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
+  'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn',
+  'co.jp', 'ne.jp', 'or.jp', 'go.jp', 'ac.jp',
+  'com.hk', 'org.hk', 'edu.hk', 'gov.hk',
+  'com.tw', 'org.tw', 'edu.tw', 'gov.tw',
+  'com.sg', 'com.au', 'org.au', 'co.kr', 'co.nz', 'com.br', 'com.mx', 'co.in',
+])
+
+/** Extracts root domain suffix for quick rule creation, respecting common multi-part ccSLDs. */
 function suggestSuffix(host: string): string {
-  const parts = host.split('.').filter(Boolean)
+  const parts = host.toLowerCase().split('.').filter(Boolean)
   if (parts.length <= 2) return host
-  return parts.slice(-2).join('.')
+  const lastTwo = parts.slice(-2).join('.')
+  if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.')
+  }
+  return lastTwo
 }
 
 function shortTime(ts: number): string {
@@ -511,7 +524,6 @@ export function ActivityPage() {
                   type="button"
                   onClick={() => {
                     setSubTab(t.value)
-                    setQuery('')
                   }}
                   className={`v-tab-underline ${subTab === t.value ? 'v-tab-underline-active' : ''}`}
                   style={{ height: '100%' }}
@@ -599,7 +611,7 @@ export function ActivityPage() {
             </div>
           </div>
 
-          {/* Tier 2: Single-Line Filter Bar (never wraps at 1020px) */}
+          {/* Tier 2: Filter Bar (wraps gracefully when inspector drawer opens on 1020px) */}
           <div
             style={{
               padding: '10px 18px',
@@ -609,6 +621,7 @@ export function ActivityPage() {
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 8,
+              flexWrap: 'wrap',
               flex: 'none',
             }}
           >
@@ -1146,7 +1159,7 @@ export function ActivityPage() {
             aria-label="连接详情"
             className="v-surface v-side-drawer"
             style={{
-              width: 340,
+              width: 'clamp(288px, 31vw, 340px)',
               flex: 'none',
               display: 'flex',
               flexDirection: 'column',
@@ -1302,6 +1315,24 @@ export function ActivityPage() {
                     添加
                   </Button>
                 </div>
+                {inspectorItem.process ? (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, paddingTop: 4 }}>
+                    <span style={{ fontSize: 11, color: 'var(--text-faint)' }}>
+                      按进程绑定 <InlineCode>{inspectorItem.process}</InlineCode>
+                    </span>
+                    <Button
+                      small
+                      variant="default"
+                      disabled={procBusy === inspectorItem.process}
+                      onClick={() => {
+                        const gid = targetGroup || routes.find((r) => r.action === 'proxy')?.id || routes[0]?.id || ''
+                        if (gid && inspectorItem.process) void bindProcessRoute(inspectorItem.process, gid)
+                      }}
+                    >
+                      绑定进程
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             </div>
 

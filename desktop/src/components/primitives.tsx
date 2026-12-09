@@ -1476,11 +1476,13 @@ export function ToastBanner({
   onClear: () => void
   compact?: boolean
 }) {
+  const [hovered, setHovered] = useState(false)
+
   useEffect(() => {
-    if (!toast) return
+    if (!toast || hovered) return
     const timer = window.setTimeout(onClear, toast.action ? 5200 : 3200)
     return () => window.clearTimeout(timer)
-  }, [toast, onClear])
+  }, [toast, hovered, onClear])
 
   if (!toast) return null
   const ok = toast.kind === 'ok'
@@ -1489,6 +1491,8 @@ export function ToastBanner({
   return (
     <div
       role="status"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
       onClick={onClear}
       className="v-toast selectable"
       style={{
@@ -1527,7 +1531,7 @@ export function ToastBanner({
             void Promise.resolve(act.onClick()).catch(() => {})
           }}
           className="v-btn v-btn-sm v-toggle-pill-active"
-          style={{ height: 24, padding: '0 8px', fontSize: 11, flex: 'none' }}
+          style={{ height: 28, padding: '0 10px', fontSize: 11.5, flex: 'none' }}
         >
           <span className="v-text-cap">{toast.action.label}</span>
         </button>

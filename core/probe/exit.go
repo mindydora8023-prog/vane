@@ -197,12 +197,26 @@ func (l *Locator) save() {
 	if err := os.MkdirAll(filepath.Dir(l.cachePath), 0o700); err != nil {
 		return
 	}
-	// Written to a neighbour and renamed, so a reader never sees half a file.
-	temp := l.cachePath + ".tmp"
-	if err := os.WriteFile(temp, body, 0o600); err != nil {
+	// Written to a unique neighbour and renamed, so concurrent workers never collide
+	// on the same .tmp file and a reader never sees half a file.
+	dir := filepath.Dir(l.cachePath)
+	tmp, err := os.CreateTemp(dir, ".exit-cache-*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(temp, l.cachePath)
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, l.cachePath); err != nil {
+		_ = os.Remove(tmpName)
+	}
 }
 
 // Probe fetches the trace through proxyAddr and records the answer.

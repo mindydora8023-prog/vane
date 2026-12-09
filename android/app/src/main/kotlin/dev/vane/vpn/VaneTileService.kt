@@ -94,6 +94,7 @@ class VaneTileService : TileService() {
 
     /** Turns the tunnel on, consent having already been granted. */
     private fun start() {
+        render(connecting = true)
         try {
             startForegroundService(
                 Intent(this, VaneVpnService::class.java).setAction(VaneVpnService.ACTION_START_VPN),
@@ -101,8 +102,8 @@ class VaneTileService : TileService() {
         } catch (error: Throwable) {
             Log.e(Tag, "cannot ask the tunnel to start", error)
             toast("无法启动 VPN")
+            render()
         }
-        render()
     }
 
     /**
@@ -135,14 +136,22 @@ class VaneTileService : TileService() {
     }
 
     /** Draws the tile from the service's state. */
-    private fun render() {
+    private fun render(connecting: Boolean = false) {
         val tile = qsTile ?: return
         val active = VaneVpnService.isTunnelActive()
 
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        tile.state = when {
+            active -> Tile.STATE_ACTIVE
+            connecting -> Tile.STATE_ACTIVE
+            else -> Tile.STATE_INACTIVE
+        }
         tile.label = getString(R.string.app_name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = if (active) "已接管 · VPN" else "未接管"
+            tile.subtitle = when {
+                active -> "已接管 · VPN"
+                connecting -> "正在连接…"
+                else -> "未接管"
+            }
         }
         // The icon is the same vector the notification uses: one mark, two places, no
         // chance of the two drifting apart.

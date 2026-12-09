@@ -250,6 +250,9 @@ type GeneralPrefs struct {
 	Language             string `json:"language"`
 	// AutoUpdateAssets lets the core refresh the bundled rule data weekly, silently.
 	AutoUpdateAssets bool `json:"autoUpdateAssets"`
+	// AutoAvoidBadExit controls automatic bad-exit node switching:
+	// "" / "strict" (default: avoid CN + country spoof), "cn-only" (avoid CN exits only), or "off".
+	AutoAvoidBadExit string `json:"autoAvoidBadExit,omitempty"`
 }
 
 // SharedConfig is shared.json: everything that syncs.

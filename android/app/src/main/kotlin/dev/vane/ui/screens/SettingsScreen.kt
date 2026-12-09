@@ -83,6 +83,7 @@ import dev.vane.ui.theme.VaneSearchBar
 import dev.vane.ui.theme.VaneSecretField
 import dev.vane.ui.theme.VaneSegmentedControl
 import dev.vane.ui.theme.VaneSubtitle
+import dev.vane.ui.theme.VaneSwitch
 import dev.vane.ui.theme.VaneTextField
 import dev.vane.ui.theme.VaneTnumCaption
 import dev.vane.ui.theme.VaneTnumLabel
@@ -696,13 +697,68 @@ private fun SplitTunnelSection(
                 }
             } else if (state.installedApps.isEmpty()) {
                 item(key = "apps_empty") {
-                    Text("未获取到应用列表，请授予读取应用权限后点“刷新列表”", style = VaneCaption, color = colors.warn)
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            "未获取到应用列表，请授予读取应用权限后点“刷新列表”",
+                            style = VaneCaption,
+                            color = colors.warn,
+                            modifier = Modifier.weight(1f),
+                        )
+                        VaneButton(
+                            text = "刷新列表",
+                            icon = VaneIcons.Refresh,
+                            variant = VaneButtonVariant.Secondary,
+                            compact = true,
+                            enabled = !state.appsLoading,
+                            onClick = onRefreshApps,
+                        )
+                    }
                 }
             } else if (checkedApps.isEmpty() && uncheckedApps.isEmpty()) {
                 item(key = "apps_nomatch") {
-                    Text("没有匹配的应用", style = VaneCaption, color = colors.textFaint)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("没有匹配的应用", style = VaneCaption, color = colors.textFaint, modifier = Modifier.weight(1f))
+                        VaneButton(
+                            text = "刷新列表",
+                            icon = VaneIcons.Refresh,
+                            variant = VaneButtonVariant.Ghost,
+                            compact = true,
+                            enabled = !state.appsLoading,
+                            onClick = onRefreshApps,
+                        )
+                    }
                 }
             } else {
+                if (checkedApps.isEmpty()) {
+                    item(key = "apps_refresh_row") {
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "应用列表 (${uncheckedApps.size})",
+                                style = VaneTnumLabel.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.textMuted,
+                                modifier = Modifier.weight(1f),
+                            )
+                            VaneButton(
+                                text = if (state.appsLoading) "读取中…" else "刷新列表",
+                                icon = VaneIcons.Refresh,
+                                variant = VaneButtonVariant.Ghost,
+                                compact = true,
+                                enabled = !state.appsLoading,
+                                onClick = onRefreshApps,
+                            )
+                        }
+                    }
+                }
                 if (checkedApps.isNotEmpty()) {
                     item(key = "apps_checked_header") {
                         Row(
@@ -1307,40 +1363,44 @@ private fun ProxySection(
                 VaneBadge("仅本机", colors.textMuted, colors.raised)
             }
 
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                VaneTextField(
-                    value = port,
-                    onValueChange = { port = it.filter { ch -> ch.isDigit() }.take(5) },
-                    label = "监听端口",
-                    prefix = "127.0.0.1:",
-                    isError = portInvalid,
-                    supportingText = if (portInvalid) "端口需在 1024–65535 之间" else "",
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
-                )
-                VaneButton(
-                    text = "应用端口",
-                    variant = VaneButtonVariant.Primary,
-                    enabled = portChanged && state.busy == null,
-                    onClick = {
-                        val value = parsedPort ?: return@VaneButton
-                        onPatchLocal(JSONObject().put("mixedPort", value), "监听端口")
-                    },
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    VaneTextField(
+                        value = port,
+                        onValueChange = { port = it.filter { ch -> ch.isDigit() }.take(5) },
+                        label = "监听端口",
+                        prefix = "127.0.0.1:",
+                        isError = portInvalid,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaneButton(
+                        text = "应用端口",
+                        variant = VaneButtonVariant.Primary,
+                        enabled = portChanged && state.busy == null,
+                        onClick = {
+                            val value = parsedPort ?: return@VaneButton
+                            onPatchLocal(JSONObject().put("mixedPort", value), "监听端口")
+                        },
+                    )
+                }
+                if (portInvalid) {
+                    Text("端口需在 1024–65535 之间", style = VaneCaption, color = colors.danger)
+                }
             }
 
             VaneRule()
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text("允许局域网设备连接", style = VaneBody, color = colors.text)
                     Text("切换立即生效", style = VaneCaption, color = colors.textFaint)
                 }
-                Switch(
+                VaneSwitch(
                     checked = allowLan,
                     onCheckedChange = { next ->
                         onPatchLocal(
@@ -1348,21 +1408,15 @@ private fun ProxySection(
                             if (next) "已允许局域网设备连接" else "已关闭局域网代理",
                         )
                     },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.ok,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                    ),
                 )
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text("TUN 严格 DNS 劫持", style = VaneBody, color = colors.text)
                     Text("关闭时跳过系统 53 端口嗅探兼容部分定制网络（切换立即生效）", style = VaneCaption, color = colors.textFaint)
                 }
-                Switch(
+                VaneSwitch(
                     checked = strictDns,
                     onCheckedChange = { next ->
                         onPatchLocal(
@@ -1370,12 +1424,6 @@ private fun ProxySection(
                             if (next) "已开启严格 DNS 劫持" else "已关闭严格 DNS 劫持",
                         )
                     },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.ok,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                    ),
                 )
             }
 
@@ -1406,20 +1454,14 @@ private fun ProxySection(
                 VaneBadge("仅本机", colors.textMuted, colors.raised)
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text("开机自动连接 VPN", style = VaneBody, color = colors.text)
                     Text("需已授予过本机 VPN 权限", style = VaneCaption, color = colors.textFaint)
                 }
-                Switch(
+                VaneSwitch(
                     checked = state.autoStartOnBoot,
                     onCheckedChange = onSetAutoStartOnBoot,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.ok,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                    ),
                 )
             }
 
@@ -1553,6 +1595,20 @@ private fun GeneralSection(
                     )
                 },
             )
+            VaneRule()
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("异常出口自动避险", style = VaneBody, color = colors.text)
+                Text("自动验证活跃节点出口，避开送中 (CN) 或名称伪装节点", style = VaneCaption, color = colors.textFaint)
+                VaneSegmentedControl(
+                    selected = state.settings.general.autoAvoidBadExit.ifEmpty { "strict" },
+                    options = listOf("strict" to "全部避险", "cn-only" to "仅避送中", "off" to "关闭"),
+                    onSelect = { mode ->
+                        onPatchShared(JSONObject().put("autoAvoidBadExit", mode), "出口避险策略")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 
@@ -1574,12 +1630,12 @@ private fun GeneralSection(
                 }
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text("每周自动静默更新规则库", style = VaneBody, color = colors.text)
                     Text("仅在 VPN 接管中且网络空闲时后台检查", style = VaneCaption, color = colors.textFaint)
                 }
-                Switch(
+                VaneSwitch(
                     checked = state.settings.general.autoUpdateAssets,
                     onCheckedChange = { next ->
                         onPatchShared(
@@ -1587,12 +1643,6 @@ private fun GeneralSection(
                             if (next) "已开启规则库每周自动更新" else "已关闭规则库自动更新",
                         )
                     },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.ok,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                    ),
                 )
             }
 

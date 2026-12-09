@@ -546,7 +546,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(busy = "切换接管") }
         try {
             service.stopVpn()
-            reconcileTunnelState()
+            reconcileTunnelState(expectActive = false)
         } catch (error: Throwable) {
             _state.update { it.copy(busy = null) }
             toast(error.message ?: "关闭失败", error = true)
@@ -559,22 +559,37 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(busy = "切换接管") }
         try {
             getApplication<Application>().startForegroundService(intent)
-            reconcileTunnelState()
+            reconcileTunnelState(expectActive = true)
         } catch (error: Throwable) {
             _state.update { it.copy(busy = null) }
             toast(error.message ?: "启动失败", error = true)
         }
     }
 
-    private fun reconcileTunnelState() {
+    private fun reconcileTunnelState(expectActive: Boolean) {
         viewModelScope.launch {
-            delay(800)
-            val active = withContext(Dispatchers.IO) { realTunnelActive() }
+            var active = withContext(Dispatchers.IO) { realTunnelActive() }
+            var lastErr = ""
+            for (attempt in 0 until 12) {
+                delay(350)
+                active = withContext(Dispatchers.IO) { realTunnelActive() }
+                if (active == expectActive) break
+                if (expectActive) {
+                    val err = withContext(Dispatchers.IO) { runCatching { control?.lastError.orEmpty() }.getOrDefault("") }
+                    if (err.isNotEmpty() && attempt >= 2) {
+                        lastErr = err
+                        break
+                    }
+                }
+            }
             _state.update {
                 it.copy(
                     tunnelActive = active,
                     busy = if (it.busy == "切换接管") null else it.busy,
                 )
+            }
+            if (expectActive && !active && lastErr.isNotEmpty()) {
+                toast("隧道启动失败：$lastErr", error = true)
             }
             refreshAll()
         }
@@ -620,7 +635,30 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setPolicy(groupId: String, policy: String) = mutate("切换策略") { it.setPolicy(groupId, policy) }
 
-    fun setLock(groupId: String, locked: Boolean) = mutate("出口锁定") { it.setLock(groupId, locked) }
+    fun setLock(groupId: String, locked: Boolean) {
+        val api = client ?: run {
+            toast("核心未连接", error = true)
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(busy = "出口锁定") }
+            try {
+                val warning = withContext(Dispatchers.IO) { api.setLock(groupId, locked) }
+                refreshAll()
+                if (warning.isNotEmpty()) {
+                    toast(warning, error = true)
+                } else {
+                    toast(if (locked) "已开启出口锁定" else "已关闭出口锁定")
+                }
+            } catch (error: Throwable) {
+                if (!recoverFromUnauthorized(error)) {
+                    toast(error.message ?: "出口锁定失败", error = true)
+                }
+            } finally {
+                _state.update { if (it.busy == "出口锁定") it.copy(busy = null) else it }
+            }
+        }
+    }
 
     fun setRejectDrop(groupId: String, drop: Boolean) = mutate(
         label = "切换静音丢弃",
@@ -712,7 +750,20 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     fun addAppRule(groupId: String, process: String) = mutate("添加应用分流") { it.addAppRule(groupId, process) }
 
-    fun deleteAppRule(process: String) = mutate("移除应用分流") { it.deleteAppRule(process) }
+    fun deleteAppRule(process: String) {
+        val prevGroup = _state.value.settings.local.appRules
+            .firstOrNull { it.process.equals(process, ignoreCase = true) }
+            ?.groupId
+        mutate(
+            label = "移除应用分流",
+            showToast = false,
+            successMessage = "已移除应用分流",
+            successActionLabel = if (!prevGroup.isNullOrEmpty()) "撤销" else null,
+            successAction = if (!prevGroup.isNullOrEmpty()) ({ addAppRule(prevGroup, process) }) else null,
+        ) {
+            it.deleteAppRule(process)
+        }
+    }
 
     fun probeSpeed(groupId: String?) = mutate("测速") { it.probeSpeed(groupId) }
 

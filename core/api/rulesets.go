@@ -6,15 +6,26 @@ package api
 // engine would refuse, and keep the last good copy when an update fails.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/ruleset"
 )
+
+func (s *Server) fetchRuleSet(ctx context.Context, rawURL string) ([]byte, error) {
+	snap := s.app.Snapshot()
+	if snap != nil && snap.Takeover.EngineRunning && snap.Takeover.MixedPort > 0 && hasEnabledProvider(snap.Providers) {
+		proxy := fmt.Sprintf("127.0.0.1:%d", snap.Takeover.MixedPort)
+		return ruleset.FetchWithFallback(ctx, rawURL, proxy)
+	}
+	return ruleset.FetchContext(ctx, rawURL)
+}
 
 // handleRuleSets lists and adds rule sets.
 func (s *Server) handleRuleSets(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +70,7 @@ func (s *Server) addRuleSet(req RuleSetRequest) (RuleSetView, error) {
 	skipped := 0
 	switch {
 	case strings.TrimSpace(req.URL) != "":
-		body, err := ruleset.Fetch(req.URL)
+		body, err := s.fetchRuleSet(context.Background(), req.URL)
 		if err != nil {
 			return RuleSetView{}, err
 		}
@@ -140,35 +151,75 @@ func (s *Server) handleRuleSetByID(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "":
-		if r.Method != "DELETE" {
-			writeError(w, 405, "use DELETE")
-			return
-		}
-		if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
-			for i := range c.RuleSets {
-				if c.RuleSets[i].ID == id {
-					c.RuleSets = append(c.RuleSets[:i], c.RuleSets[i+1:]...)
-					return nil
-				}
+		switch r.Method {
+		case http.MethodPatch:
+			var patch RuleSetPatch
+			if !decode(w, r, &patch) {
+				return
 			}
-			return fmt.Errorf("no rule set %q", id)
-		}); err != nil {
-			writeError(w, 400, err.Error())
-			return
-		}
-		storeDir := s.app.Store().Dir()
-		if metas, err := ruleset.LoadMeta(storeDir); err == nil {
-			delete(metas, id)
-			_ = ruleset.SaveMeta(storeDir, metas)
-		}
-		s.app.ScheduleAutoSync()
-		if err := s.app.Reload(); err != nil {
+			if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
+				for i := range c.RuleSets {
+					if c.RuleSets[i].ID == id {
+						if patch.Name != nil {
+							if name := strings.TrimSpace(*patch.Name); name != "" {
+								c.RuleSets[i].Name = name
+							}
+						}
+						if patch.Enabled != nil {
+							c.RuleSets[i].Enabled = *patch.Enabled
+						}
+						return nil
+					}
+				}
+				return fmt.Errorf("no rule set %q", id)
+			}); err != nil {
+				writeError(w, 400, err.Error())
+				return
+			}
+			s.app.ScheduleAutoSync()
+			if err := s.app.Reload(); err != nil {
+				s.app.BroadcastSnapshot()
+				writeError(w, 500, err.Error())
+				return
+			}
 			s.app.BroadcastSnapshot()
-			writeError(w, 500, err.Error())
-			return
+			writeJSON(w, OKResponse{OK: true})
+
+		case http.MethodDelete:
+			var removedFile string
+			if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
+				for i := range c.RuleSets {
+					if c.RuleSets[i].ID == id {
+						removedFile = c.RuleSets[i].FileName
+						c.RuleSets = append(c.RuleSets[:i], c.RuleSets[i+1:]...)
+						return nil
+					}
+				}
+				return fmt.Errorf("no rule set %q", id)
+			}); err != nil {
+				writeError(w, 400, err.Error())
+				return
+			}
+			storeDir := s.app.Store().Dir()
+			if removedFile != "" {
+				_ = os.Remove(filepath.Join(storeDir, "rulesets", removedFile))
+			}
+			if metas, err := ruleset.LoadMeta(storeDir); err == nil {
+				delete(metas, id)
+				_ = ruleset.SaveMeta(storeDir, metas)
+			}
+			s.app.ScheduleAutoSync()
+			if err := s.app.Reload(); err != nil {
+				s.app.BroadcastSnapshot()
+				writeError(w, 500, err.Error())
+				return
+			}
+			s.app.BroadcastSnapshot()
+			writeJSON(w, OKResponse{OK: true})
+
+		default:
+			writeError(w, 405, "use PATCH or DELETE")
 		}
-		s.app.BroadcastSnapshot()
-		writeJSON(w, OKResponse{OK: true})
 
 	case "refresh":
 		if r.Method != "POST" {
@@ -209,7 +260,7 @@ func (s *Server) refreshRuleSet(id string) (RuleSetView, error) {
 	meta := metas[id]
 	meta.ID = id
 
-	body, err := ruleset.Fetch(spec.URL)
+	body, err := s.fetchRuleSet(context.Background(), spec.URL)
 	if err != nil {
 		// The last good list stays; persist and broadcast why it is stale.
 		meta.LastError = err.Error()

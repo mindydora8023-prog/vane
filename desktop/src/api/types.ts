@@ -678,6 +678,7 @@ export interface GeneralPrefs {
   theme: string
   language: string
   autoUpdateAssets: boolean
+  autoAvoidBadExit?: string
 }
 
 /** The two settings files, as the settings page sees them. */
@@ -867,6 +868,29 @@ export interface RuleSetRequest {
   enabled: boolean
 }
 
+/** Updates an external rule list's metadata or enabled flag. */
+export interface RuleSetPatch {
+  name?: string
+  enabled?: boolean
+}
+
+/** One DNS answer record from the engine resolver. */
+export interface DNSQueryRecord {
+  name: string
+  type: number
+  ttl: number
+  data: string
+}
+
+/** Result of GET /v1/dns/query. */
+export interface DNSQueryResult {
+  name: string
+  type: string
+  status: number
+  answers: DNSQueryRecord[]
+  isFakeIp: boolean
+}
+
 /** Changes the device-only settings, one field at a time. */
 export interface LocalSettingsPatch {
   mixedPort?: number
@@ -887,6 +911,7 @@ export interface SharedSettingsPatch {
   theme?: string
   language?: string
   autoUpdateAssets?: boolean
+  autoAvoidBadExit?: string
 }
 
 /** Reply from sync exchange / conflict resolution. */

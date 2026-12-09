@@ -59,6 +59,13 @@ func (x exitAnomaly) label() string {
 // classifyExit judges a measurement. Only a real probe counts: a guess from the name
 // is not evidence of anything. CN wins over a mismatch.
 func classifyExit(node string, info probe.ExitInfo) exitAnomaly {
+	return classifyExitWithPolicy(node, info, "strict")
+}
+
+func classifyExitWithPolicy(node string, info probe.ExitInfo, policy string) exitAnomaly {
+	if policy == "off" {
+		return exitAnomaly{}
+	}
 	if info.Source != probe.SourceProbe || strings.TrimSpace(info.Country) == "" {
 		return exitAnomaly{}
 	}
@@ -67,10 +74,18 @@ func classifyExit(node string, info probe.ExitInfo) exitAnomaly {
 	if actual == "CN" {
 		return exitAnomaly{kind: "cn", expected: expected, actual: actual}
 	}
-	if expected != "" && expected != actual {
+	if policy != "cn-only" && expected != "" && expected != actual {
 		return exitAnomaly{kind: "spoof", expected: expected, actual: actual}
 	}
 	return exitAnomaly{}
+}
+
+func (a *App) badExitPolicy() string {
+	p := strings.TrimSpace(a.store.Shared().General.AutoAvoidBadExit)
+	if p == "" {
+		return "strict"
+	}
+	return p
 }
 
 // avoidanceReq is the state of one chain of replacements.
@@ -342,7 +357,7 @@ func (a *App) evaluateActive(groupID, node string, manual bool, req avoidanceReq
 		return
 	}
 	if info, ok := a.locator.Cached(node); ok {
-		an := classifyExit(node, info)
+		an := classifyExitWithPolicy(node, info, a.badExitPolicy())
 		if !an.bad() {
 			a.av.lock()
 			delete(a.av.exhausted, groupID)
@@ -446,7 +461,7 @@ func (a *App) runAutoProbe(ctx context.Context, node string, job *autoProbeJob) 
 	if err != nil {
 		return
 	}
-	an := classifyExit(node, info)
+	an := classifyExitWithPolicy(node, info, a.badExitPolicy())
 	if !an.bad() {
 		return
 	}

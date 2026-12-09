@@ -9,10 +9,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Activity,
+  Cloud,
   Compass,
+  Eraser,
   Globe,
   Layers,
   LayoutDashboard,
+  Monitor,
   Moon,
   Power,
   RefreshCw,
@@ -21,13 +24,14 @@ import {
   Shield,
   Sun,
   Terminal,
+  Trash2,
   Waypoints,
   Zap,
 } from 'lucide-react'
 import { api } from '../api/client'
 import type { Action, RuleTestResult } from '../api/types'
 import { useSnapshotStore, useUIStore } from '../store/stores'
-import { cleanNodeDisplayName, RegionFlag, resolveCountryCode } from './RegionFlag'
+import { cleanNodeDisplayName, countryName, RegionFlag, resolveCountryCode } from './RegionFlag'
 import { DelayBadge, Pill } from './primitives'
 
 interface PaletteItem {
@@ -288,6 +292,54 @@ export function CommandPalette() {
         },
       },
       {
+        id: 'copy-cmd',
+        group: '终端代理',
+        title: '复制 CMD 代理命令',
+        subtitle: `set http_proxy=http://127.0.0.1:${snapshot.takeover.mixedPort}`,
+        icon: <Terminal size={15} />,
+        run: async () => {
+          const p = snapshot.takeover.mixedPort
+          await navigator.clipboard.writeText(`set http_proxy=http://127.0.0.1:${p} && set https_proxy=http://127.0.0.1:${p}`)
+          showToast('ok', '已复制 CMD 代理命令')
+          setOpen(false)
+        },
+      },
+      {
+        id: 'flush-cache',
+        group: '快捷操作',
+        title: '清理 DNS 与 Fake-IP 缓存',
+        subtitle: '域名解析异常时立即刷新缓存',
+        icon: <Eraser size={15} />,
+        run: async () => {
+          await api.flushCache()
+          showToast('ok', '已清理 DNS / Fake-IP 缓存')
+          setOpen(false)
+        },
+      },
+      {
+        id: 'close-all-conns',
+        group: '快捷操作',
+        title: '断开全部活动连接',
+        subtitle: '切换节点或规则后立即重置现有长连接',
+        icon: <Trash2 size={15} />,
+        run: async () => {
+          await api.closeAllConnections()
+          showToast('ok', '已断开全部活动连接')
+          setOpen(false)
+        },
+      },
+      {
+        id: 'theme-system',
+        group: '外观与导航',
+        title: '外观：跟随系统主题',
+        icon: <Monitor size={15} />,
+        run: async () => {
+          setThemePreference('system')
+          await api.patchLocal({ themeOverride: 'system' }).catch(() => {})
+          setOpen(false)
+        },
+      },
+      {
         id: 'theme-dark',
         group: '外观与导航',
         title: '外观：切换深色模式',
@@ -369,43 +421,62 @@ export function CommandPalette() {
           setOpen(false)
         },
       },
+      {
+        id: 'nav-settings-sync',
+        group: '外观与导航',
+        title: '前往：WebDAV 云同步设置',
+        subtitle: '云端备份与差异对比恢复',
+        icon: <Cloud size={15} />,
+        run: () => {
+          useUIStore.getState().openSettingsCategory('sync')
+          setOpen(false)
+        },
+      },
+      {
+        id: 'nav-settings-network',
+        group: '外观与导航',
+        title: '前往：网络、TUN 服务与本机网络',
+        icon: <Shield size={15} />,
+        run: () => {
+          useUIStore.getState().openSettingsCategory('network')
+          setOpen(false)
+        },
+      },
     ]
 
+    const tokens = needle ? needle.split(/\s+/).filter(Boolean) : []
+    const matchesTokens = (haystack: string) => {
+      if (tokens.length === 0) return true
+      const lower = haystack.toLowerCase()
+      return tokens.every((tok) => lower.includes(tok))
+    }
+
     for (const act of actions) {
-      if (
-        !needle ||
-        act.title.toLowerCase().includes(needle) ||
-        (act.subtitle ?? '').toLowerCase().includes(needle) ||
-        act.group.toLowerCase().includes(needle)
-      ) {
+      if (matchesTokens(`${act.title} ${act.subtitle ?? ''} ${act.group} ${act.id}`)) {
         list.push(act)
       }
     }
 
-    // Cross-group node search
+    // Cross-group node search (supports Chinese region names like 日本 / 新加坡 / 美国)
     const proxyRoutes = snapshot.routes.filter((r) => r.action === 'proxy')
     let nodeCount = 0
     for (const route of proxyRoutes) {
       for (const node of route.nodes) {
-        if (nodeCount >= 16) break
+        if (nodeCount >= 24) break
         const clean = cleanNodeDisplayName(node.name)
-        const matches =
-          !needle ||
-          node.name.toLowerCase().includes(needle) ||
-          clean.toLowerCase().includes(needle) ||
-          route.name.toLowerCase().includes(needle) ||
-          (node.exitCountry ?? '').toLowerCase().includes(needle)
-        if (!matches) continue
+        const code = resolveCountryCode(node)
+        const regionZh = code ? countryName(code) : ''
+        const haystack = `${node.name} ${clean} ${route.name} ${node.exitCountry ?? ''} ${code} ${regionZh}`
+        if (!matchesTokens(haystack)) continue
         if (!needle && nodeCount >= 6) break
 
         nodeCount += 1
-        const code = resolveCountryCode(node)
         const selected = route.currentNode === node.name || node.selected
         list.push({
           id: `node:${route.id}:${node.name}`,
           group: '切换节点',
           title: clean,
-          subtitle: `${route.name}${selected ? ' · 当前使用中' : ''}`,
+          subtitle: `${route.name}${regionZh ? ` · ${regionZh}` : ''}${selected ? ' · 当前使用中' : ''}`,
           icon: <RegionFlag code={code} size={17} />,
           trailing: (
             <DelayBadge
@@ -417,8 +488,6 @@ export function CommandPalette() {
           ),
           run: async () => {
             await api.selectNode(route.id, node.name)
-            setFocusRouteId(route.id)
-            setTab('proxies')
             showToast('ok', `${route.name} 已切换至 ${clean}`)
             setOpen(false)
           },
