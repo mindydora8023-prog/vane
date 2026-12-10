@@ -100,6 +100,7 @@ export interface ProviderView {
   kind: ProviderKind
   enabled: boolean
   url?: string
+  links?: string[]
   nodeCount: number
   usage: UsageView
   fetchedAt: number
@@ -245,6 +246,10 @@ export interface DevNetView {
   lanBypassCount: number
   /** How many DIRECT rules the overlay contributes. */
   ruleCount: number
+  /** LAN/overlay entries excluded from proxying. */
+  bypass?: string[]
+  /** DIRECT rule lines contributed by the overlay. */
+  rules?: string[]
 }
 
 /** The UWP loopback exemption state. */
@@ -713,6 +718,8 @@ export interface ProviderRequest {
 /** Changes one provider. */
 export interface ProviderPatch {
   name?: string
+  url?: string
+  links?: string[]
   enabled?: boolean
   updateHours?: number
   dialerProxy?: string

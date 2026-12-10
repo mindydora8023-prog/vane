@@ -308,6 +308,37 @@ func ParseMihomoConnLog(payload string) (ConnRecord, bool) {
 	dstToken := strings.TrimSpace(afterArrow[:spIdx])
 	tail := strings.TrimSpace(afterArrow[spIdx+1:])
 
+	// Mihomo v1.18+ dial failure format puts "dial <chain> (match <rule>) <src>(<proc>)" before "-->",
+	// e.g. "[TCP] dial vane-dev (match RuleSet/geosite-google) 127.0.0.1:51779(chrome.exe) --> www.google.com:443 error: ...".
+	var prefixChains []string
+	var prefixRule, prefixPayload, prefixProcess string
+	if strings.HasPrefix(srcToken, "dial ") && strings.HasPrefix(tail, "error: ") {
+		body := strings.TrimSpace(strings.TrimPrefix(srcToken, "dial "))
+		// Separate trailing source endpoint token (e.g. "127.0.0.1:51779(chrome.exe)" or "127.0.0.1:51779").
+		if lastSp := strings.LastIndexByte(body, ' '); lastSp > 0 {
+			srcPart := strings.TrimSpace(body[lastSp+1:])
+			metaPart := strings.TrimSpace(body[:lastSp])
+			if openProc := strings.IndexByte(srcPart, '('); openProc > 0 && strings.HasSuffix(srcPart, ")") {
+				prefixProcess = strings.TrimSpace(srcPart[openProc+1 : len(srcPart)-1])
+				srcPart = strings.TrimSpace(srcPart[:openProc])
+			}
+			srcToken = srcPart
+			if matchIdx := strings.Index(metaPart, " (match "); matchIdx > 0 && strings.HasSuffix(metaPart, ")") {
+				chainPart := strings.TrimSpace(metaPart[:matchIdx])
+				ruleRaw := strings.TrimSpace(metaPart[matchIdx+8 : len(metaPart)-1])
+				prefixChains = parseChainExpr(chainPart)
+				if slash := strings.IndexByte(ruleRaw, '/'); slash > 0 {
+					prefixRule = strings.TrimSpace(ruleRaw[:slash])
+					prefixPayload = strings.TrimSpace(ruleRaw[slash+1:])
+				} else {
+					prefixRule, prefixPayload = parseRuleExpr(ruleRaw)
+				}
+			} else if metaPart != "" {
+				prefixChains = parseChainExpr(metaPart)
+			}
+		}
+	}
+
 	srcHost, _ := splitEndpoint(srcToken)
 	dstHost, dstPort := splitEndpoint(dstToken)
 	if dstHost == "" {
@@ -315,11 +346,14 @@ func ParseMihomoConnLog(payload string) (ConnRecord, bool) {
 	}
 
 	rec := ConnRecord{
-		Network:  network,
-		SourceIP: srcHost,
-		DestPort: dstPort,
-		Chains:   []string{},
-		Source:   "log",
+		Network:     network,
+		SourceIP:    srcHost,
+		DestPort:    dstPort,
+		Process:     prefixProcess,
+		Rule:        prefixRule,
+		RulePayload: prefixPayload,
+		Chains:      []string{},
+		Source:      "log",
 	}
 	if net.ParseIP(dstHost) != nil {
 		rec.DestIP = dstHost
@@ -328,6 +362,12 @@ func ParseMihomoConnLog(payload string) (ConnRecord, bool) {
 	}
 
 	switch {
+	case strings.HasPrefix(tail, "error: ") && len(prefixChains) > 0:
+		rec.Chains = prefixChains
+		rec.RouteGroup = RouteGroupFromChains(rec.Chains)
+		rec.Error = strings.TrimSpace(strings.TrimPrefix(tail, "error: "))
+		return rec, true
+
 	case strings.HasPrefix(tail, "match "):
 		body := strings.TrimPrefix(tail, "match ")
 		usingIdx := strings.LastIndex(body, " using ")

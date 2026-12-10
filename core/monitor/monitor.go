@@ -276,6 +276,14 @@ func (m *Monitor) PushLog(now time.Time, level, payload string) {
 	m.logNext = (m.logNext + 1) % LogCap
 }
 
+// ClearLogs drops all retained log lines.
+func (m *Monitor) ClearLogs() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.logs)
+	m.logNext = 0
+}
+
 // Logs returns the kept log lines, oldest first, at or above the given level.
 // An empty level returns everything.
 func (m *Monitor) Logs(level string) []LogEntry {
@@ -288,7 +296,7 @@ func (m *Monitor) Logs(level string) []LogEntry {
 		if entry.Payload == "" {
 			continue
 		}
-		if level != "" && !levelAtLeast(entry.Level, level) {
+		if level != "" && !LevelAtLeast(entry.Level, level) {
 			continue
 		}
 		out = append(out, entry)
@@ -297,14 +305,23 @@ func (m *Monitor) Logs(level string) []LogEntry {
 }
 
 // levelRank orders log levels, so "at least warning" is answerable.
-var levelRank = map[string]int{"debug": 0, "info": 1, "warning": 2, "error": 3}
+var levelRank = map[string]int{"debug": 0, "info": 1, "warning": 2, "error": 3, "silent": 99}
+
+// LevelAtLeast reports whether level is at least as severe as minimum.
+func LevelAtLeast(level, minimum string) bool {
+	return levelAtLeast(level, minimum)
+}
 
 func levelAtLeast(level, minimum string) bool {
+	minNorm := normalizeLevel(minimum)
+	if minNorm == "silent" {
+		return false
+	}
 	have, ok := levelRank[normalizeLevel(level)]
 	if !ok {
 		return true
 	}
-	want, ok := levelRank[normalizeLevel(minimum)]
+	want, ok := levelRank[minNorm]
 	if !ok {
 		return true
 	}
@@ -312,6 +329,7 @@ func levelAtLeast(level, minimum string) bool {
 }
 
 func normalizeLevel(level string) string {
+	level = strings.ToLower(strings.TrimSpace(level))
 	// mihomo spells it "warning"; some sources say "warn".
 	if level == "warn" {
 		return "warning"

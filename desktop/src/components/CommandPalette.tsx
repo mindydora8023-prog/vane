@@ -14,7 +14,6 @@ import {
   Eraser,
   Globe,
   Layers,
-  LayoutDashboard,
   Monitor,
   Moon,
   Power,
@@ -362,32 +361,24 @@ export function CommandPalette() {
         },
       },
       {
-        id: 'nav-dashboard',
+        id: 'nav-proxy',
         group: '外观与导航',
-        title: '前往：仪表盘',
-        icon: <LayoutDashboard size={15} />,
-        run: () => {
-          setTab('dashboard')
-          setOpen(false)
-        },
-      },
-      {
-        id: 'nav-proxies',
-        group: '外观与导航',
-        title: '前往：节点选择',
+        title: '前往：代理与节点',
+        subtitle: '总控开关、模式切换与用途路由选节点',
         icon: <Globe size={15} />,
         run: () => {
-          setTab('proxies')
+          setTab('proxy')
           setOpen(false)
         },
       },
       {
-        id: 'nav-routes',
+        id: 'nav-routes-drawer',
         group: '外观与导航',
-        title: '前往：路由规则',
+        title: '打开：路由规则与优先级管理',
+        subtitle: '编辑内置服务、自定义规则、外部规则集与匹配顺序',
         icon: <Waypoints size={15} />,
         run: () => {
-          setTab('routes')
+          useUIStore.getState().openRouteDrawer('__all__')
           setOpen(false)
         },
       },
@@ -402,12 +393,13 @@ export function CommandPalette() {
         },
       },
       {
-        id: 'nav-activity',
+        id: 'nav-inspect',
         group: '外观与导航',
-        title: '前往：活动连接与日志',
+        title: '前往：网络诊断与连接',
+        subtitle: '路由/DNS 诊断、实时连接、历史与内核日志',
         icon: <Activity size={15} />,
         run: () => {
-          setTab('activity')
+          setTab('inspect')
           setOpen(false)
         },
       },

@@ -74,18 +74,21 @@ var tools = []Tool{
 		Description: "Current health, takeover state, engine and mixed port. Read-only.",
 		InputSchema: objectSchema(map[string]any{}),
 		Default:     PolicyAllow,
+		Summary:     "查看核心健康状态、接管方式与监听端口",
 	},
 	{
 		Name:        "vane_list_routes",
 		Description: "Route groups, their nodes and the node each is using. Read-only.",
 		InputSchema: objectSchema(map[string]any{}),
 		Default:     PolicyAllow,
+		Summary:     "查看所有策略组、节点列表与当前选中节点",
 	},
 	{
 		Name:        "vane_list_providers",
 		Description: "Node providers and how many nodes each holds. Subscription URLs are redacted. Read-only.",
 		InputSchema: objectSchema(map[string]any{}),
 		Default:     PolicyAllow,
+		Summary:     "查看订阅源与节点数量（订阅地址已脱敏）",
 	},
 	{
 		Name:        "vane_test_rule",
@@ -94,18 +97,21 @@ var tools = []Tool{
 			"host": stringProp("The host to test, e.g. api.openai.com"),
 		}, "host"),
 		Default: PolicyAllow,
+		Summary: "测试指定域名或 IP 命中的路由组与规则",
 	},
 	{
 		Name:        "vane_list_connections",
 		Description: "Live connections, with their process and outbound chain. Read-only.",
 		InputSchema: objectSchema(map[string]any{}),
 		Default:     PolicyAllow,
+		Summary:     "查看当前活动连接、所属进程与出站链路",
 	},
 	{
 		Name:        "vane_conn_history",
 		Description: "Recent connection history ledger (up to 100 entries, including short-lived connections). Read-only.",
 		InputSchema: objectSchema(map[string]any{}),
 		Default:     PolicyAllow,
+		Summary:     "查看近期连接历史记录（含短连接与失败）",
 	},
 	{
 		Name:        "vane_query_dns",
@@ -115,6 +121,7 @@ var tools = []Tool{
 			"type": stringProp("DNS record type: A, AAAA, CNAME, TXT, HTTPS. Defaults to A."),
 		}, "host"),
 		Default: PolicyAllow,
+		Summary: "通过内核 DNS 解析域名并检查 Fake-IP 命中",
 	},
 	{
 		Name:        "vane_get_logs",
@@ -123,6 +130,7 @@ var tools = []Tool{
 			"level": stringProp("Minimum level: debug, info, warn or error. Empty for all."),
 		}),
 		Default: PolicyAllow,
+		Summary: "获取内核最近的运行日志",
 	},
 	{
 		Name:        "vane_set_mode",

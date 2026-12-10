@@ -91,6 +91,7 @@ import dev.vane.data.VaneTickState
 import dev.vane.state.VaneUiState
 import dev.vane.ui.theme.DelayBadge
 import dev.vane.ui.theme.FoldLayoutMode
+import dev.vane.ui.theme.LocalBottomInset
 import dev.vane.ui.theme.LocalVaneColors
 import dev.vane.ui.theme.RegionFlag
 import dev.vane.ui.theme.VaneBadge
@@ -152,14 +153,17 @@ fun ProvidersScreen(
     onToggle: (String, Boolean) -> Unit,
     onPatchDialer: (String, String) -> Unit,
     onPatchUpdateHours: (String, Int) -> Unit,
+    onEdit: (String, String, String?, List<String>?, Int?, String) -> Unit,
     onUseImportedRouting: (String) -> Unit,
     onDelete: (String) -> Unit,
     onAdd: (String, String, List<String>, Int, String) -> Unit,
     onImport: (String, String, String, String) -> Unit,
     onImportError: (String) -> Unit,
+    onCopied: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var adding by remember { mutableStateOf(false) }
+    var editingProvider by remember { mutableStateOf<Provider?>(null) }
     var confirmDelete by remember { mutableStateOf<Provider?>(null) }
     var confirmImported by remember { mutableStateOf<Provider?>(null) }
     var editingDialerFor by remember { mutableStateOf<Provider?>(null) }
@@ -254,7 +258,7 @@ fun ProvidersScreen(
             val useTwoCols = layoutMode == FoldLayoutMode.ExpandedLandscape && state.snapshot.providers.size > 1
             LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(14.dp),
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 18.dp + LocalBottomInset.current),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (useTwoCols) {
@@ -270,9 +274,13 @@ fun ProvidersScreen(
                                         onRefresh = { onRefresh(provider.id) },
                                         onToggle = { onToggle(provider.id, it) },
                                         onPatchUpdateHours = { onPatchUpdateHours(provider.id, it) },
-                                        onEditDialer = { editingDialerFor = provider },
+                                        onEdit = { editingProvider = provider },
+                            onEditDialer = { editingDialerFor = provider },
                                         onUseImported = { confirmImported = provider },
-                                        onCopyUrl = { clipboard.setText(AnnotatedString(provider.url)) },
+                                        onCopyUrl = {
+                                            clipboard.setText(AnnotatedString(provider.url))
+                                            onCopied("订阅链接")
+                                        },
                                         onDelete = { confirmDelete = provider },
                                     )
                                 }
@@ -289,9 +297,13 @@ fun ProvidersScreen(
                             onRefresh = { onRefresh(provider.id) },
                             onToggle = { onToggle(provider.id, it) },
                             onPatchUpdateHours = { onPatchUpdateHours(provider.id, it) },
+                            onEdit = { editingProvider = provider },
                             onEditDialer = { editingDialerFor = provider },
                             onUseImported = { confirmImported = provider },
-                            onCopyUrl = { clipboard.setText(AnnotatedString(provider.url)) },
+                            onCopyUrl = {
+                                            clipboard.setText(AnnotatedString(provider.url))
+                                            onCopied("订阅链接")
+                                        },
                             onDelete = { confirmDelete = provider },
                         )
                     }
@@ -307,6 +319,18 @@ fun ProvidersScreen(
             onConfirm = { name, url, links, hours, dialer ->
                 adding = false
                 onAdd(name, url, links, hours, dialer)
+            },
+        )
+    }
+
+    editingProvider?.let { target ->
+        EditProviderDialog(
+            provider = target,
+            proxyGroups = proxyGroups,
+            onDismiss = { editingProvider = null },
+            onConfirm = { name, url, links, hours, dialer ->
+                editingProvider = null
+                onEdit(target.id, name, url, links, hours, dialer)
             },
         )
     }
@@ -371,6 +395,7 @@ private fun ProviderCard(
     onRefresh: () -> Unit,
     onToggle: (Boolean) -> Unit,
     onPatchUpdateHours: (Int) -> Unit,
+    onEdit: () -> Unit,
     onEditDialer: () -> Unit,
     onUseImported: () -> Unit,
     onCopyUrl: () -> Unit,
@@ -397,15 +422,16 @@ private fun ProviderCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        VaneBadge(
-                            when (provider.kind) {
-                                "subscription" -> "订阅"
-                                "file" -> "文件"
-                                else -> "自建"
-                            },
-                            colors.textMuted,
-                            colors.raised,
-                        )
+                        if (provider.kind != "subscription") {
+                            VaneBadge(
+                                when (provider.kind) {
+                                    "file" -> "文件"
+                                    else -> "自建"
+                                },
+                                colors.textMuted,
+                                colors.raised,
+                            )
+                        }
                         if (!provider.enabled) {
                             VaneBadge("已停用", colors.textFaint, colors.raised)
                         }
@@ -426,7 +452,8 @@ private fun ProviderCard(
                             Row(
                                 Modifier
                                     .clip(RoundedCornerShape(4.dp))
-                                    .clickable(onClick = onCopyUrl),
+                                    .clickable(onClick = onCopyUrl)
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
@@ -441,24 +468,17 @@ private fun ProviderCard(
                                 Icon(
                                     VaneIcons.Copy,
                                     contentDescription = "复制订阅地址",
-                                    tint = colors.textFaint,
-                                    modifier = Modifier.size(11.dp),
+                                    tint = colors.textMuted,
+                                    modifier = Modifier.size(13.dp),
                                 )
                             }
                         }
                     }
                 }
-                Switch(
+                VaneSwitch(
                     checked = provider.enabled,
                     onCheckedChange = onToggle,
                     enabled = !busy,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.ok,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                        uncheckedBorderColor = colors.borderStrong,
-                    ),
                 )
             }
 
@@ -515,12 +535,17 @@ private fun ProviderCard(
             VaneRule()
             Spacer(Modifier.height(8.dp))
 
-            // Single-line Scheme A footer: uniform 30dp controls + Overflow menu with icons
+            // Single-line footer: left actions inside weight(1f) cluster so trailing ⋯ stays flush-right
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                Row(
+                    Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                 VaneButton(
                     text = "刷新",
                     icon = VaneIcons.Refresh,
@@ -617,24 +642,34 @@ private fun ProviderCard(
                         )
                     }
                 }
-
-                Spacer(Modifier.weight(1f))
+                }
 
                 Box {
+                    val moreShape = RoundedCornerShape(8.dp)
                     Box(
                         Modifier
                             .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(moreShape)
+                            .background(colors.raised, moreShape)
+                            .border(1.dp, colors.borderStrong, moreShape)
                             .clickable(enabled = !busy) { moreMenuOpen = true },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(VaneIcons.MoreHorizontal, contentDescription = "更多操作", tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                        Icon(VaneIcons.MoreHorizontal, contentDescription = "更多操作", tint = colors.textMuted, modifier = Modifier.size(15.dp))
                     }
                     DropdownMenu(
                         expanded = moreMenuOpen,
                         onDismissRequest = { moreMenuOpen = false },
                         containerColor = colors.surface,
                     ) {
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(VaneIcons.Edit, contentDescription = null, tint = colors.text, modifier = Modifier.size(14.dp)) },
+                            text = { Text("编辑订阅源", style = VaneLabel, color = colors.text) },
+                            onClick = {
+                                moreMenuOpen = false
+                                onEdit()
+                            },
+                        )
                         if (provider.url.isNotEmpty()) {
                             DropdownMenuItem(
                                 leadingIcon = { Icon(VaneIcons.Copy, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(14.dp)) },
@@ -797,15 +832,9 @@ private fun AddProviderDialog(
                                 color = colors.textFaint,
                             )
                         }
-                        Switch(
+                        VaneSwitch(
                             checked = autoUpdate,
                             onCheckedChange = { autoUpdate = it },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = colors.accent,
-                                uncheckedThumbColor = colors.textFaint,
-                                uncheckedTrackColor = colors.raised,
-                            ),
                         )
                     }
                     if (autoUpdate) {
@@ -860,6 +889,189 @@ private fun AddProviderDialog(
                 },
             ) {
                 Text("添加", style = VaneLabel.copy(fontWeight = FontWeight.SemiBold), color = colors.accent)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", style = VaneLabel, color = colors.textMuted) }
+        },
+    )
+}
+
+@Composable
+private fun EditProviderDialog(
+    provider: Provider,
+    proxyGroups: List<Route>,
+    onDismiss: () -> Unit,
+    onConfirm: (String, String?, List<String>?, Int?, String) -> Unit,
+) {
+    val isSubscription = provider.kind == "subscription"
+    val isInline = provider.kind == "inline"
+    var name by remember(provider.id) { mutableStateOf(provider.name) }
+    var url by remember(provider.id) { mutableStateOf(provider.url) }
+    var linksText by remember(provider.id) { mutableStateOf(provider.links.joinToString("\n")) }
+    var autoUpdate by remember(provider.id) { mutableStateOf(provider.updateHours > 0) }
+    var selectedHours by remember(provider.id) {
+        mutableStateOf(if (provider.updateHours > 0) provider.updateHours else 24)
+    }
+    var dialerProxy by remember(provider.id) { mutableStateOf(provider.dialerProxy) }
+    val colors = LocalVaneColors.current
+    val clipboard = LocalClipboardManager.current
+
+    val parsedLinks = remember(linksText) {
+        linksText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    }
+    val valid = name.isNotBlank() &&
+        (!isSubscription || url.isNotBlank()) &&
+        (!isInline || parsedLinks.isNotEmpty())
+    val urlChanged = isSubscription && url.trim() != provider.url
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        title = { Text("编辑订阅源", style = VaneSubtitle, color = colors.text) },
+        text = {
+            Column(
+                Modifier.imePadding().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                VaneTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "名称",
+                    placeholder = "订阅源名称",
+                    mono = false,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (isSubscription) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("订阅链接", style = VaneLabel, color = colors.textMuted, modifier = Modifier.weight(1f))
+                            VaneButton(
+                                text = "粘贴",
+                                icon = VaneIcons.Copy,
+                                variant = VaneButtonVariant.Ghost,
+                                compact = true,
+                                onClick = {
+                                    clipboard.getText()?.text?.let { clip ->
+                                        if (clip.isNotBlank()) url = clip.trim()
+                                    }
+                                },
+                            )
+                        }
+                        VaneTextField(
+                            value = url,
+                            onValueChange = { url = it },
+                            placeholder = "https://...",
+                            supportingText = if (urlChanged) "修改链接后保存将自动重新拉取节点" else "",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("自动更新订阅", style = VaneLabel, color = colors.text)
+                            Text(
+                                if (autoUpdate) "每 $selectedHours 小时后台刷新" else "仅手动刷新",
+                                style = VaneCaption,
+                                color = colors.textFaint,
+                            )
+                        }
+                        VaneSwitch(
+                            checked = autoUpdate,
+                            onCheckedChange = { autoUpdate = it },
+                        )
+                    }
+                    if (autoUpdate) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(AUTO_UPDATE_PRESETS, key = { it }) { h ->
+                                val active = selectedHours == h
+                                VaneButton(
+                                    text = "每 ${h}h",
+                                    variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                    compact = true,
+                                    onClick = { selectedHours = h },
+                                )
+                            }
+                        }
+                    }
+                } else if (isInline) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("节点链接（每行一条）", style = VaneLabel, color = colors.textMuted, modifier = Modifier.weight(1f))
+                            VaneButton(
+                                text = "粘贴",
+                                icon = VaneIcons.Copy,
+                                variant = VaneButtonVariant.Ghost,
+                                compact = true,
+                                onClick = {
+                                    clipboard.getText()?.text?.let { clip ->
+                                        if (clip.isNotBlank()) linksText = clip.trim()
+                                    }
+                                },
+                            )
+                        }
+                        OutlinedTextField(
+                            value = linksText,
+                            onValueChange = { linksText = it },
+                            minLines = 3,
+                            maxLines = 6,
+                            textStyle = VaneMono.copy(fontSize = 11.sp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                if (proxyGroups.isNotEmpty()) {
+                    Text("前置链式中转组", style = VaneLabel, color = colors.textMuted)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            val active = dialerProxy.isEmpty()
+                            VaneButton(
+                                text = "直连（无中转）",
+                                variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                compact = true,
+                                onClick = { dialerProxy = "" },
+                            )
+                        }
+                        items(proxyGroups, key = { it.id }) { g ->
+                            val token = "group:${g.id}"
+                            val active = dialerProxy == token
+                            VaneButton(
+                                text = g.name,
+                                variant = if (active) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                                compact = true,
+                                onClick = { dialerProxy = if (active) "" else token },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = valid,
+                onClick = {
+                    onConfirm(
+                        name.trim(),
+                        if (isSubscription) url.trim() else null,
+                        if (isInline) parsedLinks else null,
+                        if (isSubscription) (if (autoUpdate) selectedHours else 0) else null,
+                        dialerProxy,
+                    )
+                },
+            ) {
+                Text(
+                    if (urlChanged) "保存并拉取" else "保存",
+                    style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (valid) colors.accent else colors.textFaint,
+                )
             }
         },
         dismissButton = {
@@ -1216,7 +1428,7 @@ private fun RouteDetailHeaderLiveRow(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RouteDetail(
+internal fun RouteDetail(
     route: Route,
     serviceCatalog: List<ServiceItem>,
     tickFlow: StateFlow<VaneTickState>,
@@ -1319,7 +1531,7 @@ private fun RouteDetail(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(14.dp),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 18.dp + LocalBottomInset.current),
             verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
             item(key = "header_${route.id}") {

@@ -137,7 +137,12 @@ type App struct {
 	// probePorts and probeSlots isolate per-node exit verification on dedicated listeners.
 	probePorts      []int
 	probeSlots      chan int
-	logStreamCancel context.CancelFunc
+	logStreamCancel     context.CancelFunc
+	logStreamSubLevel   string
+	trafficStreamCancel context.CancelFunc
+	liveTrafficAt       atomic.Int64
+	liveUpBps           atomic.Int64
+	liveDownBps         atomic.Int64
 	// instanceID identifies this run. It is generated once, at construction, so two
 	// cores - or the same core restarted - are never mistaken for one another.
 	instanceID string
@@ -154,6 +159,9 @@ type App struct {
 	pd proxyDigestState
 	// speedResults is the last speed test per node, keyed by group and name.
 	speedResults map[string]probe.Result
+	// dialFailProbeMu/At throttle background re-probes triggered by runtime dial timeouts.
+	dialFailProbeMu sync.Mutex
+	dialFailProbeAt map[string]time.Time
 	// devnetOverlay and devnetEnv are the machine's own network, rebuilt on request.
 	devnetOverlay devnet.Overlay
 	devnetEnv     devnet.Env
@@ -555,6 +563,7 @@ func (a *App) startEngineLocked(ctx context.Context) error {
 	a.reconcileRouteSelectors(ctx)
 	a.cancelAllAutoProbes()
 	a.startLogStream(ctrl)
+	a.startTrafficStream(ctrl)
 	return nil
 }
 
@@ -737,6 +746,17 @@ func (a *App) tick(now time.Time) {
 					maxInt64(0, conn.UploadTotal-prevUp),
 					maxInt64(0, conn.DownloadTotal-prevDown),
 				)
+			}
+		}
+		// Prefer mihomo's /traffic stream instantaneous rate when fresh (within 2.5s),
+		// because /connections uploadTotal/downloadTotal deltas can jitter or read 0
+		// when short-lived connections open and close between 1Hz polls.
+		if ts := a.liveTrafficAt.Load(); ts > 0 && now.UnixMilli()-ts <= 2500 {
+			streamUp := a.liveUpBps.Load()
+			streamDown := a.liveDownBps.Load()
+			if streamUp > 0 || streamDown > 0 || (upBps == 0 && downBps == 0) {
+				upBps = streamUp
+				downBps = streamDown
 			}
 		}
 		if a.setEngineErr(nil) || proxyChanged {
@@ -995,7 +1015,7 @@ func (a *App) Snapshot() *api.Snapshot {
 	// The Phase 2A blocks come from the copies taken under the lock above: this function
 	// runs once a second, so a pipe round-trip or a firewall enumeration here would be a
 	// stall in the overview.
-	snap.DevNet = devnetView(devnetOverlay, devnetEnv)
+	snap.DevNet = a.buildDevNetView(devnetOverlay, devnetEnv)
 	// The phone's own tailnet. Cheap by construction: no Keystore round trip and no DNS
 	// lookup, because a snapshot is rebuilt on every tick and the switch has to be
 	// answerable without touching either.
@@ -1085,7 +1105,7 @@ func (a *App) Snapshot() *api.Snapshot {
 	for _, p := range shared.Providers {
 		view := api.ProviderView{
 			ID: p.ID, Name: p.Name, Kind: p.Kind, Enabled: p.Enabled,
-			URL: p.URL, UpdateHours: p.UpdateHours,
+			URL: p.URL, Links: append([]string(nil), p.Links...), UpdateHours: p.UpdateHours,
 			HasImportedRouting: p.HasImportedRouting,
 			DialerProxy:        p.DialerProxy,
 		}
@@ -1423,10 +1443,14 @@ func (a *App) stopActiveEngineLocked(ctx context.Context) error {
 	}
 	running := a.controller != nil
 	cancelLogs := a.logStreamCancel
+	cancelTraffic := a.trafficStreamCancel
 	a.mu.RUnlock()
 
 	if cancelLogs != nil {
 		cancelLogs()
+	}
+	if cancelTraffic != nil {
+		cancelTraffic()
 	}
 
 	if running {
@@ -1441,10 +1465,15 @@ func (a *App) stopActiveEngineLocked(ctx context.Context) error {
 	a.controllerSecret = ""
 	a.activeDriver = nil
 	a.logStreamCancel = nil
+	a.logStreamSubLevel = ""
+	a.trafficStreamCancel = nil
 	a.lastSampleAt = time.Time{}
 	a.lastUp = 0
 	a.lastDown = 0
 	a.mu.Unlock()
+	a.liveTrafficAt.Store(0)
+	a.liveUpBps.Store(0)
+	a.liveDownBps.Store(0)
 	a.mon.ResetRun()
 	return nil
 }
@@ -2273,6 +2302,7 @@ func (a *App) reloadLocked(ctx context.Context) error {
 	a.refreshProviderNodes(ctx)
 	a.reconcileRouteSelectors(ctx)
 	a.cancelAllAutoProbes()
+	a.syncLogStreamLevel()
 	return nil
 }
 
@@ -2382,9 +2412,15 @@ func (a *App) Shutdown(ctx context.Context) error {
 		a.mu.Lock()
 		cancelLogs := a.logStreamCancel
 		a.logStreamCancel = nil
+		a.logStreamSubLevel = ""
+		cancelTraffic := a.trafficStreamCancel
+		a.trafficStreamCancel = nil
 		a.mu.Unlock()
 		if cancelLogs != nil {
 			cancelLogs()
+		}
+		if cancelTraffic != nil {
+			cancelTraffic()
 		}
 		// A pending automatic sync is cancelled before anything else: it would write to
 		// a data directory that is being torn down.
@@ -2498,28 +2534,53 @@ func (a *App) ensureProbePorts() []int {
 	return append([]int(nil), a.probePorts...)
 }
 
+// desiredLogStreamLevel returns the mihomo /logs stream level to subscribe to.
+// We keep at least "info" on the wire so ParseMihomoConnLog continues capturing
+// short-lived connection history, while filtering stored log entries strictly by
+// shared.General.LogLevel before pushing them to Monitor.
+func (a *App) desiredLogStreamLevel() string {
+	lvl := strings.ToLower(strings.TrimSpace(a.store.Shared().General.LogLevel))
+	if lvl == "debug" {
+		return "debug"
+	}
+	return "info"
+}
+
+func (a *App) syncLogStreamLevel() {
+	want := a.desiredLogStreamLevel()
+	a.mu.RLock()
+	ctrl := a.controller
+	cur := a.logStreamSubLevel
+	a.mu.RUnlock()
+	if ctrl != nil && cur != want {
+		a.startLogStream(ctrl)
+	}
+}
+
 func (a *App) startLogStream(controller *engine.Controller) {
 	if controller == nil {
 		return
 	}
+	subLevel := a.desiredLogStreamLevel()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.mu.Lock()
 	prev := a.logStreamCancel
 	a.logStreamCancel = cancel
+	a.logStreamSubLevel = subLevel
 	a.mu.Unlock()
 	if prev != nil {
 		prev()
 	}
-	go a.logStreamLoop(ctx, controller)
+	go a.logStreamLoop(ctx, controller, subLevel)
 }
 
-func (a *App) logStreamLoop(ctx context.Context, controller *engine.Controller) {
+func (a *App) logStreamLoop(ctx context.Context, controller *engine.Controller, subLevel string) {
 	backoff := 500 * time.Millisecond
 	for {
 		if ctx.Err() != nil || a.shuttingDown.Load() {
 			return
 		}
-		err := controller.StreamLogs(ctx, "info", func(raw json.RawMessage) error {
+		err := controller.StreamLogs(ctx, subLevel, func(raw json.RawMessage) error {
 			var entry engine.LogEntry
 			if unmarshalErr := json.Unmarshal(raw, &entry); unmarshalErr != nil {
 				return nil
@@ -2527,9 +2588,22 @@ func (a *App) logStreamLoop(ctx context.Context, controller *engine.Controller) 
 			now := time.Now()
 			if entry.Payload != "" {
 				payload := a.redactTailnet(entry.Payload)
-				a.mon.PushLog(now, entry.Type, payload)
-				if rec, ok := monitor.ParseMihomoConnLog(payload); ok {
-					a.mon.RecordLogConnection(now, rec)
+				benignIPv6 := isBenignIPv6ProbeNoise(payload)
+				level := entry.Type
+				if benignIPv6 {
+					level = "debug"
+				}
+				configuredLevel := a.store.Shared().General.LogLevel
+				if monitor.LevelAtLeast(level, configuredLevel) {
+					a.mon.PushLog(now, level, payload)
+				}
+				if !benignIPv6 {
+					if rec, ok := monitor.ParseMihomoConnLog(payload); ok {
+						a.mon.RecordLogConnection(now, rec)
+						if isRuntimeDialFailure(rec) {
+							a.scheduleDialFailureReprobe(rec.RouteGroup, now)
+						}
+					}
 				}
 			}
 			backoff = 500 * time.Millisecond
@@ -2553,6 +2627,108 @@ func (a *App) logStreamLoop(ctx context.Context, controller *engine.Controller) 
 			if backoff > 3*time.Second {
 				backoff = 3 * time.Second
 			}
+		}
+	}
+}
+
+const dialFailReprobeCooldown = 30 * time.Second
+
+// isBenignIPv6ProbeNoise identifies Windows NCSI IPv6-only connectivity probes that
+// always fail DNS resolution when mihomo runs with ipv6: false. Downgrading them to
+// debug keeps the default warning log focused on actionable issues.
+func isBenignIPv6ProbeNoise(payload string) bool {
+	lower := strings.ToLower(payload)
+	if !strings.Contains(lower, "dns resolve failed") {
+		return false
+	}
+	return strings.Contains(lower, "ipv6.msftconnecttest.com") ||
+		strings.Contains(lower, "ipv6.msftncsi.com")
+}
+
+func isRuntimeDialFailure(rec monitor.ConnRecord) bool {
+	if rec.RouteGroup == "" || rec.Error == "" {
+		return false
+	}
+	lower := strings.ToLower(rec.Error)
+	return strings.Contains(lower, "context deadline exceeded") ||
+		strings.Contains(lower, "connect error") ||
+		strings.Contains(lower, "i/o timeout") ||
+		strings.Contains(lower, "connection refused")
+}
+
+// scheduleDialFailureReprobe triggers a throttled background speed re-probe for a route
+// group whose active node just failed a real dial, so stale green latencies are refreshed
+// and url-test/fallback groups can move off a broken node quickly.
+func (a *App) scheduleDialFailureReprobe(groupID string, now time.Time) {
+	if groupID == "" || a.shuttingDown.Load() {
+		return
+	}
+	a.dialFailProbeMu.Lock()
+	if a.dialFailProbeAt == nil {
+		a.dialFailProbeAt = map[string]time.Time{}
+	}
+	if last, ok := a.dialFailProbeAt[groupID]; ok && now.Sub(last) < dialFailReprobeCooldown {
+		a.dialFailProbeMu.Unlock()
+		return
+	}
+	a.dialFailProbeAt[groupID] = now
+	a.dialFailProbeMu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = a.ProbeSpeed(ctx, groupID)
+	}()
+}
+
+func (a *App) startTrafficStream(controller *engine.Controller) {
+	if controller == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.mu.Lock()
+	prev := a.trafficStreamCancel
+	a.trafficStreamCancel = cancel
+	a.mu.Unlock()
+	if prev != nil {
+		prev()
+	}
+	a.liveTrafficAt.Store(0)
+	a.liveUpBps.Store(0)
+	a.liveDownBps.Store(0)
+	go a.trafficStreamLoop(ctx, controller)
+}
+
+func (a *App) trafficStreamLoop(ctx context.Context, controller *engine.Controller) {
+	backoff := 500 * time.Millisecond
+	for {
+		if ctx.Err() != nil || a.shuttingDown.Load() {
+			return
+		}
+		err := controller.StreamTraffic(ctx, func(raw json.RawMessage) error {
+			var sample engine.Traffic
+			if unmarshalErr := json.Unmarshal(raw, &sample); unmarshalErr != nil {
+				return nil
+			}
+			a.liveUpBps.Store(maxInt64(0, sample.Up))
+			a.liveDownBps.Store(maxInt64(0, sample.Down))
+			a.liveTrafficAt.Store(time.Now().UnixMilli())
+			backoff = 500 * time.Millisecond
+			return nil
+		})
+		if ctx.Err() != nil || a.shuttingDown.Load() {
+			return
+		}
+		if err != nil {
+			// Quiet retry: mock controllers in tests may not expose /traffic.
+			backoff = min(backoff*2, 3*time.Second)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.shutdownCh:
+			return
+		case <-time.After(backoff):
 		}
 	}
 }

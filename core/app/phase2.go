@@ -150,21 +150,44 @@ func (a *App) ServiceStatus() api.ServiceStatusView {
 // DevNetView describes the overlay for the UI.
 func (a *App) DevNetView() api.DevNetView {
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return devnetView(a.devnetOverlay, a.devnetEnv)
+	overlay := a.devnetOverlay
+	env := a.devnetEnv
+	a.mu.RUnlock()
+	return a.buildDevNetView(overlay, env)
+}
+
+// buildDevNetView merges the platform devnet overlay with the Android built-in Tailscale
+// state when running on Android, so the LAN/overlay screen and Tailscale screen agree.
+func (a *App) buildDevNetView(overlay devnet.Overlay, env devnet.Env) api.DevNetView {
+	view := devnetView(overlay, env)
+	if a.isAndroid() {
+		tn := a.TailnetSummary()
+		if tn.Active {
+			view.TailscaleRunning = true
+			if view.TailscaleSuffix == "" {
+				view.TailscaleSuffix = tn.Suffix
+			}
+		}
+	}
+	return view
 }
 
 // devnetView summarises an overlay for the UI.
-//
-// It counts rather than lists: the settings page shows "12 rules, 8 exclusions", and the
-// full lists would be hundreds of lines nobody reads.
 func devnetView(overlay devnet.Overlay, env devnet.Env) api.DevNetView {
+	bypass := make([]string, len(overlay.Bypass))
+	copy(bypass, overlay.Bypass)
+	rules := make([]string, 0, len(overlay.Rules))
+	for _, r := range overlay.Rules {
+		rules = append(rules, r.Text)
+	}
 	view := api.DevNetView{
 		Enabled:          !overlay.Empty(),
 		TailscaleRunning: env.Tailscale.Running,
 		TailscaleSuffix:  env.Tailscale.Suffix,
 		PeerCount:        len(env.Tailscale.Peers),
 		RuleCount:        len(overlay.Rules),
+		Bypass:           bypass,
+		Rules:            rules,
 	}
 	// Counted from the bypass list, which is where the LAN and tailnet entries both land.
 	view.LanBypassCount = len(overlay.Bypass)
@@ -192,7 +215,7 @@ func (a *App) RefreshDevNet(ctx context.Context) (api.DevNetView, error) {
 	}
 
 	a.broadcastSnapshot()
-	view := devnetView(overlay, env)
+	view := a.buildDevNetView(overlay, env)
 	if reloadErr != nil {
 		return view, reloadErr
 	}

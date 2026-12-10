@@ -124,6 +124,9 @@ func NewUpdater(dir string) *Updater {
 			if m.Files == nil {
 				m.Files = map[string]FileMeta{}
 			}
+			if m.LastError != "" {
+				m.LastError = sanitizeErrorString(m.LastError)
+			}
 			u.meta = m
 		}
 	}
@@ -203,7 +206,7 @@ func (u *Updater) Update(ctx context.Context, proxyAddr string) Result {
 		case err != nil:
 			res.Failed++
 			if firstErr == "" {
-				firstErr = fmt.Sprintf("%s: %v", f.Name, err)
+				firstErr = fmt.Sprintf("%s：%s", f.Name, sanitizeError(err))
 			}
 			var respErr *responseError
 			if !errors.As(err, &respErr) {
@@ -239,18 +242,76 @@ func (u *Updater) Update(ctx context.Context, proxyAddr string) Result {
 
 func (u *Updater) fetchWithFallback(ctx context.Context, f File, proxyAddr string) (changed bool, proxyDead bool, err error) {
 	if proxyAddr != "" {
-		changed, err := u.fetch(ctx, f, proxyAddr)
-		if err == nil {
+		changed, proxyErr := u.fetch(ctx, f, proxyAddr)
+		if proxyErr == nil {
 			return changed, false, nil
 		}
 		if ctx.Err() != nil {
 			return false, false, ctx.Err()
 		}
 		changed, directErr := u.fetch(ctx, f, "")
-		return changed, directErr == nil, directErr
+		if directErr == nil {
+			return changed, true, nil
+		}
+		// Keep proxy error context when both proxy and direct fail so users know why
+		// the proxied download did not complete instead of seeing only a direct-connect RST.
+		return false, false, fmt.Errorf("经代理拉取失败（%s），直连回退亦失败（%s）", sanitizeError(proxyErr), sanitizeError(directErr))
 	}
 	changed, err = u.fetch(ctx, f, "")
 	return changed, false, err
+}
+
+// sanitizeError converts raw Go net/http transport errors into concise, user-safe
+// messages without exposing local/public IP addresses or socket tuples.
+func sanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var respErr *responseError
+	if errors.As(err, &respErr) {
+		return respErr.msg
+	}
+	return sanitizeErrorString(err.Error())
+}
+
+func sanitizeErrorString(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Preserve an optional leading "filename: " prefix when cleaning persisted meta.json.
+	prefix := ""
+	if idx := strings.Index(s, ": "); idx > 0 && idx < 48 {
+		head := s[:idx]
+		if strings.HasSuffix(head, ".mrs") || strings.HasSuffix(head, ".metadb") {
+			prefix = head + "："
+			s = strings.TrimSpace(s[idx+2:])
+		}
+	}
+	lower := strings.ToLower(s)
+	switch {
+	case strings.Contains(lower, "经代理拉取失败"):
+		return prefix + s
+	case strings.Contains(lower, "forcibly closed") || strings.Contains(lower, "connection reset"):
+		return prefix + "连接被远端重置，请确认代理节点可用后重试"
+	case strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "client.timeout") || strings.Contains(lower, "i/o timeout"):
+		return prefix + "连接超时，请检查当前代理节点或网络状况"
+	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "actively refused"):
+		return prefix + "目标或代理端口拒绝连接"
+	case strings.Contains(lower, "no such host"):
+		return prefix + "域名解析失败"
+	case strings.Contains(lower, "tls:") || strings.Contains(lower, "x509:") || strings.Contains(lower, "handshake"):
+		return prefix + "TLS 握手失败，请检查代理链路或系统时间"
+	case strings.Contains(lower, "eof"):
+		return prefix + "远端提前断开连接"
+	case strings.Contains(lower, "network is unreachable") || strings.Contains(lower, "host is unreachable"):
+		return prefix + "目标网络不可达"
+	}
+	// Fallback: strip raw URL and tcp/udp socket endpoints if an unknown Go net error leaks through.
+	if idx := strings.LastIndex(s, ": "); idx > 0 && (strings.Contains(s, "://") || strings.Contains(s, "->")) {
+		s = strings.TrimSpace(s[idx+2:])
+	}
+	return prefix + s
 }
 
 func newClient(proxyAddr string) *http.Client {

@@ -33,13 +33,22 @@ func TestParseMihomoConnLog(t *testing.T) {
 		t.Fatalf("unexpected no-match record: %+v", rec2)
 	}
 
-	// Dial error
+	// Dial error (legacy suffix format)
 	rec3, ok := ParseMihomoConnLog("[TCP] 127.0.0.1:54321 --> claude.ai:443 dial vane-ai[US-01] error: i/o timeout")
 	if !ok {
 		t.Fatal("expected dial error line to parse")
 	}
 	if rec3.Error != "i/o timeout" || rec3.RouteGroup != "ai" || rec3.Host != "claude.ai" {
 		t.Fatalf("unexpected dial error record: %+v", rec3)
+	}
+
+	// Dial error (mihomo v1.18+ prefix format with process and match rule)
+	rec4, ok := ParseMihomoConnLog("[TCP] dial vane-dev (match RuleSet/geosite-google) 127.0.0.1:51779(chrome.exe) --> www.google.com:443 error: gcp.example.com:443 connect error: context deadline exceeded")
+	if !ok {
+		t.Fatal("expected mihomo v1.18+ dial error line to parse")
+	}
+	if rec4.RouteGroup != "dev" || rec4.Host != "www.google.com" || rec4.DestPort != "443" || rec4.Process != "chrome.exe" || rec4.Rule != "RuleSet" || rec4.RulePayload != "geosite-google" || rec4.Error != "gcp.example.com:443 connect error: context deadline exceeded" {
+		t.Fatalf("unexpected v1.18+ dial error record: %+v", rec4)
 	}
 }
 

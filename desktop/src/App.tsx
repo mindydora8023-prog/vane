@@ -139,6 +139,8 @@ export function App() {
 
   const themePreference = useUIStore((state) => state.themePreference)
   const setTheme = useUIStore((state) => state.setTheme)
+  const visible = useUIStore((state) => state.visible)
+  const wasHiddenRef = useRef(false)
 
   const health = useSnapshotStore((state) => state.snapshot?.health ?? 'untaken')
   const takeoverEnabled = useSnapshotStore((state) => state.snapshot?.takeover.enabled ?? false)
@@ -230,8 +232,24 @@ export function App() {
     void start()
   }, [start, attempt])
 
+  // Pause 1Hz /v1/events WebSocket whenever the window is hidden or minimized to the tray,
+  // and immediately refresh the snapshot when returning to the foreground.
   useEffect(() => {
     if (phase !== 'ready') return
+    if (!visible) {
+      wasHiddenRef.current = true
+      return
+    }
+    if (wasHiddenRef.current) {
+      wasHiddenRef.current = false
+      void api
+        .snapshot()
+        .then((snap) => {
+          useSnapshotStore.getState().applySnapshot(snap)
+          useTickStore.getState().seedFromSnapshot(snap)
+        })
+        .catch(() => {})
+    }
     const close = openEvents(
       applyEvent,
       (connected) => {
@@ -242,7 +260,7 @@ export function App() {
       },
     )
     return close
-  }, [phase])
+  }, [phase, visible])
 
   if (phase !== 'ready') {
     return <BootScreen phase={phase} error={error} isTray={isTray} onRetry={() => setAttempt((n) => n + 1)} />

@@ -154,7 +154,7 @@ export const useTickStore = create<TickState>((set) => ({
   reset: () => set({ counters: null, speedRing: [], routeNodes: {}, lastTickAt: 0 }),
 }))
 
-export type Tab = 'dashboard' | 'proxies' | 'routes' | 'providers' | 'activity' | 'settings'
+export type Tab = 'proxy' | 'providers' | 'inspect' | 'settings'
 export type SettingsCategory = 'proxy' | 'general' | 'network' | 'sync' | 'mcp'
 export type ProxySortMode = 'default' | 'delay' | 'bandwidth'
 
@@ -188,8 +188,10 @@ interface UIState {
   proxySortMode: ProxySortMode
   proxyHideFailed: boolean
   proxyOnlyNonCn: boolean
-  /** Optional route group id to pre-select when navigating to RoutesPage. */
+  /** Optional route group id to pre-select when opening the slide-over Route Rules drawer ('__all__' opens list). */
   selectedRouteId: string | null
+  /** Active slide-over Route Rules drawer target ('__all__' or route id; null when closed). */
+  routeDrawerId: string | null
   /** Whether the global Raycast-style command palette (Ctrl+K) is open. */
   commandOpen: boolean
   /** Session cache of measured Cloudflare exit probes keyed by node name. */
@@ -213,6 +215,7 @@ interface UIState {
   setProxyHideFailed: (value: boolean) => void
   setProxyOnlyNonCn: (value: boolean) => void
   setSelectedRouteId: (id: string | null) => void
+  openRouteDrawer: (id: string | null) => void
   setCommandOpen: (open: boolean) => void
   recordExitProbe: (result: ExitProbeResult) => void
   recordExitProbes: (results: ExitProbeResult[]) => void
@@ -221,7 +224,7 @@ interface UIState {
 }
 
 export const useUIStore = create<UIState>((set) => ({
-  tab: 'dashboard',
+  tab: 'proxy',
   settingsCategory: 'proxy',
   themePreference: 'system',
   theme: 'dark',
@@ -234,14 +237,15 @@ export const useUIStore = create<UIState>((set) => ({
   proxyHideFailed: false,
   proxyOnlyNonCn: false,
   selectedRouteId: null,
+  routeDrawerId: null,
   commandOpen: false,
   exitProbes: {},
   toast: null,
   toastQueue: [],
 
-  setTab: (tab) => set({ tab }),
+  setTab: (tab) => set({ tab, routeDrawerId: null }),
   setSettingsCategory: (settingsCategory) => set({ settingsCategory }),
-  openSettingsCategory: (settingsCategory) => set({ tab: 'settings', settingsCategory }),
+  openSettingsCategory: (settingsCategory) => set({ tab: 'settings', settingsCategory, routeDrawerId: null }),
   setThemePreference: (themePreference) => set({ themePreference }),
   setTheme: (theme) => set({ theme }),
   setVisible: (visible) => set({ visible }),
@@ -262,6 +266,12 @@ export const useUIStore = create<UIState>((set) => ({
   setProxyHideFailed: (proxyHideFailed) => set({ proxyHideFailed }),
   setProxyOnlyNonCn: (proxyOnlyNonCn) => set({ proxyOnlyNonCn }),
   setSelectedRouteId: (selectedRouteId) => set({ selectedRouteId }),
+  openRouteDrawer: (id) =>
+    set((state) => ({
+      tab: id ? 'proxy' : state.tab,
+      routeDrawerId: id,
+      selectedRouteId: id && id !== '__all__' ? id : state.selectedRouteId,
+    })),
   setCommandOpen: (commandOpen) => set({ commandOpen }),
   recordExitProbe: (result) =>
     set((state) => ({

@@ -269,21 +269,137 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 		if !decode(w, r, &patch) {
 			return
 		}
+		// Locate the current provider first so URL/Links changes can be fetched and
+		// validated before mutating stored config (keeping the old copy intact on error).
+		var current config.ProviderSpec
+		found := false
+		for _, p := range s.app.Store().Shared().Providers {
+			if p.ID == id {
+				current, found = p, true
+				break
+			}
+		}
+		if !found {
+			writeError(w, http.StatusBadRequest, "no such provider")
+			return
+		}
+
+		var nextName *string
+		if patch.Name != nil {
+			trimmed := strings.TrimSpace(*patch.Name)
+			if trimmed == "" {
+				writeError(w, http.StatusBadRequest, "provider name cannot be empty")
+				return
+			}
+			nextName = &trimmed
+		}
+		if patch.UpdateHours != nil && *patch.UpdateHours < 0 {
+			writeError(w, http.StatusBadRequest, "updateHours must be >= 0")
+			return
+		}
+
+		var newMeta *provider.Meta
+		var nextURL *string
+		var nextLinks *[]string
+		var nextHasImported *bool
+		var nextImportedGroups []string
+
+		if patch.URL != nil {
+			if current.Kind != config.ProviderSubscription {
+				writeError(w, http.StatusBadRequest, "only subscription providers have a URL")
+				return
+			}
+			trimmedURL := strings.TrimSpace(*patch.URL)
+			if trimmedURL == "" {
+				writeError(w, http.StatusBadRequest, "a subscription needs a URL")
+				return
+			}
+			if trimmedURL != current.URL {
+				body, usage, err := s.fetchSubscription(trimmedURL)
+				if err != nil {
+					writeError(w, http.StatusBadGateway, err.Error())
+					return
+				}
+				inspected, err := provider.Inspect(body)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				fileName := current.FileName
+				if fileName == "" {
+					fileName = id + ".yaml"
+				}
+				if err := provider.Save(filepath.Join(s.app.Store().Dir(), "providers"), fileName, body); err != nil {
+					writeError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				hasImp := inspected.HasImportedRouting
+				nextHasImported = &hasImp
+				nextImportedGroups = inspected.ImportedGroupNames
+				m := provider.Meta{
+					ID:                 id,
+					Usage:              usage,
+					NodeCount:          inspected.NodeCount,
+					HasImportedRouting: inspected.HasImportedRouting,
+					ImportedGroupNames: inspected.ImportedGroupNames,
+					Fetched:            nowTime(),
+				}
+				newMeta = &m
+			}
+			nextURL = &trimmedURL
+		}
+
+		if patch.Links != nil {
+			if current.Kind != config.ProviderInline {
+				writeError(w, http.StatusBadRequest, "only inline providers have node links")
+				return
+			}
+			cleaned := make([]string, 0, len(*patch.Links))
+			for _, line := range *patch.Links {
+				if t := strings.TrimSpace(line); t != "" {
+					cleaned = append(cleaned, t)
+				}
+			}
+			wrapped, count, err := provider.WrapLinks(cleaned)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			fileName := current.FileName
+			if fileName == "" {
+				fileName = id + ".yaml"
+			}
+			if err := provider.Save(filepath.Join(s.app.Store().Dir(), "providers"), fileName, wrapped); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			m := provider.Meta{ID: id, NodeCount: count, Fetched: nowTime()}
+			newMeta = &m
+			nextLinks = &cleaned
+		}
+
 		if err := s.app.Store().UpdateShared(func(c *config.SharedConfig) error {
 			for i := range c.Providers {
 				if c.Providers[i].ID != id {
 					continue
 				}
-				if patch.Name != nil {
-					c.Providers[i].Name = *patch.Name
+				if nextName != nil {
+					c.Providers[i].Name = *nextName
+				}
+				if nextURL != nil {
+					c.Providers[i].URL = *nextURL
+				}
+				if nextLinks != nil {
+					c.Providers[i].Links = *nextLinks
+				}
+				if nextHasImported != nil {
+					c.Providers[i].HasImportedRouting = *nextHasImported
+					c.Providers[i].ImportedGroupNames = nextImportedGroups
 				}
 				if patch.Enabled != nil {
 					c.Providers[i].Enabled = *patch.Enabled
 				}
 				if patch.UpdateHours != nil {
-					if *patch.UpdateHours < 0 {
-						return errors.New("updateHours must be >= 0")
-					}
 					c.Providers[i].UpdateHours = *patch.UpdateHours
 				}
 				if patch.DialerProxy != nil {
@@ -296,8 +412,13 @@ func (s *Server) providerItem(w http.ResponseWriter, r *http.Request, id string)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		// Enabling, disabling or renaming a provider changes what the engine compiles,
-		// and the window that sent the request is the one showing the stale row.
+		if newMeta != nil {
+			metas, _ := provider.LoadMeta(s.app.Store().Dir())
+			metas[id] = *newMeta
+			_ = provider.SaveMeta(s.app.Store().Dir(), metas)
+		}
+		// Enabling, disabling, renaming or editing a provider changes what the engine
+		// compiles, and the window that sent the request is the one showing the stale row.
 		s.app.ScheduleAutoSync()
 		if err := s.reloadAfterChange(); err != nil {
 			s.app.BroadcastSnapshot()
@@ -441,7 +562,7 @@ func providerViewFrom(spec config.ProviderSpec, meta provider.Meta) ProviderView
 	hasImported := spec.HasImportedRouting || meta.HasImportedRouting
 	return ProviderView{
 		ID: spec.ID, Name: spec.Name, Kind: spec.Kind, Enabled: spec.Enabled,
-		URL: spec.URL, NodeCount: meta.NodeCount, FetchedAt: fetchedAt,
+		URL: spec.URL, Links: append([]string(nil), spec.Links...), NodeCount: meta.NodeCount, FetchedAt: fetchedAt,
 		Usage:              usage,
 		LastError:          meta.LastError,
 		HasImportedRouting: hasImported,

@@ -148,7 +148,7 @@ function RouteHeaderExitButton({
 export function RoutesPage() {
   const routes = useSnapshotStore((state) => state.snapshot?.routes ?? [])
   const lockWarning = useSnapshotStore((state) => state.snapshot?.lockWarning ?? '')
-  const setTab = useUIStore((state) => state.setTab)
+  const openRouteDrawer = useUIStore((state) => state.openRouteDrawer)
   const setFocusRouteId = useUIStore((state) => state.setFocusRouteId)
   const selectedRouteId = useUIStore((state) => state.selectedRouteId)
   const setSelectedRouteId = useUIStore((state) => state.setSelectedRouteId)
@@ -680,7 +680,7 @@ export function RoutesPage() {
                     route={selected}
                     onOpenProxies={() => {
                       setFocusRouteId(selected.id)
-                      setTab('proxies')
+                      openRouteDrawer(null)
                     }}
                   />
                 ) : null}

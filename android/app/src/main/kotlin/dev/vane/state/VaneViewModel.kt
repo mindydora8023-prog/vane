@@ -16,6 +16,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.vane.data.ConnectionHistoryItem
 import dev.vane.data.Connections
+import dev.vane.data.DNSQueryResult
 import dev.vane.data.ExitProbeResult
 import dev.vane.data.InstalledApp
 import dev.vane.data.LogLine
@@ -48,13 +49,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-/** The six pages, matching Desktop Architecture B navigation order. */
+/** The four flagship destinations: unified Proxy workspace, Providers, Inspect, and Settings. */
 enum class VaneTab(val label: String) {
-    Dashboard("仪表盘"),
-    Proxies("节点"),
-    Routes("路由"),
+    Proxy("代理"),
     Providers("订阅"),
-    Activity("活动"),
+    Inspect("诊断"),
     Settings("设置"),
 }
 
@@ -80,13 +79,16 @@ data class VaneUiState(
     val connections: Connections = Connections.empty,
     val history: List<ConnectionHistoryItem> = emptyList(),
     val logs: List<LogLine> = emptyList(),
+    val unreadLogAlertCount: Int = 0,
+    val lastSeenLogAlertTs: Long = 0L,
     val installedApps: List<InstalledApp> = emptyList(),
     val appsLoaded: Boolean = false,
     val appsLoading: Boolean = false,
 
-    val tab: VaneTab = VaneTab.Dashboard,
+    val tab: VaneTab = VaneTab.Proxy,
     val settingsSection: SettingsSection = SettingsSection.SplitTunnel,
     val selectedRouteId: String? = null,
+    val editingRouteId: String? = null,
     val expandedProxyGroups: Map<String, Boolean> = emptyMap(),
     val focusProxyGroupId: String? = null,
 
@@ -381,6 +383,15 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                         _state.update { it.copy(tailnetStatus = tn) }
                     }
                 }
+                viewModelScope.launch {
+                    val warnLogs = withContext(Dispatchers.IO) { runCatching { api.logs("warning") }.getOrNull() }
+                    if (warnLogs != null) {
+                        _state.update { current ->
+                            val unread = warnLogs.count { it.ts > current.lastSeenLogAlertTs }
+                            current.copy(unreadLogAlertCount = unread)
+                        }
+                    }
+                }
             } catch (error: Throwable) {
                 if (recoverFromUnauthorized(error)) return@launch
                 _state.update { it.copy(coreError = error.message, connected = false) }
@@ -452,7 +463,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun restartActivityPolling() {
         activityPollJob?.cancel()
-        if (!foreground || _state.value.tab != VaneTab.Activity) return
+        if (!foreground || _state.value.tab != VaneTab.Inspect) return
         activityPollJob = viewModelScope.launch {
             while (true) {
                 val api = client
@@ -461,7 +472,18 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                         val connections = withContext(Dispatchers.IO) { api.connections() }
                         val history = withContext(Dispatchers.IO) { api.connectionHistory() }
                         val logs = withContext(Dispatchers.IO) { api.logs("") }
-                        _state.update { it.copy(connections = connections, history = history, logs = logs) }
+                        _state.update { current ->
+                            val unread = logs.count { line ->
+                                val lv = line.level.lowercase()
+                                (lv == "error" || lv == "warning" || lv == "warn") && line.ts > current.lastSeenLogAlertTs
+                            }
+                            current.copy(
+                                connections = connections,
+                                history = history,
+                                logs = logs,
+                                unreadLogAlertCount = unread,
+                            )
+                        }
                     } catch (error: Throwable) {
                         if (recoverFromUnauthorized(error)) break
                         // Retry on next tick
@@ -478,11 +500,14 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         _state.update {
             it.copy(
                 tab = tab,
-                selectedRouteId = if (tab == VaneTab.Routes) it.selectedRouteId else null,
+                editingRouteId = if (tab == VaneTab.Proxy) it.editingRouteId else null,
             )
         }
         when (tab) {
-            VaneTab.Activity -> restartActivityPolling()
+            VaneTab.Inspect -> {
+                restartActivityPolling()
+                loadInstalledApps()
+            }
             VaneTab.Settings -> loadInstalledApps()
             else -> {
                 activityPollJob?.cancel()
@@ -491,20 +516,32 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Navigates cleanly to Routes tab with [id] selected (unlike selectTab + selectRoute ordering bugs). */
+    /** Opens a route group's rules & policy editor inside the unified Proxy workspace. */
     fun openRoute(id: String) {
         activityPollJob?.cancel()
         activityPollJob = null
-        _state.update { it.copy(tab = VaneTab.Routes, selectedRouteId = id) }
+        _state.update {
+            it.copy(
+                tab = VaneTab.Proxy,
+                selectedRouteId = id,
+                editingRouteId = id,
+            )
+        }
     }
 
-    /** Navigates to Proxies tab, expanding and focusing [groupId]. */
+    fun closeRouteEditor() {
+        _state.update { it.copy(editingRouteId = null) }
+    }
+
+    /** Navigates to the unified Proxy tab and focuses [groupId] for quick node picking. */
     fun openProxyGroup(groupId: String) {
         activityPollJob?.cancel()
         activityPollJob = null
         _state.update {
             it.copy(
-                tab = VaneTab.Proxies,
+                tab = VaneTab.Proxy,
+                selectedRouteId = groupId,
+                editingRouteId = null,
                 expandedProxyGroups = it.expandedProxyGroups + (groupId to true),
                 focusProxyGroupId = groupId,
             )
@@ -891,6 +928,23 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
             it.patchProvider(id, JSONObject().put("updateHours", updateHours))
         }
 
+    fun editProvider(
+        id: String,
+        name: String,
+        url: String?,
+        links: List<String>?,
+        updateHours: Int?,
+        dialerProxy: String,
+    ) = mutate("保存订阅", successMessage = "订阅源已更新") {
+        val body = JSONObject()
+            .put("name", name.trim())
+            .put("dialerProxy", dialerProxy.trim())
+        if (url != null) body.put("url", url.trim())
+        if (links != null) body.put("links", org.json.JSONArray(links))
+        if (updateHours != null) body.put("updateHours", updateHours)
+        it.patchProvider(id, body)
+    }
+
     fun setProviderEnabled(id: String, enabled: Boolean) =
         mutate(if (enabled) "启用订阅" else "停用订阅") { it.setProviderEnabled(id, enabled) }
 
@@ -915,6 +969,34 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun markLogsSeen() {
+        _state.update { current ->
+            val maxTs = current.logs.maxOfOrNull { it.ts } ?: System.currentTimeMillis()
+            val nextSeen = maxOf(current.lastSeenLogAlertTs, maxTs, System.currentTimeMillis())
+            current.copy(lastSeenLogAlertTs = nextSeen, unreadLogAlertCount = 0)
+        }
+    }
+
+    fun clearLogs() {
+        val api = client ?: return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { api.clearLogs() }
+                val now = System.currentTimeMillis()
+                _state.update {
+                    it.copy(
+                        logs = emptyList(),
+                        unreadLogAlertCount = 0,
+                        lastSeenLogAlertTs = maxOf(it.lastSeenLogAlertTs, now),
+                    )
+                }
+                toast("已清空日志")
+            } catch (error: Throwable) {
+                toast(error.message ?: "清空日志失败", error = true)
+            }
+        }
+    }
+
     fun testAddress(host: String, onResult: (RuleTest?) -> Unit) {
         val api = client ?: return
         viewModelScope.launch {
@@ -922,6 +1004,19 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) { api.testAddress(host) }
             } catch (error: Throwable) {
                 toast(error.message ?: "测试失败", error = true)
+                null
+            }
+            onResult(result)
+        }
+    }
+
+    fun queryDns(name: String, type: String = "A", onResult: (DNSQueryResult?) -> Unit) {
+        val api = client ?: return
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) { api.queryDns(name, type) }
+            } catch (error: Throwable) {
+                toast(error.message ?: "DNS 查询失败", error = true)
                 null
             }
             onResult(result)

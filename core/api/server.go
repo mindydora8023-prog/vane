@@ -811,15 +811,21 @@ func (s *Server) handleConnectionByID(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, OKResponse{OK: true})
 }
 
-// handleLogs returns the kept log lines.
+// handleLogs returns or clears the kept log lines.
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "use GET")
-		return
+	switch r.Method {
+	case http.MethodGet:
+		// The level filter is the query string, so a UI can ask for warnings only.
+		level := r.URL.Query().Get("level")
+		writeJSON(w, LogsView{Items: s.logLines(level)})
+	case http.MethodDelete:
+		if s.monitor != nil {
+			s.monitor.ClearLogs()
+		}
+		writeJSON(w, OKResponse{OK: true})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "use GET or DELETE")
 	}
-	// The level filter is the query string, so a UI can ask for warnings only.
-	level := r.URL.Query().Get("level")
-	writeJSON(w, LogsView{Items: s.logLines(level)})
 }
 
 // handleSettings returns both settings files.

@@ -476,8 +476,19 @@ object VaneIcons {
 
     val ArrowUpRight: ImageVector by lazy {
         strokeIcon("ArrowUpRight") {
-            moveTo(7f, 17f); lineTo(17f, 7f)
-            moveTo(7f, 7f); lineTo(17f, 7f); lineTo(17f, 17f)
+            moveTo(6f, 18f); lineTo(18f, 6f)
+            moveTo(8f, 6f); lineTo(18f, 6f); lineTo(18f, 16f)
+        }
+    }
+
+    /** Circled direct-arrow matching Ban's exact 20dp optical diameter. */
+    val ArrowUpRightCircle: ImageVector by lazy {
+        strokeIcon("ArrowUpRightCircle") {
+            moveTo(12f, 22f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 2f)
+            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 22f)
+            moveTo(8.5f, 15.5f); lineTo(15.5f, 8.5f)
+            moveTo(9.5f, 8.5f); lineTo(15.5f, 8.5f); lineTo(15.5f, 14.5f)
         }
     }
 
@@ -507,6 +518,19 @@ object VaneIcons {
             moveTo(22f, 11.08f); lineTo(22f, 12f)
             arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 16.07f, 2.86f)
             moveTo(22f, 4f); lineTo(12f, 14.01f); lineTo(9f, 11.01f)
+        }
+    }
+
+    val Edit: ImageVector by lazy {
+        strokeIcon("Edit") {
+            moveTo(11f, 4f); lineTo(4f, 4f)
+            curveTo(2.9f, 4f, 2f, 4.9f, 2f, 6f); lineTo(2f, 20f)
+            curveTo(2f, 21.1f, 2.9f, 22f, 4f, 22f); lineTo(18f, 22f)
+            curveTo(19.1f, 22f, 20f, 21.1f, 20f, 20f); lineTo(20f, 13f)
+            moveTo(18.5f, 2.5f)
+            curveTo(19.33f, 1.67f, 20.67f, 1.67f, 21.5f, 2.5f)
+            curveTo(22.33f, 3.33f, 22.33f, 4.67f, 21.5f, 5.5f)
+            lineTo(12f, 15f); lineTo(8f, 16f); lineTo(9f, 12f); close()
         }
     }
 }

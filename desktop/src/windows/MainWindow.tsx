@@ -15,9 +15,9 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Compass,
   Globe,
   Layers,
-  LayoutDashboard,
   Minus,
   Monitor,
   Moon,
@@ -31,7 +31,6 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { ProxyMode } from '../api/types'
 import { useSnapshotStore, useTickStore, useUIStore, type Tab } from '../store/stores'
 import { AlertBar } from '../components/AlertBar'
 import { ApprovalBar } from '../components/ApprovalBar'
@@ -39,14 +38,11 @@ import { CommandPalette } from '../components/CommandPalette'
 import {
   Button,
   Pill,
-  SegmentedControl,
-  Switch,
   ToastBanner,
   VaneLogo,
   formatRate,
   hasOpenModal,
 } from '../components/primitives'
-import { DashboardPage } from '../pages/DashboardPage'
 import { ProxiesPage } from '../pages/ProxiesPage'
 import { ActivityPage } from '../pages/ActivityPage'
 import { ProvidersPage } from '../pages/ProvidersPage'
@@ -54,18 +50,10 @@ import { RoutesPage } from '../pages/RoutesPage'
 import { SettingsPage } from '../pages/SettingsPage'
 
 const TABS: { value: Tab; label: string; icon: ReactNode }[] = [
-  { value: 'dashboard', label: '仪表盘', icon: <LayoutDashboard size={15} /> },
-  { value: 'proxies', label: '节点', icon: <Globe size={15} /> },
-  { value: 'routes', label: '路由规则', icon: <Waypoints size={15} /> },
-  { value: 'providers', label: '订阅源', icon: <Layers size={15} /> },
-  { value: 'activity', label: '活动', icon: <Activity size={15} /> },
+  { value: 'proxy', label: '代理', icon: <Globe size={15} /> },
+  { value: 'providers', label: '订阅', icon: <Layers size={15} /> },
+  { value: 'inspect', label: '诊断', icon: <Compass size={15} /> },
   { value: 'settings', label: '设置', icon: <Settings size={15} /> },
-]
-
-const MODES: { value: ProxyMode; label: string }[] = [
-  { value: 'rule', label: '规则' },
-  { value: 'global', label: '全局' },
-  { value: 'direct', label: '直连' },
 ]
 
 function inTauri(): boolean {
@@ -79,11 +67,12 @@ function NavActivityBadge() {
   return (
     <span
       className="tnum"
-      title={`${count} 条活动连接`}
+      title={`当前 ${count} 条活动连接`}
       style={{
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
+        gap: 3,
         minWidth: 20,
         height: 18,
         padding: '0 6px',
@@ -96,6 +85,7 @@ function NavActivityBadge() {
         flex: 'none',
       }}
     >
+      <Activity size={10} style={{ opacity: 0.72, flex: 'none' }} />
       <span className="v-text-cap">{count > 999 ? '999+' : count}</span>
     </span>
   )
@@ -120,108 +110,6 @@ function NavSettingsDot() {
         boxShadow: '0 0 0 2px var(--warn-soft)',
       }}
     />
-  )
-}
-
-/** Top calm takeover status card in the sidebar. */
-function SidebarStatusCard() {
-  const takeover = useSnapshotStore((state) => state.snapshot?.takeover)
-  const health = useSnapshotStore((state) => state.snapshot?.health ?? 'untaken')
-  const connected = useSnapshotStore((state) => state.connected)
-  const showToast = useUIStore((state) => state.showToast)
-  const [busy, setBusy] = useState(false)
-
-  const toggleTakeover = async (next: boolean) => {
-    if (!takeover || busy) return
-    setBusy(true)
-    try {
-      await api.setTakeover(next, takeover.method)
-      showToast('ok', next ? '已开启流量接管' : '已停止流量接管')
-    } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '切换接管失败')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const enabled = takeover?.enabled ?? false
-  const methodText = takeover?.method === 'tun' ? 'TUN 已接管' : '系统代理已接管'
-  const statusText = !connected
-    ? '核心连接中断'
-    : !enabled
-      ? '未接管'
-      : health === 'error'
-        ? '运行异常'
-        : health === 'degraded'
-          ? '状态降级'
-          : methodText
-
-  return (
-    <div style={{ padding: '2px 10px 10px' }}>
-      <div
-        className={`v-status-card ${enabled && connected ? 'v-status-card-active' : ''}`}
-        onClick={() => {
-          if (!busy && takeover) void toggleTakeover(!enabled)
-        }}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if ((e.key === 'Enter' || e.key === ' ') && !busy && takeover) {
-            e.preventDefault()
-            void toggleTakeover(!enabled)
-          }
-        }}
-        title={enabled ? '点击停止流量接管' : '点击开启流量接管'}
-        style={{ cursor: takeover && !busy ? 'pointer' : 'default' }}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: 1 }}>
-          <span
-            style={{
-              fontSize: 12.5,
-              fontWeight: 600,
-              lineHeight: 1.3,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              color:
-                !connected || health === 'degraded'
-                  ? 'var(--warn)'
-                  : health === 'error'
-                    ? 'var(--danger)'
-                    : 'var(--text)',
-            }}
-          >
-            {statusText}
-          </span>
-          <span
-            className="tnum"
-            style={{
-              fontSize: 11,
-              lineHeight: 1.3,
-              color: 'var(--text-faint)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {!connected
-              ? '正在重连…'
-              : takeover
-                ? `:${takeover.mixedPort} · ${takeover.engineRunning ? '内核就绪' : '核心未起'}`
-                : '读取中…'}
-          </span>
-        </div>
-        <div onClick={(e) => e.stopPropagation()} style={{ flex: 'none', display: 'inline-flex' }}>
-          <Switch
-            tone="ok"
-            checked={enabled}
-            disabled={!takeover || busy}
-            ariaLabel="切换流量接管"
-            onChange={(next) => void toggleTakeover(next)}
-          />
-        </div>
-      </div>
-    </div>
   )
 }
 
@@ -265,44 +153,47 @@ function SidebarLiveRate() {
   )
 }
 
-/** Minimal sidebar footer: live speed + Rule/Global/Direct mode switch only. */
-function SidebarFooter() {
-  const mode = useSnapshotStore((state) => state.snapshot?.mode ?? 'rule')
-  const showToast = useUIStore((state) => state.showToast)
-  const [busy, setBusy] = useState(false)
-
-  const switchMode = async (next: ProxyMode) => {
-    if (next === mode || busy) return
-    setBusy(true)
-    try {
-      await api.setMode(next)
-    } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '切换模式失败')
-    } finally {
-      setBusy(false)
-    }
-  }
-
+/** Minimal calm sidebar footer: 1-line live throughput linking straight to Diagnostics. */
+function SidebarFooter({ onOpenInspect }: { onOpenInspect: () => void }) {
+  const connected = useSnapshotStore((state) => state.connected)
+  const mixedPort = useSnapshotStore((state) => state.snapshot?.takeover.mixedPort)
   return (
     <div
       className="v-sidebar-footer"
+      onClick={onOpenInspect}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onOpenInspect()
+        }
+      }}
+      title="查看实时诊断与流量"
       style={{
         display: 'flex',
         flexDirection: 'column',
-        gap: 8,
+        gap: 6,
         padding: '10px 10px 12px',
-        borderTop: '1px solid var(--border-strong)',
+        borderTop: '1px solid var(--border)',
+        cursor: 'pointer',
       }}
     >
       <SidebarLiveRate />
-      <SegmentedControl
-        fullWidth
-        small
-        value={mode}
-        options={MODES}
-        disabled={busy}
-        onChange={(next) => void switchMode(next)}
-      />
+      <div
+        className="tnum"
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '0 10px',
+          fontSize: 10.5,
+          color: 'var(--text-faint)',
+        }}
+      >
+        <span className="v-text-cap">{connected ? '核心在线' : '重连中…'}</span>
+        {mixedPort ? <span className="mono v-text-cap">:{mixedPort}</span> : null}
+      </div>
     </div>
   )
 }
@@ -599,9 +490,23 @@ export function MainWindow() {
   const tab = useUIStore((state) => state.tab)
   const setTab = useUIStore((state) => state.setTab)
   const setFocusRouteId = useUIStore((state) => state.setFocusRouteId)
+  const routeDrawerId = useUIStore((state) => state.routeDrawerId)
+  const openRouteDrawer = useUIStore((state) => state.openRouteDrawer)
   const setCommandOpen = useUIStore((state) => state.setCommandOpen)
   const noSystemProxy = useSnapshotStore((state) => state.snapshot?.takeover.noSystemProxy ?? false)
   const version = useSnapshotStore((state) => state.snapshot?.version ?? '')
+
+  useEffect(() => {
+    if (!routeDrawerId) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !useUIStore.getState().commandOpen && !hasOpenModal()) {
+        event.stopPropagation()
+        openRouteDrawer(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [routeDrawerId, openRouteDrawer])
 
   useEffect(() => {
     if (!inTauri()) return
@@ -678,10 +583,10 @@ export function MainWindow() {
       }}
       style={{ height: '100vh', display: 'flex', overflow: 'hidden', background: 'var(--bg)' }}
     >
-      {/* Left Navigation Sidebar (196px) */}
+      {/* Left Navigation Sidebar (188px, calm Stash/Surge breathing room) */}
       <aside
         style={{
-          width: 196,
+          width: 188,
           flex: 'none',
           display: 'flex',
           flexDirection: 'column',
@@ -724,16 +629,14 @@ export function MainWindow() {
           ) : null}
         </div>
 
-        <SidebarStatusCard />
-
         <nav
           aria-label="主导航"
           style={{
             flex: '1 1 auto',
             display: 'flex',
             flexDirection: 'column',
-            gap: 2,
-            padding: '4px 10px',
+            gap: 3,
+            padding: '10px 10px 4px',
             overflowY: 'auto',
           }}
         >
@@ -752,14 +655,14 @@ export function MainWindow() {
                 <span className="v-text-cap" style={{ flex: 1, lineHeight: 1.2 }}>
                   {option.label}
                 </span>
-                {option.value === 'activity' ? <NavActivityBadge /> : null}
+                {option.value === 'inspect' ? <NavActivityBadge /> : null}
                 {option.value === 'settings' ? <NavSettingsDot /> : null}
               </button>
             )
           })}
         </nav>
 
-        <SidebarFooter />
+        <SidebarFooter onOpenInspect={() => setTab('inspect')} />
       </aside>
 
       {/* Main Content Area */}
@@ -768,7 +671,7 @@ export function MainWindow() {
         <AlertBar
           onPickRoute={(groupId) => {
             if (groupId) setFocusRouteId(groupId)
-            setTab('proxies')
+            setTab('proxy')
           }}
         />
         <ApprovalBar />
@@ -777,17 +680,74 @@ export function MainWindow() {
           <div
             key={tab}
             className="v-page-enter"
-            style={{ maxWidth: 1280, margin: '0 auto', height: tab === 'activity' ? '100%' : undefined }}
+            style={{ maxWidth: 1280, margin: '0 auto', height: tab === 'inspect' ? '100%' : undefined }}
           >
-            {tab === 'dashboard' ? <DashboardPage /> : null}
-            {tab === 'proxies' ? <ProxiesPage /> : null}
-            {tab === 'routes' ? <RoutesPage /> : null}
+            {tab === 'proxy' ? <ProxiesPage /> : null}
             {tab === 'providers' ? <ProvidersPage /> : null}
-            {tab === 'activity' ? <ActivityPage /> : null}
+            {tab === 'inspect' ? <ActivityPage /> : null}
             {tab === 'settings' ? <SettingsPage /> : null}
           </div>
         </main>
       </div>
+
+      {/* Slide-over Route Rules & Priority Drawer (single home for route editing) */}
+      {routeDrawerId ? (
+        <div
+          className="v-drawer-backdrop"
+          onClick={() => openRouteDrawer(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 70,
+            display: 'flex',
+            justifyContent: 'flex-end',
+          }}
+        >
+          <div
+            className="v-surface v-drawer-in"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 'min(1040px, 90vw)',
+              height: '100%',
+              borderRadius: '14px 0 0 14px',
+              borderRight: 'none',
+              borderTop: 'none',
+              borderBottom: 'none',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              background: 'var(--bg)',
+            }}
+          >
+            <div
+              style={{
+                height: 46,
+                flex: 'none',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '0 18px',
+                background: 'var(--surface)',
+                borderBottom: '1px solid var(--border)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Waypoints size={15} style={{ color: 'var(--accent)' }} />
+                <span className="v-text-cap" style={{ fontSize: 13.5, fontWeight: 650 }}>
+                  路由规则、内置服务与匹配优先级
+                </span>
+              </div>
+              <Button small variant="ghost" onClick={() => openRouteDrawer(null)} title="关闭 (Esc)">
+                <X size={14} />
+                关闭
+              </Button>
+            </div>
+            <div style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '18px 22px 24px' }}>
+              <RoutesPage />
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <CommandPalette />
       <ConnectedToast />

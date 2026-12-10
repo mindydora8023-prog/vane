@@ -3,7 +3,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, Bot, Cloud, Download, Lock, RefreshCw, Trash2, Undo2, Upload } from 'lucide-react'
+import { AlertTriangle, Bot, Cloud, Download, Lock, RefreshCw, RotateCcw, Trash2, Undo2, Upload } from 'lucide-react'
 import { api } from '../api/client'
 import type { MCPPolicyView, SyncConfigView, SyncRestoreMode, SyncRestorePreview } from '../api/types'
 import { useSnapshotStore, useUIStore } from '../store/stores'
@@ -35,6 +35,29 @@ function policyColour(policy: string): string {
 
 function policyLabel(policy: string): string {
   return POLICY_LABELS.find((entry) => entry.value === policy)?.label ?? policy
+}
+
+const SYNC_STATUS_META: Record<string, { label: string; colour?: string }> = {
+  'not-configured': { label: '未配置' },
+  idle: { label: '已同步', colour: 'var(--ok)' },
+  syncing: { label: '同步中…', colour: 'var(--accent)' },
+  pushed: { label: '已备份至云端', colour: 'var(--ok)' },
+  pulled: { label: '已从云端同步', colour: 'var(--ok)' },
+  conflict: { label: '存在同步冲突', colour: 'var(--warn)' },
+  error: { label: '同步异常', colour: 'var(--danger)' },
+}
+
+function formatBackendLabel(backend: string): string {
+  switch (backend.toLowerCase()) {
+    case 'dpapi':
+      return 'Windows 凭据加密'
+    case 'keystore':
+      return '系统密钥库加密'
+    case 'file':
+      return '本地文件加密'
+    default:
+      return backend
+  }
 }
 
 const DIFF_SECTION_LABEL: Record<string, string> = {
@@ -238,18 +261,24 @@ export function WebDAVSyncCard() {
         right={
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {config.hasPassphrase ? (
-              <Pill colour="var(--ok)" icon={<Lock size={10} />}>
+              <Pill
+                colour="var(--ok)"
+                icon={<Lock size={10} />}
+                title={config.backend ? `本机凭据保护方式：${formatBackendLabel(config.backend)}` : undefined}
+              >
                 口令已加密保存
               </Pill>
             ) : null}
-            {config.backend ? <Pill title="凭据在本机的保护方式">{config.backend}</Pill> : null}
+            {config.backend && !config.hasPassphrase ? (
+              <Pill title="凭据在本机的保护方式">{formatBackendLabel(config.backend)}</Pill>
+            ) : null}
           </div>
         }
       >
-        <SettingRow label="WebDAV 服务器地址" hint="例如 Nextcloud / Alist / 坚果云 WebDAV 根目录">
+        <SettingRow label="WebDAV 服务器地址" hint="支持 Nextcloud / Alist / 坚果云等 WebDAV 服务">
           <input
             className="v-input"
-            style={{ width: 300 }}
+            style={{ width: 288 }}
             placeholder="https://dav.example.com/remote.php/dav/files/me"
             value={url}
             onChange={(event) => setUrl(event.target.value)}
@@ -259,7 +288,7 @@ export function WebDAVSyncCard() {
         <SettingRow label="远端文件路径">
           <input
             className="v-input mono"
-            style={{ width: 300 }}
+            style={{ width: 288 }}
             placeholder="/vane/shared.vane.enc"
             value={remotePath}
             onChange={(event) => setRemotePath(event.target.value)}
@@ -269,7 +298,7 @@ export function WebDAVSyncCard() {
         <SettingRow label="用户名">
           <input
             className="v-input"
-            style={{ width: 300 }}
+            style={{ width: 288 }}
             value={username}
             onChange={(event) => setUsername(event.target.value)}
           />
@@ -280,9 +309,9 @@ export function WebDAVSyncCard() {
           badge={config.hasPassword ? <Pill colour="var(--ok)">已存储 · 留空不改</Pill> : undefined}
         >
           <SecretInput
-            containerStyle={{ width: 300 }}
+            containerStyle={{ width: 288 }}
             autoComplete="off"
-            placeholder={config.hasPassword ? '••••••••' : '输入 WebDAV 密码'}
+            placeholder={config.hasPassword ? '留空保持当前密码不变' : '输入 WebDAV 密码'}
             value={credential}
             onChange={(event) => setCredential(event.target.value)}
           />
@@ -294,9 +323,9 @@ export function WebDAVSyncCard() {
           hint="所有设备需填写相同口令以加解密配置"
         >
           <SecretInput
-            containerStyle={{ width: 300 }}
+            containerStyle={{ width: 288 }}
             autoComplete="off"
-            placeholder={config.hasPassphrase ? '••••••••' : '用于加密配置快照'}
+            placeholder={config.hasPassphrase ? '留空保持当前口令不变' : '用于加密配置快照'}
             value={passphrase}
             onChange={(event) => setPassphrase(event.target.value)}
           />
@@ -339,11 +368,24 @@ export function WebDAVSyncCard() {
             <Button small disabled={!url.trim() || busy !== null} loading={busy === '测试连接'} onClick={() => void test()}>
               测试连接
             </Button>
+            {config.configured ? (
+              <Button small variant="ghost" disabled={busy !== null} onClick={() => setConfirmClear(true)} title="清除本机同步配置">
+                <Trash2 size={12} style={{ color: 'var(--danger)' }} />
+                <span style={{ color: 'var(--danger)' }}>清除配置</span>
+              </Button>
+            ) : null}
           </div>
         </SettingRow>
         <SettingRow
-          label={config.configured ? (sync?.status ?? '已配置') : '未配置'}
-          hint={sync?.lastMessage || '备份仅上传本机配置；恢复前可先对比云端与本机的差异'}
+          label={config.configured ? (SYNC_STATUS_META[sync?.status ?? '']?.label ?? '已配置') : '未配置'}
+          badge={
+            config.configured && SYNC_STATUS_META[sync?.status ?? '']?.colour ? (
+              <Pill colour={SYNC_STATUS_META[sync?.status ?? '']!.colour}>
+                {sync?.status === 'conflict' ? '需处理' : sync?.status === 'error' ? '异常' : '正常'}
+              </Pill>
+            ) : undefined
+          }
+          hint={sync?.lastMessage || '备份仅上传本机配置，恢复前可先对比云端与本机差异'}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
             <Button small variant="primary" disabled={!config.configured || busy !== null} loading={busy === '备份'} onClick={() => void backup()}>
@@ -358,12 +400,6 @@ export function WebDAVSyncCard() {
               <Button small disabled={busy !== null} onClick={() => void undo()}>
                 <Undo2 size={12} />
                 撤销恢复
-              </Button>
-            ) : null}
-            {config.configured ? (
-              <Button small variant="danger" disabled={busy !== null} onClick={() => setConfirmClear(true)}>
-                <Trash2 size={12} />
-                清除
               </Button>
             ) : null}
           </div>
@@ -595,6 +631,24 @@ export function MCPPolicyCard() {
   }
 
   const pending = approvals?.length ?? 0
+  const overriddenTools = policy.tools.filter((t) => t.effective !== t.default)
+
+  const resetAllDefaults = async () => {
+    if (overriddenTools.length === 0 || saving !== null) return
+    setSaving('__all__')
+    try {
+      let latest = policy
+      for (const t of overriddenTools) {
+        latest = await api.updateMCPPolicy(t.name, t.default)
+      }
+      setPolicy(latest)
+      showToast('ok', `已将 ${overriddenTools.length} 项工具恢复默认策略`)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '恢复默认失败')
+    } finally {
+      setSaving(null)
+    }
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -607,6 +661,18 @@ export function MCPPolicyCard() {
           style={{ width: 260 }}
         />
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {overriddenTools.length > 0 ? (
+            <Button
+              small
+              loading={saving === '__all__'}
+              disabled={saving !== null}
+              onClick={() => void resetAllDefaults()}
+              title="将所有已自定义的工具恢复为默认审批策略"
+            >
+              <RotateCcw size={12} />
+              恢复默认 · {overriddenTools.length}
+            </Button>
+          ) : null}
           {pending > 0 ? (
             <Pill colour="var(--warn)">{pending} 个待审批</Pill>
           ) : policy.activeUi ? (
@@ -622,13 +688,16 @@ export function MCPPolicyCard() {
         subtitle="控制外部 AI Agent 通过 vane mcp 调用内核接口时的审批策略（只读默认允许，变更操作默认询问）"
       >
         <div
+          className="v-sticky-header"
           style={{
+            top: -20,
+            zIndex: 3,
             display: 'grid',
-            gridTemplateColumns: 'minmax(150px, 1fr) minmax(160px, 1.3fr) auto 46px',
+            gridTemplateColumns: 'minmax(150px, 0.85fr) minmax(240px, 2fr) 168px',
             gap: 12,
-            padding: '7px 16px',
+            padding: '8px 16px',
             borderBottom: '1px solid var(--border)',
-            background: 'color-mix(in srgb, var(--bg) 55%, var(--surface))',
+            background: 'var(--surface-raised)',
             fontSize: 11,
             fontWeight: 600,
             color: 'var(--text-faint)',
@@ -636,65 +705,84 @@ export function MCPPolicyCard() {
         >
           <span>工具标识</span>
           <span>作用说明</span>
-          <span>当前策略</span>
-          <span style={{ textAlign: 'right' }}>默认</span>
+          <span style={{ textAlign: 'right' }}>审批策略</span>
         </div>
-        {tools.map((tool) => (
-          <div
-            key={tool.name}
-            title={tool.description}
-            className="v-group-row v-group-row-interactive"
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'minmax(150px, 1fr) minmax(160px, 1.3fr) auto 46px',
-              gap: 12,
-            }}
-          >
-            <span
-              className="mono"
-              title={tool.name}
+        {tools.map((tool) => {
+          const overridden = tool.effective !== tool.default
+          return (
+            <div
+              key={tool.name}
+              title={tool.summary || tool.description}
+              className="v-group-row v-group-row-interactive"
               style={{
-                fontSize: 12,
-                fontWeight: 550,
-                color: 'var(--text)',
-                minWidth: 0,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
+                display: 'grid',
+                gridTemplateColumns: 'minmax(150px, 0.85fr) minmax(240px, 2fr) 168px',
+                gap: 12,
               }}
             >
-              {tool.name}
-            </span>
-            <span
-              style={{
-                fontSize: 12,
-                color: 'var(--text-muted)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {tool.summary || tool.description}
-            </span>
-            <SegmentedControl
-              small
-              value={tool.effective}
-              options={POLICY_LABELS.map((p) => ({ value: p.value, label: p.label }))}
-              disabled={saving === tool.name}
-              onChange={(val) => void change(tool.name, val)}
-            />
-            <span
-              style={{
-                fontSize: 11,
-                textAlign: 'right',
-                color: policyColour(tool.default),
-                fontWeight: 500,
-              }}
-            >
-              {policyLabel(tool.default)}
-            </span>
-          </div>
-        ))}
+              <span
+                className="mono"
+                title={tool.name}
+                style={{
+                  fontSize: 12,
+                  fontWeight: 550,
+                  color: 'var(--text)',
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {tool.name}
+              </span>
+              <span
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-muted)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {tool.summary || tool.description}
+              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6 }}>
+                <span style={{ width: 24, height: 24, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none' }}>
+                  {overridden ? (
+                    <button
+                      type="button"
+                      disabled={saving !== null}
+                      aria-label={`恢复默认策略（${policyLabel(tool.default)}）`}
+                      title={`已偏离默认 · 点击恢复为「${policyLabel(tool.default)}」`}
+                      onClick={() => void change(tool.name, tool.default)}
+                      style={{
+                        width: 24,
+                        height: 24,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        border: 'none',
+                        borderRadius: 6,
+                        color: policyColour(tool.default),
+                        cursor: 'pointer',
+                      }}
+                      className="v-hover-transparent"
+                    >
+                      <RotateCcw size={12} />
+                    </button>
+                  ) : null}
+                </span>
+                <SegmentedControl
+                  small
+                  value={tool.effective}
+                  options={POLICY_LABELS.map((p) => ({ value: p.value, label: p.label }))}
+                  disabled={saving === tool.name || saving === '__all__'}
+                  onChange={(val) => void change(tool.name, val)}
+                />
+              </div>
+            </div>
+          )
+        })}
       </SettingGroup>
     </div>
   )

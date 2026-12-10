@@ -10,17 +10,27 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Clock,
+  Compass,
   Copy,
   Layers,
   List,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Terminal,
   Trash2,
   X,
 } from 'lucide-react'
-import type { AppRule, ConnectionHistoryItem, ConnectionItem, LogEntry, RuleView } from '../api/types'
+import type {
+  AppRule,
+  ConnectionHistoryItem,
+  ConnectionItem,
+  DNSQueryResult,
+  LogEntry,
+  RuleTestResult,
+  RuleView,
+} from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import {
@@ -45,7 +55,7 @@ type ConnFilter = 'all' | 'proxy' | 'direct' | 'reject'
 type HistoryFilter = 'all' | 'proxy' | 'direct' | 'reject' | 'error'
 type ConnSort = 'traffic' | 'recent' | 'host'
 
-const LOG_LEVELS = ['all', 'error', 'warning', 'info', 'debug'] as const
+const LOG_LEVELS = ['all', 'debug', 'info', 'warning', 'error'] as const
 
 type InspectableConn = ConnectionItem & {
   active?: boolean
@@ -154,9 +164,42 @@ const LOG_COLOUR: Record<string, string> = {
 
 export function ActivityPage() {
   const visible = useUIStore((state) => state.visible)
+  const openRouteDrawer = useUIStore((state) => state.openRouteDrawer)
   const showToast = useUIStore((state) => state.showToast)
   const connected = useSnapshotStore((state) => state.connected)
   const routes = useSnapshotStore((state) => state.snapshot?.routes ?? [])
+
+  const [diagHost, setDiagHost] = useState('')
+  const [diagBusy, setDiagBusy] = useState(false)
+  const [diagRule, setDiagRule] = useState<RuleTestResult | null>(null)
+  const [diagDns, setDiagDns] = useState<DNSQueryResult | null>(null)
+  const [diagOpen, setDiagOpen] = useState(false)
+
+  const runDiagnostics = async () => {
+    const target = diagHost.trim()
+    if (!target) return
+    setDiagBusy(true)
+    setDiagOpen(true)
+    try {
+      const [ruleRes, dnsRes] = await Promise.all([
+        api.testAddress(target).catch(() => null),
+        api.queryDns(target, 'A').catch(() => null),
+      ])
+      setDiagRule(ruleRes)
+      setDiagDns(dnsRes)
+    } finally {
+      setDiagBusy(false)
+    }
+  }
+
+  const flushDnsCache = async () => {
+    try {
+      await api.flushCache()
+      showToast('ok', '已清理 DNS 与 FakeIP 缓存')
+    } catch (failure) {
+      showToast('error', failure instanceof Error ? failure.message : '清理缓存失败')
+    }
+  }
 
   const [subTab, setSubTab] = useState<SubTab>('connections')
   const [connView, setConnView] = useState<ConnViewMode>('list')
@@ -203,6 +246,7 @@ export function ActivityPage() {
       setConnections(view.items)
       setUpTotal(view.upTotal)
       setDownTotal(view.downTotal)
+      setNowTick(Date.now())
       setError(null)
     } catch (failure) {
       if (activeSubTabRef.current !== 'connections') return
@@ -219,6 +263,7 @@ export function ActivityPage() {
       const view = await api.connectionHistory()
       if (activeSubTabRef.current !== 'history') return
       setHistory(view.items)
+      setNowTick(Date.now())
       setError(null)
     } catch (failure) {
       if (activeSubTabRef.current !== 'history') return
@@ -271,10 +316,11 @@ export function ActivityPage() {
   }, [polling, subTab, refreshConnections, refreshHistory, refreshLogs])
 
   useEffect(() => {
-    if (!visible || paused) return
-    const timer = window.setInterval(() => setNowTick(Date.now()), 10_000)
+    if (!visible || paused || subTab === 'logs') return
+    setNowTick(Date.now())
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [visible, paused])
+  }, [visible, paused, subTab])
 
   useEffect(() => {
     setError(null)
@@ -317,6 +363,9 @@ export function ActivityPage() {
   const resolveRouteLabel = useCallback(
     (routeGroup?: string, chains?: string[]) => {
       if (routeGroup) return routeNameMap.get(routeGroup) ?? routeGroup
+      const head = chains?.[0]?.toUpperCase()
+      if (head === 'DIRECT') return '直连'
+      if (head === 'REJECT' || head === 'REJECT-DROP') return '拦截'
       return chains?.slice(0, 2).join(' → ') || '—'
     },
     [routeNameMap],
@@ -492,6 +541,115 @@ export function ActivityPage() {
         </div>
       ) : null}
 
+      {/* Signature Surge-Style Route & DNS / Fake-IP Diagnostics Bar */}
+      <section
+        className="v-surface"
+        style={{
+          padding: '12px 16px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          flex: 'none',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Compass size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
+          <input
+            type="text"
+            className="v-input mono"
+            value={diagHost}
+            onChange={(e) => setDiagHost(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void runDiagnostics()
+            }}
+            placeholder="输入域名或 IP，一键诊断路由命中与 DNS / Fake-IP 解析（如 api.openai.com）"
+            style={{ flex: 1, minWidth: 0 }}
+          />
+          <Button variant="primary" loading={diagBusy} disabled={!diagHost.trim()} onClick={() => void runDiagnostics()}>
+            诊断链路
+          </Button>
+          <Button variant="default" onClick={() => void flushDnsCache()} title="清理内核 DNS 与 Fake-IP 缓存">
+            <RefreshCw size={12} />
+            清理 DNS 缓存
+          </Button>
+        </div>
+
+        {diagOpen && (diagRule || diagDns) ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              padding: '9px 12px',
+              borderRadius: 9,
+              background: 'var(--surface-raised)',
+              border: '1px solid var(--border-strong)',
+              fontSize: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
+              {diagRule ? (
+                <>
+                  <span style={{ color: 'var(--text-faint)' }}>路由</span>
+                  <button
+                    type="button"
+                    className="v-btn v-btn-sm v-toggle-pill-active"
+                    onClick={() => {
+                      if (diagRule.groupId) openRouteDrawer(diagRule.groupId)
+                    }}
+                    title="点击编辑该路由组规则"
+                  >
+                    <span className="v-text-cap">{diagRule.groupName || diagRule.action.toUpperCase()}</span>
+                  </button>
+                  {diagRule.outbound ? (
+                    <span className="tnum" style={{ color: 'var(--text)', fontWeight: 550 }}>
+                      → {diagRule.outbound}
+                    </span>
+                  ) : null}
+                  {diagRule.matched?.rule ? (
+                    <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      ({diagRule.matched.rule}
+                      {diagRule.matched.source ? ` · ${diagRule.matched.source}` : ''})
+                    </span>
+                  ) : null}
+                  {diagRule.note ? (
+                    <span style={{ fontSize: 11.5, color: 'var(--warn)' }}>{diagRule.note}</span>
+                  ) : null}
+                </>
+              ) : null}
+
+              {diagDns ? (
+                <>
+                  <span style={{ color: 'var(--border-strong)' }}>|</span>
+                  <span style={{ color: 'var(--text-faint)' }}>DNS</span>
+                  {diagDns.isFakeIp ? <Pill colour="var(--warn)">Fake-IP</Pill> : null}
+                  <span className="mono selectable" style={{ fontSize: 11.5, color: 'var(--text)' }}>
+                    {diagDns.answers.length > 0
+                      ? diagDns.answers
+                          .slice(0, 3)
+                          .map((a) => a.data)
+                          .join(', ')
+                      : `无 A 记录 (status=${diagDns.status})`}
+                  </span>
+                </>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              className="v-titlebar-btn"
+              style={{ width: 24, height: 24 }}
+              onClick={() => setDiagOpen(false)}
+              title="收起诊断结果"
+              aria-label="收起诊断结果"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        ) : null}
+      </section>
+
       {/* Main Unified Card + Side Inspector Drawer */}
       <div style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', gap: 12 }}>
         <div
@@ -537,11 +695,16 @@ export function ActivityPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
               {subTab === 'connections' ? (
                 <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                  {filtered.length} / {connections.length} · ↓ {formatBytes(downTotal)} ↑ {formatBytes(upTotal)}
+                  {filtered.length === connections.length
+                    ? `${connections.length} 条`
+                    : `${filtered.length} / ${connections.length} 条`}{' '}
+                  · ↓ {formatBytes(downTotal)} ↑ {formatBytes(upTotal)}
                 </span>
               ) : subTab === 'history' ? (
                 <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-                  近 {filteredHistory.length} / {history.length} 条
+                  {filteredHistory.length === history.length
+                    ? `近 ${history.length} 条`
+                    : `近 ${filteredHistory.length} / ${history.length} 条`}
                 </span>
               ) : (
                 <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
@@ -630,7 +793,7 @@ export function ActivityPage() {
               surface
               value={query}
               onChange={setQuery}
-              placeholder={subTab === 'logs' ? '筛选日志关键字…' : '筛选 host: app: route: 或关键词'}
+              placeholder={subTab === 'logs' ? '筛选日志关键词…' : '筛选 host: app: route: 或关键词'}
               style={{ flex: '1 1 180px', maxWidth: 270 }}
             />
 
@@ -832,7 +995,7 @@ export function ActivityPage() {
                 data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'minmax(160px, 1.55fr) minmax(96px, 0.9fr) minmax(76px, 0.65fr) minmax(110px, 1fr) 82px 68px 28px',
+                  gridTemplateColumns: 'minmax(184px, 1.65fr) minmax(124px, 1.05fr) minmax(60px, 0.48fr) minmax(144px, 1.2fr) 82px 66px 28px',
                   gap: 10,
                   padding: '8px 18px',
                   borderBottom: '1px solid var(--border)',
@@ -864,7 +1027,7 @@ export function ActivityPage() {
                     className={`v-row ${isSelected ? 'v-row-active' : ''}`}
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'minmax(160px, 1.55fr) minmax(96px, 0.9fr) minmax(76px, 0.65fr) minmax(110px, 1fr) 82px 68px 28px',
+                      gridTemplateColumns: 'minmax(184px, 1.65fr) minmax(124px, 1.05fr) minmax(60px, 0.48fr) minmax(144px, 1.2fr) 82px 66px 28px',
                       gap: 10,
                       alignItems: 'center',
                       padding: '8px 18px',
@@ -924,9 +1087,9 @@ export function ActivityPage() {
                       {ruleText}
                     </span>
                     <span className="tnum" style={{ fontSize: 11, textAlign: 'right', color: 'var(--text-muted)', lineHeight: 1.35 }}>
-                      {formatBytes(item.download)} ↓
+                      ↓ {formatBytes(item.download)}
                       <br />
-                      <span style={{ color: 'var(--text-faint)' }}>{formatBytes(item.upload)} ↑</span>
+                      <span style={{ color: 'var(--text-faint)' }}>↑ {formatBytes(item.upload)}</span>
                     </span>
                     <span
                       className="tnum"
@@ -966,7 +1129,7 @@ export function ActivityPage() {
                 data-scrolled={listScrolled ? 'true' : undefined}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: '62px minmax(160px, 1.55fr) minmax(100px, 0.95fr) minmax(72px, 0.6fr) minmax(100px, 0.95fr) 74px 66px',
+                  gridTemplateColumns: '62px minmax(176px, 1.55fr) minmax(124px, 1.05fr) minmax(56px, 0.45fr) minmax(140px, 1.15fr) 74px 68px',
                   gap: 10,
                   padding: '8px 18px',
                   borderBottom: '1px solid var(--border)',
@@ -976,11 +1139,11 @@ export function ActivityPage() {
                 }}
               >
                 <span>状态</span>
-                <span>目标主机 / 落地 IP</span>
+                <span>目标主机</span>
                 <span>进程</span>
                 <span>路由 / 链路</span>
                 <span>命中规则</span>
-                <span style={{ textAlign: 'right' }}>耗时/流量</span>
+                <span style={{ textAlign: 'right' }}>耗时 / 流量</span>
                 <span style={{ textAlign: 'right' }}>发生时间</span>
               </div>
               {filteredHistory.map((item) => {
@@ -1003,7 +1166,7 @@ export function ActivityPage() {
                     className={`v-row ${isSelected ? 'v-row-active' : ''}`}
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '62px minmax(160px, 1.55fr) minmax(100px, 0.95fr) minmax(72px, 0.6fr) minmax(100px, 0.95fr) 74px 66px',
+                      gridTemplateColumns: '62px minmax(176px, 1.55fr) minmax(124px, 1.05fr) minmax(56px, 0.45fr) minmax(140px, 1.15fr) 74px 68px',
                       gap: 10,
                       alignItems: 'center',
                       padding: '8px 18px',
@@ -1136,12 +1299,11 @@ export function ActivityPage() {
                   className="mono"
                   style={{
                     color: LOG_COLOUR[entry.level.toLowerCase()] ?? 'var(--text-muted)',
-                    textTransform: 'uppercase',
-                    fontSize: 10.5,
+                    fontSize: 11,
                     fontWeight: 600,
                   }}
                 >
-                  {entry.level}
+                  {entry.level.toLowerCase()}
                 </span>
                 <span className="mono selectable" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
                   {entry.payload}

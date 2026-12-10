@@ -209,8 +209,18 @@ export function SettingsPage() {
 
   return (
     <div style={{ display: 'grid', gridTemplateColumns: '184px 1fr', gap: 22, alignItems: 'start' }}>
-      {/* Borderless Left Category Rail */}
-      <aside style={{ display: 'flex', flexDirection: 'column', gap: 2, paddingTop: 2 }}>
+      {/* Borderless Left Category Rail (sticky while scrolling right content) */}
+      <aside
+        style={{
+          position: 'sticky',
+          top: 0,
+          alignSelf: 'start',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 2,
+          paddingTop: 2,
+        }}
+      >
         {CATEGORIES.map((item) => {
           const active = category === item.value
           const dot =
@@ -310,7 +320,7 @@ export function SettingsPage() {
                     <Pill colour="var(--text-faint)">需安装 TUN 服务</Pill>
                   )
                 }
-                hint="只有 TUN 模式可强制全局防泄漏；系统代理模式下部分应用可绕过。"
+                hint="只有 TUN 模式可强制全局防泄漏，系统代理模式下部分应用可绕过"
               >
                 <SegmentedControl
                   small
@@ -326,7 +336,7 @@ export function SettingsPage() {
 
               <SettingRow
                 label="允许局域网设备连接"
-                hint="同网段内的其他设备可通过本机 IP 与混合端口使用代理。"
+                hint="同网段内的其他设备可通过本机 IP 与混合端口使用代理"
               >
                 <Switch
                   checked={settings.local.allowLan}
@@ -338,19 +348,26 @@ export function SettingsPage() {
 
               <SettingRow
                 label="TUN 严格 DNS"
-                hint="仅允许经代理通道解析 DNS，防止本地 DNS 泄漏。"
+                badge={effectiveMethod !== 'tun' ? <Pill colour="var(--text-faint)">仅 TUN 生效</Pill> : undefined}
+                hint={
+                  effectiveMethod === 'tun'
+                    ? '仅允许经代理通道解析 DNS，防止本地 DNS 泄漏'
+                    : '当前为系统代理模式，切换为 TUN 虚拟网卡后生效（仅允许经代理通道解析 DNS）'
+                }
               >
-                <Switch
-                  checked={settings.local.tunStrictDns}
-                  disabled={busy !== null}
-                  ariaLabel="TUN 严格 DNS"
-                  onChange={(next) => void saveLocal('tunStrictDns', { tunStrictDns: next }, '已保存')}
-                />
+                <div style={{ opacity: effectiveMethod === 'tun' ? 1 : 0.55 }}>
+                  <Switch
+                    checked={settings.local.tunStrictDns}
+                    disabled={busy !== null}
+                    ariaLabel="TUN 严格 DNS"
+                    onChange={(next) => void saveLocal('tunStrictDns', { tunStrictDns: next }, '已保存')}
+                  />
+                </div>
               </SettingRow>
 
               <SettingRow
                 label="清理 DNS 与 FakeIP 缓存"
-                hint="清空内核 FakeIP 映射与 DNS 解析缓存，不断开现有连接，新请求按新规则重新解析。"
+                hint="清空内核 FakeIP 映射与 DNS 解析缓存，不断开现有连接，新请求按新规则重新解析"
               >
                 <Button
                   small
@@ -366,7 +383,7 @@ export function SettingsPage() {
             <SettingGroup title="启动与托盘" right={<Pill>仅本机</Pill>}>
               <SettingRow
                 label="开机自动启动"
-                hint="登录 Windows 时自动启动 Vane（写入当前用户启动项）。"
+                hint="登录 Windows 时自动启动 Vane（写入当前用户启动项）"
               >
                 <Switch
                   checked={launch.autoStart}
@@ -378,7 +395,7 @@ export function SettingsPage() {
 
               <SettingRow
                 label="静默启动到托盘"
-                hint="开机自启时直接驻留系统托盘，不主动弹出主窗口。"
+                hint="开机自启时直接驻留系统托盘，不主动弹出主窗口"
               >
                 <Switch
                   checked={launch.silentStart}
@@ -393,7 +410,8 @@ export function SettingsPage() {
               title="全局系统热键"
               subtitle="无需切出游戏或 IDE，直接用系统级快捷键开关代理或切模式（默认空置不冲突）"
               right={
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Pill>仅本机</Pill>
                   <Button
                     small
                     disabled={!inTauri() || busy === 'hotkeys'}
@@ -461,8 +479,8 @@ export function SettingsPage() {
           <>
             <SettingGroup
               title="外观主题"
-              subtitle="切换深色或浅色界面（本机偏好优先于跨设备默认主题）"
-              right={<Pill>仅本机覆盖</Pill>}
+              subtitle="切换深色或浅色界面，本机覆盖优先于跨设备默认主题"
+              right={<Pill>本机覆盖</Pill>}
             >
               <div style={{ padding: '14px 16px', borderBottom: '1px solid var(--border)' }}>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
@@ -514,6 +532,7 @@ export function SettingsPage() {
 
               <SettingRow
                 label="跨设备默认主题"
+                badge={<Pill colour="var(--accent)">跨设备同步</Pill>}
                 hint="新设备首次同步后使用的默认外观"
               >
                 <SegmentedControl
@@ -576,7 +595,7 @@ export function SettingsPage() {
               </SettingRow>
               <SettingRow
                 label="异常出口自动避险"
-                hint="自动验证活跃节点实测出口，避开送中 (CN) 或名称伪装节点（CDN/Anycast 节点可选仅避送中）"
+                hint="自动验证活跃节点实测出口，避开送中（CN）或名称伪装节点，CDN / Anycast 节点可选仅避送中"
               >
                 <SegmentedControl
                   small
@@ -597,6 +616,8 @@ export function SettingsPage() {
               right={
                 ruleAssets?.updating || busy === 'updateAssets' ? (
                   <Pill colour="var(--accent)">更新中</Pill>
+                ) : ruleAssets?.lastError ? (
+                  <Pill colour="var(--warn)">上次更新异常</Pill>
                 ) : (ruleAssets?.overrideCount ?? 0) > 0 ? (
                   <Pill colour="var(--ok)">
                     已在线更新 {ruleAssets?.overrideCount}/{ruleAssets?.totalCount}
@@ -620,13 +641,20 @@ export function SettingsPage() {
               <SettingRow
                 label="手动检查更新"
                 hint={
-                  ruleAssets?.lastError
-                    ? `上次异常：${ruleAssets.lastError}`
-                    : ruleAssets?.lastUpdatedAt
-                      ? `上次更新：${formatRelativeTime(ruleAssets.lastUpdatedAt)}${ruleAssets.lastCheckedAt ? ` · 上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}` : ''}`
-                      : ruleAssets?.lastCheckedAt
-                        ? `上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}（已是最新）`
-                        : '尚未在线检查过更新'
+                  ruleAssets?.lastError ? (
+                    <span className="selectable" style={{ color: 'var(--warn)' }}>
+                      上次异常：{ruleAssets.lastError}
+                      {(ruleAssets.overrideCount ?? 0) > 0
+                        ? `（当前已缓存 ${ruleAssets.overrideCount}/${ruleAssets.totalCount} 项，仍正常生效）`
+                        : ''}
+                    </span>
+                  ) : ruleAssets?.lastUpdatedAt ? (
+                    `上次更新：${formatRelativeTime(ruleAssets.lastUpdatedAt)}${ruleAssets.lastCheckedAt ? ` · 上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}` : ''}`
+                  ) : ruleAssets?.lastCheckedAt ? (
+                    `上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}（已是最新）`
+                  ) : (
+                    '尚未在线检查过更新'
+                  )
                 }
               >
                 <Button

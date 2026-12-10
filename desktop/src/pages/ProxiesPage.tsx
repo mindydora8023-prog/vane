@@ -26,11 +26,32 @@ import {
   Waypoints,
   Zap,
 } from 'lucide-react'
-import type { ExitProbeResult, NodeView, Policy, RouteView } from '../api/types'
+import type { ExitProbeResult, NodeView, Policy, ProxyMode, RouteView, TakeoverMethod } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useTickStore, useUIStore } from '../store/stores'
 import { RegionFlag, cleanNodeDisplayName, countryName, resolveCountryCode } from '../components/RegionFlag'
-import { Button, DelayBadge, EmptyState, SearchInput, hasOpenModal } from '../components/primitives'
+import {
+  Button,
+  DelayBadge,
+  EmptyState,
+  Pill,
+  SearchInput,
+  SegmentedControl,
+  StatusDot,
+  Switch,
+  hasOpenModal,
+} from '../components/primitives'
+
+const PROXY_MODES: { value: ProxyMode; label: string }[] = [
+  { value: 'rule', label: '规则' },
+  { value: 'global', label: '全局' },
+  { value: 'direct', label: '直连' },
+]
+
+const TAKEOVER_METHODS: { value: TakeoverMethod; label: string }[] = [
+  { value: 'system-proxy', label: '系统代理' },
+  { value: 'tun', label: 'TUN' },
+]
 
 const POLICY_LABEL: Record<Policy, string> = {
   auto: '自动优选',
@@ -165,8 +186,8 @@ function NodeTooltip({
             <span style={{ color: 'var(--accent)' }}>正在实测 Cloudflare 出口…</span>
           ) : exit.verified && exit.isCN ? (
             <span style={{ color: 'var(--danger)', fontWeight: 550 }}>
-              ⚠ 实测出口位于中国大陆 ({exit.country}
-              {exit.colo ? `·${exit.colo}` : ''})
+              ⚠ 实测出口位于中国大陆（{exit.country}
+              {exit.colo ? `·${exit.colo}` : ''}）
               {exit.ip ? ` · ${exit.ip}` : ''}
             </span>
           ) : exit.isSpoofed ? (
@@ -224,10 +245,12 @@ function NodeTooltip({
 
 export function ProxiesPage() {
   const snapshot = useSnapshotStore((state) => state.snapshot)
+  const connected = useSnapshotStore((state) => state.connected)
   const setTab = useUIStore((state) => state.setTab)
   const focusRouteId = useUIStore((state) => state.focusRouteId)
   const setFocusRouteId = useUIStore((state) => state.setFocusRouteId)
-  const setSelectedRouteId = useUIStore((state) => state.setSelectedRouteId)
+  const openRouteDrawer = useUIStore((state) => state.openRouteDrawer)
+  const [heroBusy, setHeroBusy] = useState(false)
   const expandedProxyGroups = useUIStore((state) => state.expandedProxyGroups)
   const setProxyGroupExpanded = useUIStore((state) => state.setProxyGroupExpanded)
   const setAllProxyGroupsExpanded = useUIStore((state) => state.setAllProxyGroupsExpanded)
@@ -292,6 +315,14 @@ export function ProxiesPage() {
   const proxyRoutes = useMemo<RouteView[]>(
     () => (snapshot?.routes ?? []).filter((route) => route.action === 'proxy'),
     [snapshot?.routes],
+  )
+  const otherRoutes = useMemo<RouteView[]>(
+    () => (snapshot?.routes ?? []).filter((route) => route.action !== 'proxy'),
+    [snapshot?.routes],
+  )
+  const enabledProviderNodes = useMemo(
+    () => (snapshot?.providers ?? []).filter((p) => p.enabled).reduce((sum, p) => sum + p.nodeCount, 0),
+    [snapshot?.providers],
   )
 
   const defaultOpenId = useMemo(
@@ -685,8 +716,116 @@ export function ProxiesPage() {
     new Set(proxyRoutes.flatMap((r) => filterNodes(r).map((n) => n.name))),
   )
 
+  const takeover = snapshot?.takeover
+  const health = snapshot?.health ?? 'untaken'
+  const mode = snapshot?.mode ?? 'rule'
+
+  const toggleTakeover = async (next: boolean) => {
+    if (!takeover || heroBusy) return
+    setHeroBusy(true)
+    try {
+      await api.setTakeover(next, takeover.method)
+      showToast('ok', next ? '已开启流量接管' : '已停止流量接管')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '切换接管失败')
+    } finally {
+      setHeroBusy(false)
+    }
+  }
+
+  const switchMethod = async (next: TakeoverMethod) => {
+    if (!takeover || next === takeover.method || heroBusy) return
+    setHeroBusy(true)
+    try {
+      await api.setTakeover(takeover.enabled, next)
+      showToast('ok', next === 'tun' ? '已切换为 TUN 虚拟网卡' : '已切换为系统代理')
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '切换接管方式失败')
+    } finally {
+      setHeroBusy(false)
+    }
+  }
+
+  const switchMode = async (next: ProxyMode) => {
+    if (next === mode || heroBusy) return
+    setHeroBusy(true)
+    try {
+      await api.setMode(next)
+    } catch (error) {
+      showToast('error', error instanceof Error ? error.message : '切换模式失败')
+    } finally {
+      setHeroBusy(false)
+    }
+  }
+
+  const takeoverEnabled = takeover?.enabled ?? false
+  const heroTitle = !connected
+    ? '核心连接中断'
+    : !takeoverEnabled
+      ? '未接管'
+      : health === 'error'
+        ? '运行异常'
+        : health === 'degraded'
+          ? '状态降级'
+          : takeover?.method === 'tun'
+            ? 'TUN 已接管'
+            : '系统代理已接管'
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* Stash + Surge Calm Hero Control Bar */}
+      <section
+        className="v-surface"
+        style={{
+          padding: '14px 18px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 14,
+          flexWrap: 'wrap',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+          <Switch
+            tone="ok"
+            checked={takeoverEnabled}
+            disabled={!takeover || heroBusy}
+            ariaLabel="切换流量接管"
+            onChange={(next) => void toggleTakeover(next)}
+          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            {!connected || health === 'error' || health === 'degraded' ? (
+              <StatusDot health={connected ? health : 'error'} size={8} />
+            ) : null}
+            <span className="v-text-cap" style={{ fontSize: 14, fontWeight: 650, color: 'var(--text)' }}>
+              {heroTitle}
+            </span>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <SegmentedControl
+            value={mode}
+            options={PROXY_MODES}
+            disabled={heroBusy}
+            onChange={(next) => void switchMode(next)}
+          />
+          <SegmentedControl
+            value={takeover?.method ?? 'system-proxy'}
+            options={TAKEOVER_METHODS}
+            disabled={!takeover || heroBusy}
+            onChange={(next) => void switchMethod(next)}
+          />
+          <Button
+            onClick={() => openRouteDrawer('__all__')}
+            title="管理路由规则、内置服务与匹配优先级"
+          >
+            <Waypoints size={13} />
+            规则与优先级
+          </Button>
+        </div>
+      </section>
+
       {/* Single Clean Global Top Bar (Option C: Search + Speed Test + ⋯ More) */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: '1 1 260px', minWidth: 0 }}>
@@ -695,7 +834,7 @@ export function ProxiesPage() {
             surface
             value={filter}
             onChange={setFilter}
-            placeholder="搜索节点或策略组 (/)"
+            placeholder="筛选当前页节点或策略组"
             style={{ width: 248 }}
           />
           {hasActiveFilters ? (
@@ -882,17 +1021,36 @@ export function ProxiesPage() {
                     >
                       <span className="v-text-cap">{POLICY_LABEL[route.policy]}</span>
                     </span>
-                    <span
-                      className="tnum v-text-cap"
-                      style={{
-                        fontSize: 11.5,
-                        lineHeight: 1.2,
-                        color: 'var(--text-faint)',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {isSearching ? `${filtered.length}/${route.nodes.length}` : `${route.nodes.length} 节点`}
-                    </span>
+                    {(() => {
+                      const poolTotal = route.poolNodes.length
+                      const hasGroupNarrowing = poolTotal > route.nodes.length
+                      const hasHiddenUpstream = !hasGroupNarrowing && enabledProviderNodes > route.nodes.length && route.nodes.length > 0
+                      const countText = isSearching
+                        ? `${filtered.length} / ${route.nodes.length} 节点`
+                        : hasGroupNarrowing
+                          ? `${route.nodes.length} / ${poolTotal} 节点`
+                          : `${route.nodes.length} 节点`
+                      const countTitle = hasGroupNarrowing
+                        ? `该策略组已筛选保留 ${route.nodes.length} / ${poolTotal} 个候选节点`
+                        : hasHiddenUpstream
+                          ? `当前可用 ${route.nodes.length} 个节点（订阅共 ${enabledProviderNodes} 项，已自动排除订阅信息条或无效条目）`
+                          : undefined
+                      return (
+                        <span
+                          className="tnum v-text-cap"
+                          title={countTitle}
+                          style={{
+                            fontSize: 11.5,
+                            lineHeight: 1.2,
+                            color: 'var(--text-faint)',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {countText}
+                          {!isSearching && hasHiddenUpstream ? ` · 共 ${enabledProviderNodes} 项` : ''}
+                        </span>
+                      )
+                    })()}
                   </div>
 
                   <div
@@ -1017,9 +1175,9 @@ export function ProxiesPage() {
                                   {cleanName}
                                 </span>
                                 {switching ? (
-                                  <RefreshCw size={12} className="v-spin" style={{ color: 'var(--ok)', flex: 'none' }} />
+                                  <RefreshCw size={12} className="v-spin" style={{ color: 'var(--accent)', flex: 'none' }} />
                                 ) : selected ? (
-                                  <Check size={13} strokeWidth={2.5} style={{ color: 'var(--ok)', flex: 'none' }} />
+                                  <Check size={13} strokeWidth={2.5} style={{ color: 'var(--accent)', flex: 'none' }} />
                                 ) : null}
                               </div>
 
@@ -1081,6 +1239,82 @@ export function ProxiesPage() {
         </div>
       )}
 
+      {/* Calm grouped static routes (Direct / Reject) opening directly into the slide-over rules drawer */}
+      {otherRoutes.length > 0 ? (
+        <section className="v-surface" style={{ overflow: 'hidden' }}>
+          <div
+            style={{
+              padding: '10px 18px',
+              borderBottom: '1px solid var(--border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+            }}
+          >
+            <span className="v-text-cap" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)' }}>
+              直连与拦截分流 · {otherRoutes.length} 组
+            </span>
+            <span className="v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+              点击编辑服务与自定义规则
+            </span>
+          </div>
+          {otherRoutes.map((route, idx) => {
+            const isReject = route.action === 'reject'
+            const actionLabel = isReject ? '拦截' : '直连'
+            const duplicateName = route.name.trim() === actionLabel
+            return (
+              <div
+                key={route.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => openRouteDrawer(route.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    openRouteDrawer(route.id)
+                  }
+                }}
+                style={{
+                  padding: '11px 18px',
+                  borderTop: idx === 0 ? 'none' : '1px solid var(--border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  cursor: 'pointer',
+                }}
+                className="v-row-interactive"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  <span
+                    aria-hidden
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: '50%',
+                      background: isReject ? 'var(--danger)' : 'var(--ok)',
+                      flex: 'none',
+                    }}
+                  />
+                  <span className="v-text-cap" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>
+                    {route.name}
+                  </span>
+                  {!duplicateName ? (
+                    <Pill colour={isReject ? 'var(--danger)' : 'var(--ok)'}>
+                      {actionLabel}
+                    </Pill>
+                  ) : null}
+                  <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                    {route.ruleCount} 条规则 · {route.services.length} 项内置服务
+                  </span>
+                </div>
+                <ChevronRight size={14} style={{ color: 'var(--text-faint)', flex: 'none' }} />
+              </div>
+            )
+          })}
+        </section>
+      ) : null}
+
       {/* Global "⋯ 更多" Filter / Sort / Batch Popover */}
       {moreOpen ? (
         <div
@@ -1127,7 +1361,7 @@ export function ProxiesPage() {
           </button>
           <button type="button" className="v-context-item" onClick={() => setOnlyNonCn(!onlyNonCn)}>
             <Filter size={13} style={{ color: onlyNonCn ? 'var(--ok)' : 'var(--text-muted)' }} />
-            <span style={{ flex: 1 }}>仅看非送中 (CN)</span>
+            <span style={{ flex: 1 }}>仅看非送中（CN）</span>
             {onlyNonCn ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
           </button>
 
@@ -1298,8 +1532,7 @@ export function ProxiesPage() {
             onClick={() => {
               const id = groupMenu.route.id
               setGroupMenu(null)
-              setSelectedRouteId(id)
-              setTab('routes')
+              openRouteDrawer(id)
             }}
           >
             <ExternalLink size={13} style={{ color: 'var(--text-muted)' }} />

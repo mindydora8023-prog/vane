@@ -203,6 +203,8 @@ type ProviderView struct {
 	// URL is the subscription address. It is shown so the user can tell two
 	// subscriptions apart; the token inside it is theirs either way.
 	URL string `json:"url,omitempty"`
+	// Links holds the inline node URIs when Kind is "inline".
+	Links []string `json:"links,omitempty"`
 	// NodeCount is how many nodes the last download held.
 	NodeCount int `json:"nodeCount"`
 	// Usage is the subscription's quota, when the server reported one.
@@ -401,6 +403,10 @@ type DevNetView struct {
 	LanBypassCount int `json:"lanBypassCount"`
 	// RuleCount is how many DIRECT rules the overlay contributes.
 	RuleCount int `json:"ruleCount"`
+	// Bypass lists the LAN/overlay entries excluded from proxying.
+	Bypass []string `json:"bypass,omitempty"`
+	// Rules lists the DIRECT rule lines contributed by the overlay.
+	Rules []string `json:"rules,omitempty"`
 }
 
 // TailnetSummary is the built-in Tailscale client as the snapshot carries it.
@@ -694,10 +700,12 @@ type ProviderRequest struct {
 
 // ProviderPatch changes one provider.
 type ProviderPatch struct {
-	Name        *string `json:"name,omitempty"`
-	Enabled     *bool   `json:"enabled,omitempty"`
-	UpdateHours *int    `json:"updateHours,omitempty"`
-	DialerProxy *string `json:"dialerProxy,omitempty"`
+	Name        *string   `json:"name,omitempty"`
+	URL         *string   `json:"url,omitempty"`
+	Links       *[]string `json:"links,omitempty"`
+	Enabled     *bool     `json:"enabled,omitempty"`
+	UpdateHours *int      `json:"updateHours,omitempty"`
+	DialerProxy *string   `json:"dialerProxy,omitempty"`
 }
 
 // ProviderImportRequest imports a local file as a file provider.

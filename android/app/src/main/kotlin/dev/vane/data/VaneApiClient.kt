@@ -70,8 +70,17 @@ class VaneApiClient(endpoint: String, private val token: String) {
         return get("/v1/logs$query").optJSONArray("items").objects { LogLine.from(it) }
     }
 
+    fun clearLogs() {
+        delete("/v1/logs")
+    }
+
     fun testAddress(host: String): RuleTest? =
         RuleTest.from(post("/v1/rules/test", JSONObject().put("host", host)))
+
+    fun queryDns(name: String, type: String = "A"): DNSQueryResult? {
+        val qs = "?name=${enc(name)}&type=${enc(type)}"
+        return DNSQueryResult.from(get("/v1/dns/query$qs"))
+    }
 
     // --- takeover and mode -----------------------------------------------------
 
@@ -125,7 +134,7 @@ class VaneApiClient(endpoint: String, private val token: String) {
     }
 
     fun patchProvider(id: String, body: JSONObject) {
-        patch("/v1/providers/${enc(id)}", body)
+        patch("/v1/providers/${enc(id)}", body, slowHttp)
     }
 
     fun setProviderEnabled(id: String, enabled: Boolean) {
@@ -490,13 +499,13 @@ class VaneApiClient(endpoint: String, private val token: String) {
         return execute(request, client)
     }
 
-    private fun patch(path: String, body: JSONObject): JSONObject {
+    private fun patch(path: String, body: JSONObject, client: OkHttpClient = http): JSONObject {
         val request = Request.Builder()
             .url(base + path)
             .header("Authorization", "Bearer $token")
             .patch(body.toString().toRequestBody(jsonType))
             .build()
-        return execute(request)
+        return execute(request, client)
     }
 
     private fun delete(path: String): JSONObject = delete(path, http)

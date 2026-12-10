@@ -97,6 +97,7 @@ data class Provider(
     val kind: String,
     val enabled: Boolean,
     val url: String,
+    val links: List<String> = emptyList(),
     val nodeCount: Int,
     val used: Long,
     val total: Long,
@@ -120,6 +121,7 @@ data class Provider(
                 kind = json.optString("kind"),
                 enabled = json.optBoolean("enabled", true),
                 url = json.optString("url", ""),
+                links = json.optJSONArray("links").stringList(),
                 nodeCount = json.optInt("nodeCount", 0),
                 used = usage?.optLong("used", 0) ?: 0,
                 total = usage?.optLong("total", 0) ?: 0,
@@ -575,9 +577,11 @@ data class DevNet(
     val peerCount: Int,
     val lanBypassCount: Int,
     val ruleCount: Int,
+    val bypass: List<String> = emptyList(),
+    val rules: List<String> = emptyList(),
 ) {
     companion object {
-        val empty = DevNet(false, false, "", 0, 0, 0)
+        val empty = DevNet(false, false, "", 0, 0, 0, emptyList(), emptyList())
 
         fun from(json: JSONObject?): DevNet {
             if (json == null) return empty
@@ -588,6 +592,8 @@ data class DevNet(
                 peerCount = json.optInt("peerCount", 0),
                 lanBypassCount = json.optInt("lanBypassCount", 0),
                 ruleCount = json.optInt("ruleCount", 0),
+                bypass = json.optJSONArray("bypass").stringList(),
+                rules = json.optJSONArray("rules").stringList(),
             )
         }
     }
@@ -950,6 +956,45 @@ data class RuleTest(
                 note = json.optString("note", ""),
                 groupId = json.optString("groupId", ""),
                 matchedSource = matched?.optString("source", "") ?: "",
+            )
+        }
+    }
+}
+
+/** One DNS record returned by GET /v1/dns/query. */
+data class DNSQueryRecord(
+    val name: String = "",
+    val type: Int = 0,
+    val ttl: Int = 0,
+    val data: String = "",
+) {
+    companion object {
+        fun from(json: JSONObject): DNSQueryRecord = DNSQueryRecord(
+            name = json.optString("name", ""),
+            type = json.optInt("type", 0),
+            ttl = json.optInt("ttl", 0),
+            data = json.optString("data", ""),
+        )
+    }
+}
+
+/** Response of GET /v1/dns/query. */
+data class DNSQueryResult(
+    val name: String = "",
+    val type: String = "A",
+    val status: Int = 0,
+    val answers: List<DNSQueryRecord> = emptyList(),
+    val isFakeIp: Boolean = false,
+) {
+    companion object {
+        fun from(json: JSONObject?): DNSQueryResult? {
+            if (json == null) return null
+            return DNSQueryResult(
+                name = json.optString("name", ""),
+                type = json.optString("type", "A"),
+                status = json.optInt("status", 0),
+                answers = json.optJSONArray("answers").objects { DNSQueryRecord.from(it) },
+                isFakeIp = json.optBoolean("isFakeIp", false),
             )
         }
     }

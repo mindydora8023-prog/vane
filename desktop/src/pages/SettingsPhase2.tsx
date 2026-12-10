@@ -18,6 +18,7 @@ export function Phase2Cards() {
 
   const [refreshing, setRefreshing] = useState(false)
   const [exempting, setExempting] = useState(false)
+  const [showServiceCmds, setShowServiceCmds] = useState(false)
 
   const refresh = async () => {
     setRefreshing(true)
@@ -43,16 +44,17 @@ export function Phase2Cards() {
     }
   }
 
-  const copyInstallCmd = async () => {
+  const copyServiceCmd = async (cmd: string, label: string) => {
     try {
-      await navigator.clipboard.writeText('vane-service.exe -install')
-      showToast('ok', '已复制服务安装命令')
+      await navigator.clipboard.writeText(cmd)
+      showToast('ok', `已复制${label}`)
     } catch {
       showToast('error', '复制失败')
     }
   }
 
   const uwpPct = quotaPercent(uwp?.exempted ?? 0, uwp?.total ?? 0)
+  const uwpAllExempted = (uwp?.total ?? 0) > 0 && (uwp?.exempted ?? 0) >= (uwp?.total ?? 0)
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -78,31 +80,47 @@ export function Phase2Cards() {
                 {service.error}
               </span>
             ) : service?.pipeReady ? (
-              'TUN 模式当前由该系统服务托管运行，可安全进行全局流量接管与严格出口锁定。'
+              'TUN 模式当前由该系统服务托管运行，可安全进行全局流量接管与严格出口锁定'
             ) : (
-              '启用 TUN 模式需要管理员权限；使用管理员终端执行安装命令后即可免 UAC 随时切换。'
+              '启用 TUN 模式需要管理员权限，使用管理员终端执行安装命令后即可免 UAC 随时切换'
             )
           }
         >
-          <span style={{ fontSize: 12, color: service?.pipeReady ? 'var(--ok)' : 'var(--text-muted)' }}>
-            {service?.pipeReady ? '运行正常' : service?.installed ? '等待启动' : '尚未安装'}
-          </span>
+          {service?.pipeReady ? (
+            <Button small variant="ghost" onClick={() => setShowServiceCmds((v) => !v)}>
+              {showServiceCmds ? '收起维护命令' : '维护命令'}
+            </Button>
+          ) : (
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              {service?.installed ? '等待启动' : '尚未安装'}
+            </span>
+          )}
         </SettingRow>
 
-        <SettingRow
-          label="安装命令"
-          hint={
-            <span className="mono selectable" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <Terminal size={11} />
-              vane-service.exe -install
-            </span>
-          }
-        >
-          <Button small onClick={() => void copyInstallCmd()}>
-            <Copy size={12} />
-            复制命令
-          </Button>
-        </SettingRow>
+        {!service?.pipeReady || showServiceCmds ? (
+          <SettingRow
+            label={service?.pipeReady ? '卸载命令' : '安装命令'}
+            hint={
+              <span className="mono selectable" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Terminal size={11} />
+                {service?.pipeReady ? 'vane-service.exe -uninstall' : 'vane-service.exe -install'}
+              </span>
+            }
+          >
+            <Button
+              small
+              onClick={() =>
+                void copyServiceCmd(
+                  service?.pipeReady ? 'vane-service.exe -uninstall' : 'vane-service.exe -install',
+                  service?.pipeReady ? '服务卸载命令' : '服务安装命令',
+                )
+              }
+            >
+              <Copy size={12} />
+              复制命令
+            </Button>
+          </SettingRow>
+        ) : null}
       </SettingGroup>
 
       <SettingGroup
@@ -152,17 +170,19 @@ export function Phase2Cards() {
             small
             variant="primary"
             loading={exempting}
-            disabled={noSystemProxy || !uwp?.supported || (uwp?.exempted ?? 0) >= (uwp?.total ?? 0)}
+            disabled={noSystemProxy || !uwp?.supported || uwpAllExempted}
             title={
               noSystemProxy
                 ? '安全调试模式下禁止修改整机级安全设置'
                 : !uwp?.supported
                   ? '当前系统不支持 UWP 应用容器'
-                  : undefined
+                  : uwpAllExempted
+                    ? '当前所有已安装的 UWP 应用容器均已豁免'
+                    : undefined
             }
             onClick={() => void exempt()}
           >
-            豁免全部容器
+            {uwpAllExempted ? '已全部豁免' : '豁免全部容器'}
           </Button>
         }
       >

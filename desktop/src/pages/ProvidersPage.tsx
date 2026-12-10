@@ -12,12 +12,13 @@ import {
   FileUp,
   Layers,
   MoreHorizontal,
+  Pencil,
   Plus,
   RefreshCw,
   Route,
   Trash2,
 } from 'lucide-react'
-import type { ProviderView } from '../api/types'
+import type { ProviderPatch, ProviderView } from '../api/types'
 import { api } from '../api/client'
 import { useSnapshotStore, useUIStore } from '../store/stores'
 import {
@@ -30,7 +31,6 @@ import {
   Pill,
   Select,
   Switch,
-  formatBytes,
   formatExpiry,
   quotaPercent,
 } from '../components/primitives'
@@ -77,6 +77,29 @@ function formatMaskedHost(rawUrl: string): string {
   return rawUrl.replace(/^[a-z]+:\/\//i, '').replace(/[/?#].*$/, '') || rawUrl
 }
 
+/** Format used/total/remaining quota bytes in a unified unit with consistent decimal precision. */
+function formatQuotaTriple(used: number, total: number): { usedText: string; totalText: string; remText: string } {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let unit = 0
+  let scale = 1
+  while (total / scale >= 1024 && unit < units.length - 1) {
+    scale *= 1024
+    unit += 1
+  }
+  const suffix = units[unit]!
+  const usedVal = Math.max(0, used) / scale
+  const totalVal = Math.max(0, total) / scale
+  const remVal = Math.max(0, totalVal - usedVal)
+  const useDecimal = Math.abs(usedVal - Math.round(usedVal)) >= 0.05 || Math.abs(totalVal - Math.round(totalVal)) >= 0.05
+  const fmt = (v: number, forceInt = false) =>
+    forceInt && Math.abs(v - Math.round(v)) < 0.05 ? `${Math.round(v)}` : useDecimal ? v.toFixed(1) : `${Math.round(v)}`
+  return {
+    usedText: `${fmt(usedVal)} ${suffix}`,
+    totalText: `${fmt(totalVal, true)} ${suffix}`,
+    remText: `${fmt(remVal)} ${suffix}`,
+  }
+}
+
 function QuotaBar({ used, total }: { used: number; total: number }) {
   if (total <= 0) {
     return (
@@ -95,11 +118,8 @@ function QuotaBar({ used, total }: { used: number; total: number }) {
   }
   const percent = quotaPercent(used, total)
   const barColour =
-    percent >= 90
-      ? 'var(--danger)'
-      : percent >= 75
-        ? 'var(--warn)'
-        : 'linear-gradient(90deg, var(--accent), var(--ok))'
+    percent >= 90 ? 'var(--danger)' : percent >= 75 ? 'var(--warn)' : 'var(--ok)'
+  const { usedText, totalText, remText } = formatQuotaTriple(used, total)
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
@@ -108,10 +128,10 @@ function QuotaBar({ used, total }: { used: number; total: number }) {
       </div>
       <div className="tnum" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-muted)' }}>
         <span className="v-text-cap">
-          已用 {formatBytes(used)} / {formatBytes(total)}（{percent}%）
+          已用 {usedText} / {totalText} · {percent}%
         </span>
         <span className="v-text-cap" style={{ color: 'var(--text-faint)' }}>
-          剩余 {formatBytes(Math.max(0, total - used))}
+          剩余 {remText}
         </span>
       </div>
     </div>
@@ -131,6 +151,7 @@ export function ProvidersPage() {
   const [adding, setAdding] = useState(false)
   const [refreshingAll, setRefreshingAll] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
+  const [editingProvider, setEditingProvider] = useState<ProviderView | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<ProviderView | null>(null)
   const [confirmImported, setConfirmImported] = useState<ProviderView | null>(null)
   const routes = useSnapshotStore((state) => state.snapshot?.routes ?? [])
@@ -348,6 +369,7 @@ export function ProvidersPage() {
               proxyRoutes={proxyRoutes}
               busy={refreshingAll || busy === provider.id}
               onAct={act}
+              onRequestEdit={() => setEditingProvider(provider)}
               onRequestDelete={() => setConfirmDelete(provider)}
               onRequestImported={() => setConfirmImported(provider)}
             />
@@ -511,6 +533,18 @@ export function ProvidersPage() {
         </div>
       </Modal>
 
+      {/* Edit Subscription / Inline / File Provider Modal */}
+      <EditProviderModal
+        provider={editingProvider}
+        proxyRoutes={proxyRoutes}
+        onClose={() => setEditingProvider(null)}
+        onSaved={(message) => {
+          setEditingProvider(null)
+          showToast('ok', message)
+        }}
+        onError={(message) => showToast('error', message)}
+      />
+
       {/* Confirm Imported Routing Modal */}
       <ConfirmDialog
         open={Boolean(confirmImported)}
@@ -560,6 +594,7 @@ function ProviderCard({
   proxyRoutes,
   busy,
   onAct,
+  onRequestEdit,
   onRequestDelete,
   onRequestImported,
 }: {
@@ -567,6 +602,7 @@ function ProviderCard({
   proxyRoutes: { id: string; name: string }[]
   busy: boolean
   onAct: (id: string, action: () => Promise<unknown>, ok: string) => Promise<void>
+  onRequestEdit: () => void
   onRequestDelete: () => void
   onRequestImported: () => void
 }) {
@@ -624,11 +660,9 @@ function ProviderCard({
     const rect = menuBtnRef.current?.getBoundingClientRect()
     if (!rect) return
     const left = Math.min(window.innerWidth - 176, Math.max(10, rect.right - 168))
-    const top = rect.bottom + 6 + 130 > window.innerHeight ? Math.max(10, rect.top - 126) : rect.bottom + 6
+    const top = rect.bottom + 6 + 170 > window.innerHeight ? Math.max(10, rect.top - 166) : rect.bottom + 6
     setMenuPos({ top, left })
   }
-
-  const hasSecondaryItems = Boolean(provider.url || provider.hasImportedRouting)
 
   return (
     <div
@@ -845,6 +879,18 @@ function ProviderCard({
           className="v-popover-menu"
           style={{ top: menuPos.top, left: menuPos.left, minWidth: 164 }}
         >
+          <button
+            type="button"
+            role="menuitem"
+            className="v-context-item"
+            onClick={() => {
+              setMenuPos(null)
+              onRequestEdit()
+            }}
+          >
+            <Pencil size={13} />
+            编辑订阅源
+          </button>
           {provider.url ? (
             <button
               type="button"
@@ -873,7 +919,7 @@ function ProviderCard({
               使用自带路由
             </button>
           ) : null}
-          {hasSecondaryItems ? <div style={{ height: 1, background: 'var(--border)', margin: '4px 6px' }} /> : null}
+          <div style={{ height: 1, background: 'var(--border)', margin: '4px 6px' }} />
           <button
             type="button"
             role="menuitem"
@@ -890,5 +936,283 @@ function ProviderCard({
         </div>
       ) : null}
     </div>
+  )
+}
+
+function EditProviderModal({
+  provider,
+  proxyRoutes,
+  onClose,
+  onSaved,
+  onError,
+}: {
+  provider: ProviderView | null
+  proxyRoutes: { id: string; name: string }[]
+  onClose: () => void
+  onSaved: (message: string) => void
+  onError: (message: string) => void
+}) {
+  const [name, setName] = useState('')
+  const [url, setUrl] = useState('')
+  const [linksText, setLinksText] = useState('')
+  const [dialerProxy, setDialerProxy] = useState('')
+  const [autoUpdate, setAutoUpdate] = useState(true)
+  const [updateHours, setUpdateHours] = useState(24)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (!provider) return
+    setName(provider.name)
+    setUrl(provider.url ?? '')
+    setLinksText((provider.links ?? []).join('\n'))
+    setDialerProxy(provider.dialerProxy ?? '')
+    setAutoUpdate(provider.updateHours > 0)
+    setUpdateHours(provider.updateHours > 0 ? provider.updateHours : 24)
+    setSaving(false)
+  }, [provider])
+
+  const isSubscription = provider?.kind === 'subscription'
+  const isInline = provider?.kind === 'inline'
+
+  const parsedLinks = useMemo(
+    () =>
+      linksText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+    [linksText],
+  )
+
+  const updateHourOptions = useMemo(() => {
+    if (
+      updateHours <= 0 ||
+      AUTO_UPDATE_PRESETS.includes(updateHours as (typeof AUTO_UPDATE_PRESETS)[number])
+    ) {
+      return [...AUTO_UPDATE_PRESETS]
+    }
+    return [...AUTO_UPDATE_PRESETS, updateHours].sort((a, b) => a - b)
+  }, [updateHours])
+
+  const urlChanged = Boolean(isSubscription && provider && url.trim() !== (provider.url ?? ''))
+  const valid = Boolean(
+    provider &&
+      name.trim() &&
+      (!isSubscription || url.trim()) &&
+      (!isInline || parsedLinks.length > 0),
+  )
+
+  const dirty = useMemo(() => {
+    if (!provider) return false
+    if (name.trim() !== provider.name) return true
+    if (dialerProxy !== (provider.dialerProxy ?? '')) return true
+    if (isSubscription) {
+      if (url.trim() !== (provider.url ?? '')) return true
+      const nextHours = autoUpdate ? updateHours : 0
+      if (nextHours !== provider.updateHours) return true
+    }
+    if (isInline) {
+      const prev = (provider.links ?? []).join('\n')
+      if (parsedLinks.join('\n') !== prev) return true
+    }
+    return false
+  }, [provider, name, dialerProxy, isSubscription, isInline, url, autoUpdate, updateHours, parsedLinks])
+
+  const pasteInto = async (target: 'url' | 'links') => {
+    try {
+      const text = await navigator.clipboard.readText()
+      if (!text.trim()) {
+        onError('剪贴板为空')
+        return
+      }
+      if (target === 'url') setUrl(text.trim())
+      else setLinksText(text.trim())
+    } catch {
+      onError('无法读取剪贴板，请手动按 Ctrl+V 粘贴')
+    }
+  }
+
+  const save = async () => {
+    if (!provider || !valid || !dirty) return
+    setSaving(true)
+    try {
+      const patch: ProviderPatch = {
+        name: name.trim(),
+        dialerProxy,
+      }
+      if (isSubscription) {
+        patch.url = url.trim()
+        patch.updateHours = autoUpdate ? updateHours : 0
+      } else if (isInline) {
+        patch.links = parsedLinks
+      }
+      await api.patchProvider(provider.id, patch)
+      onSaved(urlChanged ? '已更新订阅源并重新拉取节点' : '已保存订阅源设置')
+    } catch (error) {
+      onError(error instanceof Error ? error.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal
+      open={Boolean(provider)}
+      onClose={() => {
+        if (!saving) onClose()
+      }}
+      title="编辑订阅源"
+      subtitle={
+        isSubscription
+          ? '修改名称、订阅链接、自动更新或前置中转设置'
+          : isInline
+            ? '修改名称、节点分享链接或前置中转设置'
+            : '修改本地节点源的名称或前置中转设置'
+      }
+      width={540}
+      footer={
+        <>
+          <Button variant="ghost" disabled={saving} onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={!valid || !dirty}
+            onClick={() => void save()}
+          >
+            {urlChanged ? '保存并拉取' : '保存更改'}
+          </Button>
+        </>
+      }
+    >
+      {provider ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {proxyRoutes.length > 0 ? (
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.15fr', gap: 10 }}>
+              <Field label="备注名称">
+                <input
+                  className="v-input"
+                  placeholder="主力机场 / 自建节点"
+                  value={name}
+                  autoFocus
+                  onChange={(event) => setName(event.target.value)}
+                />
+              </Field>
+              <Field label="前置中转" hint="作为落地机时经由组拨号">
+                <Select
+                  value={dialerProxy}
+                  onChange={(event) => setDialerProxy(event.target.value)}
+                  style={{ width: '100%' }}
+                >
+                  <option value="">直连出站（无中转）</option>
+                  {proxyRoutes.map((route) => (
+                    <option key={route.id} value={`group:${route.id}`}>
+                      经「{route.name}」组中转
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
+          ) : (
+            <Field label="备注名称">
+              <input
+                className="v-input"
+                placeholder="例如：主力机场 / 自建节点"
+                value={name}
+                autoFocus
+                onChange={(event) => setName(event.target.value)}
+              />
+            </Field>
+          )}
+
+          {isSubscription ? (
+            <>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-muted)' }}>订阅链接</span>
+                  <Button small variant="ghost" onClick={() => void pasteInto('url')}>
+                    <ClipboardPaste size={12} />
+                    粘贴
+                  </Button>
+                </div>
+                <input
+                  className="v-input mono selectable"
+                  placeholder="https://example.com/api/v1/client/subscribe?token=…"
+                  spellCheck={false}
+                  value={url}
+                  onChange={(event) => setUrl(event.target.value)}
+                />
+                {urlChanged ? (
+                  <span style={{ fontSize: 11.5, color: 'var(--accent)' }}>
+                    修改链接后保存将自动重新拉取节点，拉取失败会保留原订阅不变
+                  </span>
+                ) : null}
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'color-mix(in srgb, var(--bg) 60%, var(--surface))',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Switch
+                    checked={autoUpdate}
+                    ariaLabel="自动更新订阅"
+                    onChange={(next) => setAutoUpdate(next)}
+                  />
+                  <span style={{ fontSize: 12.5, fontWeight: 500 }}>自动更新订阅</span>
+                </div>
+                {autoUpdate ? (
+                  <Select
+                    small
+                    aria-label="自动更新间隔"
+                    value={updateHours}
+                    onChange={(event) => setUpdateHours(Number(event.target.value) || 24)}
+                  >
+                    {updateHourOptions.map((h) => (
+                      <option key={h} value={h}>
+                        每 {h} 小时
+                      </option>
+                    ))}
+                  </Select>
+                ) : (
+                  <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>仅手动刷新</span>
+                )}
+              </div>
+            </>
+          ) : null}
+
+          {isInline ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <Pill colour={parsedLinks.length > 0 ? 'var(--accent)' : undefined}>
+                  {parsedLinks.length > 0 ? `共 ${parsedLinks.length} 条节点链接` : '请至少保留一条节点链接'}
+                </Pill>
+                <Button small variant="ghost" onClick={() => void pasteInto('links')}>
+                  <ClipboardPaste size={12} />
+                  粘贴
+                </Button>
+              </div>
+              <textarea
+                value={linksText}
+                onChange={(event) => setLinksText(event.target.value)}
+                placeholder={'vmess:// / vless:// / trojan:// / ss://（每行一条）'}
+                rows={6}
+                spellCheck={false}
+                className="v-input mono selectable"
+                style={{ resize: 'vertical', lineHeight: 1.5 }}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </Modal>
   )
 }

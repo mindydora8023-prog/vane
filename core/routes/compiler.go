@@ -490,14 +490,19 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		// accept-routes and exit-node are off, because this phone is a node and not a
 		// subnet router, and taking the tailnet's default route would send the public
 		// internet through it - the opposite of what this switch is for.
-		cfg.Proxies = append(cfg.Proxies, map[string]any{
+		tsProxy := map[string]any{
 			"name":      tailnet.ProxyName(),
 			"type":      "tailscale",
 			"hostname":  tailnet.Hostname,
-			"auth-key":  tailnet.AuthKey,
 			"state-dir": tailnet.StateDir,
 			"udp":       true,
-		})
+		}
+		// Only pass auth-key before the node has persisted its tsnet state; passing it
+		// on subsequent reloads makes tsnet log "Authkey is set; Ignoring authkey" every time.
+		if !hasTailscaleState(tailnet.StateDir) {
+			tsProxy["auth-key"] = tailnet.AuthKey
+		}
+		cfg.Proxies = append(cfg.Proxies, tsProxy)
 	}
 
 
@@ -631,6 +636,20 @@ func Compile(in CompileInput) (*CompileResult, error) {
 		if err := buildVaneRouting(in, &cfg, res, tailnetRulesFor(tailnet), rp); err != nil {
 			return nil, err
 		}
+	}
+
+	// On Android TUN, port 53 is already intercepted by dns-hijack before rules run.
+	// Any remaining traffic targeting the virtual TUN DNS addresses (notably Android
+	// Private DNS / DoT probes on TCP 853 to fdfe:dcba:9876::2) would otherwise match
+	// geoip-private -> DIRECT and fail with "dns resolve failed: ip version error" when
+	// IPv6 is disabled. Rejecting those probes immediately lets Android fall back cleanly.
+	if in.TUNFileDescriptor > 0 {
+		tunDNSReject := []string{
+			"IP-CIDR,172.19.0.2/32,REJECT,no-resolve",
+			"IP-CIDR6,fdfe:dcba:9876::2/128,REJECT,no-resolve",
+		}
+		cfg.Rules = append(tunDNSReject, cfg.Rules...)
+		res.RuleCount = len(cfg.Rules)
 	}
 
 	body, err := yaml.Marshal(cfg)
@@ -1560,6 +1579,15 @@ func regionMatches(regions []string, node string) bool {
 		}
 	}
 	return false
+}
+
+// hasTailscaleState reports whether tsnet already persisted node credentials in stateDir.
+func hasTailscaleState(stateDir string) bool {
+	if strings.TrimSpace(stateDir) == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(stateDir, "tailscaled.state"))
+	return err == nil && !info.IsDir() && info.Size() > 0
 }
 
 // logLevel clamps the stored level to what mihomo accepts.

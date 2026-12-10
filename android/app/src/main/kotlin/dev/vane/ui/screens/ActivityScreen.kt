@@ -23,12 +23,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,14 +42,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.vane.data.Connection
 import dev.vane.data.ConnectionHistoryItem
+import dev.vane.data.DNSQueryResult
 import dev.vane.data.LogLine
+import dev.vane.data.RuleTest
+import dev.vane.data.VaneTickState
 import dev.vane.state.VaneUiState
+import dev.vane.ui.theme.FoldLayoutMode
+import dev.vane.ui.theme.LocalBottomInset
 import dev.vane.ui.theme.LocalVaneColors
+import dev.vane.ui.theme.Sparkline
+import androidx.compose.runtime.LaunchedEffect
+import dev.vane.ui.theme.VaneAppIcon
 import dev.vane.ui.theme.VaneBadge
 import dev.vane.ui.theme.VaneBody
 import dev.vane.ui.theme.VaneButton
@@ -63,12 +75,16 @@ import dev.vane.ui.theme.VaneRule
 import dev.vane.ui.theme.VaneSearchBar
 import dev.vane.ui.theme.VaneSegmentedControl
 import dev.vane.ui.theme.VaneSubtitle
+import dev.vane.ui.theme.VaneTextField
 import dev.vane.ui.theme.VaneTnumCaption
+import dev.vane.ui.theme.VaneTnumLabel
 import dev.vane.ui.theme.formatBytes
 import dev.vane.ui.theme.formatDurationMs
+import dev.vane.ui.theme.formatRate
 import dev.vane.ui.theme.formatRelativeTime
 import dev.vane.ui.theme.formatTimeOfDay
 import dev.vane.ui.theme.middleTruncate
+import kotlinx.coroutines.flow.StateFlow
 
 private sealed interface InspectTarget {
     val host: String
@@ -126,6 +142,8 @@ private data class HistoryInspect(val h: ConnectionHistoryItem) : InspectTarget 
 
 private data class AppTrafficSummary(
     val process: String,
+    val displayName: String,
+    val isUnknown: Boolean,
     val count: Int,
     val down: Long,
     val up: Long,
@@ -143,13 +161,14 @@ private fun suggestDomainSuffix(host: String): String? {
 
 private val CHAIN_HASH_RE = Regex("\\s*·\\s*[0-9a-f]{4,8}\\b", RegexOption.IGNORE_CASE)
 
-private fun cleanChainDisplay(chain: String): String {
+private fun cleanChainDisplay(chain: String, routeNames: Map<String, String> = emptyMap()): String {
     if (chain.isBlank()) return ""
     val cleaned = CHAIN_HASH_RE.replace(chain, "")
     val parts = cleaned.split("→").map { it.trim() }.filter { it.isNotEmpty() }
     val filtered = parts.filterNot { it.startsWith("vane-") && (it.endsWith("-auto") || it.endsWith("-fallback")) }
     val result = (if (filtered.isNotEmpty()) filtered else parts).map { seg ->
-        seg.removePrefix("vane-")
+        val raw = seg.removePrefix("vane-")
+        routeNames[raw] ?: raw
     }
     return result.distinct().joinToString(" → ")
 }
@@ -158,11 +177,19 @@ private fun cleanChainDisplay(chain: String): String {
 @Composable
 fun ActivityScreen(
     state: VaneUiState,
+    tickFlow: StateFlow<VaneTickState>,
+    layoutMode: FoldLayoutMode,
     onCloseConnection: (String) -> Unit,
     onCloseAll: () -> Unit,
     onClearHistory: () -> Unit,
+    onClearLogs: () -> Unit,
+    onLogsViewed: () -> Unit,
     onAddRule: (String, String) -> Unit,
     onAddAppRule: (String, String) -> Unit,
+    onTestAddress: (String, (RuleTest?) -> Unit) -> Unit,
+    onQueryDns: (String, String, (DNSQueryResult?) -> Unit) -> Unit,
+    onFlushCache: () -> Unit,
+    onOpenRoute: (String) -> Unit,
     onCopied: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -174,9 +201,59 @@ fun ActivityScreen(
     var sortByBytes by remember { mutableStateOf(false) }
     var paused by remember { mutableStateOf(false) }
     var pausedSnapshot by remember { mutableStateOf(state.connections.items) }
+    var logsPaused by remember { mutableStateOf(false) }
+    var pausedLogsSnapshot by remember { mutableStateOf(state.logs) }
     var inspected by remember { mutableStateOf<InspectTarget?>(null) }
     var assigningApp by remember { mutableStateOf<String?>(null) }
     var confirmCloseAll by remember { mutableStateOf(false) }
+
+    LaunchedEffect(subTab, state.logs.size) {
+        if (subTab == 3) {
+            onLogsViewed()
+        }
+    }
+
+    val routeNames = remember(state.snapshot.routes) {
+        state.snapshot.routes.associate { it.id to it.name }
+    }
+    val installedAppMap = remember(state.installedApps) {
+        state.installedApps.associateBy { it.packageName }
+    }
+    val closedHistory = remember(state.history) {
+        state.history.filter { !it.active }
+    }
+
+    // Surge-style Route + DNS diagnostics state (collapsed on portrait by default to maximize list height)
+    val landscape = layoutMode == FoldLayoutMode.ExpandedLandscape
+    var diagPanelOpen by remember { mutableStateOf(false) }
+    var diagHost by remember { mutableStateOf("") }
+    var diagBusy by remember { mutableStateOf(false) }
+    var diagRule by remember { mutableStateOf<RuleTest?>(null) }
+    var diagDns by remember { mutableStateOf<DNSQueryResult?>(null) }
+    var diagExpanded by remember { mutableStateOf(false) }
+
+    fun runDiagnostics() {
+        val target = diagHost.trim()
+        if (target.isEmpty()) return
+        diagBusy = true
+        diagPanelOpen = true
+        diagExpanded = true
+        diagRule = null
+        diagDns = null
+        var pending = 2
+        fun finishOne() {
+            pending -= 1
+            if (pending <= 0) diagBusy = false
+        }
+        onTestAddress(target) {
+            diagRule = it
+            finishOne()
+        }
+        onQueryDns(target, "A") {
+            diagDns = it
+            finishOne()
+        }
+    }
 
     val liveSource = if (paused) pausedSnapshot else state.connections.items
     val colors = LocalVaneColors.current
@@ -188,15 +265,101 @@ fun ActivityScreen(
                 .fillMaxWidth()
                 .background(colors.surface)
                 .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
+            if (landscape) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    InspectLiveTelemetryStrip(
+                        tickFlow = tickFlow,
+                        tunnelActive = state.tunnelActive,
+                        diagOpen = false,
+                        onToggleDiag = null,
+                        modifier = Modifier.weight(0.46f),
+                    )
+                    Row(
+                        Modifier.weight(0.54f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        VaneTextField(
+                            value = diagHost,
+                            onValueChange = { diagHost = it },
+                            placeholder = "输入域名或 IP，诊断路由与 DNS",
+                            mono = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { runDiagnostics() }),
+                            modifier = Modifier.weight(1f),
+                        )
+                        VaneButton(
+                            text = if (diagBusy) "诊断中" else "诊断",
+                            icon = VaneIcons.Compass,
+                            variant = VaneButtonVariant.Primary,
+                            enabled = !diagBusy && diagHost.trim().isNotEmpty(),
+                            onClick = { runDiagnostics() },
+                        )
+                    }
+                }
+            } else {
+                InspectLiveTelemetryStrip(
+                    tickFlow = tickFlow,
+                    tunnelActive = state.tunnelActive,
+                    diagOpen = diagPanelOpen,
+                    onToggleDiag = { diagPanelOpen = !diagPanelOpen },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (diagPanelOpen) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        VaneTextField(
+                            value = diagHost,
+                            onValueChange = { diagHost = it },
+                            placeholder = "输入域名或 IP，诊断路由与 DNS",
+                            mono = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { runDiagnostics() }),
+                            modifier = Modifier.weight(1f),
+                        )
+                        VaneButton(
+                            text = if (diagBusy) "诊断中" else "诊断",
+                            icon = VaneIcons.Compass,
+                            variant = VaneButtonVariant.Primary,
+                            enabled = !diagBusy && diagHost.trim().isNotEmpty(),
+                            onClick = { runDiagnostics() },
+                        )
+                    }
+                }
+            }
+
+            if (diagExpanded && (diagRule != null || diagDns != null)) {
+                DiagnosticChainCard(
+                    host = diagHost.trim(),
+                    ruleResult = diagRule,
+                    dnsResult = diagDns,
+                    onOpenRoute = onOpenRoute,
+                    onFlushCache = onFlushCache,
+                    onDismiss = { diagExpanded = false },
+                )
+            }
+
+            val logTabLabel = if (state.unreadLogAlertCount > 0 && subTab != 3) {
+                "日志 (${state.logs.size}) •"
+            } else {
+                "日志 (${state.logs.size})"
+            }
             VaneSegmentedControl(
                 selected = subTab,
                 options = listOf(
                     0 to "实时 (${liveSource.size})",
-                    1 to "历史 (${state.history.size})",
+                    1 to "历史 (${closedHistory.size})",
                     2 to "按应用",
-                    3 to "日志 (${state.logs.size})",
+                    3 to logTabLabel,
                 ),
                 onSelect = { subTab = it },
                 modifier = Modifier.fillMaxWidth(),
@@ -233,7 +396,7 @@ fun ActivityScreen(
                         }
                         if (liveSource.isNotEmpty()) {
                             VaneButton(
-                                text = "断开",
+                                text = "全断",
                                 variant = VaneButtonVariant.Danger,
                                 compact = true,
                                 onClick = { confirmCloseAll = true },
@@ -256,7 +419,7 @@ fun ActivityScreen(
                                 FilterChipPill(label = label, active = historyFilter == key) { historyFilter = key }
                             }
                         }
-                        if (state.history.isNotEmpty()) {
+                        if (closedHistory.isNotEmpty()) {
                             VaneButton(
                                 text = "清空",
                                 variant = VaneButtonVariant.Danger,
@@ -267,9 +430,50 @@ fun ActivityScreen(
                     }
                 }
                 3 -> {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(listOf("all" to "全部", "error" to "Error", "warning" to "Warn", "info" to "Info", "debug" to "Debug")) { (key, label) ->
-                            FilterChipPill(label = label, active = logFilter == key) { logFilter = key }
+                    val activeLogsSource = if (logsPaused) pausedLogsSnapshot else state.logs
+                    val filteredForCopy = activeLogsSource
+                        .asReversed()
+                        .filter { logFilter == "all" || it.level.lowercase().startsWith(logFilter.take(4)) }
+                        .filter { query.isBlank() || it.payload.contains(query, ignoreCase = true) }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(listOf("all" to "全部", "error" to "Error", "warning" to "Warn", "info" to "Info", "debug" to "Debug")) { (key, label) ->
+                                FilterChipPill(label = label, active = logFilter == key) { logFilter = key }
+                            }
+                        }
+                        FilterChipPill(
+                            label = if (logsPaused) "已暂停" else "暂停",
+                            active = logsPaused,
+                        ) {
+                            if (!logsPaused) pausedLogsSnapshot = state.logs
+                            logsPaused = !logsPaused
+                        }
+                        if (filteredForCopy.isNotEmpty()) {
+                            VaneButton(
+                                text = "复制",
+                                variant = VaneButtonVariant.Secondary,
+                                compact = true,
+                                onClick = {
+                                    val text = filteredForCopy.joinToString("\n") { line ->
+                                        val time = formatTimeOfDay(line.ts)
+                                        if (time.isNotEmpty()) "$time ${line.render()}" else line.render()
+                                    }
+                                    clipboard.setText(AnnotatedString(text))
+                                    onCopied("${filteredForCopy.size} 条日志")
+                                },
+                            )
+                        }
+                        if (state.logs.isNotEmpty()) {
+                            VaneButton(
+                                text = "清空",
+                                variant = VaneButtonVariant.Danger,
+                                compact = true,
+                                onClick = {
+                                    logsPaused = false
+                                    pausedLogsSnapshot = emptyList()
+                                    onClearLogs()
+                                },
+                            )
                         }
                     }
                 }
@@ -310,18 +514,18 @@ fun ActivityScreen(
                     val keyedLive = remember(rows) { rows.withStableKeys("live") { it.id } }
                     LazyColumn(
                         Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(14.dp),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 18.dp + LocalBottomInset.current),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         items(keyedLive, key = { it.first }) { (_, row) ->
-                            ConnectionRow(row, onClick = { inspected = LiveInspect(row) })
+                            ConnectionRow(row, routeNames = routeNames, onClick = { inspected = LiveInspect(row) })
                         }
                     }
                 }
             }
 
             1 -> {
-                val rows = state.history
+                val rows = closedHistory
                     .filter { row ->
                         when (historyFilter) {
                             "direct" -> row.chain.contains("DIRECT", ignoreCase = true)
@@ -343,19 +547,19 @@ fun ActivityScreen(
                 if (rows.isEmpty()) {
                     VaneEmptyState(
                         icon = VaneIcons.Activity,
-                        title = "暂无连接历史记录",
-                        subtitle = "所有短连接、直连/拒绝与已关闭连接都会在此保留最近 500 条",
+                        title = "暂无已结束的连接历史",
+                        subtitle = "活跃连接请在「实时」查看；已关闭、短连接与失败记录会保留最近 500 条",
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
                     val keyedHist = remember(rows) { rows.withStableKeys("hist") { "${it.id}_${it.started}" } }
                     LazyColumn(
                         Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(14.dp),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 18.dp + LocalBottomInset.current),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         items(keyedHist, key = { it.first }) { (_, row) ->
-                            HistoryRow(row, onClick = { inspected = HistoryInspect(row) })
+                            HistoryRow(row, routeNames = routeNames, onClick = { inspected = HistoryInspect(row) })
                         }
                     }
                 }
@@ -365,19 +569,28 @@ fun ActivityScreen(
                 val appRuleMap = remember(state.settings.local.appRules) {
                     state.settings.local.appRules.associateBy { it.process.lowercase() }
                 }
-                val summaries = remember(liveSource, state.history, appRuleMap, query) {
+                val summaries = remember(liveSource, state.history, appRuleMap, installedAppMap, query) {
                     val map = linkedMapOf<String, AppTrafficSummary>()
+                    val unknownKey = "__unknown__"
                     fun accumulate(proc: String, down: Long, up: Long) {
-                        val key = proc.trim()
-                        if (key.isEmpty()) return
+                        val trimmed = proc.trim()
+                        val isUnknown = trimmed.isEmpty()
+                        val key = if (isUnknown) unknownKey else trimmed
                         val prev = map[key]
                         if (prev == null) {
+                            val label = if (isUnknown) {
+                                "系统 / 未识别应用"
+                            } else {
+                                installedAppMap[trimmed]?.label?.takeIf { it.isNotBlank() } ?: trimmed
+                            }
                             map[key] = AppTrafficSummary(
-                                process = key,
+                                process = if (isUnknown) "" else trimmed,
+                                displayName = label,
+                                isUnknown = isUnknown,
                                 count = 1,
                                 down = down,
                                 up = up,
-                                assignedGroupId = appRuleMap[key.lowercase()]?.groupId,
+                                assignedGroupId = if (isUnknown) null else appRuleMap[trimmed.lowercase()]?.groupId,
                             )
                         } else {
                             map[key] = prev.copy(count = prev.count + 1, down = prev.down + down, up = prev.up + up)
@@ -386,56 +599,68 @@ fun ActivityScreen(
                     liveSource.forEach { accumulate(it.process, it.down, it.up) }
                     state.history.forEach { if (!it.active) accumulate(it.process, it.download, it.upload) }
                     map.values
-                        .filter { query.isBlank() || it.process.contains(query, ignoreCase = true) }
-                        .sortedByDescending { it.down + it.up }
+                        .filter {
+                            query.isBlank() ||
+                                it.displayName.contains(query, ignoreCase = true) ||
+                                it.process.contains(query, ignoreCase = true)
+                        }
+                        .sortedWith(compareBy<AppTrafficSummary> { it.isUnknown }.thenByDescending { it.down + it.up })
                 }
 
                 if (summaries.isEmpty()) {
                     VaneEmptyState(
                         icon = VaneIcons.Apps,
-                        title = "暂无带进程名的流量记录",
-                        subtitle = "连接产生后可一键将应用分流至指定路由组",
+                        title = "暂无流量统计记录",
+                        subtitle = "连接产生后可按应用查看流量并设置专属分流规则",
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
-                    val groupNames = remember(state.snapshot.routes) {
-                        state.snapshot.routes.associate { it.id to it.name }
-                    }
                     LazyColumn(
                         Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(14.dp),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 18.dp + LocalBottomInset.current),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(summaries, key = { it.process }) { item ->
+                        items(summaries, key = { if (it.isUnknown) "__unknown__" else it.process }) { item ->
                             VaneCard(Modifier.fillMaxWidth()) {
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
-                                        .clickable { assigningApp = item.process }
+                                        .then(if (!item.isUnknown) Modifier.clickable { assigningApp = item.process } else Modifier)
                                         .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(
-                                                item.process,
-                                                style = VaneMono.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
-                                                color = colors.text,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            item.assignedGroupId?.let { gid ->
-                                                VaneBadge(groupNames[gid] ?: gid, colors.accent, colors.accentSoft)
-                                            }
-                                        }
-                                        Spacer(Modifier.height(2.dp))
+                                    VaneAppIcon(packageName = item.process, size = 30.dp)
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
-                                            "${item.count} 次连接 · ↓${formatBytes(item.down)} ↑${formatBytes(item.up)}",
+                                            item.displayName,
+                                            style = VaneBody.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                            color = colors.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        val subline = buildString {
+                                            if (!item.isUnknown && item.displayName != item.process) {
+                                                append(item.process)
+                                                append(" · ")
+                                            }
+                                            append("${item.count} 次连接 · ↓ ${formatBytes(item.down)} ↑ ${formatBytes(item.up)}")
+                                        }
+                                        Text(
+                                            subline,
                                             style = VaneTnumCaption.copy(fontSize = 10.5.sp),
                                             color = colors.textFaint,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    VaneBadge("分流", colors.textMuted, colors.raised)
+                                    if (item.isUnknown) {
+                                        VaneBadge("系统/未归属", colors.textFaint, colors.raised)
+                                    } else if (item.assignedGroupId != null) {
+                                        VaneBadge(routeNames[item.assignedGroupId] ?: item.assignedGroupId, colors.accent, colors.accentSoft)
+                                    } else {
+                                        VaneBadge("默认规则", colors.textMuted, colors.raised)
+                                    }
                                 }
                             }
                         }
@@ -444,7 +669,10 @@ fun ActivityScreen(
             }
 
             else -> {
-                val rows = state.logs
+                val activeLogs = if (logsPaused) pausedLogsSnapshot else state.logs
+                // Newest first so opening Logs immediately surfaces the latest events.
+                val rows = activeLogs
+                    .asReversed()
                     .filter { logFilter == "all" || it.level.lowercase().startsWith(logFilter.take(4)) }
                     .filter { query.isBlank() || it.payload.contains(query, ignoreCase = true) }
 
@@ -452,19 +680,30 @@ fun ActivityScreen(
                     VaneEmptyState(
                         icon = VaneIcons.Activity,
                         title = "暂无内核日志",
-                        subtitle = "开启隧道产生流量后实时日志会在此呈现",
+                        subtitle = "当前日志级别为 ${state.settings.general.logLevel.ifEmpty { "warning" }}，可在设置中调整",
                         modifier = Modifier.fillMaxSize(),
                     )
                 } else {
                     LazyColumn(
                         Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 18.dp + LocalBottomInset.current),
                     ) {
-                        items(rows) { line ->
-                            LogRow(line) {
-                                clipboard.setText(AnnotatedString(line.render()))
-                                onCopied("日志行")
+                        item(key = "logs_container_card") {
+                            VaneCard(Modifier.fillMaxWidth()) {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    rows.forEachIndexed { idx, line ->
+                                        if (idx > 0) VaneRule()
+                                        LogRow(line) {
+                                            clipboard.setText(AnnotatedString(line.render()))
+                                            onCopied("日志行")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -499,9 +738,9 @@ fun ActivityScreen(
                         VaneKeyValue("网络协议", conn.network.uppercase().ifEmpty { "—" })
                         VaneKeyValue("来源应用", conn.process.ifEmpty { "未知进程" })
                         VaneKeyValue("命中规则", listOf(conn.rule, conn.rulePayload).filter { it.isNotEmpty() }.joinToString(", ").ifEmpty { "—" })
-                        VaneKeyValue("出站链路", conn.chain.ifEmpty { "—" })
+                        VaneKeyValue("出站链路", cleanChainDisplay(conn.chain, routeNames).ifEmpty { "—" })
                         if (conn.routeGroup.isNotEmpty()) {
-                            VaneKeyValue("路由组", conn.routeGroup)
+                            VaneKeyValue("路由组", routeNames[conn.routeGroup] ?: conn.routeGroup)
                         }
                         if (conn.destIp.isNotEmpty()) {
                             val dst = if (conn.destPort.isNotEmpty()) "${conn.destIp}:${conn.destPort}" else conn.destIp
@@ -671,7 +910,7 @@ private fun FilterChipPill(label: String, active: Boolean, onClick: () -> Unit) 
 }
 
 @Composable
-private fun ConnectionRow(row: Connection, onClick: () -> Unit) {
+private fun ConnectionRow(row: Connection, routeNames: Map<String, String>, onClick: () -> Unit) {
     val colors = LocalVaneColors.current
     VaneCard(Modifier.fillMaxWidth()) {
         Row(
@@ -695,7 +934,7 @@ private fun ConnectionRow(row: Connection, onClick: () -> Unit) {
                     listOfNotNull(
                         row.process.ifEmpty { null },
                         row.rule.ifEmpty { null },
-                        cleanChainDisplay(row.chain).ifEmpty { null },
+                        cleanChainDisplay(row.chain, routeNames).ifEmpty { null },
                         if (row.started > 0L) formatRelativeTime(row.started) else null,
                     ).joinToString(" · "),
                     style = VaneTnumCaption,
@@ -714,7 +953,7 @@ private fun ConnectionRow(row: Connection, onClick: () -> Unit) {
 }
 
 @Composable
-private fun HistoryRow(row: ConnectionHistoryItem, onClick: () -> Unit) {
+private fun HistoryRow(row: ConnectionHistoryItem, routeNames: Map<String, String>, onClick: () -> Unit) {
     val colors = LocalVaneColors.current
     val isShortLived = !row.active && row.durationMs in 1..1999
     VaneCard(Modifier.fillMaxWidth()) {
@@ -736,9 +975,7 @@ private fun HistoryRow(row: ConnectionHistoryItem, onClick: () -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (row.active) {
-                        VaneBadge("活跃", colors.ok, colors.okSoft)
-                    } else if (row.error.isNotEmpty()) {
+                    if (row.error.isNotEmpty()) {
                         VaneBadge("失败", colors.danger, colors.dangerSoft)
                     } else if (isShortLived) {
                         VaneBadge("短连接", colors.warn, colors.warnSoft)
@@ -749,7 +986,7 @@ private fun HistoryRow(row: ConnectionHistoryItem, onClick: () -> Unit) {
                     listOfNotNull(
                         row.process.ifEmpty { null },
                         row.rule.ifEmpty { null },
-                        cleanChainDisplay(row.chain).ifEmpty { null },
+                        cleanChainDisplay(row.chain, routeNames).ifEmpty { null },
                         if (row.started > 0L) formatRelativeTime(row.started) else null,
                     ).joinToString(" · "),
                     style = VaneTnumCaption,
@@ -761,12 +998,12 @@ private fun HistoryRow(row: ConnectionHistoryItem, onClick: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    if (row.durationMs > 0) formatDurationMs(row.durationMs) else if (row.active) "进行中" else "—",
+                    if (row.durationMs > 0) formatDurationMs(row.durationMs) else "—",
                     style = VaneTnumCaption.copy(fontSize = 11.sp, fontWeight = FontWeight.Medium),
                     color = colors.textMuted,
                 )
                 Text(
-                    "↓${formatBytes(row.download)} ↑${formatBytes(row.upload)}",
+                    "↓ ${formatBytes(row.download)}  ↑ ${formatBytes(row.upload)}",
                     style = VaneMono.copy(fontSize = 10.sp),
                     color = colors.textFaint,
                 )
@@ -794,7 +1031,7 @@ private fun LogRow(line: LogLine, onClick: () -> Unit) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
-            .padding(vertical = 2.dp),
+            .padding(vertical = 5.dp),
     )
 }
 
@@ -805,5 +1042,215 @@ internal fun <T> List<T>.withStableKeys(prefix: String, idOf: (T) -> String): Li
         val occ = (counts[id] ?: 0) + 1
         counts[id] = occ
         "${prefix}_${id}#${occ}" to item
+    }
+}
+
+/** Isolated 1Hz leaf showing Diagnostics-exclusive today totals & active connections (live rate lives in TopBar). */
+@Composable
+private fun InspectLiveTelemetryStrip(
+    tickFlow: StateFlow<VaneTickState>,
+    tunnelActive: Boolean,
+    diagOpen: Boolean,
+    onToggleDiag: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
+
+    VaneCard(
+        modifier = modifier,
+        containerColor = colors.bg,
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "今日",
+                    style = VaneCaption,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                )
+                Text(
+                    "↓ ${formatBytes(tick.counters.downToday)}",
+                    style = VaneTnumLabel.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                    color = colors.ok,
+                    maxLines = 1,
+                )
+                Text(
+                    "↑ ${formatBytes(tick.counters.upToday)}",
+                    style = VaneTnumLabel.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                    color = colors.info,
+                    maxLines = 1,
+                )
+                Text("·", style = VaneCaption, color = colors.textFaint)
+                Text(
+                    "${tick.counters.activeConns} 活跃",
+                    style = VaneTnumCaption,
+                    color = colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (tunnelActive && tick.speed.size >= 2 && onToggleDiag == null) {
+                Sparkline(
+                    samples = tick.speed,
+                    height = 24.dp,
+                    modifier = Modifier.width(68.dp),
+                )
+            }
+            if (onToggleDiag != null) {
+                VaneButton(
+                    text = if (diagOpen) "收起" else "路由检测",
+                    icon = VaneIcons.Compass,
+                    variant = if (diagOpen) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                    compact = true,
+                    onClick = onToggleDiag,
+                )
+            }
+        }
+    }
+}
+
+/** Visual Route + DNS / Fake-IP diagnostics chain card. */
+@Composable
+private fun DiagnosticChainCard(
+    host: String,
+    ruleResult: RuleTest?,
+    dnsResult: DNSQueryResult?,
+    onOpenRoute: (String) -> Unit,
+    onFlushCache: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    VaneCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = colors.bg,
+        borderColor = colors.accent.copy(alpha = 0.28f),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(VaneIcons.Compass, contentDescription = null, tint = colors.accent, modifier = Modifier.size(14.dp))
+                Text(
+                    host,
+                    style = VaneMono.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(VaneIcons.Close, contentDescription = "收起诊断", tint = colors.textFaint, modifier = Modifier.size(14.dp))
+                }
+            }
+
+            if (ruleResult != null) {
+                VaneRule()
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("路由", style = VaneCaption, color = colors.textFaint)
+                    val routeLabel = ruleResult.groupName.ifEmpty { ruleResult.action.uppercase() }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(colors.accentSoft)
+                            .clickable(enabled = ruleResult.groupId.isNotEmpty()) {
+                                onOpenRoute(ruleResult.groupId)
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            routeLabel,
+                            style = VaneTnumLabel.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = colors.accent,
+                            maxLines = 1,
+                        )
+                    }
+                    if (ruleResult.outbound.isNotEmpty()) {
+                        Text("→", style = VaneCaption, color = colors.textFaint)
+                        Text(
+                            ruleResult.outbound,
+                            style = VaneTnumCaption.copy(fontWeight = FontWeight.Medium),
+                            color = colors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+                if (ruleResult.matchedRule.isNotEmpty() || ruleResult.note.isNotEmpty()) {
+                    Text(
+                        listOfNotNull(
+                            ruleResult.matchedRule.takeIf { it.isNotEmpty() },
+                            ruleResult.matchedSource.takeIf { it.isNotEmpty() },
+                            ruleResult.note.takeIf { it.isNotEmpty() },
+                        ).joinToString(" · "),
+                        style = VaneMono.copy(fontSize = 11.sp),
+                        color = colors.textMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (dnsResult != null) {
+                VaneRule()
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("DNS", style = VaneCaption, color = colors.textFaint)
+                    if (dnsResult.isFakeIp) {
+                        VaneBadge("Fake-IP", colors.warn, colors.warnSoft)
+                    }
+                    val answersText = if (dnsResult.answers.isEmpty()) {
+                        "无 A 记录 (status=${dnsResult.status})"
+                    } else {
+                        dnsResult.answers.take(3).joinToString(", ") { it.data }
+                    }
+                    Text(
+                        answersText,
+                        style = VaneMono.copy(fontSize = 11.sp),
+                        color = colors.text,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaneButton(
+                        text = "清缓存",
+                        variant = VaneButtonVariant.Ghost,
+                        compact = true,
+                        onClick = onFlushCache,
+                    )
+                }
+            }
+        }
     }
 }

@@ -746,22 +746,29 @@ export function SecretInput({
   error?: boolean
 } & Omit<InputHTMLAttributes<HTMLInputElement>, 'type'>) {
   const [revealed, setRevealed] = useState(false)
+  const hasValue = typeof props.value === 'string' ? props.value.length > 0 : Boolean(props.value)
+  useEffect(() => {
+    if (!hasValue && revealed) setRevealed(false)
+  }, [hasValue, revealed])
+
   return (
     <AffixedInput
       {...props}
-      type={revealed ? 'text' : 'password'}
+      type={revealed && hasValue ? 'text' : 'password'}
       containerStyle={containerStyle}
       inputClassName={inputClassName}
       suffix={
-        <button
-          type="button"
-          className="v-affix-icon-btn"
-          aria-label={revealed ? '隐藏内容' : '显示内容'}
-          title={revealed ? '隐藏' : '显示'}
-          onClick={() => setRevealed((v) => !v)}
-        >
-          {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
-        </button>
+        hasValue ? (
+          <button
+            type="button"
+            className="v-affix-icon-btn"
+            aria-label={revealed ? '隐藏内容' : '显示内容'}
+            title={revealed ? '隐藏' : '显示'}
+            onClick={() => setRevealed((v) => !v)}
+          >
+            {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
+          </button>
+        ) : undefined
       }
     />
   )
@@ -1448,13 +1455,13 @@ export function formatRelativeTime(ts: number, now = Date.now()): string {
   if (!Number.isFinite(ts) || ts <= 0) return '—'
   const sec = Math.max(0, Math.floor((now - ts) / 1000))
   if (sec < 10) return '刚刚'
-  if (sec < 60) return `${sec}秒前`
+  if (sec < 60) return `${sec} 秒前`
   const min = Math.floor(sec / 60)
-  if (min < 60) return `${min}分钟前`
+  if (min < 60) return `${min} 分钟前`
   const hour = Math.floor(min / 60)
-  if (hour < 24) return `${hour}小时前`
+  if (hour < 24) return `${hour} 小时前`
   const day = Math.floor(hour / 24)
-  if (day < 30) return `${day}天前`
+  if (day < 30) return `${day} 天前`
   const d = new Date(ts)
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`

@@ -152,3 +152,14 @@ func TestUpdateFastFailsOnUnreachableHost(t *testing.T) {
 		t.Fatalf("unreachable run must not advance LastCheckedAt: %+v", u.State())
 	}
 }
+
+func TestSanitizeErrorRedactsIPv6AndStack(t *testing.T) {
+	raw := `geoip.metadb: Get "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb": read tcp [2409:8a0c:e43:3540:e4ec:6874:2a2a:c3b4]:61103->[2606:50c0:8003::154]:443: wsarecv: An existing connection was forcibly closed by the remote host.`
+	got := sanitizeErrorString(raw)
+	if strings.Contains(got, "2409:") || strings.Contains(got, "wsarecv") {
+		t.Fatalf("sanitized error leaked IP or raw transport detail: %q", got)
+	}
+	if !strings.HasPrefix(got, "geoip.metadb：") {
+		t.Fatalf("expected asset prefix preserved, got %q", got)
+	}
+}

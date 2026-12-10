@@ -10,6 +10,7 @@ package dev.vane.ui.screens
 
 import android.content.Intent
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,7 +18,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
+import dev.vane.ui.theme.VaneAppIcon
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -66,6 +70,7 @@ import dev.vane.data.SyncDiffItem
 import dev.vane.state.SettingsSection
 import dev.vane.state.VaneUiState
 import dev.vane.ui.theme.FoldLayoutMode
+import dev.vane.ui.theme.LocalBottomInset
 import dev.vane.ui.theme.LocalVaneColors
 import dev.vane.ui.theme.VaneBadge
 import dev.vane.ui.theme.VaneBody
@@ -81,6 +86,7 @@ import dev.vane.ui.theme.VaneMono
 import dev.vane.ui.theme.VaneRule
 import dev.vane.ui.theme.VaneSearchBar
 import dev.vane.ui.theme.VaneSecretField
+import dev.vane.ui.theme.VaneSectionHeader
 import dev.vane.ui.theme.VaneSegmentedControl
 import dev.vane.ui.theme.VaneSubtitle
 import dev.vane.ui.theme.VaneSwitch
@@ -139,11 +145,13 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalVaneColors.current
+    val bottomInset = LocalBottomInset.current
     val sections = remember(state.snapshot.capabilities.appSplitTunnel, state.snapshot.tailnet.supported) {
         settingsSectionsFor(state)
     }
     val current = if (state.settingsSection in sections) state.settingsSection else sections.first()
     val twoPane = layoutMode == FoldLayoutMode.ExpandedLandscape
+    var portraitDetailOpen by remember { mutableStateOf(false) }
 
     if (twoPane) {
         Row(modifier.fillMaxSize()) {
@@ -152,7 +160,7 @@ fun SettingsScreen(
                     .width(204.dp)
                     .fillMaxHeight()
                     .background(colors.surface)
-                    .padding(10.dp),
+                    .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 10.dp + bottomInset),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 sections.forEach { section ->
@@ -216,49 +224,97 @@ fun SettingsScreen(
                 modifier = Modifier.weight(1f).fillMaxHeight(),
             )
         }
-    } else {
-        Column(modifier.fillMaxSize()) {
-            LazyRow(
-                Modifier
-                    .fillMaxWidth()
-                    .background(colors.surface),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(sections, key = { it.name }) { section ->
-                    val active = section == current
-                    val shape = RoundedCornerShape(999.dp)
-                    Row(
-                        Modifier
-                            .clip(shape)
-                            .background(if (active) colors.accentSoft else colors.raised, shape)
-                            .border(
-                                1.dp,
-                                if (active) colors.accent.copy(alpha = 0.42f) else colors.borderStrong,
-                                shape,
-                            )
-                            .clickable { onSelectSection(section) }
-                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            sectionIcon(section),
-                            contentDescription = null,
-                            tint = if (active) colors.accent else colors.textMuted,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            section.label,
-                            style = VaneCaption.copy(
-                                fontSize = 11.5.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                            ),
-                            color = if (active) colors.accent else colors.textMuted,
-                            maxLines = 1,
-                        )
+    } else if (!portraitDetailOpen) {
+        // Stash / Surge vertical grouped settings menu — zero horizontal scrolling!
+        val networkSections = sections.filter {
+            it == SettingsSection.SplitTunnel ||
+                it == SettingsSection.Proxy ||
+                it == SettingsSection.DevNet ||
+                it == SettingsSection.Tailnet
+        }
+        val otherSections = sections.filter {
+            it == SettingsSection.Sync || it == SettingsSection.General
+        }
+        val horizontalPad = if (layoutMode == FoldLayoutMode.CompactPortrait) 14.dp else 18.dp
+
+        LazyColumn(
+            modifier = modifier.fillMaxSize().background(colors.bg),
+            contentPadding = PaddingValues(
+                start = horizontalPad,
+                end = horizontalPad,
+                top = 14.dp,
+                bottom = 18.dp + bottomInset,
+            ),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            if (networkSections.isNotEmpty()) {
+                item(key = "hdr_net") {
+                    VaneSectionHeader("网络与代理")
+                }
+                item(key = "card_net") {
+                    VaneCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth()) {
+                            networkSections.forEachIndexed { idx, section ->
+                                if (idx > 0) VaneRule()
+                                SettingsMenuRow(
+                                    section = section,
+                                    summary = sectionSummary(section, state),
+                                    attention = false,
+                                    onClick = {
+                                        onSelectSection(section)
+                                        portraitDetailOpen = true
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
+            }
+            if (otherSections.isNotEmpty()) {
+                item(key = "hdr_other") {
+                    VaneSectionHeader("同步与偏好")
+                }
+                item(key = "card_other") {
+                    VaneCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth()) {
+                            otherSections.forEachIndexed { idx, section ->
+                                if (idx > 0) VaneRule()
+                                SettingsMenuRow(
+                                    section = section,
+                                    summary = sectionSummary(section, state),
+                                    attention = section == SettingsSection.Sync && state.snapshot.sync.conflict != null,
+                                    onClick = {
+                                        onSelectSection(section)
+                                        portraitDetailOpen = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        BackHandler { portraitDetailOpen = false }
+        Column(modifier.fillMaxSize()) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface)
+                    .clickable { portraitDetailOpen = false }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(VaneIcons.ArrowBack, contentDescription = "返回设置", tint = colors.accent, modifier = Modifier.size(16.dp))
+                Text(
+                    current.label,
+                    style = VaneBody.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
             }
             VaneRule()
 
@@ -291,6 +347,109 @@ fun SettingsScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
         }
+    }
+}
+
+private fun sectionSummary(section: SettingsSection, state: VaneUiState): String = when (section) {
+    SettingsSection.SplitTunnel -> {
+        val local = state.settings.local
+        val rawList = if (local.splitTunnelMode == "include") local.includedApps else local.excludedApps
+        val count = if (state.appsLoaded) {
+            val installed = state.installedApps.mapTo(HashSet(state.installedApps.size)) { it.packageName }
+            rawList.count { it in installed }
+        } else {
+            rawList.size
+        }
+        val modeLabel = if (local.splitTunnelMode == "include") "仅代理名单" else "绕过直连"
+        "$modeLabel · 已选 $count 个"
+    }
+    SettingsSection.Tailnet -> {
+        val t = state.snapshot.tailnet
+        when {
+            !t.enabled -> "未启用"
+            t.active -> if (t.hostname.isNotEmpty()) "已连通 · ${t.hostname}" else "已连通"
+            else -> "等待连通"
+        }
+    }
+    SettingsSection.Sync -> {
+        val s = state.snapshot.sync
+        when {
+            s.conflict != null -> "发现云端冲突，点击处理"
+            state.syncConfig.configured -> if (state.syncConfig.autoSync) "已配置 · 自动同步" else "已配置 · 手动同步"
+            else -> "WebDAV 端到端加密备份"
+        }
+    }
+    SettingsSection.DevNet -> {
+        val d = state.snapshot.devnet
+        if (d.enabled) "已启用 · ${d.ruleCount} 条规则" else "未启用"
+    }
+    SettingsSection.Proxy -> {
+        val local = state.settings.local
+        "端口 ${local.mixedPort} · ${if (local.tunStrictDns) "严格 DNS" else "普通 DNS"}"
+    }
+    SettingsSection.General -> {
+        val theme = state.settings.local.themeOverride.ifEmpty { state.settings.general.theme }
+        val themeLabel = when (theme) {
+            "light" -> "浅色外观"
+            "dark" -> "深色外观"
+            else -> "跟随系统"
+        }
+        val boot = if (state.autoStartOnBoot) " · 开机自启" else ""
+        "$themeLabel$boot"
+    }
+}
+
+@Composable
+private fun SettingsMenuRow(
+    section: SettingsSection,
+    summary: String,
+    attention: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.raised),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                sectionIcon(section),
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    section.label,
+                    style = VaneBody.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
+                    color = colors.text,
+                    maxLines = 1,
+                )
+                if (attention) {
+                    Box(Modifier.size(7.dp).background(colors.warn, RoundedCornerShape(999.dp)))
+                }
+            }
+            Text(
+                summary,
+                style = VaneTnumCaption,
+                color = if (attention) colors.warn else colors.textFaint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(VaneIcons.ChevronRight, contentDescription = null, tint = colors.textFaint, modifier = Modifier.size(15.dp))
     }
 }
 
@@ -335,8 +494,11 @@ private fun SectionBody(
         return
     }
 
+    val bottomInset = LocalBottomInset.current
     Column(
-        modifier.verticalScroll(rememberScrollState()).padding(14.dp),
+        modifier
+            .verticalScroll(rememberScrollState())
+            .padding(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 14.dp + bottomInset),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         when (section) {
@@ -366,12 +528,12 @@ private fun SectionBody(
                 state = state,
                 onPatchLocal = onPatchLocal,
                 onFlushCache = onFlushCache,
-                onSetAutoStartOnBoot = onSetAutoStartOnBoot,
             )
             SettingsSection.General -> GeneralSection(
                 state,
                 onPatchLocal = onPatchLocal,
                 onPatchShared = onPatchShared,
+                onSetAutoStartOnBoot = onSetAutoStartOnBoot,
                 onUpdateRuleAssets = onUpdateRuleAssets,
             )
         }
@@ -412,18 +574,12 @@ private fun TailnetSection(
                     Text("启用内置 Tailscale", style = VaneBody, color = colors.text)
                     Text("切换后立即应用", style = VaneCaption, color = colors.textFaint)
                 }
-                Switch(
+                VaneSwitch(
                     checked = tailnet.enabled,
                     enabled = state.busy == null,
                     onCheckedChange = { next ->
                         onSave(next, hostname, suffix)
                     },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.accent,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                    ),
                 )
             }
 
@@ -440,7 +596,7 @@ private fun TailnetSection(
                         VaneTextField(
                             value = suffix,
                             onValueChange = { suffix = it },
-                            label = "tailnet 后缀",
+                            label = "Tailnet 后缀",
                             placeholder = "tailabc123.ts.net",
                             modifier = Modifier.weight(1.1f),
                         )
@@ -457,7 +613,7 @@ private fun TailnetSection(
                         VaneTextField(
                             value = suffix,
                             onValueChange = { suffix = it },
-                            label = "tailnet 后缀",
+                            label = "Tailnet 后缀",
                             placeholder = "tailabc123.ts.net",
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -465,10 +621,11 @@ private fun TailnetSection(
                 }
             }
 
+            val deviceDirty = hostname.trim() != tailnet.hostname || suffix.trim() != tailnet.suffix
             VaneButton(
                 text = "保存设备配置",
                 variant = VaneButtonVariant.Primary,
-                enabled = state.busy == null,
+                enabled = state.busy == null && deviceDirty,
                 onClick = { onSave(tailnet.enabled, hostname, suffix) },
             )
         }
@@ -485,7 +642,7 @@ private fun TailnetSection(
                 )
             }
             Text(
-                "Auth Key 经 Keystore 加密存储于 :vpn 进程，界面不会回显明文。",
+                "Auth Key 经 Keystore 加密存储于 :vpn 进程，界面不会回显明文",
                 style = VaneCaption,
                 color = colors.textFaint,
             )
@@ -601,6 +758,12 @@ private fun SplitTunnelSection(
         (if (mode == "include") state.settings.local.includedApps else state.settings.local.excludedApps).toSet()
     }
 
+    val installedPkgSet = remember(state.installedApps) {
+        state.installedApps.mapTo(HashSet(state.installedApps.size)) { it.packageName }
+    }
+    val visibleSelectedCount = if (state.appsLoaded) selected.count { it in installedPkgSet } else selected.size
+    val uninstalledSelectedCount = if (state.appsLoaded) (selected.size - visibleSelectedCount).coerceAtLeast(0) else 0
+
     val (checkedApps, uncheckedApps) = remember(state.installedApps, savedAppsForMode, showSystem, query) {
         val filtered = state.installedApps
             .filter { showSystem || !it.system || (it.packageName in savedAppsForMode) }
@@ -659,17 +822,14 @@ private fun SplitTunnelSection(
                             placeholder = "搜索应用名或包名…",
                         )
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text("显示系统应用", style = VaneLabel, color = colors.textMuted, modifier = Modifier.weight(1f))
-                            Switch(
+                            VaneSwitch(
                                 checked = showSystem,
                                 onCheckedChange = { showSystem = it },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = colors.accent,
-                                    uncheckedThumbColor = colors.textFaint,
-                                    uncheckedTrackColor = colors.raised,
-                                ),
                             )
                         }
 
@@ -781,15 +941,20 @@ private fun SplitTunnelSection(
                             )
                         }
                     }
-                    items(checkedApps, key = { it.packageName }) { app ->
+                    item(key = "apps_checked_card") {
                         VaneCard(Modifier.fillMaxWidth()) {
-                            AppRow(
-                                app = app,
-                                checked = app.packageName in selected,
-                                onToggle = { checked ->
-                                    selected = if (checked) selected + app.packageName else selected - app.packageName
-                                },
-                            )
+                            Column(Modifier.fillMaxWidth()) {
+                                checkedApps.forEachIndexed { idx, app ->
+                                    if (idx > 0) VaneRule()
+                                    AppRow(
+                                        app = app,
+                                        checked = app.packageName in selected,
+                                        onToggle = { checked ->
+                                            selected = if (checked) selected + app.packageName else selected - app.packageName
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -797,20 +962,25 @@ private fun SplitTunnelSection(
                     item(key = "apps_unchecked_header") {
                         Text(
                             "未勾选 (${uncheckedApps.size})",
-                            style = VaneLabel.copy(fontWeight = FontWeight.SemiBold),
+                            style = VaneTnumLabel.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.textMuted,
                             modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
                         )
                     }
-                    items(uncheckedApps, key = { it.packageName }) { app ->
+                    item(key = "apps_unchecked_card") {
                         VaneCard(Modifier.fillMaxWidth()) {
-                            AppRow(
-                                app = app,
-                                checked = app.packageName in selected,
-                                onToggle = { checked ->
-                                    selected = if (checked) selected + app.packageName else selected - app.packageName
-                                },
-                            )
+                            Column(Modifier.fillMaxWidth()) {
+                                uncheckedApps.forEachIndexed { idx, app ->
+                                    if (idx > 0) VaneRule()
+                                    AppRow(
+                                        app = app,
+                                        checked = app.packageName in selected,
+                                        onToggle = { checked ->
+                                            selected = if (checked) selected + app.packageName else selected - app.packageName
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -818,34 +988,41 @@ private fun SplitTunnelSection(
         }
 
         VaneRule()
+        val bottomInset = LocalBottomInset.current
         Row(
             Modifier
                 .fillMaxWidth()
                 .background(colors.surface)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 10.dp + bottomInset),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("已选 ${selected.size} 个", style = VaneLabel, color = colors.textMuted, modifier = Modifier.weight(1f))
-            VaneButton(
-                text = "保存",
-                variant = VaneButtonVariant.Secondary,
-                onClick = { onSave(mode, selected.toList(), false) },
-            )
-            if (state.tunnelActive) {
-                VaneButton(
-                    text = "保存并重建隧道",
-                    variant = VaneButtonVariant.Primary,
-                    onClick = { onSave(mode, selected.toList(), true) },
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "已选 $visibleSelectedCount 个",
+                    style = VaneTnumLabel,
+                    color = colors.textMuted,
                 )
-            } else {
-                VaneButton(
-                    text = "隧道未开启",
-                    variant = VaneButtonVariant.Ghost,
-                    enabled = false,
-                    onClick = onRebuild,
-                )
+                if (uninstalledSelectedCount > 0) {
+                    Text(
+                        "另有 $uninstalledSelectedCount 个已卸载应用，保存时自动清理",
+                        style = VaneCaption,
+                        color = colors.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
+            val cleanedSelection = if (state.appsLoaded) {
+                selected.filter { it in installedPkgSet }
+            } else {
+                selected.toList()
+            }
+            VaneButton(
+                text = if (state.tunnelActive) "保存并生效" else "保存",
+                variant = VaneButtonVariant.Primary,
+                onClick = { onSave(mode, cleanedSelection, state.tunnelActive) },
+            )
         }
     }
 }
@@ -857,14 +1034,16 @@ private fun AppRow(app: InstalledApp, checked: Boolean, onToggle: (Boolean) -> U
         Modifier
             .fillMaxWidth()
             .clickable { onToggle(!checked) }
-            .padding(horizontal = 8.dp, vertical = 5.dp),
+            .padding(start = 4.dp, end = 12.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Checkbox(
             checked = checked,
             onCheckedChange = onToggle,
             colors = CheckboxDefaults.colors(checkedColor = colors.accent, uncheckedColor = colors.borderStrong),
         )
+        VaneAppIcon(packageName = app.packageName, size = 28.dp)
         Column(Modifier.weight(1f)) {
             Text(app.label, style = VaneBody.copy(fontSize = 13.sp), color = colors.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(app.packageName, style = VaneMono.copy(fontSize = 10.sp), color = colors.textFaint, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -928,7 +1107,7 @@ private fun SyncSection(
                     Text("密码经 Keystore 密封存储于 :vpn 进程", style = VaneCaption, color = colors.textFaint)
                 }
                 VaneBadge(
-                    "Keystore 加密",
+                    "仅本机",
                     colors.textMuted,
                     colors.raised,
                 )
@@ -1023,7 +1202,7 @@ private fun SyncSection(
                         color = colors.textFaint,
                     )
                 }
-                Switch(
+                VaneSwitch(
                     checked = if (config.configured) config.autoSync else autoSync,
                     enabled = state.busy == null,
                     onCheckedChange = { next ->
@@ -1039,33 +1218,21 @@ private fun SyncSection(
                             autoSync = next
                         }
                     },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.ok,
-                        uncheckedThumbColor = colors.textFaint,
-                        uncheckedTrackColor = colors.raised,
-                    ),
                 )
             }
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 VaneButton(
-                    text = "备份到云端",
-                    variant = VaneButtonVariant.Primary,
-                    enabled = config.configured && state.busy == null,
-                    onClick = onBackup,
+                    text = "测试连接",
+                    variant = VaneButtonVariant.Secondary,
+                    enabled = (config.configured || url.isNotBlank()) && state.busy == null,
+                    onClick = { onTest(if (dirty && url.isNotBlank()) buildPayload() else null) },
                     modifier = Modifier.weight(1f),
                 )
                 VaneButton(
-                    text = "从云端恢复",
-                    variant = VaneButtonVariant.Secondary,
-                    enabled = config.configured && state.busy == null,
-                    onClick = onOpenRestore,
-                    modifier = Modifier.weight(1f),
-                )
-                VaneButton(
-                    text = "保存",
-                    variant = VaneButtonVariant.Secondary,
+                    text = "保存配置",
+                    variant = if (dirty || !config.configured) VaneButtonVariant.Primary else VaneButtonVariant.Secondary,
+                    enabled = (dirty || !config.configured) && url.isNotBlank() && state.busy == null,
                     onClick = {
                         onSave(buildPayload(), passphrase)
                         password = ""
@@ -1075,46 +1242,78 @@ private fun SyncSection(
                 )
             }
 
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                VaneButton(
-                    text = "测试连接",
-                    compact = true,
-                    enabled = config.configured || url.isNotBlank(),
-                    onClick = { onTest(if (dirty && url.isNotBlank()) buildPayload() else null) },
-                )
-                if (state.snapshot.sync.canUndo) {
+            if (config.configured) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VaneButton(
-                        text = "撤销上次恢复",
-                        variant = VaneButtonVariant.Danger,
-                        compact = true,
-                        onClick = onUndo,
+                        text = "备份到云端",
+                        variant = if (dirty) VaneButtonVariant.Secondary else VaneButtonVariant.Primary,
+                        enabled = state.busy == null,
+                        onClick = onBackup,
+                        modifier = Modifier.weight(1f),
                     )
-                }
-                Spacer(Modifier.weight(1f))
-                if (config.configured) {
                     VaneButton(
-                        text = "清除配置",
-                        variant = VaneButtonVariant.Ghost,
-                        compact = true,
-                        onClick = { confirmClear = true },
+                        text = "从云端恢复",
+                        variant = VaneButtonVariant.Secondary,
+                        enabled = state.busy == null,
+                        onClick = onOpenRestore,
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
 
-            val sync = state.snapshot.sync
-            if (sync.lastSyncAt > 0L) {
-                Text(
-                    "上次同步：${formatRelativeTime(sync.lastSyncAt)}",
-                    style = VaneCaption,
-                    color = colors.textFaint,
-                )
+            if (state.snapshot.sync.canUndo || config.configured) {
+                VaneRule()
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.snapshot.sync.canUndo) {
+                        VaneButton(
+                            text = "撤销上次恢复",
+                            variant = VaneButtonVariant.Secondary,
+                            compact = true,
+                            enabled = state.busy == null,
+                            onClick = onUndo,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (config.configured) {
+                        VaneButton(
+                            text = "清除配置",
+                            variant = VaneButtonVariant.Danger,
+                            compact = true,
+                            enabled = state.busy == null,
+                            onClick = { confirmClear = true },
+                        )
+                    }
+                }
             }
-            if (sync.message.isNotEmpty()) {
-                Text(sync.message, style = VaneCaption, color = colors.textMuted)
+
+            val sync = state.snapshot.sync
+            if (sync.lastSyncAt > 0L || sync.message.isNotEmpty()) {
+                val statusLine = listOfNotNull(
+                    if (sync.lastSyncAt > 0L) "上次同步：${formatRelativeTime(sync.lastSyncAt)}" else null,
+                    sync.message.takeIf { it.isNotEmpty() },
+                ).joinToString(" · ")
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(colors.bg, RoundedCornerShape(8.dp))
+                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(6.dp).background(colors.ok, RoundedCornerShape(999.dp)))
+                    Text(
+                        statusLine,
+                        style = VaneTnumCaption,
+                        color = colors.textMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             sync.conflict?.let { conflict ->
                 VaneCard(Modifier.fillMaxWidth(), borderColor = colors.warn, containerColor = colors.warnSoft) {
@@ -1287,10 +1486,15 @@ private fun SyncDiffItemCard(item: SyncDiffItem) {
 
 // --- devnet (aligned 1:1 with core/api DevNetView) -----------------------------
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DevNetSection(state: VaneUiState, onRefresh: () -> Unit) {
     val colors = LocalVaneColors.current
     val devnet = state.snapshot.devnet
+    val tailnet = state.snapshot.tailnet
+    val tsUp = devnet.tailscaleRunning || tailnet.active
+    val tsSuffix = devnet.tailscaleSuffix.ifEmpty { tailnet.suffix }
+    var showRules by remember { mutableStateOf(false) }
 
     VaneCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1299,7 +1503,7 @@ private fun DevNetSection(state: VaneUiState, onRefresh: () -> Unit) {
                     Text("局域网与覆盖网络直连", style = VaneSubtitle, color = colors.text)
                     Text("自动绕过局域网与 Tailscale 网段，不进代理隧道", style = VaneCaption, color = colors.textFaint)
                 }
-                VaneButton(text = "刷新", icon = VaneIcons.Refresh, onClick = onRefresh)
+                VaneButton(text = "刷新", icon = VaneIcons.Refresh, compact = true, onClick = onRefresh)
             }
 
             VaneRule()
@@ -1316,21 +1520,80 @@ private fun DevNetSection(state: VaneUiState, onRefresh: () -> Unit) {
             Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Tailscale 覆盖网", style = VaneLabel, color = colors.textMuted, modifier = Modifier.weight(1f))
                 VaneBadge(
-                    if (devnet.tailscaleRunning) "已检测运行中" else "未运行",
-                    if (devnet.tailscaleRunning) colors.ok else colors.textFaint,
-                    if (devnet.tailscaleRunning) colors.okSoft else colors.raised,
+                    when {
+                        tailnet.active -> "内置运行中"
+                        devnet.tailscaleRunning -> "已检测运行中"
+                        else -> "未运行"
+                    },
+                    if (tsUp) colors.ok else colors.textFaint,
+                    if (tsUp) colors.okSoft else colors.raised,
                 )
             }
-            if (devnet.tailscaleSuffix.isNotEmpty()) {
+            if (tsSuffix.isNotEmpty()) {
                 VaneRule()
-                VaneKeyValue("MagicDNS 后缀", devnet.tailscaleSuffix, monoValue = true)
+                VaneKeyValue("MagicDNS 后缀", tsSuffix, monoValue = true)
+            }
+            if (!tailnet.supported || devnet.peerCount > 0) {
+                VaneRule()
+                VaneKeyValue("对等节点数", "${devnet.peerCount} 台")
             }
             VaneRule()
-            VaneKeyValue("对等节点数", "${devnet.peerCount}")
-            VaneRule()
-            VaneKeyValue("局域网绕过段", "${devnet.lanBypassCount}")
+            VaneKeyValue("局域网绕过段", "${devnet.lanBypassCount} 项")
             VaneRule()
             VaneKeyValue("DIRECT 直连规则", "${devnet.ruleCount} 条")
+        }
+    }
+
+    if (devnet.bypass.isNotEmpty() || devnet.rules.isNotEmpty()) {
+        VaneCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("已生效的旁路明细", style = VaneSubtitle, color = colors.text)
+                        Text("以下私网段与本地域名将直接放行，不进入代理", style = VaneCaption, color = colors.textFaint)
+                    }
+                    if (devnet.rules.isNotEmpty()) {
+                        VaneButton(
+                            text = if (showRules) "收起规则" else "查看规则",
+                            variant = VaneButtonVariant.Ghost,
+                            compact = true,
+                            onClick = { showRules = !showRules },
+                        )
+                    }
+                }
+                if (devnet.bypass.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        devnet.bypass.forEach { entry ->
+                            Text(
+                                entry,
+                                style = VaneMono.copy(fontSize = 11.sp),
+                                color = colors.textMuted,
+                                modifier = Modifier
+                                    .background(colors.bg, RoundedCornerShape(6.dp))
+                                    .border(1.dp, colors.border, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+                if (showRules && devnet.rules.isNotEmpty()) {
+                    VaneRule()
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        devnet.rules.forEach { rule ->
+                            Text(
+                                rule,
+                                style = VaneMono.copy(fontSize = 11.sp),
+                                color = colors.textFaint,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1342,10 +1605,8 @@ private fun ProxySection(
     state: VaneUiState,
     onPatchLocal: (JSONObject, String) -> Unit,
     onFlushCache: () -> Unit,
-    onSetAutoStartOnBoot: (Boolean) -> Unit,
 ) {
     val colors = LocalVaneColors.current
-    val context = LocalContext.current
     var port by remember(state.settings.local.mixedPort) { mutableStateOf(state.settings.local.mixedPort.toString()) }
     val allowLan = state.settings.local.allowLan
     val strictDns = state.settings.local.tunStrictDns
@@ -1373,7 +1634,7 @@ private fun ProxySection(
                         value = port,
                         onValueChange = { port = it.filter { ch -> ch.isDigit() }.take(5) },
                         label = "监听端口",
-                        prefix = "127.0.0.1:",
+                        prefix = if (allowLan) "0.0.0.0:" else "127.0.0.1:",
                         isError = portInvalid,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.weight(1f),
@@ -1398,7 +1659,7 @@ private fun ProxySection(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text("允许局域网设备连接", style = VaneBody, color = colors.text)
-                    Text("切换立即生效", style = VaneCaption, color = colors.textFaint)
+                    Text("开启后监听 0.0.0.0 · 切换立即生效", style = VaneCaption, color = colors.textFaint)
                 }
                 VaneSwitch(
                     checked = allowLan,
@@ -1414,7 +1675,7 @@ private fun ProxySection(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(Modifier.weight(1f)) {
                     Text("TUN 严格 DNS 劫持", style = VaneBody, color = colors.text)
-                    Text("关闭时跳过系统 53 端口嗅探兼容部分定制网络（切换立即生效）", style = VaneCaption, color = colors.textFaint)
+                    Text("关闭时跳过系统 53 端口嗅探，兼容部分定制网络 · 切换立即生效", style = VaneCaption, color = colors.textFaint)
                 }
                 VaneSwitch(
                     checked = strictDns,
@@ -1441,6 +1702,46 @@ private fun ProxySection(
                     onClick = onFlushCache,
                 )
             }
+        }
+    }
+}
+
+// --- general -----------------------------------------------------------------
+
+@Composable
+private fun GeneralSection(
+    state: VaneUiState,
+    onPatchLocal: (JSONObject, String) -> Unit,
+    onPatchShared: (JSONObject, String) -> Unit,
+    onSetAutoStartOnBoot: (Boolean) -> Unit,
+    onUpdateRuleAssets: () -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    val context = LocalContext.current
+    val themeOverride = state.settings.local.themeOverride
+    val sharedTheme = state.settings.general.theme.ifEmpty { "system" }
+    val logLevel = state.settings.general.logLevel
+    var concurrency by remember(state.settings.general.speedTestConcurrency) {
+        mutableStateOf(state.settings.general.speedTestConcurrency.toString())
+    }
+    var intervalSec by remember(state.settings.general.speedTestIntervalSec) {
+        mutableStateOf(state.settings.general.speedTestIntervalSec.toString())
+    }
+
+    VaneCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("本机外观主题覆盖", style = VaneSubtitle, color = colors.text, modifier = Modifier.weight(1f))
+                VaneBadge("仅本机", colors.textMuted, colors.raised)
+            }
+            VaneSegmentedControl(
+                selected = themeOverride,
+                options = listOf("" to "随云端", "system" to "跟随系统", "dark" to "深色", "light" to "浅色"),
+                onSelect = { value ->
+                    onPatchLocal(JSONObject().put("themeOverride", value), "本机主题")
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 
@@ -1487,44 +1788,6 @@ private fun ProxySection(
             }
         }
     }
-}
-
-// --- general -----------------------------------------------------------------
-
-@Composable
-private fun GeneralSection(
-    state: VaneUiState,
-    onPatchLocal: (JSONObject, String) -> Unit,
-    onPatchShared: (JSONObject, String) -> Unit,
-    onUpdateRuleAssets: () -> Unit,
-) {
-    val colors = LocalVaneColors.current
-    val themeOverride = state.settings.local.themeOverride
-    val sharedTheme = state.settings.general.theme.ifEmpty { "system" }
-    val logLevel = state.settings.general.logLevel
-    var concurrency by remember(state.settings.general.speedTestConcurrency) {
-        mutableStateOf(state.settings.general.speedTestConcurrency.toString())
-    }
-    var intervalSec by remember(state.settings.general.speedTestIntervalSec) {
-        mutableStateOf(state.settings.general.speedTestIntervalSec.toString())
-    }
-
-    VaneCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("本机外观主题覆盖", style = VaneSubtitle, color = colors.text, modifier = Modifier.weight(1f))
-                VaneBadge("仅本机", colors.textMuted, colors.raised)
-            }
-            VaneSegmentedControl(
-                selected = themeOverride,
-                options = listOf("" to "随云端", "system" to "系统", "dark" to "深色", "light" to "浅色"),
-                onSelect = { value ->
-                    onPatchLocal(JSONObject().put("themeOverride", value), "本机主题")
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
 
     VaneCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1546,24 +1809,49 @@ private fun GeneralSection(
             Text("日志级别", style = VaneLabel, color = colors.textMuted)
             VaneSegmentedControl(
                 selected = logLevel,
-                options = listOf("debug" to "debug", "info" to "info", "warning" to "warn", "error" to "error"),
+                options = listOf("debug" to "Debug", "info" to "Info", "warning" to "Warn", "error" to "Error"),
                 onSelect = { level ->
                     onPatchShared(JSONObject().put("logLevel", level), "日志级别")
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            val concValue = concurrency.toIntOrNull()
-            val concInvalid = concValue == null || concValue !in 1..64
-            val intervalValue = intervalSec.toIntOrNull()
-            val intervalInvalid = intervalValue == null || intervalValue !in 5..3600
+            VaneRule()
 
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("异常出口自动避险", style = VaneBody, color = colors.text)
+                Text("自动验证活跃节点出口，避开送中 (CN) 或名称伪装节点", style = VaneCaption, color = colors.textFaint)
+                VaneSegmentedControl(
+                    selected = state.settings.general.autoAvoidBadExit.ifEmpty { "strict" },
+                    options = listOf("strict" to "全部避险", "cn-only" to "仅避送中", "off" to "关闭"),
+                    onSelect = { mode ->
+                        onPatchShared(JSONObject().put("autoAvoidBadExit", mode), "出口避险策略")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+
+    val concValue = concurrency.toIntOrNull()
+    val concInvalid = concValue == null || concValue !in 1..64
+    val intervalValue = intervalSec.toIntOrNull()
+    val intervalInvalid = intervalValue == null || intervalValue !in 5..3600
+    val speedPrefsDirty = concValue != state.settings.general.speedTestConcurrency ||
+        intervalValue != state.settings.general.speedTestIntervalSec
+
+    VaneCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("测速偏好", style = VaneSubtitle, color = colors.text, modifier = Modifier.weight(1f))
+                VaneBadge("跨设备同步", colors.accent, colors.accentSoft)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 VaneTextField(
                     value = concurrency,
                     onValueChange = { concurrency = it.filter { ch -> ch.isDigit() }.take(2) },
                     label = "测速并发数",
-                    suffix = "并发",
+                    suffix = "个",
                     isError = concInvalid,
                     supportingText = if (concInvalid) "范围 1–64" else "",
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -1583,7 +1871,7 @@ private fun GeneralSection(
             VaneButton(
                 text = "保存测速偏好",
                 variant = VaneButtonVariant.Primary,
-                enabled = !concInvalid && !intervalInvalid && state.busy == null,
+                enabled = speedPrefsDirty && !concInvalid && !intervalInvalid && state.busy == null,
                 onClick = {
                     val conc = concValue ?: return@VaneButton
                     val interval = intervalValue ?: return@VaneButton
@@ -1595,20 +1883,6 @@ private fun GeneralSection(
                     )
                 },
             )
-            VaneRule()
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("异常出口自动避险", style = VaneBody, color = colors.text)
-                Text("自动验证活跃节点出口，避开送中 (CN) 或名称伪装节点", style = VaneCaption, color = colors.textFaint)
-                VaneSegmentedControl(
-                    selected = state.settings.general.autoAvoidBadExit.ifEmpty { "strict" },
-                    options = listOf("strict" to "全部避险", "cn-only" to "仅避送中", "off" to "关闭"),
-                    onSelect = { mode ->
-                        onPatchShared(JSONObject().put("autoAvoidBadExit", mode), "出口避险策略")
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
         }
     }
 
@@ -1623,8 +1897,10 @@ private fun GeneralSection(
                 when {
                     ruleAssets.updating || state.busy == "更新规则库" ->
                         VaneBadge("更新中", colors.accent, colors.accentSoft)
+                    ruleAssets.overrideCount > 0 && ruleAssets.overrideCount >= ruleAssets.totalCount && ruleAssets.totalCount > 0 ->
+                        VaneBadge("已热更 ${ruleAssets.overrideCount}/${ruleAssets.totalCount}", colors.ok, colors.okSoft)
                     ruleAssets.overrideCount > 0 ->
-                        VaneBadge("已更新 ${ruleAssets.overrideCount}/${ruleAssets.totalCount}", colors.textMuted, colors.raised)
+                        VaneBadge("热更新 ${ruleAssets.overrideCount}/${ruleAssets.totalCount}", colors.textMuted, colors.raised)
                     else ->
                         VaneBadge("内置版本", colors.textMuted, colors.raised)
                 }
@@ -1648,11 +1924,17 @@ private fun GeneralSection(
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    val hint = when {
+                    val builtinRemaining = (ruleAssets.totalCount - ruleAssets.overrideCount).coerceAtLeast(0)
+                    val baseHint = when {
                         ruleAssets.lastError.isNotEmpty() -> "上次异常：${ruleAssets.lastError}"
                         ruleAssets.lastUpdatedAt > 0 -> "上次更新：${formatRelativeTime(ruleAssets.lastUpdatedAt)}"
                         ruleAssets.lastCheckedAt > 0 -> "上次检查：${formatRelativeTime(ruleAssets.lastCheckedAt)}（已是最新）"
                         else -> "尚未在线检查过更新"
+                    }
+                    val hint = if (ruleAssets.lastError.isEmpty() && ruleAssets.overrideCount > 0 && builtinRemaining > 0) {
+                        "$baseHint · 其余 $builtinRemaining 项使用内置副本"
+                    } else {
+                        baseHint
                     }
                     Text(
                         hint,

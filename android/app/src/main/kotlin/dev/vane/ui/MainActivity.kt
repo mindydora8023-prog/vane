@@ -1,9 +1,9 @@
 package dev.vane.ui
 
 // The single Activity across Xiaomi 18 Fold's three postures:
-//   - Outer portrait (~425 x 623 dp): TopBar + 5-tab bottom bar
+//   - Outer portrait (~425 x 623 dp): TopBar + 4-tab bottom bar (Proxy / Providers / Inspect / Settings)
 //   - Inner portrait (~608 x 860 dp): Left TabRail (72dp) + full-width single-pane content
-//   - Inner landscape (~860 x 608 dp): Left TabRail (74dp) + 2-pane flagship cockpit
+//   - Inner landscape (~860 x 608 dp): Left TabRail (72dp) + 2-pane Surge-inspired flagship cockpit
 
 import android.content.Intent
 import android.net.VpnService
@@ -25,10 +25,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +41,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -62,12 +65,11 @@ import dev.vane.state.VaneTab
 import dev.vane.state.VaneUiState
 import dev.vane.state.VaneViewModel
 import dev.vane.ui.screens.ActivityScreen
-import dev.vane.ui.screens.DashboardScreen
 import dev.vane.ui.screens.ProvidersScreen
-import dev.vane.ui.screens.ProxiesScreen
-import dev.vane.ui.screens.RoutesScreen
+import dev.vane.ui.screens.ProxyWorkspaceScreen
 import dev.vane.ui.screens.SettingsScreen
 import dev.vane.ui.theme.FoldLayoutMode
+import dev.vane.ui.theme.LocalBottomInset
 import dev.vane.ui.theme.LocalVaneColors
 import dev.vane.ui.theme.StatusDot
 import dev.vane.ui.theme.VaneBadge
@@ -207,11 +209,9 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun tabIcon(tab: VaneTab): ImageVector = when (tab) {
-    VaneTab.Dashboard -> VaneIcons.Overview
-    VaneTab.Proxies -> VaneIcons.Globe
-    VaneTab.Routes -> VaneIcons.Routes
+    VaneTab.Proxy -> VaneIcons.Globe
     VaneTab.Providers -> VaneIcons.Providers
-    VaneTab.Activity -> VaneIcons.Activity
+    VaneTab.Inspect -> VaneIcons.Compass
     VaneTab.Settings -> VaneIcons.Settings
 }
 
@@ -229,7 +229,7 @@ private fun VaneRoot(
             "open_providers" -> viewModel.selectTab(VaneTab.Providers)
             "pick_node" -> {
                 if (alert.groupId.isNotEmpty()) viewModel.openProxyGroup(alert.groupId)
-                else viewModel.selectTab(VaneTab.Proxies)
+                else viewModel.selectTab(VaneTab.Proxy)
             }
             "restart_engine" -> {
                 if (state.tunnelActive) viewModel.rebuildTunnel() else onRequestStart()
@@ -246,7 +246,9 @@ private fun VaneRoot(
         val mode = foldLayoutMode(maxWidth, maxHeight)
         val compact = mode == FoldLayoutMode.CompactPortrait
         val settingsAttention = state.snapshot.sync.conflict != null || state.snapshot.alerts.isNotEmpty()
+        val navBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
+        CompositionLocalProvider(LocalBottomInset provides if (compact) 0.dp else navBottomInset) {
         if (compact) {
             Column(Modifier.fillMaxSize()) {
                 TopBar(state = state, tickFlow = tickFlow, compact = true)
@@ -269,22 +271,24 @@ private fun VaneRoot(
                 )
             }
         } else {
-            Row(Modifier.fillMaxSize()) {
-                TabRail(
-                    state = state,
-                    tickFlow = tickFlow,
-                    settingsAttention = settingsAttention,
-                    onSelect = viewModel::selectTab,
-                    onToggleTunnel = {
-                        if (state.tunnelActive) viewModel.stopTunnel() else onRequestStart()
-                    },
-                    tight = mode == FoldLayoutMode.ExpandedLandscape,
-                )
-                Box(Modifier.width(1.dp).fillMaxHeight().background(colors.border))
-                Column(Modifier.weight(1f).fillMaxHeight()) {
-                    TopBar(state = state, tickFlow = tickFlow, compact = false)
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
-                    Box(Modifier.weight(1f).navigationBarsPadding()) {
+            // Unified full-width TopBar eliminates any sidebar seam piercing the status bar.
+            // Content area extends edge-to-edge behind the bottom gesture pill; pages consume LocalBottomInset.
+            Column(Modifier.fillMaxSize()) {
+                TopBar(state = state, tickFlow = tickFlow, compact = false)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    TabRail(
+                        state = state,
+                        tickFlow = tickFlow,
+                        settingsAttention = settingsAttention,
+                        onSelect = viewModel::selectTab,
+                        onToggleTunnel = {
+                            if (state.tunnelActive) viewModel.stopTunnel() else onRequestStart()
+                        },
+                        tight = mode == FoldLayoutMode.ExpandedLandscape,
+                    )
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(colors.border))
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
                         Page(
                             state = state,
                             tickFlow = tickFlow,
@@ -296,6 +300,7 @@ private fun VaneRoot(
                     }
                 }
             }
+        }
         }
 
         Toast(state, viewModel, compact = compact)
@@ -312,7 +317,7 @@ private fun Page(
     onHandleAlert: (Alert) -> Unit,
 ) {
     when (state.tab) {
-        VaneTab.Dashboard -> DashboardScreen(
+        VaneTab.Proxy -> ProxyWorkspaceScreen(
             state = state,
             tickFlow = tickFlow,
             layoutMode = layoutMode,
@@ -320,37 +325,11 @@ private fun Page(
                 if (state.tunnelActive) viewModel.stopTunnel() else onRequestStart()
             },
             onSetMode = viewModel::setMode,
-            onOpenProxyGroup = viewModel::openProxyGroup,
-            onSelectTab = viewModel::selectTab,
-            onHandleAlert = onHandleAlert,
-        )
-        VaneTab.Proxies -> ProxiesScreen(
-            state = state,
-            tickFlow = tickFlow,
-            layoutMode = layoutMode,
-            onSelectNode = viewModel::selectNode,
-            onSetPolicy = viewModel::setPolicy,
-            onSetLock = viewModel::setLock,
-            onProbeSpeed = viewModel::probeSpeed,
-            onProbeExit = viewModel::probeExit,
-            onProbeExitBatch = viewModel::probeExitBatch,
-            onProbeBandwidthNode = viewModel::probeBandwidthNode,
-            onProbeBandwidthGroup = viewModel::probeBandwidthGroup,
-            onCancelBandwidthProbe = viewModel::cancelBandwidthProbe,
-            onSetGroupExpanded = viewModel::setProxyGroupExpanded,
-            onSetAllGroupsExpanded = viewModel::setAllProxyGroupsExpanded,
+            onSelectRoute = viewModel::selectRoute,
+            onOpenRouteEditor = viewModel::openRoute,
+            onCloseRouteEditor = viewModel::closeRouteEditor,
             onConsumeFocus = viewModel::consumeFocusProxyGroup,
-            onOpenRoute = viewModel::openRoute,
-            onSelectTab = viewModel::selectTab,
-            onCopied = { viewModel.toast("已复制：$it") },
-        )
-        VaneTab.Routes -> RoutesScreen(
-            state = state,
-            tickFlow = tickFlow,
-            layoutMode = layoutMode,
-            onOpen = viewModel::selectRoute,
-            onOpenProxyGroup = viewModel::openProxyGroup,
-            onReorder = viewModel::reorderRoutes,
+            onSelectNode = viewModel::selectNode,
             onSetPolicy = viewModel::setPolicy,
             onSetLock = viewModel::setLock,
             onSetRejectDrop = viewModel::setRejectDrop,
@@ -366,6 +345,16 @@ private fun Page(
             onTestAddress = viewModel::testAddress,
             onPreviewFilter = viewModel::previewRouteFilter,
             onSetFilters = viewModel::setRouteFilters,
+            onReorder = viewModel::reorderRoutes,
+            onProbeSpeed = viewModel::probeSpeed,
+            onProbeExit = viewModel::probeExit,
+            onProbeExitBatch = viewModel::probeExitBatch,
+            onProbeBandwidthNode = viewModel::probeBandwidthNode,
+            onProbeBandwidthGroup = viewModel::probeBandwidthGroup,
+            onCancelBandwidthProbe = viewModel::cancelBandwidthProbe,
+            onSelectTab = viewModel::selectTab,
+            onHandleAlert = onHandleAlert,
+            onCopied = { viewModel.toast("已复制：$it") },
         )
         VaneTab.Providers -> ProvidersScreen(
             state = state,
@@ -375,19 +364,29 @@ private fun Page(
             onToggle = viewModel::setProviderEnabled,
             onPatchDialer = viewModel::patchProviderDialer,
             onPatchUpdateHours = viewModel::patchProviderUpdateHours,
+            onEdit = viewModel::editProvider,
             onUseImportedRouting = viewModel::useImportedRouting,
             onDelete = viewModel::deleteProvider,
             onAdd = viewModel::addProvider,
             onImport = viewModel::importProvider,
             onImportError = { viewModel.toast(it, error = true) },
+            onCopied = { viewModel.toast("已复制：$it") },
         )
-        VaneTab.Activity -> ActivityScreen(
+        VaneTab.Inspect -> ActivityScreen(
             state = state,
+            tickFlow = tickFlow,
+            layoutMode = layoutMode,
             onCloseConnection = viewModel::closeConnection,
             onCloseAll = viewModel::closeAllConnections,
             onClearHistory = viewModel::clearConnectionHistory,
+            onClearLogs = viewModel::clearLogs,
+            onLogsViewed = viewModel::markLogsSeen,
             onAddRule = { groupId, text -> viewModel.addRule(groupId, text) },
             onAddAppRule = viewModel::addAppRule,
+            onTestAddress = viewModel::testAddress,
+            onQueryDns = viewModel::queryDns,
+            onFlushCache = viewModel::flushCache,
+            onOpenRoute = viewModel::openRoute,
             onCopied = { viewModel.toast("已复制：$it") },
         )
         VaneTab.Settings -> SettingsScreen(
@@ -445,12 +444,22 @@ private fun TopBar(
                 VaneLogo(size = 20.dp)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    if (state.tab == VaneTab.Dashboard) "Vane" else state.tab.label,
+                    if (state.tab == VaneTab.Proxy) "Vane" else state.tab.label,
                     style = VaneBody.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.2.sp),
                     color = colors.text,
                 )
                 Spacer(Modifier.width(8.dp))
             } else {
+                VaneLogo(size = 20.dp)
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    "Vane",
+                    style = VaneBody.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.2.sp),
+                    color = colors.text,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("·", style = VaneBody, color = colors.textFaint)
+                Spacer(Modifier.width(8.dp))
                 Text(
                     state.tab.label,
                     style = VaneBody.copy(fontWeight = FontWeight.SemiBold),
@@ -473,7 +482,7 @@ private fun TopBar(
 
             Spacer(Modifier.weight(1f))
 
-            if (state.tunnelActive && state.tab != VaneTab.Dashboard && (!compact || (state.coreReady && state.busy == null))) {
+            if (state.tunnelActive && (!compact || (state.coreReady && state.busy == null))) {
                 TopBarRateReadout(tickFlow)
                 Spacer(Modifier.width(8.dp))
             }
@@ -493,7 +502,7 @@ private fun TopBarRateReadout(tickFlow: StateFlow<VaneTickState>) {
     val tick by tickFlow.collectAsState()
     val last = tick.speed.lastOrNull()
     Text(
-        "↓${formatRate(last?.downBps ?: 0)}  ↑${formatRate(last?.upBps ?: 0)}",
+        "↓ ${formatRate(last?.downBps ?: 0)}  ↑ ${formatRate(last?.upBps ?: 0)}",
         style = VaneMono.copy(fontSize = 10.5.sp),
         color = colors.textMuted,
         maxLines = 1,
@@ -517,14 +526,11 @@ private fun TabRail(
             .width(74.dp)
             .fillMaxHeight()
             .background(colors.sidebar)
-            .statusBarsPadding()
             .navigationBarsPadding()
             .padding(vertical = 10.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(if (tight) 2.dp else 4.dp),
+        verticalArrangement = Arrangement.spacedBy(if (tight) 3.dp else 5.dp),
     ) {
-        VaneLogo(size = 26.dp)
-        Spacer(Modifier.height(4.dp))
 
         VaneTab.entries.forEach { tab ->
             val active = state.tab == tab
@@ -555,8 +561,13 @@ private fun TabRail(
                                     .size(6.dp)
                                     .background(colors.warn, CircleShape),
                             )
-                        } else if (tab == VaneTab.Activity) {
-                            ActivityDotBadge(tickFlow, Modifier.align(Alignment.TopEnd))
+                        } else if (tab == VaneTab.Inspect && state.unreadLogAlertCount > 0) {
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(6.dp)
+                                    .background(colors.warn, CircleShape),
+                            )
                         }
                     }
                     Spacer(Modifier.height(3.dp))
@@ -593,19 +604,6 @@ private fun TabRail(
                 modifier = Modifier.size(18.dp),
             )
         }
-    }
-}
-
-@Composable
-private fun ActivityDotBadge(tickFlow: StateFlow<VaneTickState>, modifier: Modifier = Modifier) {
-    val colors = LocalVaneColors.current
-    val tick by tickFlow.collectAsState()
-    if (tick.counters.activeConns > 0) {
-        Box(
-            modifier
-                .size(6.dp)
-                .background(colors.accent, CircleShape),
-        )
     }
 }
 
@@ -653,8 +651,13 @@ private fun TabBar(
                                 .size(6.dp)
                                 .background(colors.warn, CircleShape),
                         )
-                    } else if (tab == VaneTab.Activity) {
-                        ActivityDotBadge(tickFlow, Modifier.align(Alignment.TopEnd))
+                    } else if (tab == VaneTab.Inspect && state.unreadLogAlertCount > 0) {
+                        Box(
+                            Modifier
+                                .align(Alignment.TopEnd)
+                                .size(6.dp)
+                                .background(colors.warn, CircleShape),
+                        )
                     }
                 }
                 Spacer(Modifier.height(3.dp))

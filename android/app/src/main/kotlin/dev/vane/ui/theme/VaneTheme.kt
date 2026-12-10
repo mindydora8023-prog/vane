@@ -66,6 +66,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import dev.vane.data.SpeedSample
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -101,64 +112,71 @@ data class VaneColors(
 )
 
 private val Dark = VaneColors(
-    bg = Color(0xFF0C0E12),
-    sidebar = Color(0xFF101319),
-    surface = Color(0xFF151921),
-    raised = Color(0xFF1C212C),
-    hover = Color(0xFF232936),
-    surfaceActive = Color(0xFF2A3140),
-    border = Color(0x0EFFFFFF),
-    borderStrong = Color(0x1CFFFFFF),
+    bg = Color(0xFF0D0F13),
+    sidebar = Color(0xFF11141B),
+    surface = Color(0xFF161920),
+    raised = Color(0xFF1E222D),
+    hover = Color(0xFF252A37),
+    surfaceActive = Color(0xFF2C3242),
+    border = Color(0x10FFFFFF),
+    borderStrong = Color(0x1FFFFFFF),
     text = Color(0xFFF3F5F8),
-    textMuted = Color(0xFF8F99AB),
-    textFaint = Color(0xFF5C6678),
+    textMuted = Color(0xFF949EB0),
+    textFaint = Color(0xFF606A7C),
     ok = Color(0xFF10B981),
     info = Color(0xFF5294FF),
     warn = Color(0xFFF59E0B),
-    danger = Color(0xFFF05D6C),
-    accent = Color(0xFF10B981),
+    danger = Color(0xFFF43F5E),
+    accent = Color(0xFFFF5722),
     okSoft = Color(0x2110B981),
     infoSoft = Color(0x215294FF),
     warnSoft = Color(0x21F59E0B),
-    dangerSoft = Color(0x21F05D6C),
-    accentSoft = Color(0x2110B981),
-    nodeActiveBg = Color(0xFF13221F),
-    nodeActiveBorder = Color(0x7010B981),
-    heroOkBg = Color(0xFF111F1D),
-    heroOkBorder = Color(0x6610B981),
+    dangerSoft = Color(0x21F43F5E),
+    accentSoft = Color(0x24FF5722),
+    nodeActiveBg = Color(0xFF231814),
+    nodeActiveBorder = Color(0x75FF5722),
+    heroOkBg = Color(0xFF101F1B),
+    heroOkBorder = Color(0x5C10B981),
     isDark = true,
 )
 
 private val Light = VaneColors(
-    bg = Color(0xFFF7F8FA),
-    sidebar = Color(0xFFEEF0F4),
+    bg = Color(0xFFF3F4F7),
+    sidebar = Color(0xFFECEEF2),
     surface = Color(0xFFFFFFFF),
-    raised = Color(0xFFF2F4F8),
-    hover = Color(0xFFEAEDF3),
-    surfaceActive = Color(0xFFE2E6EF),
+    raised = Color(0xFFF5F6F9),
+    hover = Color(0xFFECEEF3),
+    surfaceActive = Color(0xFFE4E7EE),
     border = Color(0x110F172A),
-    borderStrong = Color(0x1F0F172A),
+    borderStrong = Color(0x200F172A),
     text = Color(0xFF0F172A),
     textMuted = Color(0xFF526071),
-    textFaint = Color(0xFF8A96A8),
+    textFaint = Color(0xFF8894A6),
     ok = Color(0xFF059669),
-    info = Color(0xFF3B82F6),
+    info = Color(0xFF2563EB),
     warn = Color(0xFFD97706),
-    danger = Color(0xFFDC2626),
-    accent = Color(0xFF059669),
+    danger = Color(0xFFE11D48),
+    accent = Color(0xFFE83800),
     okSoft = Color(0x17059669),
-    infoSoft = Color(0x173B82F6),
+    infoSoft = Color(0x172563EB),
     warnSoft = Color(0x17D97706),
-    dangerSoft = Color(0x17DC2626),
-    accentSoft = Color(0x17059669),
-    nodeActiveBg = Color(0xFFF3FBF8),
-    nodeActiveBorder = Color(0x6B059669),
-    heroOkBg = Color(0xFFF2FBF7),
-    heroOkBorder = Color(0x61059669),
+    dangerSoft = Color(0x17E11D48),
+    accentSoft = Color(0x16FF3D00),
+    nodeActiveBg = Color(0xFFFFF6F3),
+    nodeActiveBorder = Color(0x6BFF3D00),
+    heroOkBg = Color(0xFFF1FBF6),
+    heroOkBorder = Color(0x52059669),
     isDark = false,
 )
 
 val LocalVaneColors = staticCompositionLocalOf { Dark }
+
+/**
+ * Bottom system gesture-bar inset for inner screens where TabBar is absent.
+ * Pages use this for scroll bottom contentPadding and sticky footer bottom extension so
+ * backgrounds run seamlessly behind the gesture pill (小白条) with zero grey gap.
+ */
+val LocalBottomInset = staticCompositionLocalOf { 0.dp }
 
 enum class FoldLayoutMode {
     /** Outer screen: ~425 x 623 dp. */
@@ -274,7 +292,7 @@ fun VaneCard(
     content: @Composable () -> Unit,
 ) {
     val colors = LocalVaneColors.current
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(14.dp)
     Box(
         modifier = modifier
             .clip(shape)
@@ -286,6 +304,47 @@ fun VaneCard(
             ),
     ) {
         content()
+    }
+}
+
+/** Stash/Surge-style calm section eyebrow aligned with grouped card margins. */
+@Composable
+fun VaneSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    subtitle: String = "",
+    action: (@Composable () -> Unit)? = null,
+) {
+    val colors = LocalVaneColors.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = title,
+                style = VaneLabel.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.textMuted,
+                maxLines = 1,
+            )
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    text = subtitle,
+                    style = VaneTnumCaption,
+                    color = colors.textFaint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        action?.invoke()
     }
 }
 
@@ -354,7 +413,7 @@ fun DelayBadge(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Box(Modifier.size(dotSize).background(fg, CircleShape))
                 Text(
-                    "${delay}ms",
+                    "$delay ms",
                     style = VaneMono.copy(fontSize = textSize, fontWeight = weight),
                     color = fg,
                     maxLines = 1,
@@ -366,7 +425,7 @@ fun DelayBadge(
 
 enum class VaneButtonVariant { Primary, Secondary, Danger, Ghost }
 
-/** Sleek Scheme A 40x22dp pill switch (18dp thumb, 2dp inset) for compact 38dp control bars. */
+/** Sleek Stash/Surge 38x22dp pill switch (17dp white thumb, 2.5dp inset) for all settings & cards. */
 @Composable
 fun VaneSwitch(
     checked: Boolean,
@@ -375,25 +434,29 @@ fun VaneSwitch(
     enabled: Boolean = true,
 ) {
     val colors = LocalVaneColors.current
-    val thumbOffset by animateDpAsState(targetValue = if (checked) 18.dp else 0.dp, label = "vaneSwitch")
+    val thumbOffset by animateDpAsState(targetValue = if (checked) 16.dp else 0.dp, label = "vaneSwitch")
     val shape = RoundedCornerShape(999.dp)
+    val uncheckedTrack = if (colors.isDark) Color(0xFF2D3340) else Color(0xFFD5DAE3)
     Box(
         modifier = modifier
-            .size(width = 40.dp, height = 22.dp)
+            .size(width = 38.dp, height = 22.dp)
+            .alpha(if (enabled) 1f else 0.5f)
             .clip(shape)
-            .background(if (checked) colors.ok else colors.raised, shape)
-            .then(
-                if (!checked) Modifier.border(1.dp, colors.borderStrong, shape) else Modifier,
+            .background(if (checked) colors.ok else uncheckedTrack, shape)
+            .border(
+                1.dp,
+                if (checked) colors.ok else colors.border,
+                shape,
             )
             .clickable(enabled = enabled) { onCheckedChange(!checked) }
-            .padding(2.dp),
+            .padding(2.5.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
         Box(
             Modifier
                 .offset(x = thumbOffset)
-                .size(18.dp)
-                .background(if (checked) Color.White else colors.textFaint, CircleShape),
+                .size(17.dp)
+                .background(Color.White, CircleShape),
         )
     }
 }
@@ -419,9 +482,9 @@ fun VaneButton(
         VaneButtonVariant.Danger -> Triple(colors.dangerSoft, colors.danger, colors.danger.copy(alpha = 0.3f))
         VaneButtonVariant.Ghost -> Triple(Color.Transparent, colors.textMuted, Color.Transparent)
     }
-    val bg = if (enabled) baseBg else if (variant == VaneButtonVariant.Ghost) Color.Transparent else colors.raised
-    val fg = if (enabled) baseFg else colors.textFaint
-    val border = if (enabled) baseBorder else if (variant == VaneButtonVariant.Ghost) Color.Transparent else colors.border
+    val bg = if (enabled) baseBg else if (variant == VaneButtonVariant.Ghost) Color.Transparent else colors.bg
+    val fg = if (enabled) baseFg else colors.textFaint.copy(alpha = 0.65f)
+    val border = if (enabled) baseBorder else if (variant == VaneButtonVariant.Ghost) Color.Transparent else colors.border.copy(alpha = 0.65f)
     val shape = RoundedCornerShape(8.dp)
     Row(
         modifier = modifier
@@ -569,7 +632,7 @@ fun VaneTextField(
     }
 }
 
-/** Masked secret input matching Scheme A 38dp VaneTextField with inline reveal toggle. */
+/** Masked secret input matching Scheme A 38dp VaneTextField with inline reveal toggle when non-empty. */
 @Composable
 fun VaneSecretField(
     value: String,
@@ -582,26 +645,33 @@ fun VaneSecretField(
     var revealed by remember { mutableStateOf(false) }
     VaneTextField(
         value = value,
-        onValueChange = onValueChange,
+        onValueChange = {
+            if (it.isEmpty()) revealed = false
+            onValueChange(it)
+        },
         label = label,
         placeholder = placeholder,
         visualTransformation = if (revealed) VisualTransformation.None else PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        trailingContent = {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .clickable { revealed = !revealed },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    if (revealed) VaneIcons.EyeOff else VaneIcons.Eye,
-                    contentDescription = if (revealed) "隐藏内容" else "显示内容",
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(15.dp),
-                )
+        trailingContent = if (value.isNotEmpty()) {
+            {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable { revealed = !revealed },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        if (revealed) VaneIcons.EyeOff else VaneIcons.Eye,
+                        contentDescription = if (revealed) "隐藏内容" else "显示内容",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
             }
+        } else {
+            null
         },
         modifier = modifier,
     )
@@ -931,7 +1001,7 @@ fun formatBytes(bytes: Long): String {
     }
 }
 
-fun formatDelay(ms: Int): String = if (ms <= 0) "—" else "${ms}ms"
+fun formatDelay(ms: Int): String = if (ms <= 0) "—" else "$ms ms"
 
 fun formatDurationMs(ms: Long): String {
     val v = ms.coerceAtLeast(0)
@@ -990,6 +1060,66 @@ fun formatMaskedHost(rawUrl: String): String {
         trimmed.replace(Regex("^[a-z]+://", RegexOption.IGNORE_CASE), "")
             .replace(Regex("[/?#].*$"), "")
             .ifEmpty { trimmed }
+    }
+}
+
+private val appIconCache = ConcurrentHashMap<String, ImageBitmap>()
+
+/** Lazily loads and caches an installed app icon without blocking UI composition. */
+@Composable
+fun VaneAppIcon(
+    packageName: String,
+    size: Dp = 28.dp,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalVaneColors.current
+    val context = LocalContext.current
+    var bitmap by remember(packageName) { mutableStateOf(appIconCache[packageName]) }
+
+    LaunchedEffect(packageName) {
+        if (bitmap != null || packageName.isBlank()) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val drawable = context.packageManager.getApplicationIcon(packageName)
+                val px = 72
+                val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+                val canvas = AndroidCanvas(bmp)
+                drawable.setBounds(0, 0, px, px)
+                drawable.draw(canvas)
+                bmp.asImageBitmap()
+            }.getOrNull()
+        }
+        if (loaded != null) {
+            appIconCache[packageName] = loaded
+            bitmap = loaded
+        }
+    }
+
+    val shape = RoundedCornerShape(7.dp)
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!,
+            contentDescription = null,
+            modifier = modifier
+                .size(size)
+                .clip(shape),
+        )
+    } else {
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(shape)
+                .background(colors.raised, shape)
+                .border(1.dp, colors.border, shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                VaneIcons.Apps,
+                contentDescription = null,
+                tint = colors.textFaint,
+                modifier = Modifier.size(size * 0.55f),
+            )
+        }
     }
 }
 
