@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestIsAllowedOrigin(t *testing.T) {
@@ -145,5 +147,52 @@ func TestForeignOriginPreflightGetsNoGrant(t *testing.T) {
 	defer resp.Body.Close()
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("a foreign preflight was granted: %q", got)
+	}
+}
+
+func TestEventsWebSocketOriginPolicy(t *testing.T) {
+	_, _, baseURL := newTestServer(t)
+	wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/v1/events?token=test-token"
+
+	// 1. Native clients send no Origin header and must succeed.
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("native WS dial without Origin failed: %v", err)
+	}
+	conn.Close()
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	// 2. Local webview origins must succeed.
+	for _, origin := range []string{"http://tauri.localhost", "http://localhost:1420"} {
+		hdr := http.Header{"Origin": []string{origin}}
+		c, r, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("allowed origin %q WS dial failed: %v", origin, err)
+		}
+		c.Close()
+		if r != nil {
+			r.Body.Close()
+		}
+	}
+
+	// 3. Foreign browser origins must be rejected at upgrade even with a token.
+	for _, origin := range []string{"https://evil.example.com", "null", "http://localhost.evil.com"} {
+		hdr := http.Header{"Origin": []string{origin}}
+		c, r, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err == nil {
+			c.Close()
+			t.Fatalf("foreign origin %q should have been rejected", origin)
+		}
+		if r == nil || r.StatusCode != http.StatusForbidden {
+			code := 0
+			if r != nil {
+				code = r.StatusCode
+				r.Body.Close()
+			}
+			t.Fatalf("foreign origin %q: want 403 Forbidden, got %d (%v)", origin, code, err)
+		}
+		r.Body.Close()
 	}
 }

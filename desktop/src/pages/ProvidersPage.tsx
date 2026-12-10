@@ -562,6 +562,7 @@ export function ProvidersPage() {
           if (!confirmImported) return
           const target = confirmImported
           setConfirmImported(null)
+          // biome-ignore lint/correctness/useHookAtTopLevel: REST API client method, not a React hook
           void act(target.id, () => api.useImportedRouting(target.id), '已套用订阅自带路由')
         }}
       />

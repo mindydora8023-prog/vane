@@ -1,25 +1,39 @@
 # desktop
 
-The Windows client: a Tauri v2 shell and a React + TypeScript UI.
+The Windows client: a Tauri v2 (Rust) shell paired with a React 19 + TypeScript + Tailwind CSS v4 frontend, communicating with `vane-core` over the loopback HTTP/WebSocket API.
 
-**Not started yet.** This appears in Phase 1B, after Phase 1A freezes the local
-API and the TypeScript types generated from it. Building the screens first
-would mean designing against a contract that is still moving.
+## Layout
 
-What belongs here, when it is built:
-
-| | |
+| Path | Role |
 | --- | --- |
-| `src-tauri/` | the thin Rust shell: main window, tray popover, single instance, starting `vane-core` |
-| `src/api/` | the generated client and WebSocket binding, from Phase 1A's types |
-| `src/styles/` | design tokens: Linear-style cold neutral greys, one light and one dark theme, 1px borders, tabular numerals |
-| `src/components/` | status light, route row, provider card, sparkline, conflict dialog |
-| `src/pages/` | Overview, Activity, Providers, Routes, Settings |
+| `src-tauri/` | Thin Rust shell: single-instance lock, tray icon & popover, global hotkeys, Win32 `WM_QUERYENDSESSION` proxy cleanup, window state persistence, and `vane-core` lifecycle supervision. |
+| `src/api/` | Frozen API contract (`types.ts`, verified by `core/api/contract_test.go`) and HTTP/WS client (`client.ts`). |
+| `src/store/` | Zustand stores (`stores.ts`) for snapshots, 1 Hz ticks, toast queue, and persisted UI preferences. |
+| `src/styles/` | Design tokens and themes (`theme.css`: light & dark surfaces, tabular numerals, 1px borders). |
+| `src/components/` | Shared UI primitives, alert/approval bars, region flags, and `Ctrl+K` command palette. |
+| `src/pages/` | Unified 4-tab workspace views: `ProxiesPage`, `ProvidersPage`, `ActivityPage`, `SettingsPage`, plus slide-over `RoutesPage`. |
+| `src/windows/` | Main window shell (`MainWindow.tsx`) and compact tray popover (`TrayPanel.tsx`). |
 
-The visual language, once, so it is not re-litigated later: **dense, quiet,
-tools-shaped.** No magazine headlines, no decorative world map on the first
-screen. The first screen is a high-density board of the current state: the
-provider allowances, every route group's exit and health, and a compact
-throughput curve. Interaction skeleton: a segmented tab bar in the title bar
-plus a tray popover card. Exit locations still show as text badges
-(`HK · probed`) rather than as a map.
+## Visual Language
+
+**Dense, quiet, tool-shaped** (Linear / OrbStack neutral surfaces with restrained emerald accent `#059669` / `#10B981`, tabular numerals, no decorative bloat).
+
+## Development & Checks
+
+```powershell
+# From repo root, put toolchains on PATH first:
+. .\scripts\env.ps1
+
+# Frontend typecheck, lint, unit tests, and production bundle
+cd desktop
+pnpm typecheck
+pnpm lint
+pnpm test
+pnpm build
+
+# Rust shell unit tests
+cd src-tauri
+cargo test --lib
+```
+
+To produce a release Windows bundle, run `scripts/build-win.ps1 -Release` from the repository root.

@@ -32,8 +32,8 @@ import {
   Switch,
   formatRelativeTime,
 } from '../components/primitives'
-import { Phase2Cards } from './SettingsPhase2'
-import { MCPPolicyCard, WebDAVSyncCard } from './SettingsPhase2B'
+import { Phase2Cards } from './SettingsSystemCards'
+import { MCPPolicyCard, WebDAVSyncCard } from './SettingsSyncMcpCards'
 
 interface HotkeyBindings {
   toggleTakeover: string

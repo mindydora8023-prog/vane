@@ -338,10 +338,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	upgrader := websocket.Upgrader{
-		// The API is loopback-only and token-authenticated, so an origin check
-		// would add nothing: a page that could reach this port could already read
-		// the token only from this user's file.
-		CheckOrigin:     func(*http.Request) bool { return true },
+		// Native clients (Android OkHttp, CLI, tests) send no Origin header.
+		// Browser/webview clients always send Origin; enforce the same local
+		// allowlist as HTTP CORS for defense in depth alongside bearer auth.
+		CheckOrigin: func(r *http.Request) bool {
+			origin := r.Header.Get("Origin")
+			return origin == "" || IsAllowedOrigin(origin)
+		},
 		ReadBufferSize:  1024,
 		WriteBufferSize: 4096,
 	}
