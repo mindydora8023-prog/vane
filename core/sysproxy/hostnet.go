@@ -127,7 +127,9 @@ func detectHostNetwork(ifaces []InterfaceSnapshot, magicDNSReader func() string)
 		}
 
 		// Score candidate Tailscale interfaces so an interface named "Tailscale"
-		// with an active 100.64.0.0/10 address always wins.
+		// with an active 100.64.0.0/10 address always wins. Plain physical NICs
+		// (e.g. WLAN/Ethernet) on ISP or campus CGNAT (100.64.0.0/10) without a
+		// "tailscale" interface name or Tailscale's fd7a:115c:a1e0::/48 ULA score 0.
 		score := 0
 		switch {
 		case namedTailscale && cgnatIPv4 != "":
@@ -136,7 +138,7 @@ func detectHostNetwork(ifaces []InterfaceSnapshot, magicDNSReader func() string)
 			score = 3
 		case namedTailscale:
 			score = 2
-		case cgnatIPv4 != "" || hasTailscaleULA:
+		case hasTailscaleULA:
 			score = 1
 		}
 		if score > bestScore {

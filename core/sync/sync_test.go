@@ -542,3 +542,106 @@ func TestWebDAVProxyFallbackDualLeg(t *testing.T) {
 		t.Fatalf("pulled content mismatch: %s", fmt.Sprintf("%q", gotBytes))
 	}
 }
+
+func TestWebDAVRejectsInvalidRemoteYAMLWithoutMutatingLocalFiles(t *testing.T) {
+	ctx := context.Background()
+	dav := newMemWebDAVServer("alice", "webdav-app-pass-99")
+	srv := httptest.NewServer(dav)
+	defer srv.Close()
+
+	dirWriter := t.TempDir()
+	dirGuarded := t.TempDir()
+
+	// Writer simulates an unvalidated peer uploading a baseline and then corrupt YAML.
+	mgrWriter, err := NewManager(ManagerOptions{
+		DataDir:   dirWriter,
+		SecretBox: NewMemorySecretBox(),
+		KDFParams: fastTestKDF(),
+	})
+	if err != nil {
+		t.Fatalf("NewManager writer: %v", err)
+	}
+
+	validateErr := errors.New("config: syntax error in vane.yaml")
+	mgrGuarded, err := NewManager(ManagerOptions{
+		DataDir:   dirGuarded,
+		SecretBox: NewMemorySecretBox(),
+		KDFParams: fastTestKDF(),
+		ValidateFunc: func(raw []byte) error {
+			if bytes.Contains(raw, []byte("CORRUPT_YAML")) {
+				return validateErr
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager guarded: %v", err)
+	}
+
+	sec := Secrets{Password: "webdav-app-pass-99", Passphrase: "shared-e2e-passphrase"}
+	if err := mgrWriter.Configure(Config{BaseURL: srv.URL + "/dav/vane", Username: "alice", DeviceName: "Peer"}, sec); err != nil {
+		t.Fatalf("Configure writer: %v", err)
+	}
+	if err := mgrGuarded.Configure(Config{BaseURL: srv.URL + "/dav/vane", Username: "alice", DeviceName: "Local"}, sec); err != nil {
+		t.Fatalf("Configure guarded: %v", err)
+	}
+
+	// 1. Establish shared valid baseline v1 on both peers.
+	validV1 := []byte("# intact local config\nroutes:\n  - match: domain:example.com\n    to: proxy\n")
+	if err := os.WriteFile(mgrWriter.ConfigPath(), validV1, 0o600); err != nil {
+		t.Fatalf("write writer v1: %v", err)
+	}
+	if _, err := mgrWriter.Push(ctx, SyncOptions{}); err != nil {
+		t.Fatalf("Push v1: %v", err)
+	}
+	if _, err := mgrGuarded.Pull(ctx, SyncOptions{}); err != nil {
+		t.Fatalf("Pull v1: %v", err)
+	}
+
+	statePath := filepath.Join(dirGuarded, stateFileName)
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read sync-state.json before corrupt pull: %v", err)
+	}
+
+	// 2. Remote peer pushes corrupt YAML bytes.
+	corruptV2 := []byte("providers: [\n  CORRUPT_YAML: ::: unclosed\n")
+	if err := os.WriteFile(mgrWriter.ConfigPath(), corruptV2, 0o600); err != nil {
+		t.Fatalf("write corrupt v2: %v", err)
+	}
+	if _, err := mgrWriter.Push(ctx, SyncOptions{}); err != nil {
+		t.Fatalf("Push corrupt v2: %v", err)
+	}
+
+	// 3. Guarded peer attempts Sync, Pull, and Pull(Force: true); all must fail validation
+	// and leave vane.yaml, vane.yaml.bak, and sync-state.json completely untouched.
+	for _, tc := range []struct {
+		name string
+		fn   func() (SyncResult, error)
+	}{
+		{"Sync", func() (SyncResult, error) { return mgrGuarded.Sync(ctx, SyncOptions{}) }},
+		{"Pull", func() (SyncResult, error) { return mgrGuarded.Pull(ctx, SyncOptions{}) }},
+		{"ForcePull", func() (SyncResult, error) { return mgrGuarded.Pull(ctx, SyncOptions{Force: true}) }},
+	} {
+		if _, err := tc.fn(); !errors.Is(err, validateErr) {
+			t.Fatalf("%s: expected validation error %v, got %v", tc.name, validateErr, err)
+		}
+		gotLocal, err := os.ReadFile(mgrGuarded.ConfigPath())
+		if err != nil {
+			t.Fatalf("%s: read local vane.yaml: %v", tc.name, err)
+		}
+		if !bytes.Equal(gotLocal, validV1) {
+			t.Fatalf("%s: local vane.yaml was mutated to %q", tc.name, gotLocal)
+		}
+		if _, err := os.Stat(mgrGuarded.BackupPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: unexpected .bak written on rejected remote YAML (err=%v)", tc.name, err)
+		}
+		stateAfter, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatalf("%s: read sync-state.json: %v", tc.name, err)
+		}
+		if !bytes.Equal(stateAfter, stateBefore) {
+			t.Fatalf("%s: sync-state.json was mutated despite rejected remote YAML", tc.name)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -312,6 +313,68 @@ func TestYAMLFileAndRedactedConfig(t *testing.T) {
 	red := cfg.Redacted()
 	if red.Providers[0].URL != "https://sub.example.com:8443" {
 		t.Fatalf("Redacted provider URL = %q, want https://sub.example.com:8443", red.Providers[0].URL)
+	}
+
+	// Regression: nested []any slices (e.g. WireGuard peers[].pre_shared_key)
+	// and HTTP headers (Authorization / Proxy-Authorization) inside nodes[].outbound
+	// must be deep-copied and scrubbed without mutating the original Config.
+	rawNested := `providers: []
+nodes:
+  - id: wg-edge
+    name: WireGuard 自建
+    outbound:
+      type: wireguard
+      private_key: WG_PRIV_CANARY_SECRET
+      peers:
+        - server: 198.51.100.10
+          server_port: 51820
+          public_key: WG_PEER_PUB_CANARY
+          pre_shared_key: WG_PSK_CANARY_SECRET
+          reserved: [1, 2, 3]
+      transport:
+        type: http
+        path: /tunnel
+        url: https://cdn.example.com:8443/secret/path?token=URL_CANARY_TOKEN
+        headers:
+          Authorization: Bearer BEARER_CANARY_SECRET
+          Proxy-Authorization: Basic PROXY_AUTH_CANARY_SECRET
+          X-Trace: "auth_key=INLINE_KV_CANARY"
+routes: []
+`
+	nestedCfg, err := config.ParseAndValidate([]byte(rawNested))
+	if err != nil {
+		t.Fatalf("ParseAndValidate nested outbound: %v", err)
+	}
+	redNested := nestedCfg.Redacted()
+	encodedRed, err := json.Marshal(redNested)
+	if err != nil {
+		t.Fatalf("json.Marshal redacted nested config: %v", err)
+	}
+	redStr := string(encodedRed)
+	for _, secret := range []string{
+		"WG_PRIV_CANARY_SECRET",
+		"WG_PEER_PUB_CANARY",
+		"WG_PSK_CANARY_SECRET",
+		"URL_CANARY_TOKEN",
+		"/secret/path",
+		"BEARER_CANARY_SECRET",
+		"PROXY_AUTH_CANARY_SECRET",
+		"INLINE_KV_CANARY",
+	} {
+		if strings.Contains(redStr, secret) {
+			t.Fatalf("Redacted() leaked nested secret %q in:\n%s", secret, redStr)
+		}
+	}
+
+	// Verify original unredacted Config was not mutated in place (deep copy check).
+	origPeers := nestedCfg.Nodes[0].Outbound["peers"].([]any)
+	origPeer0 := origPeers[0].(map[string]any)
+	if origPeer0["pre_shared_key"] != "WG_PSK_CANARY_SECRET" {
+		t.Fatalf("Redacted() mutated original peers slice in place: %+v", origPeer0)
+	}
+	origHeaders := nestedCfg.Nodes[0].Outbound["transport"].(map[string]any)["headers"].(map[string]any)
+	if origHeaders["Authorization"] != "Bearer BEARER_CANARY_SECRET" {
+		t.Fatalf("Redacted() mutated original headers map in place: %+v", origHeaders)
 	}
 }
 

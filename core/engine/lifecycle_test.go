@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,8 +260,33 @@ func TestInProcessLifecycleSelectRebuildFlushAndProbes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryDNS failed: %v", err)
 	}
-	if !dnsRes.IsFakeIP || len(dnsRes.Addresses) == 0 {
-		t.Fatalf("expected Fake-IP response for api.fake.vane.test, got %+v", dnsRes)
+	if !dnsRes.IsFakeIP || len(dnsRes.Addresses) != 2 {
+		t.Fatalf("expected dual-stack Fake-IP response for api.fake.vane.test, got %+v", dnsRes)
+	}
+
+	// Regression guard (-race): concurrent QueryDNS calls allocating new & shared
+	// Fake-IP records must be serialized cleanly without racing fakeip.Store.
+	var dnsWG sync.WaitGroup
+	dnsErrCh := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		host := fmt.Sprintf("race-%d.fake.vane.test", i%6)
+		dnsWG.Add(1)
+		go func(domain string) {
+			defer dnsWG.Done()
+			res, qerr := mgr.QueryDNS(ctx, domain)
+			if qerr != nil {
+				dnsErrCh <- qerr
+				return
+			}
+			if !res.IsFakeIP || len(res.Addresses) != 2 {
+				dnsErrCh <- fmt.Errorf("unexpected Fake-IP result for %s: %+v", domain, res)
+			}
+		}(host)
+	}
+	dnsWG.Wait()
+	close(dnsErrCh)
+	for qerr := range dnsErrCh {
+		t.Fatalf("concurrent QueryDNS race regression failed: %v", qerr)
 	}
 
 	// 4. Serial Rebuild restores selections ("proxy": "node-b") even though default in JSON is "node-a"!

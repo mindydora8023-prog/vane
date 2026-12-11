@@ -323,6 +323,54 @@ func TestDetectHostNetworkWithAndWithoutTailscale(t *testing.T) {
 			t.Fatalf("non-canonical or invalid CIDR %q: %v", raw, err)
 		}
 	}
+
+	// Case 3: ISP / campus Wi-Fi physical NIC (e.g. WLAN) assigned a 100.64.0.0/10
+	// CGNAT IPv4 WITHOUT a "Tailscale" interface name and WITHOUT Tailscale's
+	// fd7a:115c:a1e0::/48 ULA MUST NOT trigger TailscaleActive or exclude 100.64.0.0/10.
+	cgnatWLAN := []InterfaceSnapshot{
+		{
+			Name:     "Loopback Pseudo-Interface 1",
+			Up:       true,
+			Loopback: true,
+			Addrs:    []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		},
+		{
+			Name: "WLAN",
+			Up:   true,
+			Addrs: []netip.Addr{
+				netip.MustParseAddr("100.64.1.5"),
+				netip.MustParseAddr("fe80::abcd"),
+			},
+		},
+	}
+	netCGNAT := detectHostNetwork(cgnatWLAN, func() string { return "campus.ts.net" })
+	if netCGNAT.TailscaleActive {
+		t.Fatalf("expected TailscaleActive=false on plain WLAN with ISP CGNAT 100.64.1.5, got %+v", netCGNAT)
+	}
+	if netCGNAT.TailscaleIPv4 != "" || netCGNAT.TailscaleInterface != "" || netCGNAT.MagicDNSSuffix != "" {
+		t.Fatalf("expected empty Tailscale metadata on plain CGNAT WLAN, got %+v", netCGNAT)
+	}
+	if slices.Contains(netCGNAT.TUNExcludePrefixes, "100.64.0.0/10") ||
+		slices.Contains(netCGNAT.TUNExcludePrefixes, "fd7a:115c:a1e0::/48") {
+		t.Fatalf("TUNExcludePrefixes must not contain 100.64.0.0/10 or fd7a::/48 on ISP CGNAT: %v", netCGNAT.TUNExcludePrefixes)
+	}
+
+	// Case 4: Custom-named tunnel interface carrying Tailscale's fd7a:115c:a1e0::/48 ULA
+	// plus 100.64.1.5 still detects TailscaleActive=true and extracts TailscaleIPv4.
+	renamedTS := []InterfaceSnapshot{
+		{
+			Name: "utun7",
+			Up:   true,
+			Addrs: []netip.Addr{
+				netip.MustParseAddr("100.64.1.5"),
+				netip.MustParseAddr("fd7a:115c:a1e0::5"),
+			},
+		},
+	}
+	netRenamedTS := detectHostNetwork(renamedTS, nil)
+	if !netRenamedTS.TailscaleActive || netRenamedTS.TailscaleIPv4 != "100.64.1.5" {
+		t.Fatalf("expected TailscaleActive=true with TailscaleIPv4=100.64.1.5 on fd7a: ULA NIC, got %+v", netRenamedTS)
+	}
 }
 
 type mockUWPBackend struct {

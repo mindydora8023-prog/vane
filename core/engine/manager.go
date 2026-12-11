@@ -61,8 +61,9 @@ type Manager struct {
 	dnsRouter adapter.DNSRouter
 	startedAt time.Time
 
-	latMu     sync.RWMutex
-	latencies map[string]uint16
+	latMu      sync.RWMutex
+	latencies  map[string]uint16
+	dnsQueryMu sync.Mutex
 }
 
 // NewManager creates an unstarted embedded sing-box lifecycle Manager.

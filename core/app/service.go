@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -198,6 +199,10 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 		SecretBox:    secretBox,
 		ProxyURLFunc: s.activeLocalProxyURL,
 		HTTPClient:   opts.HTTPClient,
+		ValidateFunc: func(raw []byte) error {
+			_, err := config.ParseAndValidate(raw)
+			return err
+		},
 	})
 	if err != nil {
 		_ = engineMgr.Close()
@@ -998,11 +1003,17 @@ func (s *Service) MigrateV1(ctx context.Context, fromDir string, apply bool) (co
 		return report, migratedYAML, nil
 	}
 
+	if err := s.ValidateYAML(migratedYAML); err != nil {
+		return report, nil, err
+	}
+
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
-	if prev, lerr := s.yamlFile.LoadRaw(); lerr == nil && len(prev) > 0 {
-		_ = os.WriteFile(s.yamlFile.Path()+".bak", prev, 0o600)
+	if prev, lerr := s.yamlFile.LoadRaw(); lerr == nil && len(prev) > 0 && !bytes.Equal(prev, migratedYAML) {
+		if err := writeBackupAtomic(s.yamlFile.Path()+".bak", prev); err != nil {
+			return report, nil, err
+		}
 	}
 	if err := s.yamlFile.SaveRaw(migratedYAML); err != nil {
 		return report, nil, err
@@ -1012,6 +1023,36 @@ func (s *Service) MigrateV1(ctx context.Context, fromDir string, apply bool) (co
 	}
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return report, migratedYAML, nil
+}
+
+func writeBackupAtomic(bakPath string, data []byte) error {
+	tmpPath := bakPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("app: write backup %s: %w", bakPath, err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("app: write backup %s: %w", bakPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("app: sync backup %s: %w", bakPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("app: close backup %s: %w", bakPath, err)
+	}
+	if err := os.Rename(tmpPath, bakPath); err != nil {
+		return fmt.Errorf("app: commit backup %s: %w", bakPath, err)
+	}
+	cleanup = false
+	return nil
 }
 
 // UWPLoopbackStatus inspects Windows UWP AppContainer loopback exemptions.
@@ -1164,20 +1205,10 @@ func (s *Service) alignSystemProxyLocked(local config.LocalConfig) error {
 	if s.platform != compiler.PlatformWindows {
 		return nil
 	}
-	if local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverSystemProxy {
-		var extraBypass []string
-		s.planMu.RLock()
-		hostNet := s.lastHost
-		s.planMu.RUnlock()
-		if hostNet.TailscaleActive {
-			extraBypass = append(extraBypass, "*.ts.net", "100.*")
-			if hostNet.MagicDNSSuffix != "" {
-				extraBypass = append(extraBypass, "*."+hostNet.MagicDNSSuffix)
-			}
-		}
-		return s.sysProxy.Apply(local.MixedPort, extraBypass)
-	}
-	return s.sysProxy.Disable(local.MixedPort)
+	s.planMu.RLock()
+	hostNet := s.lastHost
+	s.planMu.RUnlock()
+	return s.sysProxy.AlignUserSession(local.TakeoverEnabled, local.TakeoverMethod, local.MixedPort, hostNet)
 }
 
 func (s *Service) buildProviderViews(providers []config.ProviderConfig) []ProviderView {

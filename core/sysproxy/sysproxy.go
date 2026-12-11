@@ -158,6 +158,106 @@ func (m *Manager) ForceDisable() error {
 	return m.Disable(0)
 }
 
+// ExtraBypassForHostNet computes additional WinINet bypass entries when host
+// Tailscale is active so *.ts.net, 100.*, and MagicDNS domains bypass 127.0.0.1.
+func ExtraBypassForHostNet(hostNet HostNetwork) []string {
+	if !hostNet.TailscaleActive {
+		return nil
+	}
+	extra := []string{"*.ts.net", "100.*"}
+	if suffix := strings.Trim(strings.TrimSpace(hostNet.MagicDNSSuffix), "."); suffix != "" {
+		extra = append(extra, "*."+suffix)
+	}
+	return extra
+}
+
+// AlignUserSession idempotently aligns the current interactive desktop user's
+// HKCU WinINet system proxy and broadcasts InternetSetOptionW notifications.
+// When NoSystemProxy is true or Supported() is false, it is a strict no-op.
+func (m *Manager) AlignUserSession(takeoverEnabled bool, takeoverMethod string, mixedPort uint16, hostNet HostNetwork) error {
+	if m == nil || m.noSystemProxy || !m.Supported() {
+		return nil
+	}
+	if takeoverEnabled && strings.EqualFold(strings.TrimSpace(takeoverMethod), "system-proxy") {
+		return m.Apply(mixedPort, ExtraBypassForHostNet(hostNet))
+	}
+	return m.Disable(mixedPort)
+}
+
+// NewUserSIDRegistryBackend wraps base (or the platform default backend when
+// base is nil) so ReadCurrentUser and WriteCurrentUser operate directly against
+// HKEY_USERS\<userSID> instead of Session 0 LocalSystem's (S-1-5-18) HKCU.
+// Unloaded user hives (os.ErrNotExist before interactive logon) are treated as
+// graceful no-ops, and NotifyChanged errors in Session 0 are ignored.
+func NewUserSIDRegistryBackend(userSID string, base RegistryBackend) (RegistryBackend, error) {
+	userSID = strings.TrimSpace(userSID)
+	if !validUserSIDPattern.MatchString(userSID) {
+		return nil, fmt.Errorf("sysproxy: invalid Windows user SID %q", userSID)
+	}
+	if strings.EqualFold(userSID, "S-1-5-18") {
+		return nil, errors.New("sysproxy: LocalSystem SID S-1-5-18 cannot be used as target user SID")
+	}
+	if base == nil {
+		base = defaultRegistryBackend()
+	}
+	return &userSIDRegistryBackend{
+		userSID: userSID,
+		base:    base,
+	}, nil
+}
+
+type userSIDRegistryBackend struct {
+	userSID string
+	base    RegistryBackend
+}
+
+func (b *userSIDRegistryBackend) Supported() bool {
+	return b.base != nil && b.base.Supported()
+}
+
+func (b *userSIDRegistryBackend) ReadCurrentUser() (ProxySetting, error) {
+	if !b.Supported() {
+		return ProxySetting{}, nil
+	}
+	cur, err := b.base.ReadUserSID(b.userSID)
+	if errors.Is(err, os.ErrNotExist) {
+		return ProxySetting{}, nil
+	}
+	return cur, err
+}
+
+func (b *userSIDRegistryBackend) WriteCurrentUser(setting ProxySetting) error {
+	if !b.Supported() {
+		return nil
+	}
+	err := b.base.WriteUserSID(b.userSID, setting)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (b *userSIDRegistryBackend) ReadUserSID(userSID string) (ProxySetting, error) {
+	if !b.Supported() {
+		return ProxySetting{}, nil
+	}
+	return b.base.ReadUserSID(userSID)
+}
+
+func (b *userSIDRegistryBackend) WriteUserSID(userSID string, setting ProxySetting) error {
+	if !b.Supported() {
+		return nil
+	}
+	return b.base.WriteUserSID(userSID, setting)
+}
+
+func (b *userSIDRegistryBackend) NotifyChanged() error {
+	if b.Supported() {
+		_ = b.base.NotifyChanged()
+	}
+	return nil
+}
+
 var validUserSIDPattern = regexp.MustCompile(`^S-1-[0-9]+(-[0-9]+)+$`)
 
 // DisableForSID resets HKEY_USERS\<userSID>\Software\Microsoft\Windows\CurrentVersion\Internet Settings

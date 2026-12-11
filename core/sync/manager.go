@@ -131,6 +131,7 @@ type ManagerOptions struct {
 	HTTPClient   *http.Client
 	KDFParams    *KDFParams
 	Sleep        func(ctx context.Context, d time.Duration) error
+	ValidateFunc func([]byte) error
 }
 
 // Manager coordinates SecretBox credential storage, 3-way SHA-256/ETag conflict
@@ -147,6 +148,7 @@ type Manager struct {
 	httpClient   *http.Client
 	kdfParams    *KDFParams
 	sleepFn      func(ctx context.Context, d time.Duration) error
+	validateFn   func([]byte) error
 }
 
 // NewManager creates a Manager rooted at opts.DataDir.
@@ -175,6 +177,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		httpClient:   opts.HTTPClient,
 		kdfParams:    opts.KDFParams,
 		sleepFn:      opts.Sleep,
+		validateFn:   opts.ValidateFunc,
 	}, nil
 }
 
@@ -583,6 +586,12 @@ func (m *Manager) applyRemoteLocked(
 	localBytes []byte,
 	localExists bool,
 ) (SyncResult, error) {
+	if m.validateFn != nil {
+		if err := m.validateFn(remotePayload.YAML); err != nil {
+			return SyncResult{}, fmt.Errorf("sync: invalid remote vane.yaml: %w", err)
+		}
+	}
+
 	backupWritten := false
 	if localExists && !bytes.Equal(localBytes, remotePayload.YAML) {
 		if err := writeFileAtomic(m.backupPath, localBytes, 0o600); err != nil {

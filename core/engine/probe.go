@@ -356,6 +356,10 @@ func ParseCloudflareTrace(body string) ExitInfo {
 
 // QueryDNS resolves domain (A and AAAA) through the active sing-box DNSRouter,
 // preserving full DNS rule routing (including Fake-IP when enabled).
+//
+// Queries are serialized under dnsQueryMu because upstream sing-box v1.12.25
+// fakeip.Store.Create and CacheFile.FakeIPSaveMetadataAsync mutate internal
+// state without an internal mutex.
 func (m *Manager) QueryDNS(ctx context.Context, domain string) (DNSQueryResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -364,6 +368,9 @@ func (m *Manager) QueryDNS(ctx context.Context, domain string) (DNSQueryResult, 
 	if cleanDomain == "" {
 		return DNSQueryResult{}, errors.New("engine: domain is required")
 	}
+
+	m.dnsQueryMu.Lock()
+	defer m.dnsQueryMu.Unlock()
 
 	m.mu.Lock()
 	if m.closed {
@@ -380,63 +387,47 @@ func (m *Manager) QueryDNS(ctx context.Context, domain string) (DNSQueryResult, 
 	qCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()
 
-	type queryRes struct {
-		addrs []netip.Addr
-		err   error
-	}
-	qTypes := []uint16{mDNS.TypeA, mDNS.TypeAAAA}
-	results := make([]queryRes, len(qTypes))
-	var wg sync.WaitGroup
-	for i, qt := range qTypes {
-		idx, qType := i, qt
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var msg mDNS.Msg
-			msg.SetQuestion(mDNS.Fqdn(cleanDomain), qType)
-			resp, err := dnsRouter.Exchange(qCtx, &msg, adapter.DNSQueryOptions{})
-			if err != nil {
-				results[idx] = queryRes{err: err}
-				return
-			}
-			var addrs []netip.Addr
-			if resp != nil {
-				for _, ans := range resp.Answer {
-					switch rec := ans.(type) {
-					case *mDNS.A:
-						if addr, ok := netip.AddrFromSlice(rec.A); ok {
-							addrs = append(addrs, addr.Unmap())
-						}
-					case *mDNS.AAAA:
-						if addr, ok := netip.AddrFromSlice(rec.AAAA); ok {
-							addrs = append(addrs, addr.Unmap())
-						}
-					}
-				}
-			}
-			results[idx] = queryRes{addrs: addrs}
-		}()
-	}
-	wg.Wait()
-
 	var (
 		addrStrings []string
 		seen        = make(map[string]struct{})
 		isFake      bool
 		firstErr    error
 	)
-	for _, r := range results {
-		if r.err != nil && firstErr == nil {
-			firstErr = r.err
+	for _, qType := range []uint16{mDNS.TypeA, mDNS.TypeAAAA} {
+		var msg mDNS.Msg
+		msg.SetQuestion(mDNS.Fqdn(cleanDomain), qType)
+		resp, err := dnsRouter.Exchange(qCtx, &msg, adapter.DNSQueryOptions{})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
-		for _, a := range r.addrs {
-			s := a.String()
+		if resp == nil {
+			continue
+		}
+		for _, ans := range resp.Answer {
+			var (
+				addr netip.Addr
+				ok   bool
+			)
+			switch rec := ans.(type) {
+			case *mDNS.A:
+				addr, ok = netip.AddrFromSlice(rec.A)
+			case *mDNS.AAAA:
+				addr, ok = netip.AddrFromSlice(rec.AAAA)
+			}
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			s := addr.String()
 			if _, dup := seen[s]; dup {
 				continue
 			}
 			seen[s] = struct{}{}
 			addrStrings = append(addrStrings, s)
-			if IsFakeIPAddr(a) {
+			if IsFakeIPAddr(addr) {
 				isFake = true
 			}
 		}

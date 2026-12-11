@@ -1,0 +1,189 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/vane-proxy/vane/core/app"
+	"github.com/vane-proxy/vane/core/compiler"
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/redact"
+)
+
+func formatTakeoverLabel(snap app.SnapshotView) string {
+	if !snap.Local.TakeoverEnabled {
+		return "未开启"
+	}
+	if snap.Local.TakeoverMethod == config.TakeoverTUN {
+		return "已开启 (TUN)"
+	}
+	if snap.NoSystemProxy {
+		return fmt.Sprintf("已开启 (系统代理 127.0.0.1:%d [NoSystemProxy隔离])", snap.Local.MixedPort)
+	}
+	return fmt.Sprintf("已开启 (系统代理 127.0.0.1:%d)", snap.Local.MixedPort)
+}
+
+func formatMainSelection(snap app.SnapshotView) string {
+	selected := snap.MainOutbound
+	for _, g := range snap.Groups {
+		if g.ID == "proxy" && g.Selected != "" {
+			selected = g.Selected
+			break
+		}
+	}
+	// Resolve second-hop group selection (e.g. proxy -> auto -> HK-01) and latency if available.
+	leaf := selected
+	for _, g := range snap.Groups {
+		if g.ID == selected && g.Selected != "" {
+			leaf = g.Selected
+			break
+		}
+	}
+	var lat uint16
+	for _, n := range snap.Nodes {
+		if n.Tag == leaf {
+			lat = n.LatencyMs
+			break
+		}
+	}
+	if leaf != "" && leaf != selected {
+		if lat > 0 {
+			return fmt.Sprintf("%s -> %s (%d ms)", selected, leaf, lat)
+		}
+		return fmt.Sprintf("%s -> %s", selected, leaf)
+	}
+	if lat > 0 {
+		return fmt.Sprintf("%s (%d ms)", selected, lat)
+	}
+	return selected
+}
+
+func formatBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit && exp < 3; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGT"[exp])
+}
+
+func renderStatusText(w io.Writer, snap app.SnapshotView) {
+	runLabel := "已停止"
+	if snap.Running {
+		runLabel = "运行中"
+	}
+	devTag := ""
+	if snap.Dev {
+		devTag = " [dev]"
+	}
+	fmt.Fprintf(w, "Vane %s%s — %s (端口 127.0.0.1:%d)\n",
+		snap.Version, devTag, runLabel, snap.Local.MixedPort)
+	fmt.Fprintf(w, "接入方式: %s\n", formatTakeoverLabel(snap))
+	fmt.Fprintf(w, "路由模式: %s\n", snap.Local.Mode)
+	fmt.Fprintf(w, "主出口:   %s (节点池 %d 个)\n", formatMainSelection(snap), len(snap.Nodes))
+	fmt.Fprintf(w, "实时速率: ↑ %s/s  ↓ %s/s  (活动连接 %d)\n",
+		formatBytes(snap.Traffic.UpBps), formatBytes(snap.Traffic.DownBps), snap.Traffic.ActiveConns)
+	fmt.Fprintf(w, "流量累计: 本次 ↑ %s / ↓ %s  |  今日 ↑ %s / ↓ %s\n",
+		formatBytes(snap.Traffic.SessionUp), formatBytes(snap.Traffic.SessionDown),
+		formatBytes(snap.Traffic.TodayUp), formatBytes(snap.Traffic.TodayDown))
+
+	if len(snap.Providers) > 0 {
+		fmt.Fprintln(w, "订阅节点源:")
+		for _, p := range snap.Providers {
+			state := "启用"
+			if !p.Enabled {
+				state = "停用"
+			}
+			quota := ""
+			if p.Usage.Total > 0 {
+				used := p.Usage.Upload + p.Usage.Download
+				rem := max(p.Usage.Total-used, 0)
+				quota = fmt.Sprintf(" 余量 %s/%s", formatBytes(rem), formatBytes(p.Usage.Total))
+			}
+			if p.Usage.Expire > 0 {
+				quota += fmt.Sprintf(" 到期 %s", time.Unix(p.Usage.Expire, 0).Format("2006-01-02"))
+			}
+			fmt.Fprintf(w, "  - [%s] %s (%s): %s, %d 节点%s\n",
+				p.Badge, p.Name, p.ID, state, p.NodeCount, quota)
+			if p.LastError != "" {
+				fmt.Fprintf(w, "    上次错误: %s\n", redact.RedactText(p.LastError))
+			}
+		}
+	}
+
+	if len(snap.Warnings) > 0 {
+		fmt.Fprintln(w, "编译告警:")
+		for _, warn := range snap.Warnings {
+			fmt.Fprintf(w, "  ! %s\n", redact.RedactText(warn))
+		}
+	}
+}
+
+func renderProvidersText(w io.Writer, providers []app.ProviderView) {
+	if len(providers) == 0 {
+		fmt.Fprintln(w, "暂无订阅节点源")
+		return
+	}
+	for _, p := range providers {
+		state := "enabled"
+		if !p.Enabled {
+			state = "disabled"
+		}
+		quota := ""
+		if p.Usage.Total > 0 {
+			used := p.Usage.Upload + p.Usage.Download
+			rem := max(p.Usage.Total-used, 0)
+			quota = fmt.Sprintf("  quota=%s/%s", formatBytes(rem), formatBytes(p.Usage.Total))
+		}
+		fmt.Fprintf(w, "[%s] %-12s %-10s nodes=%-3d url=%s%s\n",
+			p.Badge, p.ID, state, p.NodeCount, redact.RedactURL(p.URL), quota)
+		if p.LastError != "" {
+			fmt.Fprintf(w, "     error: %s\n", redact.RedactText(p.LastError))
+		}
+	}
+}
+
+func renderRoutesText(w io.Writer, routes []compiler.RouteView) {
+	if len(routes) == 0 {
+		fmt.Fprintln(w, "暂无例外分流规则")
+		return
+	}
+	for _, r := range routes {
+		notes := []string{}
+		if r.Disabled {
+			notes = append(notes, "已停用")
+		}
+		if r.Skipped {
+			notes = append(notes, "跳过:"+r.SkipReason)
+		}
+		if r.Degraded {
+			notes = append(notes, fmt.Sprintf("降级自 %s", r.ConfiguredTarget))
+		}
+		suffix := ""
+		if len(notes) > 0 {
+			suffix = " (" + strings.Join(notes, ", ") + ")"
+		}
+		fmt.Fprintf(w, "[%d] %-36s -> %s%s\n",
+			r.Index, strings.Join(r.Match, ", "), r.EffectiveTarget, suffix)
+	}
+}
+
+func renderConnectionsText(w io.Writer, view engine.ConnectionsView) {
+	fmt.Fprintf(w, "活动连接 (%d):\n", len(view.Active))
+	for _, c := range view.Active {
+		appTag := c.App
+		if appTag == "" {
+			appTag = "-"
+		}
+		fmt.Fprintf(w, "  %-6s %-4s %-28s %-16s -> %-16s ↑%s ↓%s\n",
+			c.ID, c.Network, c.Destination, appTag, c.Outbound,
+			formatBytes(c.Upload), formatBytes(c.Download))
+	}
+}

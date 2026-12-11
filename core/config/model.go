@@ -528,7 +528,13 @@ func (c Config) Redacted() Config {
 func redactMap(m map[string]any) map[string]any {
 	res := make(map[string]any, len(m))
 	for k, v := range m {
-		lk := strings.ToLower(k)
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "url" || lk == "baseurl" {
+			if s, ok := v.(string); ok {
+				res[k] = redact.RedactURL(s)
+				continue
+			}
+		}
 		if isSensitiveFieldName(lk) {
 			if s, ok := v.(string); ok {
 				res[k] = redact.MaskSecret(s)
@@ -539,20 +545,56 @@ func redactMap(m map[string]any) map[string]any {
 			}
 			continue
 		}
-		switch sub := v.(type) {
-		case map[string]any:
-			res[k] = redactMap(sub)
-		default:
-			res[k] = v
-		}
+		res[k] = redactValue(v)
 	}
 	return res
 }
 
+func redactSlice(in []any) []any {
+	out := make([]any, len(in))
+	for i, item := range in {
+		out[i] = redactValue(item)
+	}
+	return out
+}
+
+func redactValue(v any) any {
+	switch sub := v.(type) {
+	case map[string]any:
+		return redactMap(sub)
+	case map[string]string:
+		m := make(map[string]any, len(sub))
+		for k, val := range sub {
+			m[k] = val
+		}
+		return redactMap(m)
+	case []any:
+		return redactSlice(sub)
+	case []map[string]any:
+		out := make([]any, len(sub))
+		for i, item := range sub {
+			out[i] = redactMap(item)
+		}
+		return out
+	case []string:
+		out := make([]string, len(sub))
+		for i, item := range sub {
+			out[i] = redact.RedactText(item)
+		}
+		return out
+	case string:
+		return redact.RedactText(sub)
+	default:
+		return v
+	}
+}
+
 func isSensitiveFieldName(lowerKey string) bool {
 	switch lowerKey {
-	case "password", "uuid", "private_key", "private-key", "pre_shared_key", "pre-shared-key",
-		"preshared_key", "auth_key", "secret", "token", "public_key", "public-key", "short_id", "short-id":
+	case "password", "passwd", "uuid", "private_key", "private-key", "pre_shared_key", "pre-shared-key",
+		"preshared_key", "auth_key", "authkey", "secret", "token", "passphrase", "pbk",
+		"public_key", "public-key", "short_id", "short-id",
+		"authorization", "proxy-authorization", "proxy_authorization":
 		return true
 	default:
 		return false

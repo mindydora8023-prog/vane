@@ -1,8 +1,10 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -203,5 +205,44 @@ routes:
 	}
 	if rep.ProvidersMigrated != 1 || len(preview) == 0 {
 		t.Fatalf("unexpected MigrateV1 report: %+v", rep)
+	}
+
+	// 7. MigrateV1 apply=true atomic .bak error check: if .bak rename fails (e.g.
+	// obstructed by a non-empty directory), MigrateV1 MUST abort before overwriting vane.yaml.
+	yamlPath := filepath.Join(dataDir, config.YAMLFileName)
+	bakPath := yamlPath + ".bak"
+	beforeMigrateBytes, err := os.ReadFile(yamlPath)
+	if err != nil {
+		t.Fatalf("read vane.yaml before MigrateV1 failure check: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(bakPath, "obstruct"), 0o700); err != nil {
+		t.Fatalf("create obstructing .bak dir: %v", err)
+	}
+	if _, _, err := svc.MigrateV1(ctx, v1Dir, true); err == nil {
+		t.Fatal("expected MigrateV1(apply=true) to abort when atomic .bak rename fails")
+	}
+	afterBlockedBytes, err := os.ReadFile(yamlPath)
+	if err != nil || !bytes.Equal(afterBlockedBytes, beforeMigrateBytes) {
+		t.Fatal("vane.yaml was overwritten despite failed .bak backup")
+	}
+	if _, err := os.Stat(bakPath + ".tmp"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected temporary .bak.tmp to be cleaned up on failure, got err=%v", err)
+	}
+	if err := os.RemoveAll(bakPath); err != nil {
+		t.Fatalf("remove obstructing .bak dir: %v", err)
+	}
+
+	// Once .bak path is writable, MigrateV1(apply=true) atomically commits .bak and applies migrated YAML.
+	if _, appliedYAML, err := svc.MigrateV1(ctx, v1Dir, true); err != nil {
+		t.Fatalf("MigrateV1(apply=true) failed: %v", err)
+	} else {
+		gotBak, berr := os.ReadFile(bakPath)
+		if berr != nil || !bytes.Equal(gotBak, beforeMigrateBytes) {
+			t.Fatalf("expected atomic vane.yaml.bak to preserve previous bytes, err=%v", berr)
+		}
+		gotYAML, yerr := os.ReadFile(yamlPath)
+		if yerr != nil || !bytes.Equal(gotYAML, appliedYAML) {
+			t.Fatalf("expected vane.yaml to hold migrated YAML, err=%v", yerr)
+		}
 	}
 }

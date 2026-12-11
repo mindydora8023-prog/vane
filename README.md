@@ -1,22 +1,60 @@
 # Vane 2.0
 
-Single-core, dual-device (`Windows 11 2560×1600 @ 150%` + `Xiaomi 18 Fold arm64-v8a`) proxy workstation built around an **embedded `sing-box` engine** and a comment-preserving **`vane.yaml`** multi-source node pool.
+Single-core, dual-device (`Windows 11 2560×1600 @ 150%` + `Xiaomi 18 Fold arm64-v8a`) proxy workstation powered by an **in-process embedded `sing-box v1.12.25` engine**, a comment-preserving **`vane.yaml`** multi-source node & routing config, and a dual-platform pure-Go core (`core/*`, `cmd/vaned`, `cmd/vane`, `cmd/androidbind`).
 
 > Legacy `v0.6.0` (Tauri + external `mihomo` + JNI `c-shared`) is archived intact under tag `v0.6.0` and branch `v1-archive`.
 
-## Pinned Core & Asset Baseline
+## Architecture Overview (Stages 0–2)
 
-| Component | Pinned Version / Revision | Notes |
-| :--- | :--- | :--- |
-| Go Toolchain | `go1.27.3` (`E:\tools\go\bin`) | Single root module `github.com/vane-proxy/vane` |
-| Embedded Engine | `github.com/sagernet/sing-box v1.12.25` | Native `v1.12+` Rule Actions (`route`/`reject`/`hijack-dns`/`sniff`/`resolve`) & DNS Transports (`golang.org/x/net` locked at `v0.43.0` for `v2rayhttp` linkname compatibility) |
-| Windows Build `-tags` | `with_gvisor,with_quic,with_utls,with_wireguard` | Excludes `with_tailscale` (`tsnet` is never linked into `vaned.exe`; Windows coexists with native Tailscale via `route_exclude_address`) |
-| Android Build `-tags` | `with_gvisor,with_quic,with_utls,with_wireguard,with_tailscale` | Enables embedded `tsnet` endpoint for single-`VpnService` proxy + Tailnet on Android (`arm64-v8a`, 16 KB page aligned) |
-| Binary Rule-Sets (`.srs`) | `MetaCubeX/meta-rules-dat@c23902cd520da6af2ae0a4edb8e9ae19e1058a21` | 20 `.srs` files (`17 geosite + 3 geoip`) verified by SHA-256 against `resources/manifest.json` |
+```text
+vane.yaml (synced, comment-preserving AST) + local.json (device-local state) + cache/providers/*.json + SecretBox
+                                        │
+                                  core/app.Service
+      ┌─────────────────┬───────────────┼───────────────┬─────────────────┐
+core/compiler      core/engine     core/sub        core/sync        core/sysproxy
+(v1.12 options,    (embedded       (URI + Clash    (Argon2id +      (WinINet HKCU/SID,
+ region URLTest,    sing-box,       parser, ETag    AES-256-GCM      UWP loopback,
+ route explain)     Selector,       disk cache)     WebDAV, .bak)    Tailscale & MagicDNS
+                    Tracker,                                         coexistence)
+                    probes/DNS)
+                                        │
+            ┌───────────────────────────┴───────────────────────────┐
+   Windows Named Pipe IPC (`core/ipc`, DACL + Peer PID)     Android `:vpn` (`cmd/androidbind`)
+            │                                               (`gomobile bind` primitive JSON ABI)
+   ┌────────┴────────────────────────┐
+`cmd/vaned`                     `cmd/vane`
+(SCM service / `--dev` daemon)  (CLI controller + `core/mcp` zero-leak stdio MCP server)
+```
 
-## Production vs `--dev` Isolation
+## Module Responsibilities
 
-`--dev` runs safely alongside an active `v0.6.0` host installation without touching `17890` or Windows system proxy settings:
+| Package | Responsibility |
+| :--- | :--- |
+| `core` (`deps_pin.go`) | Root Go module (`github.com/vane-proxy/vane`) dependency & linkname baseline pins |
+| `core/buildinfo` | Single-source version metadata and compile-time Production vs `--dev` isolation profiles |
+| `core/redact` | Deterministic URL (`scheme://host[:port]`), share-URI, `tskey-*`, key-value, and secret masking |
+| `core/config` | `vane.yaml` schema validation, comment-preserving `yaml.Node` AST mutations, `local.json` self-healing store, recursive `Redacted()` deep-scrub, and `v1` `shared.json` migration |
+| `core/sub` | Multi-protocol share-URI & Clash YAML subscription parser, HTTP fetcher, and atomic per-provider cache |
+| `core/compiler` | Compiles `vane.yaml` + `local.json` + cached nodes + host network into native `sing-box v1.12.25` `option.Options` (Rule Actions, DNS Transports, Fake-IP, regional `urltest` groups, and offline `Explain`) |
+| `core/engine` | Mutex-serialized in-process `sing-box` lifecycle (`Rebuild`, in-memory `SelectOutbound`, `FlushCacheDB`, 1Hz `Tracker`, bounded `ProbeLatency`, `ProbeExit`, serialized `QueryDNS`) |
+| `core/sysproxy` | Windows WinINet registry proxy manager (`HKCU` + Session 0 `HKEY_USERS\<SID>` fallback), UWP loopback exemption, and Tailscale / MagicDNS detection without ISP CGNAT false positives |
+| `core/sync` | Platform `SecretBox` (Windows DPAPI / callback / memory), Argon2id + AES-256-GCM E2EE envelope, 3-way SHA-256/ETag WebDAV sync, pre-overwrite YAML validation, and mandatory atomic `vane.yaml.bak` backup |
+| `core/app` | Thread-safe core orchestrator (`Service`) unifying config, subscriptions, compiler, engine, sysproxy, sync, 1Hz event pub/sub, and atomic `MigrateV1` |
+| `core/ipc` | Windows Named Pipe NDJSON RPC server/client with strict SDDL DACL (`SYSTEM` + `Administrators` + interactive `UserSID`), `FILE_FLAG_FIRST_PIPE_INSTANCE`, peer PID logging, and event streaming |
+| `core/mcp` | Dual-framing (`Content-Length` LSP + NDJSON) stdio MCP server (`vane mcp`) enforcing recursive credential redaction and static `local.json` `mcpAllowWrite` gating (`get_raw_yaml` / `save_raw_yaml` excluded by design) |
+| `cmd/vaned` | Windows daemon & SCM service entrypoint (`--dev`, `run`, `install`, `uninstall`) |
+| `cmd/vane` | Fast CLI controller and `vane mcp` stdio entrypoint with interactive user-session WinINet proxy alignment |
+| `cmd/androidbind` | `gomobile bind` primitive-only (`string`/`int32`/`int64`/`bool`/`[]byte`/`error`) bridge for Android `:vpn` |
+
+## Hard Constraints & Isolation Baseline
+
+1. **`--dev` Host Safety**: `--dev` forces `NoSystemProxy = true`, port `17891`, pipe `\\.\pipe\vane-dev`, and `%LOCALAPPDATA%\VaneDev`, never touching an active `v0.6.0` host installation (`17890`, `HKCU` WinINet, or `%LOCALAPPDATA%\Vane`).
+2. **Comment & Backup Integrity**: Structured mutations edit `yaml.Node` AST in place to preserve 100% of user comments; WebDAV `Pull`/`Sync` validates incoming YAML before touching disk, and both WebDAV overwrites and `MigrateV1 --apply` atomically commit `vane.yaml.bak` (aborting on backup error) before replacing `vane.yaml`.
+3. **Dual-Platform Tailscale Coexistence**:
+   - **Windows** (`-tags "with_gvisor,with_quic,with_utls,with_wireguard"`): `tsnet` is never linked; `vaned` coexists with native Windows Tailscale via `route_exclude_address` and MagicDNS routing (only when an active Tailscale interface or `fd7a:115c:a1e0::/48` ULA is present—plain ISP/campus `100.64.0.0/10` CGNAT NICs never trigger Tailscale exclusions).
+   - **Android** (`-tags "with_gvisor,with_quic,with_utls,with_wireguard,with_tailscale"`): embeds `tsnet` inside Vane's single `VpnService` (`arm64-v8a`, 16 KB page aligned).
+4. **Zero-Leak Secret Boundary**: WebDAV passwords, sync passphrases, and Tailscale auth keys live exclusively in `SecretBox` (never in `vane.yaml` or `local.json`). All CLI `--json` errors, redacted snapshots, and `vane mcp` outputs scrub URLs to `scheme://host[:port]` and mask nested credentials/UUIDs/headers.
+5. **Pinned Toolchain & Assets**: Go `go1.27.3`, `github.com/sagernet/sing-box v1.12.25` (`golang.org/x/net v0.43.0`), and 20 immutable `.srs` rule-sets (`17 geosite + 3 geoip` from `MetaCubeX/meta-rules-dat@c23902cd520da6af2ae0a4edb8e9ae19e1058a21`) verified by SHA-256 against `resources/manifest.json`.
 
 | Parameter | Production Default | `--dev` Isolated Default |
 | :--- | :--- | :--- |
@@ -27,29 +65,69 @@ Single-core, dual-device (`Windows 11 2560×1600 @ 150%` + `Xiaomi 18 Fold arm64
 | System Proxy Mutation | Allowed (`NoSystemProxy = false`) | Disabled (`NoSystemProxy = true`) |
 | Android Application ID | `dev.vane.android` | `dev.vane.android.dev` |
 
-## Repository Layout
-
-- `core/` — Pure Go shared core (`buildinfo`, `engine`, and upcoming config/compiler/provider/sysproxy/sync packages)
-- `cmd/vaned/` — Windows service & Named Pipe daemon entrypoint
-- `cmd/vane/` — CLI & redacted MCP server entrypoint
-- `cmd/androidbind/` — `gomobile bind` primitive boundary package for Android `:vpn`
-- `resources/` — Tracked `manifest.json` + local downloaded `resources/rules/*.srs`
-- `scripts/` — Toolchain loader (`env.ps1`), single-source version sync (`version.ps1`), and immutable `.srs` asset fetcher (`fetch-assets.ps1`)
-
-## Local Commands (PowerShell)
+## Build & `-race` Verification Gates (PowerShell)
 
 ```powershell
 . .\scripts\env.ps1
 
-# Verify version manifest and .srs SHA-256 manifest
+# 1. Version manifest & .srs SHA-256 asset check
 pwsh -NoProfile -File scripts/version.ps1 -Check
 pwsh -NoProfile -File scripts/fetch-assets.ps1 -Check
 
-# Windows vet & unit tests (no with_tailscale)
+# 2. Windows static vet & full race-detector test suite (15/15 packages)
 go vet -tags "with_gvisor,with_quic,with_utls,with_wireguard" ./...
-go test -tags "with_gvisor,with_quic,with_utls,with_wireguard" -count=1 ./...
+$env:CGO_ENABLED = '1'
+go test -race -tags "with_gvisor,with_quic,with_utls,with_wireguard" -count=1 ./...
 
-# Android arm64 compile check (includes with_tailscale)
-$env:GOOS = 'android'; $env:GOARCH = 'arm64'; $env:CGO_ENABLED = '0'
-go build -tags "with_gvisor,with_quic,with_utls,with_wireguard,with_tailscale" ./cmd/androidbind
+# 3. Build Windows binaries (vaned.exe & vane.exe)
+go build -tags "with_gvisor,with_quic,with_utls,with_wireguard" -o bin/vaned.exe ./cmd/vaned
+go build -tags "with_gvisor,with_quic,with_utls,with_wireguard" -o bin/vane.exe ./cmd/vane
+
+# 4. Android arm64 cross-compile gate (includes with_tailscale)
+$env:CGO_ENABLED = '0'
+$env:GOOS = 'android'; $env:GOARCH = 'arm64'
+go build -tags "with_gvisor,with_quic,with_utls,with_wireguard,with_tailscale" ./core/... ./cmd/androidbind/...
+Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
+```
+
+## Quick Command Reference (`vaned` / `vane` / `vane mcp`)
+
+```powershell
+# Run isolated foreground development daemon (port 17891, \\.\pipe\vane-dev, NoSystemProxy=true)
+vaned --dev
+
+# Inspect runtime status, traffic, and active outbound selections (add --json for JSON output)
+vane --dev status
+
+# Toggle takeover / takeover method / routing mode
+vane --dev switch <on|off|sysproxy|tun|rule|global|direct>
+
+# Switch active node or regional/custom outbound group in memory (zero restart)
+vane --dev select <targetNodeOrGroup> [--group proxy]
+
+# Manage subscription providers (preserves vane.yaml comments)
+vane --dev sub list
+vane --dev sub add <id> <url> [--name "主力"] [--badge "主力"] [--update 24h]
+vane --dev sub refresh [id...]
+vane --dev sub <enable|disable|rm> <id>
+
+# Manage & simulate routing rules
+vane --dev route list
+vane --dev route add domain:claude.ai suffix:anthropic.com --to us-auto
+vane --dev route set <index> <target>
+vane --dev route rm <index>
+vane --dev explain claude.ai [--app chrome.exe]
+
+# Live DNS lookup / cache.db flush, latency & exit IP probes, and active connections
+vane --dev dns <domain|flush>
+vane --dev probe latency [groupOrNodeTag]
+vane --dev probe exit <nodeTag>
+vane --dev conn <list|close <id>|close-all>
+
+# E2EE WebDAV sync & one-shot v1 shared.json migration
+vane --dev sync <status|push|pull|sync> [--force]
+vane --dev migrate-v1 [--from <v1DataDir>] [--out <yamlPath> | --apply]
+
+# Launch zero-leak stdio MCP server (NDJSON & Content-Length framing)
+vane --dev mcp
 ```
