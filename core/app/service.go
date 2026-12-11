@@ -1,0 +1,1330 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	gosync "sync"
+	"time"
+
+	"github.com/sagernet/sing-box/experimental/libbox/platform"
+	boxlog "github.com/sagernet/sing-box/log"
+	"github.com/vane-proxy/vane/core/buildinfo"
+	"github.com/vane-proxy/vane/core/compiler"
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/redact"
+	"github.com/vane-proxy/vane/core/sub"
+	"github.com/vane-proxy/vane/core/sync"
+	"github.com/vane-proxy/vane/core/sysproxy"
+)
+
+const (
+	cacheDBFileName          = "cache.db"
+	defaultAutoCheckInterval = time.Minute
+)
+
+// Options configures a dual-platform core app.Service instance.
+type Options struct {
+	Profile               buildinfo.Profile
+	DataDir               string
+	AssetsDir             string
+	Platform              string // "windows" | "android" (defaults to runtime.GOOS)
+	NoSystemProxy         bool   // combined with Profile.NoSystemProxy
+	SecretBox             sync.SecretBox
+	TailscaleAuthKeyStore TailscaleAuthKeyStore
+	PlatformInterface     platform.Interface
+	PlatformLogWriter     boxlog.PlatformWriter
+	SysProxyBackend       sysproxy.RegistryBackend
+	UWPBackend            sysproxy.UWPBackend
+	HTTPClient            *http.Client
+	HostNetworkFunc       func() sysproxy.HostNetwork
+	AutoRefreshTick       time.Duration
+	ListenAddr            string
+	DisableEngineStart    bool
+	ForceAndroidTUN       bool
+}
+
+// Service is the thread-safe core orchestrator shared by Windows vaned and
+// Android gomobile bind.
+type Service struct {
+	profile       buildinfo.Profile
+	dataDir       string
+	assetsDir     string
+	cacheDBPath   string
+	platform      string
+	noSystemProxy bool
+	listenAddr    string
+	disableEngine bool
+	forceAndTUN   bool
+
+	yamlFile    *config.YAMLFile
+	localStore  *config.LocalStore
+	cacheStore  *sub.CacheStore
+	fetcher     *sub.Fetcher
+	sysProxy    *sysproxy.Manager
+	uwpBackend  sysproxy.UWPBackend
+	syncMgr     *sync.Manager
+	tsStore     TailscaleAuthKeyStore
+	engineMgr   *engine.Manager
+	hostNetFunc func() sysproxy.HostNetwork
+
+	opMu     gosync.Mutex // serializes topology mutations, refreshes, sync, and rebuilds
+	planMu   gosync.RWMutex
+	lastPlan *compiler.CompilePlan
+	lastHost sysproxy.HostNetwork
+
+	exitMu    gosync.RWMutex
+	exitCache map[string]engine.ExitInfo
+
+	subMu       gosync.RWMutex
+	nextSubID   uint64
+	subscribers map[uint64]chan Event
+
+	closeOnce gosync.Once
+	stopCh    chan struct{}
+	wg        gosync.WaitGroup
+}
+
+// NewService opens or initializes <dataDir>/vane.yaml, <dataDir>/local.json,
+// subscription caches, E2EE WebDAV sync, WinINet sysproxy, compiles the initial
+// plan, starts the embedded sing-box instance (unless DisableEngineStart is true),
+// and launches 1Hz telemetry & periodic subscription refresh loops.
+func NewService(ctx context.Context, opts Options) (*Service, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	profile := opts.Profile
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" {
+		dataDir = strings.TrimSpace(profile.DataDir)
+	}
+	if dataDir == "" {
+		return nil, errors.New("app: DataDir is required")
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("app: create dataDir %s: %w", dataDir, err)
+	}
+
+	platformName := strings.ToLower(strings.TrimSpace(opts.Platform))
+	if platformName == "" {
+		platformName = runtime.GOOS
+	}
+	noSysProxy := profile.NoSystemProxy || opts.NoSystemProxy
+	profile.NoSystemProxy = noSysProxy
+	profile.DataDir = dataDir
+	if profile.MixedPort == 0 {
+		if profile.Dev {
+			profile.MixedPort = buildinfo.DevMixedPort
+		} else {
+			profile.MixedPort = buildinfo.ProdMixedPort
+		}
+	}
+
+	yamlFile, err := config.OpenYAMLFile(filepath.Join(dataDir, config.YAMLFileName))
+	if err != nil {
+		return nil, err
+	}
+	localStore, err := config.NewLocalStore(dataDir, profile.MixedPort)
+	if err != nil {
+		return nil, err
+	}
+	cacheStore, err := sub.NewCacheStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	fetcher := sub.NewFetcher(cacheStore, opts.HTTPClient)
+
+	secretBox := opts.SecretBox
+	if secretBox == nil {
+		secretBox = sync.NewPlatformSecretBox()
+	}
+	tsStore := opts.TailscaleAuthKeyStore
+	if tsStore == nil {
+		tsStore = NewSecretBoxTailscaleStore(dataDir, secretBox)
+	}
+
+	sysProxyMgr := sysproxy.NewManager(sysproxy.Options{
+		NoSystemProxy: noSysProxy,
+		Backend:       opts.SysProxyBackend,
+	})
+
+	engineMgr := engine.NewManager(engine.ManagerOptions{
+		DataDir:           dataDir,
+		PlatformInterface: opts.PlatformInterface,
+		PlatformLogWriter: opts.PlatformLogWriter,
+	})
+
+	s := &Service{
+		profile:       profile,
+		dataDir:       dataDir,
+		assetsDir:     strings.TrimSpace(opts.AssetsDir),
+		cacheDBPath:   filepath.Join(dataDir, cacheDBFileName),
+		platform:      platformName,
+		noSystemProxy: noSysProxy,
+		listenAddr:    strings.TrimSpace(opts.ListenAddr),
+		disableEngine: opts.DisableEngineStart,
+		forceAndTUN:   opts.ForceAndroidTUN,
+		yamlFile:      yamlFile,
+		localStore:    localStore,
+		cacheStore:    cacheStore,
+		fetcher:       fetcher,
+		sysProxy:      sysProxyMgr,
+		uwpBackend:    opts.UWPBackend,
+		tsStore:       tsStore,
+		engineMgr:     engineMgr,
+		hostNetFunc:   opts.HostNetworkFunc,
+		exitCache:     make(map[string]engine.ExitInfo),
+		subscribers:   make(map[uint64]chan Event),
+		stopCh:        make(chan struct{}),
+	}
+	if s.hostNetFunc == nil {
+		if s.platform == compiler.PlatformWindows {
+			s.hostNetFunc = sysproxy.DetectHostNetwork
+		} else {
+			s.hostNetFunc = func() sysproxy.HostNetwork { return sysproxy.HostNetwork{} }
+		}
+	}
+
+	syncMgr, err := sync.NewManager(sync.ManagerOptions{
+		DataDir:      dataDir,
+		ConfigPath:   yamlFile.Path(),
+		SecretBox:    secretBox,
+		ProxyURLFunc: s.activeLocalProxyURL,
+		HTTPClient:   opts.HTTPClient,
+	})
+	if err != nil {
+		_ = engineMgr.Close()
+		return nil, err
+	}
+	s.syncMgr = syncMgr
+
+	if err := s.compileAndApply(ctx); err != nil {
+		_ = engineMgr.Close()
+		return nil, err
+	}
+
+	refreshTick := opts.AutoRefreshTick
+	if refreshTick <= 0 {
+		refreshTick = defaultAutoCheckInterval
+	}
+	s.wg.Add(2)
+	go s.tickBroadcastLoop()
+	go s.autoRefreshLoop(refreshTick)
+
+	return s, nil
+}
+
+// Engine returns the underlying embedded sing-box Manager.
+func (s *Service) Engine() *engine.Manager {
+	return s.engineMgr
+}
+
+// SysProxy returns the underlying WinINet system proxy Manager.
+func (s *Service) SysProxy() *sysproxy.Manager {
+	return s.sysProxy
+}
+
+// DataDir returns the service's active data directory.
+func (s *Service) DataDir() string {
+	return s.dataDir
+}
+
+// MCPAllowWrite reports whether local static MCP write permission is enabled.
+func (s *Service) MCPAllowWrite() bool {
+	return s.localStore.Get().MCPAllowWrite
+}
+
+// Snapshot returns the full, unredacted runtime projection (for trusted local GUI).
+func (s *Service) Snapshot() SnapshotView {
+	cfg, err := s.yamlFile.Load()
+	if err != nil || cfg == nil {
+		cfg = &config.Config{}
+	}
+	local := s.localStore.Get()
+
+	s.planMu.RLock()
+	plan := s.lastPlan
+	hostNet := s.lastHost
+	s.planMu.RUnlock()
+
+	liveGroups := s.engineMgr.GroupStates()
+	latencies := s.engineMgr.Latencies()
+
+	s.exitMu.RLock()
+	exits := make(map[string]engine.ExitInfo, len(s.exitCache))
+	for k, v := range s.exitCache {
+		exits[k] = v
+	}
+	s.exitMu.RUnlock()
+
+	providers := s.buildProviderViews(cfg.Providers)
+
+	var (
+		groups        []compiler.GroupView
+		nodes         []NodeStatusView
+		routes        []compiler.RouteView
+		warnings      []string
+		mainOut       = "direct"
+		tunEnabled    bool
+		fakeIPEnabled bool
+		tsMode        string
+	)
+	if plan != nil {
+		mainOut = plan.MainOutbound
+		tunEnabled = plan.TUNEnabled
+		fakeIPEnabled = plan.FakeIPEnabled
+		tsMode = plan.TailscaleMode
+		warnings = append([]string(nil), plan.Warnings...)
+
+		groups = make([]compiler.GroupView, len(plan.Groups))
+		for i, g := range plan.Groups {
+			g.Members = append([]string(nil), g.Members...)
+			if live, ok := liveGroups[g.ID]; ok && live != "" {
+				g.Selected = live
+			} else if sel, ok := local.Selected[g.ID]; ok && slices.Contains(g.Members, sel) {
+				g.Selected = sel
+			}
+			groups[i] = g
+		}
+
+		nodes = make([]NodeStatusView, len(plan.Nodes))
+		for i, n := range plan.Nodes {
+			nv := NodeStatusView{
+				Tag:         n.Tag,
+				ID:          n.ID,
+				Name:        n.Name,
+				SourceID:    n.SourceID,
+				SourceBadge: n.SourceBadge,
+				Protocol:    n.Protocol,
+				Region:      n.Region,
+				LatencyMs:   latencies[n.Tag],
+			}
+			if ex, ok := exits[n.Tag]; ok {
+				exCopy := ex
+				nv.Exit = &exCopy
+			}
+			nodes[i] = nv
+		}
+
+		routes = make([]compiler.RouteView, len(plan.Routes))
+		for i, r := range plan.Routes {
+			r.Match = append(config.MatchList(nil), r.Match...)
+			routes[i] = r
+		}
+	}
+
+	var startedPtr *time.Time
+	if st := s.engineMgr.StartedAt(); !st.IsZero() {
+		stCopy := st
+		startedPtr = &stCopy
+	}
+
+	sysStatus, _ := s.sysProxy.Inspect(local.MixedPort)
+	syncStatus, _ := s.syncMgr.Status()
+
+	return SnapshotView{
+		Version:       buildinfo.Version,
+		Platform:      s.platform,
+		Dev:           s.profile.Dev,
+		NoSystemProxy: s.noSystemProxy,
+		Running:       s.engineMgr.Running(),
+		StartedAt:     startedPtr,
+		MainOutbound:  mainOut,
+		TUNEnabled:    tunEnabled,
+		FakeIPEnabled: fakeIPEnabled,
+		TailscaleMode: tsMode,
+		Local:         local,
+		Config:        *cfg,
+		Providers:     providers,
+		Groups:        groups,
+		Nodes:         nodes,
+		Routes:        routes,
+		Warnings:      warnings,
+		Traffic:       s.engineMgr.Tracker().Snapshot(),
+		SysProxy:      sysStatus,
+		HostNet:       hostNet,
+		Sync:          syncStatus,
+	}
+}
+
+// RedactedSnapshot returns a deep-redacted SnapshotView where all provider URLs,
+// WebDAV URLs, inline credentials, warnings, and errors are scrubbed via core/redact.
+func (s *Service) RedactedSnapshot() SnapshotView {
+	return s.Snapshot().Redacted()
+}
+
+// Tick returns the lightweight 1Hz bandwidth and connection counter snapshot.
+func (s *Service) Tick() TickView {
+	tr := s.engineMgr.Tracker().Snapshot()
+	return TickView{
+		Running:     s.engineMgr.Running(),
+		Timestamp:   time.Now().Unix(),
+		UpBps:       tr.UpBps,
+		DownBps:     tr.DownBps,
+		SessionUp:   tr.SessionUp,
+		SessionDown: tr.SessionDown,
+		TodayUp:     tr.TodayUp,
+		TodayDown:   tr.TodayDown,
+		ActiveConns: tr.ActiveConns,
+	}
+}
+
+// Subscribe registers a non-blocking event stream listener for snapshot changes
+// and 1Hz telemetry ticks, returning the event channel and an unsubscribe func.
+func (s *Service) Subscribe() (<-chan Event, func()) {
+	ch := make(chan Event, 32)
+	s.subMu.Lock()
+	s.nextSubID++
+	id := s.nextSubID
+	s.subscribers[id] = ch
+	s.subMu.Unlock()
+
+	var once gosync.Once
+	unsub := func() {
+		once.Do(func() {
+			s.subMu.Lock()
+			if existing, ok := s.subscribers[id]; ok {
+				delete(s.subscribers, id)
+				close(existing)
+			}
+			s.subMu.Unlock()
+		})
+	}
+	return ch, unsub
+}
+
+// SetTakeover toggles OS-level traffic takeover and takeover method ("system-proxy" | "tun"),
+// rebuilding sing-box only when TUN topology changes and aligning WinINet system proxy.
+func (s *Service) SetTakeover(ctx context.Context, enabled bool, method string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	prev := s.localStore.Get()
+	nextMethod := strings.TrimSpace(method)
+	if nextMethod == "" {
+		nextMethod = prev.TakeoverMethod
+	}
+	if nextMethod != config.TakeoverSystemProxy && nextMethod != config.TakeoverTUN {
+		return fmt.Errorf("app: invalid takeover method %q", method)
+	}
+
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.TakeoverEnabled = enabled
+		c.TakeoverMethod = nextMethod
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	prevTUN := s.requiresTUN(prev)
+	nextLocal := s.localStore.Get()
+	nextTUN := s.requiresTUN(nextLocal)
+
+	if prevTUN != nextTUN || (!s.disableEngine && !s.engineMgr.Running()) {
+		if err := s.compileAndApplyLocked(ctx); err != nil {
+			return err
+		}
+	} else {
+		if err := s.alignSystemProxyLocked(nextLocal); err != nil {
+			return err
+		}
+	}
+
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// AlignSystemProxy idempotently aligns the current user's WinINet system proxy
+// with local.json (used on Windows GUI tray startup and after state transitions).
+func (s *Service) AlignSystemProxy() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.alignSystemProxyLocked(s.localStore.Get())
+}
+
+// SetMode switches routing mode ("rule" | "global" | "direct") and rebuilds sing-box.
+func (s *Service) SetMode(ctx context.Context, mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case config.ModeRule, config.ModeGlobal, config.ModeDirect:
+	default:
+		return fmt.Errorf("app: invalid routing mode %q (expected rule, global, or direct)", mode)
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.Mode = mode
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// SelectOutbound switches groupID (default "proxy") to targetID directly in memory
+// on the running Selector without restarting sing-box, and persists to local.json.
+func (s *Service) SelectOutbound(_ context.Context, groupID, targetID string) error {
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		groupID = "proxy"
+	}
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		return errors.New("app: target outbound ID is required")
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if s.engineMgr.Running() {
+		if err := s.engineMgr.SelectOutbound(groupID, targetID); err != nil {
+			return err
+		}
+	} else {
+		if err := s.validateSelectionAgainstPlan(groupID, targetID); err != nil {
+			return err
+		}
+	}
+
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		if c.Selected == nil {
+			c.Selected = make(map[string]string)
+		}
+		c.Selected[groupID] = targetID
+		if strings.EqualFold(groupID, "proxy") {
+			c.MainOutbound = targetID
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Keep lastPlan's Selections map in sync for Explain() and subsequent flushes.
+	s.planMu.Lock()
+	if s.lastPlan != nil {
+		if s.lastPlan.Selections == nil {
+			s.lastPlan.Selections = make(map[string]string)
+		}
+		s.lastPlan.Selections[groupID] = targetID
+		for i := range s.lastPlan.Groups {
+			if strings.EqualFold(s.lastPlan.Groups[i].ID, groupID) {
+				s.lastPlan.Groups[i].Selected = targetID
+			}
+		}
+	}
+	s.planMu.Unlock()
+
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// RefreshProviders fetches and caches remote subscription nodes for ids (or all
+// enabled providers when ids is empty), preserving last-known-good caches on
+// single-source failure, and rebuilds sing-box.
+func (s *Service) RefreshProviders(ctx context.Context, ids []string) ([]ProviderView, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	cfg, err := s.yamlFile.Load()
+	if err != nil {
+		return nil, err
+	}
+
+	var targets []config.ProviderConfig
+	if len(ids) == 0 {
+		for _, p := range cfg.Providers {
+			if p.IsEnabled() {
+				targets = append(targets, p)
+			}
+		}
+	} else {
+		want := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			if t := strings.ToLower(strings.TrimSpace(id)); t != "" {
+				want[t] = struct{}{}
+			}
+		}
+		for _, p := range cfg.Providers {
+			if _, ok := want[strings.ToLower(p.ID)]; ok {
+				targets = append(targets, p)
+			}
+		}
+		if len(targets) == 0 {
+			return nil, fmt.Errorf("%w: providers %v", config.ErrNotFound, ids)
+		}
+	}
+
+	proxyURL := s.activeLocalProxyURL()
+	var refreshErrs []error
+	for _, p := range targets {
+		if _, ferr := s.fetcher.RefreshProvider(ctx, p, proxyURL); ferr != nil {
+			refreshErrs = append(refreshErrs, ferr)
+		}
+	}
+
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return s.buildProviderViews(cfg.Providers), errors.Join(append(refreshErrs, err)...)
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return s.buildProviderViews(cfg.Providers), errors.Join(refreshErrs...)
+}
+
+// SetProviderEnabled toggles providers[id].enabled in vane.yaml (preserving all
+// comments) and rebuilds sing-box.
+func (s *Service) SetProviderEnabled(ctx context.Context, id string, enabled bool) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.SetProviderEnabled(raw, id, enabled)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// UpsertProvider inserts or updates a subscription provider in vane.yaml
+// (preserving comments) and rebuilds sing-box.
+func (s *Service) UpsertProvider(ctx context.Context, p config.ProviderConfig) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.UpsertProvider(raw, p)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// RemoveProvider deletes providers[id] from vane.yaml, deletes its local cache
+// file, and rebuilds sing-box.
+func (s *Service) RemoveProvider(ctx context.Context, id string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.RemoveProvider(raw, id)
+	}); err != nil {
+		return err
+	}
+	_ = s.cacheStore.Remove(id)
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// SetRouteTarget updates routes[index].to in vane.yaml (preserving comments)
+// and rebuilds sing-box.
+func (s *Service) SetRouteTarget(ctx context.Context, index int, to string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.SetRouteTarget(raw, index, to)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// UpsertRoute inserts or updates an exception route in vane.yaml (preserving
+// comments) and rebuilds sing-box.
+func (s *Service) UpsertRoute(ctx context.Context, match config.MatchList, to string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.UpsertRoute(raw, match, to)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// RemoveRoute deletes routes[index] from vane.yaml (preserving comments) and
+// rebuilds sing-box.
+func (s *Service) RemoveRoute(ctx context.Context, index int) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.RemoveRoute(raw, index)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// GetRawYAML reads raw unredacted vane.yaml bytes for the trusted local GUI/CLI
+// editor. MUST NEVER be exposed as an MCP tool.
+func (s *Service) GetRawYAML() ([]byte, error) {
+	return s.yamlFile.LoadRaw()
+}
+
+// ValidateYAML validates raw vane.yaml syntax, schema constraints, and dry-run
+// sing-box v1.12.25 compilation without mutating disk or restarting the engine.
+func (s *Service) ValidateYAML(raw []byte) error {
+	cfg, err := config.ParseAndValidate(raw)
+	if err != nil {
+		return err
+	}
+	_, err = compiler.Compile(context.Background(), s.buildCompileInput(cfg, s.localStore.Get(), s.hostNetFunc()))
+	return err
+}
+
+// SaveRawYAML validates raw vane.yaml, atomically persists it to disk, and
+// rebuilds sing-box.
+func (s *Service) SaveRawYAML(ctx context.Context, raw []byte) error {
+	if err := s.ValidateYAML(raw); err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.SaveRaw(raw); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// SetLocalPortAndLan updates mixedPort and allowLan in local.json, rebuilds
+// sing-box, and realigns WinINet system proxy.
+func (s *Service) SetLocalPortAndLan(ctx context.Context, mixedPort uint16, allowLan bool) error {
+	if mixedPort == 0 {
+		return errors.New("app: mixedPort must be > 0")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	prev := s.localStore.Get()
+	if prev.MixedPort != mixedPort {
+		_ = s.sysProxy.Disable(prev.MixedPort)
+	}
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.MixedPort = mixedPort
+		c.AllowLan = allowLan
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// SetSplitTunnel updates Android per-app VPN split tunnel preferences in local.json
+// and rebuilds sing-box if Android TUN is active.
+func (s *Service) SetSplitTunnel(ctx context.Context, mode string, apps []string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.SplitTunnelMode = mode
+		c.SplitTunnelApps = append([]string(nil), apps...)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if s.platform == compiler.PlatformAndroid && s.requiresTUN(s.localStore.Get()) {
+		if err := s.compileAndApplyLocked(ctx); err != nil {
+			return err
+		}
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// ConfigureTailscale updates Android embedded Tailscale preferences in local.json
+// and seals any non-empty authKey into TailscaleAuthKeyStore (pass authKey == ""
+// to preserve an already-stored key, or clearKey == true via ClearTailscaleKey).
+func (s *Service) ConfigureTailscale(ctx context.Context, enabled bool, hostname, magicDNSSuffix, authKey string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if strings.TrimSpace(authKey) != "" {
+		if err := s.tsStore.SaveAuthKey(authKey); err != nil {
+			return err
+		}
+	}
+	storedKey, _ := s.tsStore.LoadAuthKey()
+	hasCred := strings.TrimSpace(storedKey) != ""
+
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.Tailscale.Enabled = enabled
+		if strings.TrimSpace(hostname) != "" {
+			c.Tailscale.Hostname = hostname
+		}
+		c.Tailscale.MagicDNSSuffix = magicDNSSuffix
+		c.Tailscale.CredentialStored = hasCred
+		return nil
+	}); err != nil {
+		return err
+	}
+	if s.platform == compiler.PlatformAndroid {
+		if err := s.compileAndApplyLocked(ctx); err != nil {
+			return err
+		}
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// ProbeLatency triggers a concurrent latency probe (ms) for target (group tag,
+// node tag, or "" for all proxy nodes) and emits a snapshot update.
+func (s *Service) ProbeLatency(ctx context.Context, target string) (map[string]uint16, error) {
+	res, err := s.engineMgr.ProbeLatency(ctx, target, "")
+	if err == nil {
+		s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	}
+	return res, err
+}
+
+// ProbeExit triggers a manual on-demand Cloudflare trace exit IP/country check
+// for nodeID without modifying any outbound selection.
+func (s *Service) ProbeExit(ctx context.Context, nodeID string) (engine.ExitInfo, error) {
+	info, err := s.engineMgr.ProbeExit(ctx, nodeID)
+	if err != nil {
+		return engine.ExitInfo{}, err
+	}
+	s.exitMu.Lock()
+	s.exitCache[info.NodeTag] = info
+	s.exitMu.Unlock()
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return info, nil
+}
+
+// QueryDNS executes a live A/AAAA lookup through the active sing-box DNSRouter.
+func (s *Service) QueryDNS(ctx context.Context, domain string) (engine.DNSQueryResult, error) {
+	return s.engineMgr.QueryDNS(ctx, domain)
+}
+
+// FlushDNSCache closes sing-box under the lifecycle mutex, deletes cache.db
+// (clearing persisted Fake-IP and DNS records), restarts sing-box, and restores
+// all outbound selections.
+func (s *Service) FlushDNSCache(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	cfg, err := s.yamlFile.Load()
+	if err != nil {
+		return err
+	}
+	local := s.localStore.Get()
+	hostNet := s.hostNetFunc()
+	plan, err := compiler.Compile(ctx, s.buildCompileInput(cfg, local, hostNet))
+	if err != nil {
+		return err
+	}
+
+	s.planMu.Lock()
+	s.lastPlan = plan
+	s.lastHost = hostNet
+	s.planMu.Unlock()
+
+	if !s.disableEngine {
+		isWinTUN := s.platform == compiler.PlatformWindows && plan.TUNEnabled
+		if err := s.engineMgr.FlushCacheDB(ctx, s.cacheDBPath, plan.Options, plan.Selections, isWinTUN); err != nil {
+			return err
+		}
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// Explain simulates routing against the active compiled plan and live group selections.
+func (s *Service) Explain(query compiler.ExplainQuery) compiler.ExplainResult {
+	s.planMu.RLock()
+	plan := s.lastPlan
+	s.planMu.RUnlock()
+	return compiler.ExplainWithSelections(plan, query, s.engineMgr.GroupStates())
+}
+
+// Connections returns active connections and up to 200 recently closed connections.
+func (s *Service) Connections() engine.ConnectionsView {
+	return s.engineMgr.Tracker().Connections()
+}
+
+// CloseConnection terminates an active connection by ID.
+func (s *Service) CloseConnection(id string) bool {
+	return s.engineMgr.Tracker().CloseConnection(id)
+}
+
+// CloseAllConnections terminates all active tracked connections.
+func (s *Service) CloseAllConnections() int {
+	return s.engineMgr.Tracker().CloseAllConnections()
+}
+
+// ConfigureSync seals WebDAV credentials into SecretBox and updates sync settings.
+func (s *Service) ConfigureSync(cfg sync.Config, secrets sync.Secrets, autoSync bool) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.syncMgr.Configure(cfg, secrets); err != nil {
+		return errors.New(redact.RedactText(err.Error()))
+	}
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.WebDAV.URL = cfg.BaseURL
+		c.WebDAV.Username = cfg.Username
+		c.WebDAV.AutoSync = autoSync
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// TestSyncConnection tests WebDAV connectivity and credentials.
+func (s *Service) TestSyncConnection(ctx context.Context) error {
+	if err := s.syncMgr.TestConnection(ctx); err != nil {
+		return errors.New(redact.RedactText(err.Error()))
+	}
+	return nil
+}
+
+// RunSync executes "sync" (default 3-way), "push", or "pull" against WebDAV.
+// When a remote vane.yaml is pulled, it is validated and immediately applied.
+func (s *Service) RunSync(ctx context.Context, action string, force bool) (sync.SyncResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	opts := sync.SyncOptions{Force: force}
+	var (
+		res sync.SyncResult
+		err error
+	)
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "", "sync":
+		res, err = s.syncMgr.Sync(ctx, opts)
+	case "push":
+		res, err = s.syncMgr.Push(ctx, opts)
+	case "pull":
+		res, err = s.syncMgr.Pull(ctx, opts)
+	default:
+		return sync.SyncResult{}, fmt.Errorf("app: unsupported sync action %q (expected sync, push, or pull)", action)
+	}
+	if err != nil {
+		var conflictErr *sync.ConflictError
+		if errors.As(err, &conflictErr) {
+			return res, conflictErr
+		}
+		return res, errors.New(redact.RedactText(err.Error()))
+	}
+
+	if st, serr := s.syncMgr.Status(); serr == nil {
+		_ = s.localStore.Update(func(c *config.LocalConfig) error {
+			c.WebDAV.LastETag = st.LastETag
+			c.WebDAV.LastBaseSHA256 = st.LastBaseSHA256
+			return nil
+		})
+	}
+
+	if res.Action == sync.ActionPulled {
+		if err := s.compileAndApplyLocked(ctx); err != nil {
+			return res, err
+		}
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return res, nil
+}
+
+// MigrateV1 converts a v1 shared.json (from <fromDir>/shared.json or a direct
+// file path) into commented v2 vane.yaml bytes. When apply is true, it backs up
+// any existing vane.yaml to vane.yaml.bak, writes the migrated file, and rebuilds.
+func (s *Service) MigrateV1(ctx context.Context, fromDir string, apply bool) (config.MigrateReport, []byte, error) {
+	target := strings.TrimSpace(fromDir)
+	if target == "" {
+		return config.MigrateReport{}, nil, errors.New("app: fromDir is required")
+	}
+	if info, err := os.Stat(target); err == nil && info.IsDir() {
+		target = filepath.Join(target, "shared.json")
+	}
+	migratedYAML, report, err := config.MigrateV1File(target)
+	if err != nil {
+		return config.MigrateReport{}, nil, err
+	}
+	if !apply {
+		return report, migratedYAML, nil
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if prev, lerr := s.yamlFile.LoadRaw(); lerr == nil && len(prev) > 0 {
+		_ = os.WriteFile(s.yamlFile.Path()+".bak", prev, 0o600)
+	}
+	if err := s.yamlFile.SaveRaw(migratedYAML); err != nil {
+		return report, nil, err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return report, migratedYAML, err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return report, migratedYAML, nil
+}
+
+// UWPLoopbackStatus inspects Windows UWP AppContainer loopback exemptions.
+func (s *Service) UWPLoopbackStatus() sysproxy.UWPStatus {
+	if s.uwpBackend != nil {
+		return sysproxy.UWPLoopbackStatusWith(s.uwpBackend)
+	}
+	return sysproxy.UWPLoopbackStatus()
+}
+
+// ExemptAllUWP exempts all non-exempted Windows UWP AppContainers.
+func (s *Service) ExemptAllUWP() (int, error) {
+	if s.uwpBackend != nil {
+		return sysproxy.ExemptAllUWPWith(s.uwpBackend)
+	}
+	return sysproxy.ExemptAllUWP()
+}
+
+// SetMCPAllowWrite updates the static local MCP write-permission toggle in local.json.
+func (s *Service) SetMCPAllowWrite(allow bool) error {
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.MCPAllowWrite = allow
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// SetTheme updates the UI theme preference ("system" | "light" | "dark") in local.json.
+func (s *Service) SetTheme(theme string) error {
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.Theme = theme
+		return nil
+	}); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// Close stops background loops, clears WinINet system proxy if managed, and
+// shuts down the embedded sing-box Manager and Tracker cleanly.
+func (s *Service) Close() error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		close(s.stopCh)
+		s.wg.Wait()
+
+		local := s.localStore.Get()
+		_ = s.sysProxy.Disable(local.MixedPort)
+
+		s.subMu.Lock()
+		for id, ch := range s.subscribers {
+			delete(s.subscribers, id)
+			close(ch)
+		}
+		s.subMu.Unlock()
+
+		closeErr = s.engineMgr.Close()
+	})
+	return closeErr
+}
+
+// --- Internal orchestration helpers ---
+
+func (s *Service) compileAndApply(ctx context.Context) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.compileAndApplyLocked(ctx)
+}
+
+func (s *Service) compileAndApplyLocked(ctx context.Context) error {
+	cfg, err := s.yamlFile.Load()
+	if err != nil {
+		return err
+	}
+	local := s.localStore.Get()
+	hostNet := s.hostNetFunc()
+
+	plan, err := compiler.Compile(ctx, s.buildCompileInput(cfg, local, hostNet))
+	if err != nil {
+		return err
+	}
+
+	s.planMu.Lock()
+	s.lastPlan = plan
+	s.lastHost = hostNet
+	s.planMu.Unlock()
+
+	if !s.disableEngine {
+		isWinTUN := s.platform == compiler.PlatformWindows && plan.TUNEnabled
+		if err := s.engineMgr.Rebuild(ctx, plan.Options, plan.Selections, isWinTUN); err != nil {
+			return err
+		}
+	}
+	if err := s.alignSystemProxyLocked(local); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) buildCompileInput(cfg *config.Config, local config.LocalConfig, hostNet sysproxy.HostNetwork) compiler.CompileInput {
+	caches := make(map[string]*sub.ProviderCache, len(cfg.Providers))
+	for _, p := range cfg.Providers {
+		if c, err := s.cacheStore.Load(p.ID); err == nil && c != nil {
+			caches[p.ID] = c
+		}
+	}
+
+	var tsInput compiler.AndroidTailscaleInput
+	if s.platform == compiler.PlatformAndroid && local.Tailscale.Enabled {
+		if authKey, err := s.tsStore.LoadAuthKey(); err == nil && strings.TrimSpace(authKey) != "" {
+			tsInput = compiler.AndroidTailscaleInput{
+				Armed:          true,
+				AuthKey:        authKey,
+				StateDirectory: filepath.Join(s.dataDir, "tailscale"),
+				Hostname:       local.Tailscale.Hostname,
+				MagicDNSSuffix: local.Tailscale.MagicDNSSuffix,
+			}
+		}
+	}
+
+	return compiler.CompileInput{
+		Config:           cfg,
+		Local:            local,
+		Providers:        caches,
+		Platform:         s.platform,
+		AssetsDir:        s.assetsDir,
+		CacheDBPath:      s.cacheDBPath,
+		HostNet:          hostNet,
+		AndroidTUN:       s.platform == compiler.PlatformAndroid && s.requiresTUN(local),
+		AndroidTailscale: tsInput,
+		ListenAddr:       s.listenAddr,
+	}
+}
+
+func (s *Service) requiresTUN(local config.LocalConfig) bool {
+	if s.platform == compiler.PlatformWindows {
+		return local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverTUN
+	}
+	if s.platform == compiler.PlatformAndroid {
+		return local.TakeoverEnabled && s.forceAndTUN
+	}
+	return false
+}
+
+func (s *Service) alignSystemProxyLocked(local config.LocalConfig) error {
+	if s.platform != compiler.PlatformWindows {
+		return nil
+	}
+	if local.TakeoverEnabled && local.TakeoverMethod == config.TakeoverSystemProxy {
+		var extraBypass []string
+		s.planMu.RLock()
+		hostNet := s.lastHost
+		s.planMu.RUnlock()
+		if hostNet.TailscaleActive {
+			extraBypass = append(extraBypass, "*.ts.net", "100.*")
+			if hostNet.MagicDNSSuffix != "" {
+				extraBypass = append(extraBypass, "*."+hostNet.MagicDNSSuffix)
+			}
+		}
+		return s.sysProxy.Apply(local.MixedPort, extraBypass)
+	}
+	return s.sysProxy.Disable(local.MixedPort)
+}
+
+func (s *Service) buildProviderViews(providers []config.ProviderConfig) []ProviderView {
+	out := make([]ProviderView, 0, len(providers))
+	for _, p := range providers {
+		pv := ProviderView{
+			ID:      p.ID,
+			Name:    p.Name,
+			Badge:   p.EffectiveBadge(),
+			URL:     p.URL,
+			Enabled: p.IsEnabled(),
+			Update:  p.Update,
+		}
+		if pv.Name == "" {
+			pv.Name = p.ID
+		}
+		if cache, err := s.cacheStore.Load(p.ID); err == nil && cache != nil {
+			pv.NodeCount = len(cache.Nodes)
+			pv.SkippedCount = len(cache.Skipped)
+			pv.UpdatedAt = cache.UpdatedAt
+			pv.LastAttemptAt = cache.LastAttemptAt
+			pv.LastError = cache.LastError
+			pv.Usage = cache.Usage
+		} else if st, ok := s.cacheStore.Status(p.ID); ok {
+			pv.LastAttemptAt = st.LastAttemptAt
+			pv.LastError = st.LastError
+		}
+		out = append(out, pv)
+	}
+	return out
+}
+
+func (s *Service) validateSelectionAgainstPlan(groupID, targetID string) error {
+	s.planMu.RLock()
+	plan := s.lastPlan
+	s.planMu.RUnlock()
+	if plan == nil {
+		return engine.ErrNotRunning
+	}
+	for _, g := range plan.Groups {
+		if strings.EqualFold(g.ID, groupID) {
+			if g.Type != "selector" {
+				return fmt.Errorf("app: group %q is %s, not selector", g.ID, g.Type)
+			}
+			for _, m := range g.Members {
+				if m == targetID {
+					return nil
+				}
+			}
+			return fmt.Errorf("app: target %q is not a member of group %q", targetID, g.ID)
+		}
+	}
+	return fmt.Errorf("app: outbound group %q not found", groupID)
+}
+
+func (s *Service) activeLocalProxyURL() string {
+	if !s.engineMgr.Running() {
+		return ""
+	}
+	port := s.localStore.Get().MixedPort
+	if port == 0 {
+		return ""
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
+}
+
+func (s *Service) emitEvent(ev Event) {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+
+	for _, ch := range s.subscribers {
+		select {
+		case ch <- ev:
+		default:
+			// Never block core mutations on a slow subscriber.
+		}
+	}
+}
+
+func (s *Service) tickBroadcastLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			tick := s.Tick()
+			s.emitEvent(Event{
+				Type:      EventTick,
+				Timestamp: tick.Timestamp,
+				Tick:      &tick,
+			})
+		}
+	}
+}
+
+func (s *Service) autoRefreshLoop(interval time.Duration) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.checkScheduledProviderRefreshes()
+		}
+	}
+}
+
+func (s *Service) checkScheduledProviderRefreshes() {
+	cfg, err := s.yamlFile.Load()
+	if err != nil || cfg == nil {
+		return
+	}
+	now := time.Now().UTC()
+	var dueIDs []string
+	for _, p := range cfg.Providers {
+		if !p.IsEnabled() || strings.TrimSpace(p.Update) == "" {
+			continue
+		}
+		dur, derr := config.ParseUpdateDuration(p.Update)
+		if derr != nil || dur <= 0 {
+			continue
+		}
+		var lastAttempt time.Time
+		if cache, cerr := s.cacheStore.Load(p.ID); cerr == nil && cache != nil {
+			lastAttempt = cache.LastAttemptAt
+			if lastAttempt.IsZero() {
+				lastAttempt = cache.UpdatedAt
+			}
+		}
+		if st, ok := s.cacheStore.Status(p.ID); ok && st.LastAttemptAt.After(lastAttempt) {
+			lastAttempt = st.LastAttemptAt
+		}
+		if lastAttempt.IsZero() || now.Sub(lastAttempt) >= dur {
+			dueIDs = append(dueIDs, p.ID)
+		}
+	}
+	if len(dueIDs) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	_, _ = s.RefreshProviders(ctx, dueIDs)
+}

@@ -1,0 +1,207 @@
+package app_test
+
+import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vane-proxy/vane/core/app"
+	"github.com/vane-proxy/vane/core/buildinfo"
+	"github.com/vane-proxy/vane/core/compiler"
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/sync"
+)
+
+func freeLoopbackPort(t *testing.T) uint16 {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen 127.0.0.1:0: %v", err)
+	}
+	p := uint16(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+	return p
+}
+
+func repoAssetsDir(t *testing.T) string {
+	t.Helper()
+	abs, err := filepath.Abs(filepath.Join("..", "..", "resources"))
+	if err != nil {
+		t.Fatalf("resolve resources: %v", err)
+	}
+	return abs
+}
+
+func TestServiceEndToEndRedactionCommentPreservationAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	assetsDir := repoAssetsDir(t)
+
+	// Serve a local subscription endpoint with secret token in query & Subscription-Userinfo header.
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Subscription-Userinfo", "upload=1024; download=2048; total=10737418240; expire=1999999999")
+		_, _ = w.Write([]byte(strings.Join([]string{
+			"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#HK-01",
+			"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.2:8388#US-01",
+		}, "\n")))
+	}))
+	defer subSrv.Close()
+
+	// Pre-write a commented vane.yaml containing an inline node with secret password.
+	initialYAML := `# 用户手写顶层注释（必须100%保留）
+providers: []
+
+nodes:
+  - id: self-jp
+    name: 日本自建
+    uri: ss://YWVzLTEyOC1nY206c2VjcmV0LXBhc3N3b3Jk@2.2.2.2:8388#JP-Self
+
+outbounds: []
+
+# 路由区注释（必须100%保留）
+routes:
+  - match: ruleset:ads
+    to: block
+`
+	if err := os.WriteFile(filepath.Join(dataDir, config.YAMLFileName), []byte(initialYAML), 0o600); err != nil {
+		t.Fatalf("write initial vane.yaml: %v", err)
+	}
+
+	mixedPort := freeLoopbackPort(t)
+	profile := buildinfo.ResolveProfile(true, dataDir)
+	profile.DataDir = dataDir
+	profile.MixedPort = mixedPort
+	profile.NoSystemProxy = true // Iron rule: never touch host WinINet!
+
+	svc, err := app.NewService(ctx, app.Options{
+		Profile:       profile,
+		DataDir:       dataDir,
+		AssetsDir:     assetsDir,
+		Platform:      compiler.PlatformWindows,
+		NoSystemProxy: true,
+		SecretBox:     sync.NewMemorySecretBox(),
+		ListenAddr:    "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() {
+		if cerr := svc.Close(); cerr != nil {
+			t.Errorf("svc.Close() error: %v", cerr)
+		}
+	}()
+
+	eventsCh, unsub := svc.Subscribe()
+	defer unsub()
+
+	// 1. UpsertProvider with secret query token & RefreshProviders.
+	secretSubURL := subSrv.URL + "/api/v1/client/subscribe?token=super-secret-sub-token-999"
+	if err := svc.UpsertProvider(ctx, config.ProviderConfig{
+		ID:      "main",
+		Name:    "主力机场",
+		Badge:   "主力",
+		URL:     secretSubURL,
+		Enabled: config.BoolPtr(true),
+		Update:  "24h",
+	}); err != nil {
+		t.Fatalf("UpsertProvider failed: %v", err)
+	}
+
+	pViews, err := svc.RefreshProviders(ctx, []string{"main"})
+	if err != nil {
+		t.Fatalf("RefreshProviders failed: %v", err)
+	}
+	if len(pViews) != 1 || pViews[0].NodeCount != 2 || pViews[0].Usage.Download != 2048 {
+		t.Fatalf("unexpected provider views after refresh: %+v", pViews)
+	}
+
+	// Verify event stream emitted snapshot notifications.
+	select {
+	case ev := <-eventsCh:
+		if ev.Type == "" {
+			t.Fatal("received empty event type")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for event notification")
+	}
+
+	// 2. Verify RedactedSnapshot scrubs secret tokens & credentials while Snapshot keeps local view.
+	redacted := svc.RedactedSnapshot()
+	redactedJSON, err := json.Marshal(redacted)
+	if err != nil {
+		t.Fatalf("marshal redacted snapshot: %v", err)
+	}
+	redactedStr := string(redactedJSON)
+	if strings.Contains(redactedStr, "super-secret-sub-token-999") {
+		t.Fatalf("RedactedSnapshot leaked subscription query token:\n%s", redactedStr)
+	}
+	if strings.Contains(redactedStr, "YWVzLTEyOC1nY206c2VjcmV0LXBhc3N3b3Jk") {
+		t.Fatalf("RedactedSnapshot leaked inline node base64 secret:\n%s", redactedStr)
+	}
+
+	// 3. SelectOutbound in-memory switch & Explain verification.
+	if err := svc.SelectOutbound(ctx, "proxy", "main:US-01"); err != nil {
+		t.Fatalf("SelectOutbound failed: %v", err)
+	}
+	if snap := svc.Snapshot(); snap.Local.MainOutbound != "main:US-01" {
+		t.Fatalf("expected MainOutbound=main:US-01 in local.json, got %q", snap.Local.MainOutbound)
+	}
+	exp := svc.Explain(compiler.ExplainQuery{Domain: "news.ycombinator.com"})
+	if exp.Source != "final" || exp.SelectedNode != "main:US-01" {
+		t.Fatalf("expected Explain(news.ycombinator.com) -> main:US-01, got %+v", exp)
+	}
+
+	// 4. UpsertRoute & SetRouteTarget preserving 100% of user comments in vane.yaml!
+	if err := svc.UpsertRoute(ctx, config.MatchList{"domain:claude.ai"}, "hk-auto"); err != nil {
+		t.Fatalf("UpsertRoute failed: %v", err)
+	}
+	if err := svc.SetRouteTarget(ctx, 1, "self-jp"); err != nil {
+		t.Fatalf("SetRouteTarget failed: %v", err)
+	}
+	rawYAML, err := svc.GetRawYAML()
+	if err != nil {
+		t.Fatalf("GetRawYAML: %v", err)
+	}
+	if !strings.Contains(string(rawYAML), "# 用户手写顶层注释（必须100%保留）") ||
+		!strings.Contains(string(rawYAML), "# 路由区注释（必须100%保留）") {
+		t.Fatalf("user YAML comments were lost after AST mutations:\n%s", string(rawYAML))
+	}
+	if expClaude := svc.Explain(compiler.ExplainQuery{Domain: "claude.ai"}); expClaude.EffectiveTarget != "self-jp" {
+		t.Fatalf("expected claude.ai -> self-jp, got %+v", expClaude)
+	}
+
+	// 5. FlushDNSCache & SetMode & SetMCPAllowWrite.
+	if err := svc.FlushDNSCache(ctx); err != nil {
+		t.Fatalf("FlushDNSCache failed: %v", err)
+	}
+	if err := svc.SetMode(ctx, config.ModeGlobal); err != nil {
+		t.Fatalf("SetMode(global) failed: %v", err)
+	}
+	if expGlobal := svc.Explain(compiler.ExplainQuery{Domain: "www.baidu.com"}); expGlobal.Source != "mode:global" {
+		t.Fatalf("expected mode:global in Global mode, got %+v", expGlobal)
+	}
+	if err := svc.SetMCPAllowWrite(true); err != nil || !svc.MCPAllowWrite() {
+		t.Fatalf("SetMCPAllowWrite failed: %v", err)
+	}
+
+	// 6. MigrateV1 dry-run (apply=false) verification.
+	v1Dir := t.TempDir()
+	v1JSON := `{"schemaVersion":1,"providers":[{"id":"old","name":"OldSub","kind":"subscription","url":"https://old.example.com/sub","enabled":true}]}`
+	if err := os.WriteFile(filepath.Join(v1Dir, "shared.json"), []byte(v1JSON), 0o600); err != nil {
+		t.Fatalf("write v1 shared.json: %v", err)
+	}
+	rep, preview, err := svc.MigrateV1(ctx, v1Dir, false)
+	if err != nil {
+		t.Fatalf("MigrateV1 dry-run failed: %v", err)
+	}
+	if rep.ProvidersMigrated != 1 || len(preview) == 0 {
+		t.Fatalf("unexpected MigrateV1 report: %+v", rep)
+	}
+}

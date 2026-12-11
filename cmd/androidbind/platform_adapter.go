@@ -1,0 +1,325 @@
+package androidbind
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/process"
+	"github.com/sagernet/sing-box/experimental/libbox/platform"
+	boxlog "github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/logger"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/x/list"
+)
+
+var (
+	_ platform.Interface    = (*androidPlatformAdapter)(nil)
+	_ boxlog.PlatformWriter = (*androidPlatformAdapter)(nil)
+)
+
+type tunOpenPayload struct {
+	MTU            uint32   `json:"mtu"`
+	AutoRoute      bool     `json:"autoRoute"`
+	StrictRoute    bool     `json:"strictRoute"`
+	Inet4Address   []string `json:"inet4Address,omitempty"`
+	Inet6Address   []string `json:"inet6Address,omitempty"`
+	Inet4Routes    []string `json:"inet4Routes,omitempty"`
+	Inet6Routes    []string `json:"inet6Routes,omitempty"`
+	DNSServers     []string `json:"dnsServers,omitempty"`
+	IncludePackage []string `json:"includePackage,omitempty"`
+	ExcludePackage []string `json:"excludePackage,omitempty"`
+}
+
+type androidPlatformAdapter struct {
+	bridge         PlatformBridge
+	networkManager adapter.NetworkManager
+
+	mu               sync.Mutex
+	defaultInterface *control.Interface
+	isExpensive      bool
+	isConstrained    bool
+	monitors         []*androidInterfaceMonitor
+}
+
+func newAndroidPlatformAdapter(bridge PlatformBridge) *androidPlatformAdapter {
+	return &androidPlatformAdapter{
+		bridge: bridge,
+		defaultInterface: &control.Interface{
+			Index: 1,
+			Name:  "wlan0",
+		},
+	}
+}
+
+func (a *androidPlatformAdapter) Initialize(networkManager adapter.NetworkManager) error {
+	a.networkManager = networkManager
+	return nil
+}
+
+func (a *androidPlatformAdapter) UsePlatformAutoDetectInterfaceControl() bool {
+	return a.bridge != nil
+}
+
+func (a *androidPlatformAdapter) AutoDetectInterfaceControl(fd int) error {
+	if a.bridge == nil {
+		return nil
+	}
+	return a.bridge.ProtectSocket(int32(fd))
+}
+
+func (a *androidPlatformAdapter) OpenTun(options *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
+	if a.bridge == nil {
+		return nil, errors.New("androidbind: PlatformBridge is nil; cannot open Android VpnService TUN")
+	}
+	if options == nil {
+		return nil, errors.New("androidbind: nil tun.Options")
+	}
+
+	routeRanges, err := options.BuildAutoRouteRanges(true)
+	if err != nil {
+		return nil, err
+	}
+
+	payload := tunOpenPayload{
+		MTU:            options.MTU,
+		AutoRoute:      options.AutoRoute,
+		StrictRoute:    options.StrictRoute,
+		Inet4Address:   prefixesToStrings(options.Inet4Address),
+		Inet6Address:   prefixesToStrings(options.Inet6Address),
+		DNSServers:     addrsToStrings(options.DNSServers),
+		IncludePackage: append([]string(nil), options.IncludePackage...),
+		ExcludePackage: append([]string(nil), options.ExcludePackage...),
+	}
+	for _, pfx := range routeRanges {
+		if pfx.Addr().Is4() {
+			payload.Inet4Routes = append(payload.Inet4Routes, pfx.String())
+		} else {
+			payload.Inet6Routes = append(payload.Inet6Routes, pfx.String())
+		}
+	}
+
+	rawJSON, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("androidbind: marshal tun options: %w", err)
+	}
+	tunFD, err := a.bridge.OpenTun(string(rawJSON))
+	if err != nil {
+		return nil, err
+	}
+	if tunFD <= 0 {
+		return nil, fmt.Errorf("androidbind: OpenTun returned invalid fd %d", tunFD)
+	}
+	options.FileDescriptor = int(tunFD)
+	if options.Name == "" {
+		options.Name = "tun0"
+	}
+	if options.InterfaceMonitor != nil {
+		options.InterfaceMonitor.RegisterMyInterface(options.Name)
+	}
+	return tun.New(*options)
+}
+
+func (a *androidPlatformAdapter) CreateDefaultInterfaceMonitor(_ logger.Logger) tun.DefaultInterfaceMonitor {
+	mon := &androidInterfaceMonitor{parent: a}
+	a.mu.Lock()
+	a.monitors = append(a.monitors, mon)
+	a.mu.Unlock()
+	return mon
+}
+
+func (a *androidPlatformAdapter) Interfaces() ([]adapter.NetworkInterface, error) {
+	a.mu.Lock()
+	def := a.defaultInterface
+	exp := a.isExpensive
+	con := a.isConstrained
+	a.mu.Unlock()
+
+	if def == nil {
+		return nil, nil
+	}
+	return []adapter.NetworkInterface{
+		{
+			Interface:   *def,
+			Expensive:   exp,
+			Constrained: con,
+		},
+	}, nil
+}
+
+func (a *androidPlatformAdapter) UnderNetworkExtension() bool { return false }
+
+func (a *androidPlatformAdapter) IncludeAllNetworks() bool { return false }
+
+func (a *androidPlatformAdapter) ClearDNSCache() {}
+
+func (a *androidPlatformAdapter) ReadWIFIState() adapter.WIFIState {
+	return adapter.WIFIState{}
+}
+
+func (a *androidPlatformAdapter) SystemCertificates() []string {
+	return nil
+}
+
+func (a *androidPlatformAdapter) FindProcessInfo(
+	_ context.Context,
+	network string,
+	source netip.AddrPort,
+	destination netip.AddrPort,
+) (*process.Info, error) {
+	if a.bridge == nil {
+		return nil, os.ErrUnsupportedProcess
+	}
+	var proto int32
+	switch N.NetworkName(network) {
+	case N.NetworkTCP:
+		proto = syscall.IPPROTO_TCP
+	case N.NetworkUDP:
+		proto = syscall.IPPROTO_UDP
+	default:
+		return nil, fmt.Errorf("androidbind: unknown network %q", network)
+	}
+	uid, err := a.bridge.FindConnectionOwner(
+		proto,
+		source.Addr().Unmap().String(),
+		int32(source.Port()),
+		destination.Addr().Unmap().String(),
+		int32(destination.Port()),
+	)
+	if err != nil {
+		return nil, err
+	}
+	var pkg string
+	if uid >= 0 {
+		pkg, _ = a.bridge.PackageNameByUID(uid)
+	}
+	return &process.Info{
+		UserId:      uid,
+		PackageName: strings.TrimSpace(pkg),
+	}, nil
+}
+
+var os = struct{ ErrUnsupportedProcess error }{
+	ErrUnsupportedProcess: errors.New("androidbind: process owner lookup unavailable"),
+}
+
+func (a *androidPlatformAdapter) SendNotification(_ *platform.Notification) error {
+	return nil
+}
+
+func (a *androidPlatformAdapter) DisableColors() bool {
+	return true
+}
+
+func (a *androidPlatformAdapter) WriteMessage(_ boxlog.Level, message string) {
+	if a.bridge != nil {
+		a.bridge.WriteLog(message)
+	}
+}
+
+func (a *androidPlatformAdapter) updateDefaultInterface(name string, index int32, expensive, constrained bool) {
+	a.mu.Lock()
+	a.isExpensive = expensive
+	a.isConstrained = constrained
+	if index < 0 || strings.TrimSpace(name) == "" {
+		a.defaultInterface = nil
+	} else {
+		a.defaultInterface = &control.Interface{
+			Index: int(index),
+			Name:  strings.TrimSpace(name),
+		}
+	}
+	def := a.defaultInterface
+	mons := append([]*androidInterfaceMonitor(nil), a.monitors...)
+	a.mu.Unlock()
+
+	if a.networkManager != nil {
+		_ = a.networkManager.UpdateInterfaces()
+	}
+	for _, mon := range mons {
+		mon.notify(def)
+	}
+}
+
+type androidInterfaceMonitor struct {
+	parent      *androidPlatformAdapter
+	mu          sync.Mutex
+	myInterface string
+	callbacks   list.List[tun.DefaultInterfaceUpdateCallback]
+}
+
+func (m *androidInterfaceMonitor) Start() error { return nil }
+func (m *androidInterfaceMonitor) Close() error { return nil }
+
+func (m *androidInterfaceMonitor) DefaultInterface() *control.Interface {
+	m.parent.mu.Lock()
+	defer m.parent.mu.Unlock()
+	return m.parent.defaultInterface
+}
+
+func (m *androidInterfaceMonitor) OverrideAndroidVPN() bool { return false }
+func (m *androidInterfaceMonitor) AndroidVPNEnabled() bool  { return true }
+
+func (m *androidInterfaceMonitor) RegisterCallback(cb tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.callbacks.PushBack(cb)
+}
+
+func (m *androidInterfaceMonitor) UnregisterCallback(el *list.Element[tun.DefaultInterfaceUpdateCallback]) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.callbacks.Remove(el)
+}
+
+func (m *androidInterfaceMonitor) RegisterMyInterface(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.myInterface = name
+}
+
+func (m *androidInterfaceMonitor) MyInterface() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.myInterface
+}
+
+func (m *androidInterfaceMonitor) notify(ifc *control.Interface) {
+	m.mu.Lock()
+	cbs := m.callbacks.Array()
+	m.mu.Unlock()
+	for _, cb := range cbs {
+		cb(ifc, 0)
+	}
+}
+
+func prefixesToStrings(in []netip.Prefix) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, p := range in {
+		out[i] = p.String()
+	}
+	return out
+}
+
+func addrsToStrings(in []netip.Addr) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, a := range in {
+		out[i] = a.String()
+	}
+	return out
+}

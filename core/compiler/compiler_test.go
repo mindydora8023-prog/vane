@@ -1,0 +1,426 @@
+package compiler_test
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/vane-proxy/vane/core/compiler"
+	"github.com/vane-proxy/vane/core/config"
+	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/sub"
+	"github.com/vane-proxy/vane/core/sysproxy"
+)
+
+func repoResourcesDir(t *testing.T) string {
+	t.Helper()
+	abs, err := filepath.Abs(filepath.Join("..", "..", "resources"))
+	if err != nil {
+		t.Fatalf("resolve resources dir: %v", err)
+	}
+	return abs
+}
+
+func mustParseNodes(t *testing.T, sourceID, badge, uriList string) *sub.ProviderCache {
+	t.Helper()
+	res, err := sub.ParseSubscription(context.Background(), []byte(uriList), sourceID, badge)
+	if err != nil {
+		t.Fatalf("ParseSubscription(%s): %v", sourceID, err)
+	}
+	return &sub.ProviderCache{
+		ProviderID: sourceID,
+		Nodes:      res.Nodes,
+	}
+}
+
+func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
+	ctx := context.Background()
+	assetsDir := repoResourcesDir(t)
+
+	mainCache := mustParseNodes(t, "main", "主力", strings.Join([]string{
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#HK-IEPL-01",
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.2:8388#US-Direct-01",
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.3:8388#US-倍率x5",
+	}, "\n"))
+	backupCache := mustParseNodes(t, "backup", "备用", strings.Join([]string{
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@2.2.2.1:8388#JP-Tokyo-01",
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@2.2.2.2:8388#US-Backup-01",
+	}, "\n"))
+
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "main", Name: "主力专线", Badge: "主力", URL: "https://sub1.example.com/s"},
+			{ID: "backup", Name: "备用机场", Badge: "备用", URL: "https://sub2.example.com/s"},
+		},
+		Nodes: []config.InlineNodeConfig{
+			{
+				ID:   "self-us-vps",
+				Name: "美西自建落地",
+				URI:  "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@3.3.3.3:8388#US-Self",
+			},
+			{
+				ID:   "broken-inline",
+				Name: "损坏节点",
+				URI:  "vless://not-a-valid-node-without-port",
+			},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{
+				ID:        "main-us",
+				Name:      "主力美区优选",
+				Type:      config.OutboundTypeAuto,
+				Providers: []string{"main"},
+				Regions:   []string{"US"},
+				Exclude:   "倍率|x5",
+			},
+			{
+				ID:   "clean-us",
+				Name: "美区链式纯净落地",
+				Type: config.OutboundTypeDetour,
+				Node: "self-us-vps",
+				Via:  "hk-auto",
+			},
+			{
+				ID:      "empty-kr",
+				Name:    "空韩区组",
+				Type:    config.OutboundTypeSelect,
+				Regions: []string{"KR"},
+			},
+			{
+				ID:   "cycle-a",
+				Type: config.OutboundTypeDetour,
+				Node: "self-us-vps",
+				Via:  "cycle-b",
+			},
+			{
+				ID:   "cycle-b",
+				Type: config.OutboundTypeDetour,
+				Node: "self-us-vps",
+				Via:  "cycle-a",
+			},
+		},
+		Routes: []config.RouteRuleConfig{
+			{Match: config.MatchList{"ruleset:ads"}, To: "block"},
+			{Match: config.MatchList{"domain:claude.ai", "suffix:anthropic.com"}, To: "clean-us"},
+			{Match: config.MatchList{"ruleset:ai"}, To: "main-us"},
+			{Match: config.MatchList{"app:Weixin.exe", "app:com.tencent.mm"}, To: "direct"},
+			// Pure Android app rule on Windows MUST be completely skipped (never wildcard!).
+			{Match: config.MatchList{"app:com.spotify.music"}, To: "block"},
+			// Dangling route pointing to omitted empty group must degrade to "proxy".
+			{Match: config.MatchList{"domain:dangling.example.com"}, To: "empty-kr"},
+		},
+	}
+
+	local := config.DefaultLocalConfig(0) // port 0 normalized to ProdMixedPort unless DisableMixedInbound
+	local.MixedPort = 27891
+
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               local,
+		Providers:           map[string]*sub.ProviderCache{"main": mainCache, "backup": backupCache},
+		Platform:            compiler.PlatformWindows,
+		AssetsDir:           assetsDir,
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+
+	// Verify 6 valid nodes (3 main + 2 backup + 1 valid inline; broken-inline skipped with warning).
+	if len(plan.Nodes) != 6 {
+		t.Fatalf("expected 6 active nodes, got %d: %+v", len(plan.Nodes), plan.Nodes)
+	}
+
+	// Verify non-empty region groups exist (hk-auto, jp-auto, us-auto) and 0-node regions (kr-auto, de-auto, gb-auto) are omitted.
+	groupIDs := make([]string, 0, len(plan.Groups))
+	groupByID := make(map[string]compiler.GroupView)
+	for _, g := range plan.Groups {
+		groupIDs = append(groupIDs, g.ID)
+		groupByID[g.ID] = g
+	}
+	for _, want := range []string{"proxy", "auto", "hk-auto", "jp-auto", "us-auto", "main-us", "clean-us"} {
+		if !slices.Contains(groupIDs, want) {
+			t.Errorf("expected group %q in compiled groups %v", want, groupIDs)
+		}
+	}
+	for _, unwanted := range []string{"kr-auto", "de-auto", "gb-auto", "sg-auto", "tw-auto", "empty-kr", "cycle-a", "cycle-b"} {
+		if slices.Contains(groupIDs, unwanted) {
+			t.Errorf("0-node or cyclic group %q must NOT be generated, got %v", unwanted, groupIDs)
+		}
+	}
+
+	// Verify main-us filtered strictly to main's US node excluding 倍率x5.
+	mainUS := groupByID["main-us"]
+	if len(mainUS.Members) != 1 || !strings.Contains(mainUS.Members[0], "US-Direct-01") {
+		t.Fatalf("unexpected main-us members: %v", mainUS.Members)
+	}
+
+	// Verify clean-us detour outbound has tag="clean-us" and detour="hk-auto" in raw JSON,
+	// and NO deprecated special outbounds ("type":"block" or "type":"dns") exist anywhere.
+	rawStr := string(plan.RawJSON)
+	if strings.Contains(rawStr, `"type": "block"`) || strings.Contains(rawStr, `"type": "dns"`) {
+		t.Fatalf("compiled JSON must never contain deprecated block/dns outbounds:\n%s", rawStr)
+	}
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+		Route     struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(plan.RawJSON, &doc); err != nil {
+		t.Fatalf("unmarshal raw JSON: %v", err)
+	}
+	foundDetour := false
+	for _, ob := range doc.Outbounds {
+		if ob["tag"] == "clean-us" {
+			foundDetour = true
+			if ob["detour"] != "hk-auto" {
+				t.Fatalf("expected clean-us detour=hk-auto, got %v", ob["detour"])
+			}
+		}
+	}
+	if !foundDetour {
+		t.Fatal("clean-us detour outbound missing from sing-box outbounds")
+	}
+
+	// Verify pure-Android app rule (routes[4] -> block) was skipped on Windows and did NOT emit an empty reject rule!
+	if !plan.Routes[4].Skipped {
+		t.Fatalf("expected pure-Android app route[4] to be skipped on Windows: %+v", plan.Routes[4])
+	}
+	for i, rr := range doc.Route.Rules {
+		if rr["action"] == "reject" {
+			// Every reject rule MUST have at least one match condition key besides "action".
+			if len(rr) <= 1 {
+				t.Fatalf("route.rules[%d] is a catastrophic wildcard reject rule: %+v", i, rr)
+			}
+		}
+	}
+
+	// Verify dangling route[5] degraded to "proxy".
+	if !plan.Routes[5].Degraded || plan.Routes[5].EffectiveTarget != "proxy" {
+		t.Fatalf("expected dangling route[5] to degrade to proxy, got %+v", plan.Routes[5])
+	}
+
+	// Verify engine.NewBox succeeds cleanly on the compiled Options!
+	instance, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox failed on compiled plan: %v", err)
+	}
+	_ = instance.Close()
+
+	// Verify Explain simulator against real .srs files and platform app rules.
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "claude.ai"}); got.Source != "route#2" || got.EffectiveTarget != "clean-us" {
+		t.Errorf("Explain(claude.ai) = %+v, want route#2 -> clean-us", got)
+	}
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "api.openai.com"}); got.Source != "route#3" || got.EffectiveTarget != "main-us" {
+		t.Errorf("Explain(api.openai.com) = %+v, want route#3 -> main-us", got)
+	}
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "example.com", App: "Weixin.exe"}); got.Source != "route#4" || got.EffectiveTarget != "direct" {
+		t.Errorf("Explain(Weixin.exe on Windows) = %+v, want route#4 -> direct", got)
+	}
+	// com.spotify.music on Windows must NOT hit skipped route#5 (index 4 -> block), must fall through to final proxy!
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "open.spotify.com", App: "com.spotify.music"}); got.Action == "reject" {
+		t.Errorf("Explain(com.spotify.music on Windows) unexpectedly hit skipped Android block rule: %+v", got)
+	}
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "dangling.example.com"}); !got.Degraded || got.EffectiveTarget != "proxy" {
+		t.Errorf("Explain(dangling.example.com) = %+v, want degraded -> proxy", got)
+	}
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "www.baidu.com"}); got.Source != "cn-default" || got.EffectiveTarget != "direct" {
+		t.Errorf("Explain(www.baidu.com) = %+v, want cn-default -> direct", got)
+	}
+	if got := compiler.Explain(plan, compiler.ExplainQuery{IP: "192.168.1.1"}); got.Source != "private" || got.EffectiveTarget != "direct" {
+		t.Errorf("Explain(192.168.1.1) = %+v, want private -> direct", got)
+	}
+
+	// Now compile the exact same config for Android and verify app:com.tencent.mm & app:com.spotify.music activate while Weixin.exe is filtered out!
+	androidPlan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               local,
+		Providers:           map[string]*sub.ProviderCache{"main": mainCache, "backup": backupCache},
+		Platform:            compiler.PlatformAndroid,
+		AssetsDir:           assetsDir,
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Android Compile failed: %v", err)
+	}
+	if androidPlan.Routes[4].Skipped {
+		t.Fatalf("expected Android app:com.spotify.music route[4] to be active on Android")
+	}
+	if got := compiler.Explain(androidPlan, compiler.ExplainQuery{Domain: "example.com", App: "com.spotify.music"}); got.Action != "reject" || got.Source != "route#5" {
+		t.Errorf("Explain(com.spotify.music on Android) = %+v, want route#5 -> reject", got)
+	}
+}
+
+func TestCompileZeroNodePoolAndMissingSRSNeverCrashNewBox(t *testing.T) {
+	ctx := context.Background()
+
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "offline", Name: "故障源", URL: "https://down.example.com/sub"},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{ID: "us-only", Type: config.OutboundTypeAuto, Regions: []string{"US"}},
+		},
+		Routes: []config.RouteRuleConfig{
+			{Match: config.MatchList{"ruleset:ads"}, To: "block"},
+			{Match: config.MatchList{"ruleset:ai"}, To: "us-only"},
+			{Match: config.MatchList{"domain:github.com"}, To: "proxy"},
+		},
+	}
+
+	local := config.DefaultLocalConfig(27892)
+
+	// Pass an empty AssetsDir so all .srs files are missing AND 0 cached nodes exist!
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               local,
+		Providers:           nil,
+		Platform:            compiler.PlatformWindows,
+		AssetsDir:           t.TempDir(), // empty dir: 0 .srs files!
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile with 0 nodes and missing .srs failed: %v", err)
+	}
+	if plan.MainOutbound != "direct" {
+		t.Fatalf("expected MainOutbound=direct for 0-node pool, got %q", plan.MainOutbound)
+	}
+	if len(plan.Groups) != 0 {
+		t.Fatalf("expected 0 selector/urltest groups when pool is empty, got %+v", plan.Groups)
+	}
+	if len(plan.Warnings) == 0 {
+		t.Fatal("expected degradation warnings for empty pool and missing .srs files")
+	}
+
+	// Critical iron rule: engine.NewBox MUST succeed on a 0-node degraded plan!
+	boxInst, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox failed on 0-node degraded plan: %v\nJSON:\n%s", err, string(plan.RawJSON))
+	}
+	if err := boxInst.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "github.com"}); !got.Degraded || got.EffectiveTarget != "direct" {
+		t.Fatalf("Explain(github.com on 0-node pool) = %+v, want degraded -> direct", got)
+	}
+}
+
+func TestCompileWindowsAndAndroidTailscaleSynergy(t *testing.T) {
+	ctx := context.Background()
+	cache := mustParseNodes(t, "main", "主力", "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#HK-01")
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "main", URL: "https://sub.example.com/s"},
+		},
+	}
+
+	// 1. Windows TUN + Host Tailscale Active ( verify JSON & UnmarshalOptions ONLY — never start Windows TUN!).
+	winLocal := config.DefaultLocalConfig(27893)
+	winLocal.TakeoverEnabled = true
+	winLocal.TakeoverMethod = config.TakeoverTUN
+
+	winPlan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:    cfg,
+		Local:     winLocal,
+		Providers: map[string]*sub.ProviderCache{"main": cache},
+		Platform:  compiler.PlatformWindows,
+		HostNet: sysproxy.HostNetwork{
+			TailscaleActive:    true,
+			TailscaleInterface: "Tailscale",
+			TailscaleIPv4:      "100.101.102.103",
+			MagicDNSSuffix:     "tail1234.ts.net",
+			TUNExcludePrefixes: []string{"192.168.0.0/16", "100.64.0.0/10", "fd7a:115c:a1e0::/48"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Windows TUN + Tailscale Compile failed: %v", err)
+	}
+
+	var winDoc struct {
+		Inbounds []struct {
+			Type                string   `json:"type"`
+			Tag                 string   `json:"tag"`
+			RouteExcludeAddress []string `json:"route_exclude_address"`
+		} `json:"inbounds"`
+		DNS struct {
+			Servers []map[string]any `json:"servers"`
+			Rules   []map[string]any `json:"rules"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(winPlan.RawJSON, &winDoc); err != nil {
+		t.Fatalf("unmarshal winPlan JSON: %v", err)
+	}
+
+	var tunExcludes []string
+	for _, ib := range winDoc.Inbounds {
+		if ib.Type == "tun" {
+			tunExcludes = ib.RouteExcludeAddress
+		}
+	}
+	if !slices.Contains(tunExcludes, "100.64.0.0/10") || !slices.Contains(tunExcludes, "fd7a:115c:a1e0::/48") {
+		t.Fatalf("Windows TUN route_exclude_address missing Tailscale prefixes: %v", tunExcludes)
+	}
+
+	foundTSDNS := false
+	for _, srv := range winDoc.DNS.Servers {
+		if srv["tag"] == compiler.TailscaleDNSTag {
+			foundTSDNS = true
+			if srv["bind_interface"] != "Tailscale" || srv["server"] != "100.100.100.100" {
+				t.Fatalf("unexpected Windows dns-tailscale server: %+v", srv)
+			}
+		}
+	}
+	if !foundTSDNS {
+		t.Fatal("missing dns-tailscale server on Windows with active Tailscale")
+	}
+	// First DNS rule MUST route .ts.net to dns-tailscale (before any fakeip rule).
+	if len(winDoc.DNS.Rules) == 0 || winDoc.DNS.Rules[0]["server"] != compiler.TailscaleDNSTag {
+		t.Fatalf("topmost DNS rule must target dns-tailscale, got: %+v", winDoc.DNS.Rules)
+	}
+	if got := compiler.Explain(winPlan, compiler.ExplainQuery{Domain: "node-a.tail1234.ts.net"}); got.Source != "tailnet" || got.EffectiveTarget != "direct" {
+		t.Fatalf("Explain(node-a.tail1234.ts.net on Windows) = %+v, want tailnet -> direct", got)
+	}
+
+	// 2. Android VPN TUN + Embedded tsnet endpoint.
+	andLocal := config.DefaultLocalConfig(27894)
+	andLocal.SplitTunnelMode = config.SplitTunnelExclude
+	andLocal.SplitTunnelApps = []string{"com.tencent.mm"}
+
+	andPlan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:     cfg,
+		Local:      andLocal,
+		Providers:  map[string]*sub.ProviderCache{"main": cache},
+		Platform:   compiler.PlatformAndroid,
+		AndroidTUN: true,
+		AndroidTailscale: compiler.AndroidTailscaleInput{
+			Armed:          true,
+			AuthKey:        "tskey-auth-test-123456",
+			StateDirectory: "/data/user/0/dev.vane.android/files/tailscale",
+			Hostname:       "vane-fold",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Android TUN + Tailscale Compile failed: %v", err)
+	}
+
+	var andDoc struct {
+		Endpoints []map[string]any `json:"endpoints"`
+		DNS       struct {
+			Servers []map[string]any `json:"servers"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(andPlan.RawJSON, &andDoc); err != nil {
+		t.Fatalf("unmarshal andPlan JSON: %v", err)
+	}
+	if len(andDoc.Endpoints) != 1 || andDoc.Endpoints[0]["type"] != "tailscale" || andDoc.Endpoints[0]["tag"] != compiler.TailscaleEndpointTag {
+		t.Fatalf("expected Android tailscale endpoint ep-tailnet, got: %+v", andDoc.Endpoints)
+	}
+	if got := compiler.Explain(andPlan, compiler.ExplainQuery{IP: "100.88.1.2"}); got.Source != "tailnet" || got.EffectiveTarget != compiler.TailscaleEndpointTag {
+		t.Fatalf("Explain(100.88.1.2 on Android) = %+v, want tailnet -> ep-tailnet", got)
+	}
+}
