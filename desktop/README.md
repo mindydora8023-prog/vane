@@ -6,7 +6,7 @@ The Windows client: a Tauri v2 (Rust) shell paired with a React 19 + TypeScript 
 
 | Path | Role |
 | --- | --- |
-| `src-tauri/` | Thin Rust shell: single-instance lock, tray icon & popover, global hotkeys, Win32 `WM_QUERYENDSESSION` proxy cleanup, window state persistence, and `vane-core` lifecycle supervision. |
+| `src-tauri/` | Thin Rust shell: single-instance lock, tray icon & popover, Win32 `WM_QUERYENDSESSION` proxy cleanup, window state persistence, and `vane-core` lifecycle supervision. |
 | `src/api/` | Frozen API contract (`types.ts`, verified by `core/api/contract_test.go`) and HTTP/WS client (`client.ts`). |
 | `src/store/` | Zustand stores (`stores.ts`) for snapshots, 1 Hz ticks, toast queue, and persisted UI preferences. |
 | `src/styles/` | Design tokens and themes (`theme.css`: light & dark surfaces, tabular numerals, 1px borders). |

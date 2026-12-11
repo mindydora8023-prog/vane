@@ -317,56 +317,6 @@ impl CoreManager {
             let _ = http_post(&endpoint, &token, "/v1/shutdown", Duration::from_millis(1500));
         }
     }
-
-    /// api_get_json reads a JSON endpoint from the active core over loopback.
-    pub fn api_get_json(&self, path: &str, timeout: Duration) -> Option<serde_json::Value> {
-        let (endpoint, token) = {
-            let Ok(state) = self.state.lock() else { return None };
-            let conn = state.connection.as_ref()?;
-            (conn.endpoint.clone(), conn.token.clone())
-        };
-        let mut stream = connect(&endpoint, timeout)?;
-        // HTTP/1.0 suppresses chunked transfer encoding from Go net/http.
-        let request = format!(
-            "GET {path} HTTP/1.0\r\nHost: {endpoint}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).ok()?;
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).ok()?;
-        let text = String::from_utf8_lossy(&raw);
-        let (head, body) = text.split_once("\r\n\r\n")?;
-        let status_line = head.lines().next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())?;
-        if !(200..300).contains(&status_code) {
-            return None;
-        }
-        serde_json::from_str(body).ok()
-    }
-
-    /// api_post_json sends a JSON POST to the active core over loopback.
-    pub fn api_post_json(
-        &self,
-        path: &str,
-        body: &serde_json::Value,
-        timeout: Duration,
-    ) -> Option<u16> {
-        let (endpoint, token) = {
-            let Ok(state) = self.state.lock() else { return None };
-            let conn = state.connection.as_ref()?;
-            (conn.endpoint.clone(), conn.token.clone())
-        };
-        let encoded = serde_json::to_string(body).ok()?;
-        let mut stream = connect(&endpoint, timeout)?;
-        let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {endpoint}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{encoded}",
-            encoded.len()
-        );
-        stream.write_all(request.as_bytes()).ok()?;
-        read_status(&mut stream)
-    }
 }
 
 /// data_dir is where runtime.json lives: %LOCALAPPDATA%\Vane, overridable for a

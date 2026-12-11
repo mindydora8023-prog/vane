@@ -7,7 +7,7 @@ import { AlertCircle, CheckCircle2 } from 'lucide-react'
 import type { HealthState } from '../../api/types'
 import { delayColour, formatRate, healthVar } from './format'
 
-/** Brand mark: Vane red-orange (#FF3D00) & white V-arrow mark matching Desktop & Android app icons. */
+/** Brand mark: Vane signature red-orange (#FF3D00) & white dual-wing V-arrow matching app/tray/Android icon. */
 export function VaneLogo({ size = 22 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -207,11 +207,13 @@ export const Sparkline = memo(function Sparkline({
   width = 240,
   height = 56,
   fullWidth = false,
+  minimal = false,
 }: {
   points: { upBps: number; downBps: number }[]
   width?: number
   height?: number
   fullWidth?: boolean
+  minimal?: boolean
 }) {
   const gradId = useId()
   const hostRef = useRef<HTMLDivElement>(null)
@@ -255,84 +257,105 @@ export const Sparkline = memo(function Sparkline({
 
   const renderW = fullWidth ? Math.max(120, measuredW) : width
   const peak = Math.max(1024, ...points.map((p) => Math.max(p.upBps, p.downBps)))
-  const padTop = 5
+  const headerH = minimal ? 0 : 14
+  const svgH = Math.max(16, height - headerH)
+  const padTop = 4
   const padBot = 3
-  const usableH = Math.max(6, height - padTop - padBot)
+  const usableH = Math.max(6, svgH - padTop - padBot)
   const stepX = renderW / (points.length - 1)
   const scaleY = (value: number) => padTop + usableH - (value / peak) * usableH
 
   const downCoords = points.map((p, i) => ({ x: i * stepX, y: scaleY(p.downBps) }))
   const upCoords = points.map((p, i) => ({ x: i * stepX, y: scaleY(p.upBps) }))
-  const downLine = buildSmoothPath(downCoords, padTop, height - padBot)
-  const upLine = buildSmoothPath(upCoords, padTop, height - padBot)
-  const areaPath = `${downLine} L ${renderW} ${height} L 0 ${height} Z`
+  const downLine = buildSmoothPath(downCoords, padTop, svgH - padBot)
+  const upLine = buildSmoothPath(upCoords, padTop, svgH - padBot)
+  const areaPath = `${downLine} L ${renderW} ${svgH} L 0 ${svgH} Z`
   const lastDown = downCoords[downCoords.length - 1]!
 
   return (
-    <div ref={hostRef} style={{ position: 'relative', width: fullWidth ? '100%' : width, height }}>
+    <div
+      ref={hostRef}
+      style={{
+        width: fullWidth ? '100%' : width,
+        height,
+        display: 'flex',
+        flexDirection: 'column',
+      }}
+    >
+      {!minimal ? (
+        <div
+          className="tnum"
+          style={{
+            height: headerH,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            fontSize: 10,
+            lineHeight: 1,
+            color: 'var(--text-faint)',
+            flex: 'none',
+          }}
+        >
+          <span className="v-text-cap">60s 速率</span>
+          <span className="v-text-cap">峰值 {formatRate(peak)}</span>
+        </div>
+      ) : null}
       <svg
         width="100%"
-        height={height}
-        viewBox={`0 0 ${renderW} ${height}`}
-        style={{ display: 'block', overflow: 'visible' }}
+        height={svgH}
+        viewBox={`0 0 ${renderW} ${svgH}`}
+        style={{ display: 'block', overflow: 'visible', flex: 'none' }}
         aria-label="最近一分钟速率曲线"
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--ok)" stopOpacity="0.22" />
+            <stop offset="0%" stopColor="var(--ok)" stopOpacity="0.2" />
             <stop offset="85%" stopColor="var(--ok)" stopOpacity="0.02" />
             <stop offset="100%" stopColor="var(--ok)" stopOpacity="0" />
           </linearGradient>
         </defs>
-        <line
-          x1="0"
-          y1={height * 0.5}
-          x2={renderW}
-          y2={height * 0.5}
-          stroke="var(--border)"
-          strokeWidth="1"
-          strokeDasharray="3 4"
-        />
-        <line
-          x1="0"
-          y1={height - 1}
-          x2={renderW}
-          y2={height - 1}
-          stroke="var(--border)"
-          strokeWidth="1"
-        />
+        {!minimal ? (
+          <>
+            <line
+              x1="0"
+              y1={svgH * 0.5}
+              x2={renderW}
+              y2={svgH * 0.5}
+              stroke="var(--border)"
+              strokeWidth="1"
+              strokeDasharray="3 4"
+            />
+            <line
+              x1="0"
+              y1={svgH - 1}
+              x2={renderW}
+              y2={svgH - 1}
+              stroke="var(--border)"
+              strokeWidth="1"
+            />
+          </>
+        ) : null}
         <path d={areaPath} fill={`url(#${gradId})`} />
-        <path
-          d={upLine}
-          fill="none"
-          stroke="var(--info)"
-          strokeOpacity="0.55"
-          strokeWidth={1.25}
-          strokeDasharray="3 3"
-        />
+        {!minimal ? (
+          <path
+            d={upLine}
+            fill="none"
+            stroke="var(--info)"
+            strokeOpacity="0.55"
+            strokeWidth={1.25}
+            strokeDasharray="3 3"
+          />
+        ) : null}
         <path
           d={downLine}
           fill="none"
           stroke="var(--ok)"
-          strokeWidth={1.8}
+          strokeWidth={minimal ? 1.5 : 1.7}
           strokeLinecap="round"
         />
-        <circle cx={lastDown.x} cy={lastDown.y} r={3} fill="var(--ok)" />
-        <circle cx={lastDown.x} cy={lastDown.y} r={6} fill="var(--ok)" fillOpacity="0.2" />
+        <circle cx={lastDown.x} cy={lastDown.y} r={minimal ? 2.2 : 2.6} fill="var(--ok)" />
+        {!minimal ? <circle cx={lastDown.x} cy={lastDown.y} r={5} fill="var(--ok)" fillOpacity="0.18" /> : null}
       </svg>
-      <span
-        className="tnum"
-        style={{
-          position: 'absolute',
-          top: 0,
-          right: 2,
-          fontSize: 10,
-          color: 'var(--text-faint)',
-          pointerEvents: 'none',
-        }}
-      >
-        峰值 {formatRate(peak)}
-      </span>
     </div>
   )
 })

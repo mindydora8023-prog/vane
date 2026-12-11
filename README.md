@@ -2,7 +2,7 @@
 
 A private, cross-platform mihomo (Clash Meta) client tailored for two devices:
 
-- **Windows Desktop** (`desktop/`): Tauri v2 (Rust) + React 19 + TypeScript + Tailwind CSS v4, with main window, tray popover, global hotkeys, and optional elevated Windows Service (`cmd/vane-service`) for TUN mode.
+- **Windows Desktop** (`desktop/`): Tauri v2 (Rust) + React 19 + TypeScript + Tailwind CSS v4, with main window, tray popover, and optional elevated Windows Service (`cmd/vane-service`) for TUN mode.
 - **Android** (`android/`): Kotlin + Jetpack Compose (`arm64-v8a`), `:vpn` process running an embedded mihomo core (`cmd/android-bridge`, 16 KB ELF page aligned) with 3-posture adaptive layout for Xiaomi 18 Fold.
 
 All business logic lives in a shared Go core (`core/`) that is strictly decoupled from `metacubex/mihomo`.

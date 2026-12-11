@@ -348,9 +348,9 @@ export function WebDAVSyncCard() {
         right={
           sync?.lastSyncAt ? (
             <span
-              className="tnum"
+              className="tnum v-text-cap"
               title={new Date(sync.lastSyncAt).toLocaleString('zh-CN')}
-              style={{ fontSize: 11.5, color: 'var(--text-faint)' }}
+              style={{ fontSize: 11.5, lineHeight: 1.2, color: 'var(--text-faint)' }}
             >
               上次操作：{formatRelativeTime(sync.lastSyncAt, nowTick)}
             </span>
@@ -369,9 +369,9 @@ export function WebDAVSyncCard() {
               测试连接
             </Button>
             {config.configured ? (
-              <Button small variant="ghost" disabled={busy !== null} onClick={() => setConfirmClear(true)} title="清除本机同步配置">
-                <Trash2 size={12} style={{ color: 'var(--danger)' }} />
-                <span style={{ color: 'var(--danger)' }}>清除配置</span>
+              <Button small variant="danger" disabled={busy !== null} onClick={() => setConfirmClear(true)} title="清除本机同步配置">
+                <Trash2 size={12} />
+                清除配置
               </Button>
             ) : null}
           </div>

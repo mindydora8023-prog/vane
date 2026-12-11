@@ -12,6 +12,8 @@ use tauri::{AppHandle, LogicalSize, PhysicalPosition, Position, Size, WebviewWin
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const FILE_NAME: &str = "window-state.json";
+pub const FIXED_WIDTH: u32 = 1140;
+pub const FIXED_HEIGHT: u32 = 740;
 const MIN_WIDTH: u32 = 1020;
 const MIN_HEIGHT: u32 = 660;
 
@@ -55,10 +57,16 @@ pub fn write_to(path: &Path, state: WindowState) -> Result<(), String> {
     Ok(())
 }
 
-/// restore applies the saved window bounds using logical dimensions (cross-DPI safe)
-/// if they land inside a currently connected monitor's work area.
+/// restore locks the window to its fixed 16:10 proportion (1120x700 logical) and
+/// restores the last saved position if it lands cleanly inside an active monitor.
 pub fn restore(app: &AppHandle, window: &WebviewWindow) {
+    let _ = window.set_size(Size::Logical(LogicalSize::new(
+        FIXED_WIDTH as f64,
+        FIXED_HEIGHT as f64,
+    )));
+
     let Some(state) = read_from(&default_path()) else {
+        let _ = window.center();
         return;
     };
 
@@ -70,8 +78,8 @@ pub fn restore(app: &AppHandle, window: &WebviewWindow) {
     let matched = monitors.iter().find(|monitor| {
         let work = monitor.work_area();
         let scale = monitor.scale_factor().max(1.0);
-        let phys_w = (state.width as f64 * scale).round() as i32;
-        let phys_h = (state.height as f64 * scale).round() as i32;
+        let phys_w = (FIXED_WIDTH as f64 * scale).round() as i32;
+        let phys_h = (FIXED_HEIGHT as f64 * scale).round() as i32;
         let wx = work.position.x;
         let wy = work.position.y;
         let ww = work.size.width as i32;
@@ -87,64 +95,37 @@ pub fn restore(app: &AppHandle, window: &WebviewWindow) {
     });
 
     let Some(monitor) = matched else {
+        let _ = window.center();
         return;
     };
 
-    let scale = monitor.scale_factor().max(1.0);
     let work = monitor.work_area();
-    let max_logical_w = ((work.size.width as f64) / scale).floor().max(MIN_WIDTH as f64) as u32;
-    let max_logical_h = ((work.size.height as f64) / scale).floor().max(MIN_HEIGHT as f64) as u32;
-    let logical_w = state.width.clamp(MIN_WIDTH, max_logical_w);
-    let logical_h = state.height.clamp(MIN_HEIGHT, max_logical_h);
+    let scale = monitor.scale_factor().max(1.0);
+    let phys_w = (FIXED_WIDTH as f64 * scale).round() as i32;
+    let phys_h = (FIXED_HEIGHT as f64 * scale).round() as i32;
+    let max_x = work.position.x + (work.size.width as i32 - phys_w).max(0);
+    let max_y = work.position.y + (work.size.height as i32 - phys_h).max(0);
+    let clamped_x = state.x.clamp(work.position.x, max_x);
+    let clamped_y = state.y.clamp(work.position.y, max_y);
 
-    let _ = window.set_size(Size::Logical(LogicalSize::new(
-        logical_w as f64,
-        logical_h as f64,
-    )));
-    let _ = window.set_position(Position::Physical(PhysicalPosition::new(state.x, state.y)));
-    if state.maximized {
-        let _ = window.maximize();
-    }
+    let _ = window.set_position(Position::Physical(PhysicalPosition::new(clamped_x, clamped_y)));
 }
 
-/// capture_and_save persists the window's position (physical) and size (logical).
+/// capture_and_save persists the window's position alongside the fixed logical size.
 pub fn capture_and_save(window: &WebviewWindow) {
     if window.is_minimized().unwrap_or(false) {
         return;
     }
-    let path = default_path();
-    let maximized = window.is_maximized().unwrap_or(false);
-
-    if maximized {
-        let mut prev = read_from(&path).unwrap_or(WindowState {
-            x: 120,
-            y: 80,
-            width: 1020,
-            height: 840,
-            maximized: true,
-        });
-        prev.maximized = true;
-        let _ = write_to(&path, prev);
-        return;
-    }
-
-    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+    let Ok(pos) = window.outer_position() else {
         return;
     };
-    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
-    let logical_w = ((size.width as f64) / scale).round() as u32;
-    let logical_h = ((size.height as f64) / scale).round() as u32;
-    if logical_w < MIN_WIDTH || logical_h < MIN_HEIGHT {
-        return;
-    }
-
     let _ = write_to(
-        &path,
+        &default_path(),
         WindowState {
             x: pos.x,
             y: pos.y,
-            width: logical_w,
-            height: logical_h,
+            width: FIXED_WIDTH,
+            height: FIXED_HEIGHT,
             maximized: false,
         },
     );

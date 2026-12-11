@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.0] - 2026-12-11
+
+### Desktop Scheme A Redesign & Interaction Overhaul (`desktop/`)
+- **Vercel Geist High-Contrast Visual Language**: Unified Desktop light (`#ffffff` / `#f7f7f8`) and dark (`#000000` / `#0a0a0a`) themes around crisp monochrome surfaces, `1px` hairlines, lifted-surface segmented controls, and semantic-only status/latency color, while preserving Vane's signature `#FF3D00` dual-wing brand mark.
+- **50px Integrated Top Header & Fixed `1140 × 740` Proportion**: Replaced the 188px navigation sidebar with a 50px integrated top bar whose 264px brand header aligns cleanly with the Master-Detail divider, added a fixed-width stacked Up/Down live rate readout (zero horizontal jitter), locked the main window to a balanced `1140 × 740` proportion without DPI drift, and removed the unused global system hotkeys feature.
+- **Master-Detail Proxy Workspace & In-Place Rules**: Rebuilt `ProxiesPage` into a 264px draggable priority Master Pane (with full live Down/Up telemetry, 60s sparkline, and Today/Session totals) paired with an in-place tabbed Detail Pane (`节点` / `分流规则` / `节点池筛选` / `进程与规则集`), eliminating the nested 1020px modal drawer. Added 0ms optimistic updates with rollback, animated probe shimmer, double-click exit verification, and full keyboard navigation (`[ ]`, `↑/↓`, `Enter`, `T`, `R`, `L`, `/`, `Esc`).
+- **Windows System Theme & Optical Alignment Polish**: Fixed `跟随系统` theme resolution by clearing WebView2 overrides (`set_theme(None)`) and reading Windows `AppsUseLightTheme` directly from the registry; aligned typography optically with `.v-text-cap` across headers, chips, node tiles, and `SettingRow` / `SettingGroup` cards, and gave `清除配置` a bordered danger button aligned flush with sibling controls.
+
+### Engineering Quality, Contract & Modularity (`core/`, `desktop/`, `android/`, `.github/`)
+- **Go ↔ Android Kotlin Wire Contract**: Added `core/api/contract_kotlin_test.go` verifying all 42 `VaneModels.kt` JSON parsers against `core/api/types.go`, alongside `TestEventsWebSocketOriginPolicy` enforcing `IsAllowedOrigin` on `/v1/events` WebSocket upgrades.
+- **Windows CI & Quality Gates**: Added `.github/workflows/windows-ci.yml`, Biome lint + Vitest unit tests (`desktop/`), and Android Fold/format JVM unit tests (`VaneFormatAndFoldTest.kt`).
+- **Domain Modularity**: Split `core/app` (`app.go`, `phase2.go`, `phase2b.go`), `desktop/src/components/primitives.tsx`, and `android/.../ProvidersAndRoutesScreens.kt` into focused domain modules, and refreshed `README.md`, `desktop/README.md`, and `android/README.md`.
+
 ## [0.5.0] - 2026-12-09
 
 ### Core Reliability, Diagnostics & Routing Fidelity (`core/`, `cmd/`)

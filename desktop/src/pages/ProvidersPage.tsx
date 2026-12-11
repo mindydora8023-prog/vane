@@ -279,9 +279,8 @@ export function ProvidersPage() {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Top Toolbar */}
       <div
-        className="v-surface"
         style={{
-          padding: '14px 18px',
+          padding: '0 0 4px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -289,14 +288,13 @@ export function ProvidersPage() {
           flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Layers size={17} style={{ color: 'var(--accent)' }} />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-            <h1 style={{ margin: 0, fontSize: 15, fontWeight: 650 }}>订阅源与节点来源</h1>
-            <span className="tnum" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-              共 {providers.length} 个来源 · 启用节点 {totalNodes} 个
-            </span>
-          </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+          <h1 className="v-text-cap" style={{ margin: 0, fontSize: 18, fontWeight: 650, lineHeight: 1.2, letterSpacing: '-0.025em' }}>
+            订阅源
+          </h1>
+          <span className="tnum v-text-cap" style={{ fontSize: 12, lineHeight: 1.2, color: 'var(--text-muted)' }}>
+            共 {providers.length} 个来源 · 启用节点 {totalNodes} 个
+          </span>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -678,7 +676,7 @@ function ProviderCard({
     >
       {/* Header: Name + Kind + Primary Enable Switch */}
       <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0, flex: 1 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, flex: 1 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
             <span
               title={provider.name}
@@ -723,7 +721,7 @@ function ProviderCard({
             ) : null}
             {provider.url ? (
               <>
-                <span style={{ flex: 'none' }}>·</span>
+                <span className="v-text-cap" style={{ flex: 'none' }}>·</span>
                 <button
                   type="button"
                   onClick={() => void copyUrl()}

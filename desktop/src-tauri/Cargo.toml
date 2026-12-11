@@ -4,7 +4,7 @@ name = "vane"
 # two binaries with the same name in one release folder is a support question
 # waiting to happen.
 default-run = "vane-desktop"
-version = "0.5.0"
+version = "0.6.0"
 description = "Vane — a mihomo client for Windows"
 edition = "2021"
 rust-version = "1.77"
@@ -42,7 +42,7 @@ winreg = "0.56"
 # windows carries the one Win32 call the shell needs: subclassing the main window to
 # catch WM_QUERYENDSESSION, so a shutdown in system-proxy mode restores WinINet
 # instead of leaving the machine pointed at a dead proxy after reboot.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 # A smaller, faster binary: the app is a window over a local API, and debug info in

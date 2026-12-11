@@ -7,7 +7,6 @@ import { invoke } from '@tauri-apps/api/core'
 import {
   Bot,
   Cloud,
-  Keyboard,
   Monitor,
   Moon,
   Network,
@@ -15,7 +14,6 @@ import {
   Shield,
   SlidersHorizontal,
   Sun,
-  X,
 } from 'lucide-react'
 import type { SettingsView, TakeoverMethod } from '../api/types'
 import { api } from '../api/client'
@@ -34,57 +32,6 @@ import {
 } from '../components/primitives'
 import { Phase2Cards } from './SettingsSystemCards'
 import { MCPPolicyCard, WebDAVSyncCard } from './SettingsSyncMcpCards'
-
-interface HotkeyBindings {
-  toggleTakeover: string
-  cycleMode: string
-  toggleWindow: string
-  openCommandPalette: string
-}
-
-interface HotkeyStatus {
-  bindings: HotkeyBindings
-  errors: Record<string, string>
-}
-
-const DEFAULT_HOTKEYS: HotkeyBindings = {
-  toggleTakeover: '',
-  cycleMode: '',
-  toggleWindow: '',
-  openCommandPalette: '',
-}
-
-const RECOMMENDED_HOTKEYS: HotkeyBindings = {
-  toggleTakeover: 'Ctrl+Alt+T',
-  cycleMode: 'Ctrl+Alt+M',
-  toggleWindow: 'Ctrl+Alt+V',
-  openCommandPalette: 'Ctrl+Alt+K',
-}
-
-function keyFromKeyboardEvent(event: KeyboardEvent): string | null {
-  const mods: string[] = []
-  if (event.ctrlKey) mods.push('Ctrl')
-  if (event.altKey) mods.push('Alt')
-  if (event.shiftKey) mods.push('Shift')
-  if (event.metaKey) mods.push('Win')
-  if (mods.length === 0) return null
-
-  const code = event.code
-  const ignored = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'ShiftLeft', 'ShiftRight', 'MetaLeft', 'MetaRight']
-  if (ignored.includes(code)) return null
-
-  let key = ''
-  if (/^Key([A-Z])$/.test(code)) key = code.slice(3)
-  else if (/^Digit([0-9])$/.test(code)) key = code.slice(5)
-  else if (/^F([1-9]|1[0-2])$/.test(code)) key = code
-  else if (code === 'Space') key = 'Space'
-  else if (code.startsWith('Arrow')) key = code.slice(5)
-  else if (['Tab', 'Enter', 'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash', 'Semicolon', 'Quote', 'Comma', 'Period', 'Slash', 'Backquote'].includes(code)) {
-    key = code
-  }
-  if (!key) return null
-  return [...mods, key].join('+')
-}
 
 type ThemeChoice = 'system' | 'light' | 'dark'
 type SettingsCategory = 'proxy' | 'general' | 'network' | 'sync' | 'mcp'
@@ -122,9 +69,7 @@ export function SettingsPage() {
     autoStart: false,
     silentStart: false,
   })
-  const [hotkeys, setHotkeys] = useState<HotkeyBindings>(DEFAULT_HOTKEYS)
-  const [hotkeyErrors, setHotkeyErrors] = useState<Record<string, string>>({})
-  const [recordingKey, setRecordingKey] = useState<keyof HotkeyBindings | null>(null)
+
 
   const loadSettings = useCallback(async () => {
     setSaveError(null)
@@ -146,35 +91,7 @@ export function SettingsPage() {
     void invoke<{ autoStart: boolean; silentStart: boolean }>('get_launch_prefs')
       .then(setLaunch)
       .catch(() => {})
-    void invoke<HotkeyBindings>('get_hotkeys')
-      .then(setHotkeys)
-      .catch(() => {})
   }, [])
-
-  useEffect(() => {
-    if (!recordingKey) return
-    const onKey = (event: KeyboardEvent) => {
-      event.preventDefault()
-      event.stopPropagation()
-      if (event.key === 'Escape') {
-        setRecordingKey(null)
-        return
-      }
-      if (event.key === 'Backspace' || event.key === 'Delete') {
-        const next = { ...hotkeys, [recordingKey]: '' }
-        setRecordingKey(null)
-        void commitHotkeys(next)
-        return
-      }
-      const combo = keyFromKeyboardEvent(event)
-      if (!combo) return
-      const next = { ...hotkeys, [recordingKey]: combo }
-      setRecordingKey(null)
-      void commitHotkeys(next)
-    }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [recordingKey, hotkeys])
 
   if (!settings) {
     return saveError ? (
@@ -406,72 +323,6 @@ export function SettingsPage() {
               </SettingRow>
             </SettingGroup>
 
-            <SettingGroup
-              title="全局系统热键"
-              subtitle="无需切出游戏或 IDE，直接用系统级快捷键开关代理或切模式（默认空置不冲突）"
-              right={
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Pill>仅本机</Pill>
-                  <Button
-                    small
-                    disabled={!inTauri() || busy === 'hotkeys'}
-                    onClick={() => void commitHotkeys(RECOMMENDED_HOTKEYS)}
-                  >
-                    <Keyboard size={12} />
-                    填入推荐快捷键
-                  </Button>
-                </div>
-              }
-            >
-              {(
-                [
-                  { key: 'toggleTakeover', label: '开关流量接管', hint: '一键开启或停止系统代理 / TUN 接管' },
-                  { key: 'cycleMode', label: '切换代理模式', hint: '按 规则 → 全局 → 直连 顺序循环切换' },
-                  { key: 'toggleWindow', label: '唤起 / 隐藏主窗口', hint: '快速显示或收起到托盘' },
-                  { key: 'openCommandPalette', label: '打开全局命令面板', hint: '直接唤起主窗口并打开 Ctrl+K 面板' },
-                ] as const
-              ).map((item) => {
-                const val = hotkeys[item.key]
-                const rec = recordingKey === item.key
-                const err = hotkeyErrors[item.key]
-                return (
-                  <SettingRow
-                    key={item.key}
-                    label={item.label}
-                    hint={err ? <span style={{ color: 'var(--danger)' }}>{err}</span> : item.hint}
-                  >
-                    <button
-                      type="button"
-                      disabled={!inTauri() || busy === 'hotkeys'}
-                      onClick={() => setRecordingKey(rec ? null : item.key)}
-                      className={`v-btn v-btn-sm ${val && !rec ? 'mono' : ''} ${rec ? 'v-btn-primary' : 'v-btn-default'}`}
-                      style={{
-                        minWidth: 146,
-                        justifyContent: 'center',
-                        color: !val && !rec ? 'var(--text-muted)' : undefined,
-                      }}
-                      title={rec ? '按下组合键（如 Ctrl+Alt+T），Esc 取消' : '点击录制全局快捷键'}
-                    >
-                      <span className="v-text-cap">{rec ? '请按下组合键…' : val || '未设置 · 点击录制'}</span>
-                    </button>
-                    <span style={{ width: 28, height: 28, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none' }}>
-                      {val ? (
-                        <Button
-                          small
-                          iconOnly
-                          variant="ghost"
-                          title="清除此快捷键"
-                          disabled={busy === 'hotkeys'}
-                          onClick={() => void commitHotkeys({ ...hotkeys, [item.key]: '' })}
-                        >
-                          <X size={13} />
-                        </Button>
-                      ) : null}
-                    </span>
-                  </SettingRow>
-                )
-              })}
-            </SettingGroup>
           </>
         ) : null}
 
@@ -500,7 +351,7 @@ export function SettingsPage() {
                           useUIStore.getState().setThemePreference(opt.value)
                           void saveLocal(
                             'theme',
-                            { themeOverride: opt.value === 'system' ? '' : opt.value },
+                            { themeOverride: opt.value },
                             '已保存本机主题',
                           ).then((ok) => {
                             if (!ok) useUIStore.getState().setThemePreference(prevTheme)
@@ -681,26 +532,6 @@ export function SettingsPage() {
 
   function inTauri(): boolean {
     return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-  }
-
-  async function commitHotkeys(next: HotkeyBindings) {
-    if (!inTauri()) return
-    setBusy('hotkeys')
-    try {
-      const status = await invoke<HotkeyStatus>('set_hotkeys', { bindings: next })
-      setHotkeys(status.bindings)
-      setHotkeyErrors(status.errors ?? {})
-      const errCount = Object.keys(status.errors ?? {}).length
-      if (errCount > 0) {
-        showToast('error', `有 ${errCount} 项快捷键注册失败，请更换未被占用的组合`)
-      } else {
-        showToast('ok', '全局系统热键已更新')
-      }
-    } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '保存全局热键失败')
-    } finally {
-      setBusy(null)
-    }
   }
 
   async function writeAutostart(enabled: boolean, silent: boolean): Promise<boolean> {

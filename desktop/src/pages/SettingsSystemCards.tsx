@@ -87,7 +87,7 @@ export function Phase2Cards() {
           }
         >
           {service?.pipeReady ? (
-            <Button small variant="ghost" onClick={() => setShowServiceCmds((v) => !v)}>
+            <Button small onClick={() => setShowServiceCmds((v) => !v)}>
               {showServiceCmds ? '收起维护命令' : '维护命令'}
             </Button>
           ) : (

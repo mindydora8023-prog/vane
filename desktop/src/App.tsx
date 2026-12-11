@@ -168,19 +168,45 @@ export function App() {
   }, [setTheme])
 
   useEffect(() => {
+    let cancelled = false
+    const inTauriShell = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+    const applyResolved = (next: 'light' | 'dark') => {
+      if (cancelled) return
+      setTheme(next)
+      document.documentElement.dataset.theme = next
+    }
+
     const apply = () => {
-      const theme = resolvedTheme(themePreference)
-      setTheme(theme)
-      document.documentElement.dataset.theme = theme
-      if (!isTray && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-        void invoke('set_window_theme', { theme }).catch(() => {})
+      if (!inTauriShell) {
+        applyResolved(resolvedTheme(themePreference))
+        return
+      }
+      if (!isTray) {
+        void invoke<string>('set_window_theme', { theme: themePreference })
+          .then((resolved) => applyResolved(resolved === 'light' ? 'light' : 'dark'))
+          .catch(() => applyResolved(resolvedTheme(themePreference)))
+        return
+      }
+      if (themePreference === 'system') {
+        void invoke<string>('get_system_theme')
+          .then((resolved) => applyResolved(resolved === 'light' ? 'light' : 'dark'))
+          .catch(() => applyResolved(resolvedTheme(themePreference)))
+      } else {
+        applyResolved(themePreference)
       }
     }
+
     apply()
-    if (themePreference !== 'system') return
+    if (themePreference !== 'system') return () => { cancelled = true }
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     media.addEventListener('change', apply)
-    return () => media.removeEventListener('change', apply)
+    window.addEventListener('focus', apply)
+    return () => {
+      cancelled = true
+      media.removeEventListener('change', apply)
+      window.removeEventListener('focus', apply)
+    }
   }, [themePreference, setTheme, isTray])
 
   useEffect(() => {

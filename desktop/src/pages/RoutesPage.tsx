@@ -145,7 +145,11 @@ function RouteHeaderExitButton({
   )
 }
 
-export function RoutesPage() {
+export function RoutesPage({
+  embedded,
+}: {
+  embedded?: { routeId: string; subTab: 'rules' | 'pool' | 'apps' }
+} = {}) {
   const routes = useSnapshotStore((state) => state.snapshot?.routes ?? [])
   const lockWarning = useSnapshotStore((state) => state.snapshot?.lockWarning ?? '')
   const openRouteDrawer = useUIStore((state) => state.openRouteDrawer)
@@ -200,18 +204,21 @@ export function RoutesPage() {
 
   const selected = useMemo(() => {
     if (routes.length === 0) return null
-    return routes.find((route) => route.id === selectedId) ?? routes[0] ?? null
-  }, [routes, selectedId])
+    const targetId = embedded?.routeId ?? selectedId
+    return routes.find((route) => route.id === targetId) ?? routes[0] ?? null
+  }, [routes, selectedId, embedded?.routeId])
 
   useEffect(() => {
     setServicesExpanded(false)
   }, [selected?.id])
 
+  const padX = embedded ? 24 : 18
+  const activeSubTab: RouteSubTab = embedded?.subTab ?? subTab
   // Ensure non-proxy routes never stay stuck on a proxy-only sub-tab.
   const effectiveSubTab: RouteSubTab =
-    selected && selected.action !== 'proxy' && subTab === 'pool'
+    selected && selected.action !== 'proxy' && activeSubTab === 'pool'
       ? 'rules'
-      : subTab
+      : activeSubTab
 
   const reorder = async (from: number, to: number) => {
     if (to < 0 || to >= routes.length) return
@@ -391,12 +398,13 @@ export function RoutesPage() {
   }, [selected, ruleSearch])
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: embedded ? 0 : 16 }}>
       {/* Top Address Rule Tester */}
+      {!embedded ? (
       <div
         className="v-surface"
         style={{
-          padding: '12px 18px',
+          padding: `12px ${padX}px`,
           display: 'flex',
           flexDirection: 'column',
           gap: 8,
@@ -513,9 +521,18 @@ export function RoutesPage() {
         ) : null}
       </div>
 
-      {/* Master-Detail Split */}
-      <div style={{ display: 'grid', gridTemplateColumns: '256px 1fr', gap: 16, alignItems: 'start' }}>
+      ) : null}
+
+      {/* Master-Detail Split (single-column inline when embedded inside ProxiesPage) */}
+      <div
+        style={
+          embedded
+            ? { display: 'flex', flexDirection: 'column', minWidth: 0 }
+            : { display: 'grid', gridTemplateColumns: '256px 1fr', gap: 16, alignItems: 'start' }
+        }
+      >
         {/* Left: Priority List (supports drag-and-drop reordering) */}
+        {!embedded ? (
         <Section
           title="匹配优先级"
           subtitle="拖拽或箭头排序 · 越靠前越优先"
@@ -663,10 +680,43 @@ export function RoutesPage() {
           )}
         </Section>
 
-        {/* Right: Unified Route Group Detail Card (strict 18px horizontal alignment grid) */}
+        ) : null}
+
+        {/* Right: Unified Route Group Detail Card */}
         {selected ? (
-          <div className="v-surface" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden' }}>
-            {/* Top Header Zone */}
+          <div
+            className={embedded ? undefined : 'v-surface'}
+            style={{ display: 'flex', flexDirection: 'column', minWidth: 0, overflow: 'hidden' }}
+          >
+            {/* Top Header Zone (hidden when embedded in ProxiesPage, except REJECT-DROP toggle) */}
+            {embedded ? (
+              selected.action === 'reject' && effectiveSubTab === 'rules' ? (
+                <div
+                  style={{
+                    padding: `12px ${padX}px`,
+                    borderBottom: '1px solid var(--border)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 550 }}>整组静音丢弃（REJECT-DROP）</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
+                      适合拦截 UDP/QUIC 或防疯狂重试；普通网页 TCP 广告保持 REJECT 可避免浏览器等超时。
+                    </span>
+                  </div>
+                  <Switch
+                    checked={Boolean(selected.rejectDrop)}
+                    disabled={busy === `rejectdrop:${selected.id}`}
+                    ariaLabel="整组静音丢弃"
+                    onChange={(next) => void setRejectDrop(selected, next)}
+                  />
+                </div>
+              ) : null
+            ) : (
+            <>
             <div style={{ padding: '16px 18px 14px', display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -798,9 +848,12 @@ export function RoutesPage() {
               })}
             </div>
 
+            </>
+            )}
+
             {/* Sub-Tab 1: Node Pool Selection Editor */}
             {effectiveSubTab === 'pool' && selected.action === 'proxy' ? (
-              <NodeSelectionEditor key={selected.id} route={selected} />
+              <NodeSelectionEditor key={selected.id} route={selected} padX={padX} />
             ) : null}
 
             {/* Sub-Tab 2: Custom Rules + Builtin Services */}
@@ -812,7 +865,7 @@ export function RoutesPage() {
                       display: 'flex',
                       flexDirection: 'column',
                       gap: 10,
-                      padding: '12px 18px',
+                      padding: `12px ${padX}px`,
                       borderBottom: '1px solid var(--border)',
                     }}
                   >
@@ -824,7 +877,7 @@ export function RoutesPage() {
                         flexWrap: 'wrap',
                       }}
                     >
-                      <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>内置服务</span>
+                      <span className="v-text-cap" style={{ fontSize: 12, lineHeight: 1.2, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>内置服务</span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flex: 1 }}>
                         {!servicesEditing ? (
                           selected.services.length > 0 ? (
@@ -909,7 +962,7 @@ export function RoutesPage() {
                   </div>
                 ) : null}
 
-                <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ padding: `16px ${padX}px`, display: 'flex', flexDirection: 'column', gap: 12 }}>
                   {selected.rules.length > 0 ? (
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                       <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>
@@ -1022,7 +1075,7 @@ export function RoutesPage() {
                 {/* Distinct Add-Rule Footer */}
                 <div
                   style={{
-                    padding: '14px 18px',
+                    padding: `14px ${padX}px`,
                     borderTop: '1px solid var(--border)',
                     background: 'color-mix(in srgb, var(--bg) 55%, var(--surface))',
                     display: 'flex',
@@ -1031,7 +1084,7 @@ export function RoutesPage() {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>快捷前缀</span>
+                    <span className="v-text-cap" style={{ fontSize: 12, lineHeight: 1.2, color: 'var(--text-muted)', minWidth: 56, flex: 'none' }}>快捷前缀</span>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       {RULE_PREFIXES.map((prefix) => (
                         <button
@@ -1132,7 +1185,7 @@ export function RoutesPage() {
             {/* Sub-Tab 3: Per-App Rules & External Rule Sets */}
             {effectiveSubTab === 'apps' ? (
               <div style={{ display: 'flex', flexDirection: 'column' }}>
-                <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ padding: `16px ${padX}px`, display: 'flex', flexDirection: 'column', gap: 12 }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                       <span style={{ fontSize: 13, fontWeight: 600 }}>全局按进程分流（{appRules.length}）</span>
@@ -1217,7 +1270,7 @@ export function RoutesPage() {
                   </div>
                 </div>
 
-                <div style={{ padding: '16px 18px', borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ padding: `16px ${padX}px`, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 12 }}>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                     <span style={{ fontSize: 13, fontWeight: 600 }}>外部规则集（{selected.ruleSets.length}）</span>
                     <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
@@ -1369,7 +1422,7 @@ function splitProviders(text: string): string[] {
     .filter(Boolean)
 }
 
-function NodeSelectionEditor({ route }: { route: RouteView }) {
+function NodeSelectionEditor({ route, padX = 18 }: { route: RouteView; padX?: number }) {
   const showToast = useUIStore((state) => state.showToast)
   const [mode, setMode] = useState<'all' | 'include' | 'exclude'>((route.selectionMode as 'all' | 'include' | 'exclude') || 'all')
   const [selected, setSelected] = useState<string[]>(route.selectedNodes)
@@ -1458,7 +1511,7 @@ function NodeSelectionEditor({ route }: { route: RouteView }) {
   }
 
   return (
-    <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div style={{ padding: `16px ${padX}px`, display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <SegmentedControl
             value={mode}

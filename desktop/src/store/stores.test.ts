@@ -228,15 +228,23 @@ describe('desktop Zustand stores', () => {
     expect(useUIStore.getState().toast?.action?.label).toBe('撤销')
   })
 
-  it('switches tabs and closes route drawer cleanly', () => {
+  it('routes openRouteDrawer directly to inline rules tab and supports optimistic patches', () => {
     useUIStore.getState().openRouteDrawer('ai')
     expect(useUIStore.getState().tab).toBe('proxy')
-    expect(useUIStore.getState().routeDrawerId).toBe('ai')
-    expect(useUIStore.getState().selectedRouteId).toBe('ai')
+    expect(useUIStore.getState().focusRouteId).toBe('ai')
+    expect(useUIStore.getState().proxyDetailTab).toBe('rules')
+    expect(useUIStore.getState().routeDrawerId).toBeNull()
+
+    useSnapshotStore.getState().applySnapshot(makeSnapshot())
+    useSnapshotStore.getState().patchSnapshot((s) => ({ ...s, mode: 'global' }))
+    expect(useSnapshotStore.getState().snapshot?.mode).toBe('global')
+
+    useTickStore.getState().patchTickRoute('ai', { node: 'US-01', delay: 88 })
+    expect(useTickStore.getState().routeNodes.ai?.node).toBe('US-01')
+    expect(useTickStore.getState().routeNodes.ai?.delay).toBe(88)
 
     useUIStore.getState().openSettingsCategory('mcp')
     expect(useUIStore.getState().tab).toBe('settings')
     expect(useUIStore.getState().settingsCategory).toBe('mcp')
-    expect(useUIStore.getState().routeDrawerId).toBeNull()
   })
 })

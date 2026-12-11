@@ -43,10 +43,14 @@ export function Section({
           {icon ? (
             <span style={{ color: 'var(--text-muted)', display: 'inline-flex', flex: 'none' }}>{icon}</span>
           ) : null}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-            <h2 style={{ margin: 0, fontSize: 13.5, fontWeight: 600, letterSpacing: '0.005em' }}>{title}</h2>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+            <h2 className="v-text-cap" style={{ margin: 0, fontSize: 13.5, fontWeight: 600, lineHeight: 1.2, letterSpacing: '0.005em' }}>
+              {title}
+            </h2>
             {subtitle ? (
-              <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>{subtitle}</span>
+              <span className="v-text-cap" style={{ fontSize: 11.5, lineHeight: 1.3, color: 'var(--text-faint)' }}>
+                {subtitle}
+              </span>
             ) : null}
           </div>
         </div>
@@ -70,11 +74,25 @@ export function SettingGroup({
   children: ReactNode
 }) {
   return (
-    <section style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-      <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 12, padding: '0 16px' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <h3 style={{ margin: 0, fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>{title}</h3>
-          {subtitle ? <span style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>{subtitle}</span> : null}
+    <section style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: subtitle ? 'flex-end' : 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          padding: '0 2px',
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <h3 className="v-text-cap" style={{ margin: 0, fontSize: 13, fontWeight: 600, lineHeight: 1.2, color: 'var(--text)' }}>
+            {title}
+          </h3>
+          {subtitle ? (
+            <span className="v-text-cap" style={{ fontSize: 11.5, lineHeight: 1.35, color: 'var(--text-faint)' }}>
+              {subtitle}
+            </span>
+          ) : null}
         </div>
         {right ? <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>{right}</div> : null}
       </div>
@@ -83,7 +101,7 @@ export function SettingGroup({
   )
 }
 
-/** Single row inside SettingGroup: label + description on left, aligned control on right. */
+/** Single row inside SettingGroup: optically symmetric top/bottom padding whether badge is present or not. */
 export function SettingRow({
   label,
   hint,
@@ -97,12 +115,18 @@ export function SettingRow({
 }) {
   return (
     <div className="v-group-row">
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 auto' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0, flex: '1 1 auto' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--text)' }}>{label}</span>
-          {badge}
+          <span className="v-text-cap" style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.2, color: 'var(--text)' }}>
+            {label}
+          </span>
+          {badge ? <span style={{ display: 'inline-flex', alignItems: 'center', marginBlock: -5 }}>{badge}</span> : null}
         </div>
-        {hint ? <span style={{ fontSize: 11.5, color: 'var(--text-faint)', lineHeight: 1.45 }}>{hint}</span> : null}
+        {hint ? (
+          <span className="v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-faint)', lineHeight: 1.4 }}>
+            {hint}
+          </span>
+        ) : null}
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>{children}</div>
     </div>

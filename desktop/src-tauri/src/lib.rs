@@ -11,7 +11,6 @@
 
 mod autostart;
 mod core_manager;
-mod hotkeys;
 mod launch_prefs;
 mod session;
 mod startup;
@@ -96,16 +95,43 @@ fn set_tray_status(app: AppHandle, health: String, method: String, enabled: bool
     tray::update_status(&app, &health, &method, enabled);
 }
 
+#[cfg(windows)]
+fn read_windows_system_theme() -> &'static str {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize") {
+        if let Ok(val) = key.get_value::<u32, _>("AppsUseLightTheme") {
+            return if val != 0 { "light" } else { "dark" };
+        }
+    }
+    "dark"
+}
+
+#[cfg(not(windows))]
+fn read_windows_system_theme() -> &'static str {
+    "dark"
+}
+
 #[tauri::command]
-fn set_window_theme(app: AppHandle, theme: String) {
-    let target = match theme.as_str() {
-        "light" => Some(Theme::Light),
-        _ => Some(Theme::Dark),
+fn get_system_theme() -> String {
+    read_windows_system_theme().to_string()
+}
+
+#[tauri::command]
+fn set_window_theme(app: AppHandle, theme: String) -> String {
+    // When "system" is selected, clear any explicit WebView2 theme override via `None`
+    // so Windows OS appearance changes propagate natively, and resolve the actual OS
+    // light/dark setting directly from HKCU\...\Personalize\AppsUseLightTheme.
+    let (target, resolved) = match theme.as_str() {
+        "light" => (Some(Theme::Light), "light"),
+        "dark" => (Some(Theme::Dark), "dark"),
+        _ => (None, read_windows_system_theme()),
     };
-    let bg = if theme == "light" {
-        tauri::window::Color(247, 248, 250, 255)
+    let bg = if resolved == "light" {
+        tauri::window::Color(255, 255, 255, 255)
     } else {
-        tauri::window::Color(12, 13, 16, 255)
+        tauri::window::Color(0, 0, 0, 255)
     };
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.set_theme(target);
@@ -115,7 +141,8 @@ fn set_window_theme(app: AppHandle, theme: String) {
         let _ = popover.set_theme(target);
         let _ = popover.set_background_color(Some(bg));
     }
-    let _ = app.emit("vane://theme-changed", &theme);
+    let _ = app.emit("vane://theme-changed", resolved);
+    resolved.to_string()
 }
 
 /// quit_app is the tray menu's Quit and the popover's own exit button.
@@ -177,16 +204,6 @@ fn set_launch_prefs(prefs: launch_prefs::LaunchPrefs) -> Result<launch_prefs::La
     launch_prefs::write(prefs)
 }
 
-#[tauri::command]
-fn get_hotkeys() -> hotkeys::HotkeyBindings {
-    hotkeys::read()
-}
-
-#[tauri::command]
-fn set_hotkeys(app: AppHandle, bindings: hotkeys::HotkeyBindings) -> Result<hotkeys::HotkeyStatus, String> {
-    hotkeys::apply_and_save(&app, bindings)
-}
-
 pub fn run() {
     let flags = startup::parse(std::env::args().skip(1));
     let core = Arc::new(CoreManager::new());
@@ -212,14 +229,13 @@ pub fn run() {
             window_is_maximized,
             window_hide_main,
             set_tray_status,
+            get_system_theme,
             set_window_theme,
             quit_app,
             get_autostart,
             set_autostart,
             get_launch_prefs,
             set_launch_prefs,
-            get_hotkeys,
-            set_hotkeys,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -272,7 +288,6 @@ pub fn run() {
             if let Some(main) = app.get_webview_window("main") {
                 window_state::restore(&handle, &main);
                 session::install(&handle, &main);
-                hotkeys::restore_on_startup();
                 let handle = handle.clone();
                 let last_saved = Mutex::new(None::<Instant>);
                 let last_maximized = Mutex::new(main.is_maximized().unwrap_or(false));
@@ -345,7 +360,6 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
-            hotkeys::unregister_all();
             if let Some(window) = handle.get_webview_window("main") {
                 window_state::capture_and_save(&window);
             }

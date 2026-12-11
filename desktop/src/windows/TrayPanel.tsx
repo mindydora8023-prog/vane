@@ -528,9 +528,9 @@ export function TrayPanel() {
                       textAlign: 'left',
                       border: 'none',
                       borderBottom: '1px solid var(--border)',
-                      boxShadow: active ? 'inset 2px 0 0 var(--ok)' : undefined,
+                      boxShadow: active ? 'inset 2.5px 0 0 var(--accent)' : undefined,
                       background: active
-                        ? 'color-mix(in srgb, var(--ok) 8%, transparent)'
+                        ? 'var(--bg-subtle)'
                         : kbFocused
                           ? 'var(--surface-hover)'
                           : undefined,

@@ -43,6 +43,8 @@ interface SnapshotState {
   applySnapshot: (snapshot: Snapshot) => void
   /** patchRoute applies a local edit so the UI responds before the next snapshot. */
   patchRoute: (id: string, patch: Partial<RouteView>) => void
+  /** patchSnapshot applies an optimistic whole-snapshot edit (e.g. mode, takeover, reorder). */
+  patchSnapshot: (updater: (snapshot: Snapshot) => Snapshot) => void
 }
 
 export const useSnapshotStore = create<SnapshotState>((set) => ({
@@ -90,6 +92,12 @@ export const useSnapshotStore = create<SnapshotState>((set) => ({
         },
       }
     }),
+
+  patchSnapshot: (updater) =>
+    set((state) => {
+      if (!state.snapshot) return {}
+      return { snapshot: updater(state.snapshot) }
+    }),
 }))
 
 interface TickState {
@@ -108,6 +116,8 @@ interface TickState {
    * restart of the stream. It only ever fills - a live tick is never overwritten.
    */
   seedFromSnapshot: (snapshot: Snapshot) => void
+  /** Optimistically updates one route's live node/delay before the next 1Hz tick lands. */
+  patchTickRoute: (id: string, patch: Partial<TickRoute>) => void
   reset: () => void
 }
 
@@ -151,12 +161,24 @@ export const useTickStore = create<TickState>((set) => ({
       }
     }),
 
+  patchTickRoute: (id, patch) =>
+    set((state) => {
+      const prev = state.routeNodes[id] ?? { node: '', delay: 0, failedNodes: 0 }
+      return {
+        routeNodes: {
+          ...state.routeNodes,
+          [id]: { ...prev, ...patch },
+        },
+      }
+    }),
+
   reset: () => set({ counters: null, speedRing: [], routeNodes: {}, lastTickAt: 0 }),
 }))
 
 export type Tab = 'proxy' | 'providers' | 'inspect' | 'settings'
 export type SettingsCategory = 'proxy' | 'general' | 'network' | 'sync' | 'mcp'
 export type ProxySortMode = 'default' | 'delay' | 'bandwidth'
+export type ProxyDetailTab = 'nodes' | 'rules' | 'pool' | 'apps'
 
 export interface ToastAction {
   label: string
@@ -188,9 +210,11 @@ interface UIState {
   proxySortMode: ProxySortMode
   proxyHideFailed: boolean
   proxyOnlyNonCn: boolean
-  /** Optional route group id to pre-select when opening the slide-over Route Rules drawer ('__all__' opens list). */
+  /** Active inline sub-tab inside the Proxy Master-Detail right pane. */
+  proxyDetailTab: ProxyDetailTab
+  /** Optional route group id to pre-select when focusing route rules. */
   selectedRouteId: string | null
-  /** Active slide-over Route Rules drawer target ('__all__' or route id; null when closed). */
+  /** Legacy drawer slot kept for backwards compatibility; null when rules edit inline. */
   routeDrawerId: string | null
   /** Whether the global Raycast-style command palette (Ctrl+K) is open. */
   commandOpen: boolean
@@ -214,6 +238,7 @@ interface UIState {
   setProxySortMode: (mode: ProxySortMode) => void
   setProxyHideFailed: (value: boolean) => void
   setProxyOnlyNonCn: (value: boolean) => void
+  setProxyDetailTab: (tab: ProxyDetailTab) => void
   setSelectedRouteId: (id: string | null) => void
   openRouteDrawer: (id: string | null) => void
   setCommandOpen: (open: boolean) => void
@@ -236,6 +261,7 @@ export const useUIStore = create<UIState>((set) => ({
   proxySortMode: 'default',
   proxyHideFailed: false,
   proxyOnlyNonCn: false,
+  proxyDetailTab: 'nodes',
   selectedRouteId: null,
   routeDrawerId: null,
   commandOpen: false,
@@ -265,13 +291,20 @@ export const useUIStore = create<UIState>((set) => ({
   setProxySortMode: (proxySortMode) => set({ proxySortMode }),
   setProxyHideFailed: (proxyHideFailed) => set({ proxyHideFailed }),
   setProxyOnlyNonCn: (proxyOnlyNonCn) => set({ proxyOnlyNonCn }),
+  setProxyDetailTab: (proxyDetailTab) => set({ proxyDetailTab }),
   setSelectedRouteId: (selectedRouteId) => set({ selectedRouteId }),
   openRouteDrawer: (id) =>
-    set((state) => ({
-      tab: id ? 'proxy' : state.tab,
-      routeDrawerId: id,
-      selectedRouteId: id && id !== '__all__' ? id : state.selectedRouteId,
-    })),
+    set((state) => {
+      if (!id) return { routeDrawerId: null, proxyDetailTab: 'nodes' }
+      const targetId = id !== '__all__' ? id : state.selectedRouteId
+      return {
+        tab: 'proxy',
+        focusRouteId: targetId,
+        selectedRouteId: targetId,
+        proxyDetailTab: 'rules',
+        routeDrawerId: null,
+      }
+    }),
   setCommandOpen: (commandOpen) => set({ commandOpen }),
   recordExitProbe: (result) =>
     set((state) => ({

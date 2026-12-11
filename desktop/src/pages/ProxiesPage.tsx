@@ -1,34 +1,50 @@
 /**
- * Proxies: Layout B (vertically stacked collapsible route group accordions) +
- * Option C (ultra-minimal single-line node cards with warning dots + rich hover tooltip).
+ * Proxies — Scheme A (Vercel Geist) Master-Detail Workspace with Linear-grade interactions:
  *
- * Tick subscriptions remain strictly isolated inside `GroupHeaderLive`.
+ *  - Direct drag-to-reorder route priority in the left Master Pane (0ms optimistic).
+ *  - In-place Detail sub-tabs (`节点` | `分流规则` | `节点池筛选` | `进程与规则集`) — zero nested drawer.
+ *  - 0ms optimistic updates on node selection, policy switch, lock toggle, and reorder with rollback.
+ *  - Keyboard-first flow: `[` / `]` (or Alt+↑/↓) switch group, ↑/↓/J/K navigate nodes, Enter selects,
+ *    T speed-tests, R toggles rules, L locates current node, / searches, Esc clears.
+ *  - Tick subscriptions remain strictly isolated inside `GroupRowLive` and `MasterTelemetryFooter`.
  */
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowDown,
   ArrowDownUp,
+  ArrowUp,
+  ArrowUpRight,
   Check,
-  ChevronDown,
-  ChevronRight,
   Copy,
   Crosshair,
-  ExternalLink,
   EyeOff,
   Filter,
   Gauge,
   Globe,
+  GripVertical,
+  Layers,
+  ListChecks,
   Lock,
   MoreHorizontal,
   RefreshCw,
+  Server,
+  ShieldCheck,
+  Sliders,
   Square,
   Unlock,
   Waypoints,
   Zap,
 } from 'lucide-react'
-import type { ExitProbeResult, NodeView, Policy, ProxyMode, RouteView, TakeoverMethod } from '../api/types'
+import type { ExitProbeResult, NodeView, Policy, RouteView } from '../api/types'
 import { api } from '../api/client'
-import { useSnapshotStore, useTickStore, useUIStore } from '../store/stores'
+import {
+  useSnapshotStore,
+  useTickStore,
+  useUIStore,
+  type ProxyDetailTab,
+  type ProxySortMode,
+} from '../store/stores'
 import { RegionFlag, cleanNodeDisplayName, countryName, resolveCountryCode } from '../components/RegionFlag'
 import {
   Button,
@@ -37,21 +53,12 @@ import {
   Pill,
   SearchInput,
   SegmentedControl,
-  StatusDot,
-  Switch,
+  Sparkline,
+  formatBytes,
+  formatRate,
   hasOpenModal,
 } from '../components/primitives'
-
-const PROXY_MODES: { value: ProxyMode; label: string }[] = [
-  { value: 'rule', label: '规则' },
-  { value: 'global', label: '全局' },
-  { value: 'direct', label: '直连' },
-]
-
-const TAKEOVER_METHODS: { value: TakeoverMethod; label: string }[] = [
-  { value: 'system-proxy', label: '系统代理' },
-  { value: 'tun', label: 'TUN' },
-]
+import { RoutesPage } from './RoutesPage'
 
 const POLICY_LABEL: Record<Policy, string> = {
   auto: '自动优选',
@@ -63,6 +70,12 @@ const POLICIES: { value: Policy; label: string }[] = [
   { value: 'auto', label: '自动优选' },
   { value: 'fallback', label: '故障转移' },
   { value: 'fixed', label: '固定节点' },
+]
+
+const SORT_OPTIONS: { value: ProxySortMode; label: string }[] = [
+  { value: 'default', label: '默认' },
+  { value: 'delay', label: '延迟' },
+  { value: 'bandwidth', label: '带宽' },
 ]
 
 function formatBandwidth(bps: number): string {
@@ -98,162 +111,291 @@ function resolveEffectiveExit(node: NodeView, exitProbes: Record<string, ExitPro
   return { country, colo, ip, warp, verified, resolved, nameGuess, isCN, isSpoofed }
 }
 
-/** Leaf tick subscriber for each collapsible group header's active node & latency. */
-const GroupHeaderLive = memo(function GroupHeaderLive({ route }: { route: RouteView }) {
+/** Leaf tick subscriber for each master-pane proxy route group row's live node & latency. */
+const GroupRowLive = memo(function GroupRowLive({ route }: { route: RouteView }) {
   const live = useTickStore((state) => state.routeNodes[route.id])
   const nodeName = live?.node || route.currentNode
   const delay = live?.delay ?? route.currentDelay
   const matched = route.nodes.find((n) => n.name === nodeName)
   const flagCode = resolveCountryCode({ name: nodeName, exitCountry: matched?.exitCountry })
 
-  if (!nodeName) {
-    return (
-      <span className="v-text-cap" style={{ fontSize: 12, lineHeight: 1.2, color: 'var(--text-faint)', display: 'inline-flex', alignItems: 'center' }}>
-        待选择
-      </span>
-    )
-  }
-
   return (
-    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-      <RegionFlag code={flagCode} size={17} />
-      <span
-        title={nodeName}
-        className="v-text-cap-ellipsis"
-        style={{
-          fontSize: 12.5,
-          fontWeight: 500,
-          lineHeight: 1.2,
-          color: 'var(--text-muted)',
-          maxWidth: 230,
-        }}
-      >
-        {cleanNodeDisplayName(nodeName)}
-      </span>
-      <span
-        style={{
-          minWidth: 56,
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'flex-end',
-          flex: 'none',
-        }}
-      >
+    <>
+      <GripVertical size={11} className="v-master-grip" aria-hidden="true" />
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+          <span className="v-text-cap-ellipsis" style={{ fontSize: 13, fontWeight: 600, lineHeight: 1.2, color: 'var(--text)' }}>
+            {route.name}
+          </span>
+          {route.locked ? (
+            <Lock
+              size={11}
+              style={{ color: route.lockEffective ? 'var(--ok)' : 'var(--warn)', flex: 'none', display: 'block' }}
+              aria-label="已锁定出口"
+            />
+          ) : null}
+        </div>
         <DelayBadge delay={delay} />
-      </span>
-    </div>
+      </div>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          fontSize: 11.5,
+          color: 'var(--text-muted)',
+        }}
+      >
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+          {nodeName ? (
+            <>
+              <RegionFlag code={flagCode} size={14} />
+              <span className="v-text-cap-ellipsis" style={{ lineHeight: 1.2 }} title={nodeName}>
+                {cleanNodeDisplayName(nodeName)}
+              </span>
+            </>
+          ) : (
+            <span className="v-text-cap" style={{ color: 'var(--text-faint)', lineHeight: 1.2 }}>
+              待选择节点
+            </span>
+          )}
+        </span>
+        <span className="v-text-cap" style={{ fontSize: 10.5, lineHeight: 1.2, color: 'var(--text-faint)', flex: 'none' }}>
+          {POLICY_LABEL[route.policy]}
+        </span>
+      </div>
+    </>
   )
 })
 
-/** Viewport-clamped floating hover tooltip for Option C single-line node cards. */
-function NodeTooltip({
-  anchorRect,
-  node,
-  exit,
-  probingExit,
-}: {
-  anchorRect: DOMRect
-  node: NodeView
-  exit: EffectiveExit
-  probingExit: boolean
-}) {
-  const ref = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState<{ left: number; top: number }>({
-    left: anchorRect.left,
-    top: anchorRect.bottom + 6,
-  })
-
-  useLayoutEffect(() => {
-    const el = ref.current
-    if (!el) return
-    const w = el.offsetWidth || 288
-    const h = el.offsetHeight || 110
-    const left = Math.min(window.innerWidth - w - 10, Math.max(10, anchorRect.left))
-    const showAbove = anchorRect.bottom + 8 + h > window.innerHeight - 10 && anchorRect.top - 8 - h >= 10
-    const top = showAbove ? anchorRect.top - h - 8 : Math.min(window.innerHeight - h - 10, anchorRect.bottom + 8)
-    setPos({ left, top })
-  }, [anchorRect])
+/** Leaf tick subscriber for the master-pane live throughput, 60s sparkline & traffic stats panel. */
+const MasterTelemetryFooter = memo(function MasterTelemetryFooter({ onOpenInspect }: { onOpenInspect: () => void }) {
+  const counters = useTickStore((state) => state.counters)
+  const speedRing = useTickStore((state) => state.speedRing)
+  const last = speedRing[speedRing.length - 1]
+  const downBps = last?.downBps ?? 0
+  const upBps = last?.upBps ?? 0
+  const downToday = counters?.downToday ?? 0
+  const upToday = counters?.upToday ?? 0
+  const downRun = counters?.downRun ?? 0
+  const upRun = counters?.upRun ?? 0
+  const activeConns = counters?.activeConns ?? 0
 
   return (
-    <div ref={ref} className="v-node-tooltip" style={{ left: pos.left, top: pos.top }}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', wordBreak: 'break-all', lineHeight: 1.35 }}>
-          {node.name}
-        </div>
+    <div
+      style={{
+        flex: 'none',
+        borderTop: '1px solid var(--border)',
+        padding: '12px 16px 14px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        background: 'var(--bg-subtle)',
+      }}
+    >
+      {/* Panel Header */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <span
+          className="v-text-cap"
+          style={{
+            fontSize: 11,
+            fontWeight: 600,
+            lineHeight: 1.2,
+            letterSpacing: '0.04em',
+            color: 'var(--text-faint)',
+          }}
+        >
+          实时流量
+        </span>
+        <button
+          type="button"
+          onClick={onOpenInspect}
+          className="v-btn v-btn-ghost v-btn-sm tnum"
+          style={{ height: 24, padding: '0 6px', marginRight: -6, fontSize: 11, gap: 3, color: 'var(--text-muted)' }}
+          title="查看连接明细与诊断"
+        >
+          <span className="v-text-cap">{activeConns} 连接</span>
+          <ArrowUpRight size={11} style={{ display: 'block', flex: 'none' }} />
+        </button>
+      </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11 }}>
-          {probingExit ? (
-            <span style={{ color: 'var(--accent)' }}>正在实测 Cloudflare 出口…</span>
-          ) : exit.verified && exit.isCN ? (
-            <span style={{ color: 'var(--danger)', fontWeight: 550 }}>
-              ⚠ 实测出口位于中国大陆（{exit.country}
-              {exit.colo ? `·${exit.colo}` : ''}）
-              {exit.ip ? ` · ${exit.ip}` : ''}
-            </span>
-          ) : exit.isSpoofed ? (
-            <span style={{ color: 'var(--warn)', fontWeight: 550 }}>
-              ⚠ 节点标称 {exit.nameGuess}，实测出口 {exit.country}
-              {exit.colo ? `·${exit.colo}` : ''}
-              {exit.ip ? ` · ${exit.ip}` : ''}
-            </span>
-          ) : exit.verified && exit.country ? (
-            <span style={{ color: 'var(--ok)' }}>
-              ● 实测出口：{exit.country}
-              {exit.colo ? `·${exit.colo}` : ''}
-              {exit.ip ? ` · ${exit.ip}` : ''}
-              {exit.warp ? ' · WARP' : ''}
-            </span>
-          ) : exit.country ? (
-            <span style={{ color: 'var(--text-muted)' }}>推测地区：{countryName(exit.country)}（未实测）</span>
-          ) : (
-            <span style={{ color: 'var(--text-faint)' }}>出口地区未核验</span>
-          )}
-
-          {node.bandwidthProbing ? (
-            <span style={{ color: 'var(--accent)' }}>正在测试下行带宽…</span>
-          ) : node.bandwidthBps && node.bandwidthBps > 0 ? (
-            <span className="tnum" style={{ color: 'var(--text-muted)' }}>
-              实测下行带宽：{formatBandwidth(node.bandwidthBps)}
-            </span>
-          ) : null}
-
-          {node.refused ? (
-            <span style={{ color: 'var(--warn)' }}>
-              目标站点返回 {node.httpStatus || 403} 拒绝（节点本身连通）
-            </span>
-          ) : null}
-
-          {node.provider ? (
-            <span style={{ color: 'var(--text-faint)' }}>订阅源：{node.provider}</span>
-          ) : null}
+      {/* Live Down / Up Speed Readout */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+          gap: 8,
+        }}
+      >
+        <div
+          style={{
+            padding: '10px 10px',
+            borderRadius: 7,
+            background: 'var(--surface)',
+            border: '1px solid var(--border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            minWidth: 0,
+          }}
+        >
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 10.5,
+              lineHeight: 1.2,
+              color: 'var(--text-faint)',
+            }}
+          >
+            <ArrowDown size={10.5} style={{ color: 'var(--ok)', flex: 'none', display: 'block' }} />
+            <span className="v-text-cap">实时下行</span>
+          </span>
+          <span
+            className="mono tnum v-text-cap-ellipsis"
+            style={{ fontSize: 13.5, fontWeight: 650, lineHeight: 1.2, color: 'var(--text)', letterSpacing: '-0.02em' }}
+          >
+            {formatRate(downBps)}
+          </span>
         </div>
 
         <div
           style={{
-            paddingTop: 5,
-            borderTop: '1px solid var(--border)',
-            fontSize: 10.5,
-            color: 'var(--text-faint)',
+            padding: '10px 10px',
+            borderRadius: 7,
+            background: 'var(--surface)',
+            border: '1px solid var(--border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+            minWidth: 0,
           }}
         >
-          左键固定切换 · 右键查看更多操作
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 10.5,
+              lineHeight: 1.2,
+              color: 'var(--text-faint)',
+            }}
+          >
+            <ArrowUp size={10.5} style={{ color: 'var(--info)', flex: 'none', display: 'block' }} />
+            <span className="v-text-cap">实时上行</span>
+          </span>
+          <span
+            className="mono tnum v-text-cap-ellipsis"
+            style={{ fontSize: 13.5, fontWeight: 650, lineHeight: 1.2, color: 'var(--text)', letterSpacing: '-0.02em' }}
+          >
+            {formatRate(upBps)}
+          </span>
+        </div>
+      </div>
+
+      {/* 60s Live Sparkline */}
+      <div
+        onClick={onOpenInspect}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            onOpenInspect()
+          }
+        }}
+        title="点击查看实时连接与流量诊断"
+        style={{
+          padding: '8px 10px',
+          borderRadius: 7,
+          background: 'var(--surface)',
+          border: '1px solid var(--border)',
+          cursor: 'pointer',
+        }}
+      >
+        <Sparkline points={speedRing} fullWidth height={52} />
+      </div>
+
+      {/* Today & Session Cumulative Totals (strict 2-column numeric alignment) */}
+      <div
+        className="tnum"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 7,
+          paddingTop: 2,
+          fontSize: 11.5,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <span className="v-text-cap" style={{ color: 'var(--text-faint)', lineHeight: 1.2 }}>
+            今日统计
+          </span>
+          <span
+            className="mono"
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '68px 68px',
+              gap: 6,
+              color: 'var(--text)',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 3 }}>
+              <ArrowDown size={10} style={{ color: 'var(--ok)', display: 'block', flex: 'none' }} />
+              <span className="v-text-cap">{formatBytes(downToday)}</span>
+            </span>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'flex-end',
+                gap: 3,
+                color: 'var(--text-muted)',
+              }}
+            >
+              <ArrowUp size={10} style={{ color: 'var(--info)', display: 'block', flex: 'none' }} />
+              <span className="v-text-cap">{formatBytes(upToday)}</span>
+            </span>
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <span className="v-text-cap" style={{ color: 'var(--text-faint)', lineHeight: 1.2 }}>
+            本次运行
+          </span>
+          <span
+            className="mono"
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '68px 68px',
+              gap: 6,
+              color: 'var(--text-muted)',
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 3 }}>
+              <ArrowDown size={10} style={{ color: 'var(--ok)', opacity: 0.78, display: 'block', flex: 'none' }} />
+              <span className="v-text-cap">{formatBytes(downRun)}</span>
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 3 }}>
+              <ArrowUp size={10} style={{ color: 'var(--info)', opacity: 0.78, display: 'block', flex: 'none' }} />
+              <span className="v-text-cap">{formatBytes(upRun)}</span>
+            </span>
+          </span>
         </div>
       </div>
     </div>
   )
-}
+})
 
 export function ProxiesPage() {
   const snapshot = useSnapshotStore((state) => state.snapshot)
-  const connected = useSnapshotStore((state) => state.connected)
   const setTab = useUIStore((state) => state.setTab)
   const focusRouteId = useUIStore((state) => state.focusRouteId)
   const setFocusRouteId = useUIStore((state) => state.setFocusRouteId)
-  const openRouteDrawer = useUIStore((state) => state.openRouteDrawer)
-  const [heroBusy, setHeroBusy] = useState(false)
-  const expandedProxyGroups = useUIStore((state) => state.expandedProxyGroups)
-  const setProxyGroupExpanded = useUIStore((state) => state.setProxyGroupExpanded)
-  const setAllProxyGroupsExpanded = useUIStore((state) => state.setAllProxyGroupsExpanded)
+  const detailTab = useUIStore((state) => state.proxyDetailTab)
+  const setDetailTab = useUIStore((state) => state.setProxyDetailTab)
   const exitProbes = useUIStore((state) => state.exitProbes)
   const recordExitProbe = useUIStore((state) => state.recordExitProbe)
   const recordExitProbes = useUIStore((state) => state.recordExitProbes)
@@ -270,29 +412,19 @@ export function ProxiesPage() {
   const onlyNonCn = useUIStore((state) => state.proxyOnlyNonCn)
   const setOnlyNonCn = useUIStore((state) => state.setProxyOnlyNonCn)
 
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null)
+  const [kbNodeIdx, setKbNodeIdx] = useState<number>(-1)
   const [probingAll, setProbingAll] = useState(false)
   const [probingGroupId, setProbingGroupId] = useState<string | null>(null)
   const [batchProbing, setBatchProbing] = useState(false)
   const [probingNodes, setProbingNodes] = useState<Set<string>>(() => new Set())
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [locatedNode, setLocatedNode] = useState<string | null>(null)
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false)
+  const toolsMenuRef = useRef<HTMLDivElement>(null)
 
-  const [moreOpen, setMoreOpen] = useState(false)
-  const [morePos, setMorePos] = useState<{ left: number; top: number; origin: string }>({
-    left: 0,
-    top: 0,
-    origin: 'top right',
-  })
-  const moreBtnRef = useRef<HTMLButtonElement>(null)
-  const moreMenuRef = useRef<HTMLDivElement>(null)
-
-  const [groupMenu, setGroupMenu] = useState<{ route: RouteView; rect: DOMRect } | null>(null)
-  const [groupMenuPos, setGroupMenuPos] = useState<{ left: number; top: number; origin: string }>({
-    left: 0,
-    top: 0,
-    origin: 'top right',
-  })
-  const groupMenuRef = useRef<HTMLDivElement>(null)
+  const [dragIdx, setDragIdx] = useState<number | null>(null)
+  const [dropPos, setDropPos] = useState<{ index: number; after: boolean } | null>(null)
 
   const [ctxMenu, setCtxMenu] = useState<{ clientX: number; clientY: number; routeId: string; node: NodeView } | null>(
     null,
@@ -303,68 +435,58 @@ export function ProxiesPage() {
     origin: 'top left',
   })
   const ctxMenuRef = useRef<HTMLDivElement>(null)
-
-  const [hoverInfo, setHoverInfo] = useState<{ rect: DOMRect; node: NodeView } | null>(null)
-  const hoverTimerRef = useRef<number | undefined>(undefined)
-
-  const groupRefs = useRef<Map<string, HTMLElement>>(new Map())
   const nodeRefs = useRef<Map<string, HTMLDivElement>>(new Map())
 
   const routeNodesTick = useTickStore((state) => state.routeNodes)
 
-  const proxyRoutes = useMemo<RouteView[]>(
-    () => (snapshot?.routes ?? []).filter((route) => route.action === 'proxy'),
-    [snapshot?.routes],
-  )
-  const otherRoutes = useMemo<RouteView[]>(
-    () => (snapshot?.routes ?? []).filter((route) => route.action !== 'proxy'),
-    [snapshot?.routes],
-  )
-  const enabledProviderNodes = useMemo(
-    () => (snapshot?.providers ?? []).filter((p) => p.enabled).reduce((sum, p) => sum + p.nodeCount, 0),
-    [snapshot?.providers],
+  const allRoutes = snapshot?.routes ?? []
+  const proxyRouteCount = useMemo(
+    () => allRoutes.filter((route) => route.action === 'proxy').length,
+    [allRoutes],
   )
 
-  const defaultOpenId = useMemo(
-    () => proxyRoutes.find((r) => r.id === 'default')?.id ?? proxyRoutes[0]?.id ?? null,
-    [proxyRoutes],
+  const defaultRouteId = useMemo(
+    () => allRoutes.find((r) => r.action === 'proxy')?.id ?? allRoutes[0]?.id ?? null,
+    [allRoutes],
   )
 
-  const isGroupExpanded = (id: string) => {
-    const val = expandedProxyGroups[id]
-    if (val !== undefined) return val
-    return id === defaultOpenId
-  }
+  const selectedRoute = useMemo<RouteView | null>(() => {
+    const id = activeGroupId ?? defaultRouteId
+    if (!id) return null
+    return allRoutes.find((r) => r.id === id) ?? allRoutes[0] ?? null
+  }, [activeGroupId, defaultRouteId, allRoutes])
 
-  // Handle focusRouteId navigation from Dashboard / Alerts / CommandPalette.
-  useEffect(() => {
-    if (!focusRouteId || proxyRoutes.length === 0) return
-    const target = proxyRoutes.find((r) => r.id === focusRouteId)
-    if (!target) {
-      setFocusRouteId(null)
-      return
+  // Ensure non-proxy groups automatically display their inline Rules editor instead of an empty Nodes tab.
+  const effectiveDetailTab: ProxyDetailTab = useMemo(() => {
+    if (!selectedRoute) return 'nodes'
+    if (selectedRoute.action !== 'proxy' && (detailTab === 'nodes' || detailTab === 'pool')) {
+      return 'rules'
     }
-    setProxyGroupExpanded(target.id, true)
-    setFocusRouteId(null)
-    window.setTimeout(() => {
-      groupRefs.current.get(target.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }, 40)
-  }, [focusRouteId, proxyRoutes, setFocusRouteId, setProxyGroupExpanded])
+    return detailTab
+  }, [selectedRoute, detailTab])
 
-  // Clear located pulse after animation finishes.
+  // Honor external focusRouteId jumps (Alerts, CommandPalette, Activity).
+  useEffect(() => {
+    if (!focusRouteId || allRoutes.length === 0) return
+    const target = allRoutes.find((r) => r.id === focusRouteId)
+    if (target) {
+      setActiveGroupId(target.id)
+      setKbNodeIdx(-1)
+    }
+    setFocusRouteId(null)
+  }, [focusRouteId, allRoutes, setFocusRouteId])
+
   useEffect(() => {
     if (!locatedNode) return
     const t = window.setTimeout(() => setLocatedNode(null), 1150)
     return () => window.clearTimeout(t)
   }, [locatedNode])
 
-  // Global close listeners for popovers & menus.
   useEffect(() => {
-    if (!moreOpen && !groupMenu && !ctxMenu) return
+    if (!ctxMenu && !toolsMenuOpen) return
     const closeAll = () => {
-      setMoreOpen(false)
-      setGroupMenu(null)
       setCtxMenu(null)
+      setToolsMenuOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !useUIStore.getState().commandOpen && !hasOpenModal()) {
@@ -382,36 +504,7 @@ export function ProxiesPage() {
       window.removeEventListener('scroll', closeAll, true)
       window.removeEventListener('keydown', onKey)
     }
-  }, [moreOpen, groupMenu, ctxMenu])
-
-  // Clear hover tooltip on unmount or menu open.
-  useEffect(() => {
-    return () => {
-      if (hoverTimerRef.current !== undefined) window.clearTimeout(hoverTimerRef.current)
-    }
-  }, [])
-
-  useLayoutEffect(() => {
-    if (!moreOpen || !moreBtnRef.current || !moreMenuRef.current) return
-    const rect = moreBtnRef.current.getBoundingClientRect()
-    const w = moreMenuRef.current.offsetWidth || 240
-    const h = moreMenuRef.current.offsetHeight || 280
-    const left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.right - w))
-    const flipY = rect.bottom + 6 + h > window.innerHeight - 8 && rect.top - 6 - h >= 8
-    const top = flipY ? rect.top - h - 6 : Math.min(window.innerHeight - h - 8, rect.bottom + 6)
-    setMorePos({ left, top, origin: `${flipY ? 'bottom' : 'top'} right` })
-  }, [moreOpen])
-
-  useLayoutEffect(() => {
-    if (!groupMenu || !groupMenuRef.current) return
-    const rect = groupMenu.rect
-    const w = groupMenuRef.current.offsetWidth || 210
-    const h = groupMenuRef.current.offsetHeight || 240
-    const left = Math.max(8, Math.min(window.innerWidth - w - 8, rect.right - w))
-    const flipY = rect.bottom + 6 + h > window.innerHeight - 8 && rect.top - 6 - h >= 8
-    const top = flipY ? rect.top - h - 6 : Math.min(window.innerHeight - h - 8, rect.bottom + 6)
-    setGroupMenuPos({ left, top, origin: `${flipY ? 'bottom' : 'top'} right` })
-  }, [groupMenu])
+  }, [ctxMenu, toolsMenuOpen])
 
   useLayoutEffect(() => {
     if (!ctxMenu || !ctxMenuRef.current) return
@@ -432,35 +525,31 @@ export function ProxiesPage() {
     })
   }, [ctxMenu])
 
-  // Aggregate regions across all proxy groups for the "⋯ 更多" region filter.
   const regionChips = useMemo(() => {
+    if (!selectedRoute || selectedRoute.action !== 'proxy') return []
     const counts = new Map<string, number>()
-    const seen = new Set<string>()
-    for (const route of proxyRoutes) {
-      for (const node of route.nodes) {
-        if (seen.has(node.name)) continue
-        seen.add(node.name)
-        const cached = exitProbes[node.name]
-        const code = resolveCountryCode({ name: node.name, exitCountry: cached?.country ?? node.exitCountry }) || 'OTHER'
-        counts.set(code, (counts.get(code) ?? 0) + 1)
-      }
+    for (const node of selectedRoute.nodes) {
+      const cached = exitProbes[node.name]
+      const code = resolveCountryCode({ name: node.name, exitCountry: cached?.country ?? node.exitCountry }) || 'OTHER'
+      counts.set(code, (counts.get(code) ?? 0) + 1)
     }
     return Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1])
       .map(([code, count]) => ({ code, count }))
-  }, [proxyRoutes, exitProbes])
+  }, [selectedRoute, exitProbes])
 
   const effectiveRegion =
     regionFilter !== 'all' && !regionChips.some((c) => c.code === regionFilter) ? 'all' : regionFilter
 
-  const filterNodes = (route: RouteView): NodeView[] => {
+  const visibleNodes = useMemo(() => {
+    if (!selectedRoute || selectedRoute.action !== 'proxy') return []
     const needle = filter.trim().toLowerCase()
-    const groupHit = needle && route.name.toLowerCase().includes(needle)
-    let list = route.nodes
+    let list = selectedRoute.nodes
     if (effectiveRegion !== 'all') {
       list = list.filter((node) => {
         const cached = exitProbes[node.name]
-        const code = resolveCountryCode({ name: node.name, exitCountry: cached?.country ?? node.exitCountry }) || 'OTHER'
+        const code =
+          resolveCountryCode({ name: node.name, exitCountry: cached?.country ?? node.exitCountry }) || 'OTHER'
         return code === effectiveRegion
       })
     }
@@ -473,14 +562,16 @@ export function ProxiesPage() {
         return (country || resolved).toUpperCase() !== 'CN'
       })
     }
-    if (needle && !groupHit) {
+    if (needle) {
       list = list.filter((node) => {
         const cached = exitProbes[node.name]
         const exitCountry = cached?.country ?? node.exitCountry ?? ''
+        const colo = cached?.colo ?? node.exitColo ?? ''
         return (
           node.name.toLowerCase().includes(needle) ||
           (node.provider ?? '').toLowerCase().includes(needle) ||
-          exitCountry.toLowerCase().includes(needle)
+          exitCountry.toLowerCase().includes(needle) ||
+          colo.toLowerCase().includes(needle)
         )
       })
     }
@@ -501,52 +592,108 @@ export function ProxiesPage() {
       })
     }
     return list
-  }
+  }, [selectedRoute, filter, effectiveRegion, hideFailed, onlyNonCn, sortMode, exitProbes])
 
-  if (!snapshot) {
-    return (
-      <EmptyState
-        icon={<Waypoints size={18} />}
-        title="正在读取核心状态…"
-        description="如果长时间未响应，请检查 vane-core 是否正常运行。"
-      />
-    )
-  }
+  // Keep keyboard cursor in bounds when filter/group changes.
+  useEffect(() => {
+    setKbNodeIdx((prev) => (prev >= visibleNodes.length ? visibleNodes.length - 1 : prev))
+  }, [visibleNodes.length])
 
-  const bwStatus = snapshot.bandwidthProbe
+  // Scroll keyboard-focused node smoothly into view.
+  useEffect(() => {
+    if (kbNodeIdx < 0 || !selectedRoute) return
+    const target = visibleNodes[kbNodeIdx]
+    if (!target) return
+    nodeRefs.current.get(`${selectedRoute.id}:${target.name}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [kbNodeIdx, selectedRoute, visibleNodes])
+
+  const bwStatus = snapshot?.bandwidthProbe
   const bwRunning = Boolean(bwStatus?.running)
   const isNodeProbing = (node: NodeView) => Boolean(node.exitProbing) || probingNodes.has(node.name)
 
-  const selectNode = async (routeId: string, nodeName: string) => {
-    setBusyAction(`node:${routeId}:${nodeName}`)
+  // 0ms optimistic node selection (updates both Detail card & Master live row immediately).
+  const selectNode = async (route: RouteView, node: NodeView) => {
+    const prevNode = route.currentNode
+    const prevDelay = route.currentDelay
+    const prevNodes = route.nodes
+    useSnapshotStore.getState().patchRoute(route.id, {
+      currentNode: node.name,
+      currentDelay: node.delay,
+      nodes: route.nodes.map((n) => ({ ...n, selected: n.name === node.name })),
+    })
+    useTickStore.getState().patchTickRoute(route.id, {
+      node: node.name,
+      delay: node.delay,
+    })
+    setBusyAction(`node:${route.id}:${node.name}`)
     try {
-      await api.selectNode(routeId, nodeName)
+      await api.selectNode(route.id, node.name)
     } catch (error) {
+      useSnapshotStore.getState().patchRoute(route.id, {
+        currentNode: prevNode,
+        currentDelay: prevDelay,
+        nodes: prevNodes,
+      })
+      useTickStore.getState().patchTickRoute(route.id, {
+        node: prevNode,
+        delay: prevDelay,
+      })
       showToast('error', error instanceof Error ? error.message : '切换节点失败')
     } finally {
       setBusyAction(null)
     }
   }
 
+  // 0ms optimistic policy change.
   const setPolicy = async (route: RouteView, policy: Policy) => {
+    if (route.policy === policy) return
+    const prevPolicy = route.policy
+    useSnapshotStore.getState().patchRoute(route.id, { policy })
     setBusyAction(`policy:${route.id}`)
     try {
       await api.setPolicy(route.id, policy)
     } catch (error) {
+      useSnapshotStore.getState().patchRoute(route.id, { policy: prevPolicy })
       showToast('error', error instanceof Error ? error.message : '切换策略失败')
     } finally {
       setBusyAction(null)
     }
   }
 
+  // 0ms optimistic lock toggle.
   const toggleLock = async (route: RouteView) => {
+    const prevLocked = route.locked
+    const nextLocked = !prevLocked
+    useSnapshotStore.getState().patchRoute(route.id, { locked: nextLocked })
     setBusyAction(`lock:${route.id}`)
     try {
-      const response = await api.setLock(route.id, !route.locked)
+      const response = await api.setLock(route.id, nextLocked)
       if (response.warning) showToast('error', response.warning)
-      else showToast('ok', !route.locked ? '已锁定出口' : '已解除出口锁定')
+      else showToast('ok', nextLocked ? '已锁定出口（TUN 防泄漏）' : '已解除出口锁定')
     } catch (error) {
+      useSnapshotStore.getState().patchRoute(route.id, { locked: prevLocked })
       showToast('error', error instanceof Error ? error.message : '修改锁定失败')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  // 0ms optimistic drag-and-drop priority reorder in the Left Master Pane.
+  const reorderRoute = async (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || toIdx >= allRoutes.length) return
+    const prevRoutes = allRoutes
+    const nextRoutes = [...allRoutes]
+    const [moved] = nextRoutes.splice(fromIdx, 1)
+    if (!moved) return
+    nextRoutes.splice(toIdx, 0, moved)
+    useSnapshotStore.getState().patchSnapshot((s) => ({ ...s, routes: nextRoutes }))
+    setBusyAction('reorder')
+    try {
+      await api.reorder(nextRoutes.map((r) => r.id))
+      showToast('ok', `已调整「${moved.name}」匹配优先级`)
+    } catch (error) {
+      useSnapshotStore.getState().patchSnapshot((s) => ({ ...s, routes: prevRoutes }))
+      showToast('error', error instanceof Error ? error.message : '调整优先级失败')
     } finally {
       setBusyAction(null)
     }
@@ -598,20 +745,20 @@ export function ProxiesPage() {
     }
   }
 
-  const probeBatchNodes = async (groupId: string | undefined, nodes: string[], label: string) => {
-    if (batchProbing || nodes.length === 0) return
+  const probeBatchGroup = async (route: RouteView) => {
+    if (batchProbing || route.nodes.length === 0) return
     setBatchProbing(true)
     try {
-      const res = await api.probeExitBatch({ groupId, nodes: groupId ? undefined : nodes })
+      const res = await api.probeExitBatch({ groupId: route.id })
       recordExitProbes(res.results)
       const verified = res.results.filter((r) => r.source === 'probe')
       const cnCount = verified.filter((r) => (r.country ?? '').toUpperCase() === 'CN').length
       if (res.failed > 0 && verified.length === 0) {
-        showToast('error', `${label}批量验真失败（${res.failed} 个超时）`)
+        showToast('error', `${route.name} 批量验真失败（${res.failed} 个超时）`)
       } else {
         showToast(
           cnCount > 0 ? 'error' : 'ok',
-          `${label}已验真 ${verified.length} 个节点${cnCount > 0 ? `，发现 ${cnCount} 个疑送中 (CN)` : ''}`,
+          `${route.name} 已验真 ${verified.length} 个节点${cnCount > 0 ? `，发现 ${cnCount} 个疑送中 (CN)` : ''}`,
         )
       }
     } catch (error) {
@@ -678,7 +825,7 @@ export function ProxiesPage() {
     const target =
       route.nodes.find((n) => (liveName ? n.name === liveName : n.selected))?.name ?? liveName
     if (!target) return
-    setProxyGroupExpanded(route.id, true)
+    setDetailTab('nodes')
     if (effectiveRegion !== 'all' || filter || hideFailed || onlyNonCn) {
       setRegionFilter('all')
       setFilter('')
@@ -694,937 +841,1011 @@ export function ProxiesPage() {
     }, 45)
   }
 
-  const scheduleHover = (target: HTMLElement, node: NodeView) => {
-    if (hoverTimerRef.current !== undefined) window.clearTimeout(hoverTimerRef.current)
-    const rect = target.getBoundingClientRect()
-    hoverTimerRef.current = window.setTimeout(() => {
-      setHoverInfo({ rect, node })
-    }, 240)
+  // Linear/Raycast keyboard flow inside the Proxy workspace.
+  const latestRef = useRef({
+    allRoutes,
+    selectedRoute,
+    visibleNodes,
+    effectiveDetailTab,
+    kbNodeIdx,
+    filter,
+    selectNode,
+    probeGroup,
+    locateCurrentNode,
+  })
+  latestRef.current = {
+    allRoutes,
+    selectedRoute,
+    visibleNodes,
+    effectiveDetailTab,
+    kbNodeIdx,
+    filter,
+    selectNode,
+    probeGroup,
+    locateCurrentNode,
   }
 
-  const cancelHover = () => {
-    if (hoverTimerRef.current !== undefined) {
-      window.clearTimeout(hoverTimerRef.current)
-      hoverTimerRef.current = undefined
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (useUIStore.getState().commandOpen || hasOpenModal()) return
+      const target = event.target as HTMLElement | null
+      const inInput =
+        target !== null &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+
+      if (inInput) {
+        if (event.key === 'Escape' && target?.getAttribute('data-vane-search') === 'true') {
+          event.preventDefault()
+          setFilter('')
+          target.blur()
+        }
+        return
+      }
+
+      if (event.ctrlKey || event.metaKey) return
+
+      const cur = latestRef.current
+      const routesList = cur.allRoutes
+      const active = cur.selectedRoute
+
+      // Switch active route group with [ / ] or Alt+ArrowUp / Alt+ArrowDown
+      if (
+        event.key === '[' ||
+        event.key === ']' ||
+        (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))
+      ) {
+        if (routesList.length === 0) return
+        event.preventDefault()
+        const idx = Math.max(0, routesList.findIndex((r) => r.id === active?.id))
+        const delta = event.key === '[' || event.key === 'ArrowUp' ? -1 : 1
+        const nextIdx = (idx + delta + routesList.length) % routesList.length
+        const nextRoute = routesList[nextIdx]
+        if (nextRoute) {
+          setActiveGroupId(nextRoute.id)
+          setRegionFilter('all')
+          setKbNodeIdx(-1)
+        }
+        return
+      }
+
+      if (event.altKey || !active) return
+
+      // Toggle Nodes <-> Rules in place with R
+      if (event.key.toLowerCase() === 'r') {
+        event.preventDefault()
+        if (active.action === 'proxy') {
+          setDetailTab(cur.effectiveDetailTab === 'rules' ? 'nodes' : 'rules')
+        } else {
+          setDetailTab('rules')
+        }
+        return
+      }
+
+      // Speed test active group with T
+      if (event.key.toLowerCase() === 't' && active.action === 'proxy') {
+        event.preventDefault()
+        void cur.probeGroup(active)
+        return
+      }
+
+      // Locate active node with L
+      if (event.key.toLowerCase() === 'l' && active.action === 'proxy') {
+        event.preventDefault()
+        cur.locateCurrentNode(active)
+        return
+      }
+
+      // Node grid keyboard navigation
+      if (cur.effectiveDetailTab === 'nodes' && cur.visibleNodes.length > 0) {
+        if (event.key === 'ArrowDown' || event.key === 'j') {
+          event.preventDefault()
+          setKbNodeIdx((prev) => (prev < 0 ? 0 : Math.min(cur.visibleNodes.length - 1, prev + 1)))
+          return
+        }
+        if (event.key === 'ArrowUp' || event.key === 'k') {
+          event.preventDefault()
+          setKbNodeIdx((prev) => (prev <= 0 ? 0 : prev - 1))
+          return
+        }
+        if (event.key === 'Enter' && cur.kbNodeIdx >= 0) {
+          const picked = cur.visibleNodes[cur.kbNodeIdx]
+          if (picked) {
+            event.preventDefault()
+            void cur.selectNode(active, picked)
+          }
+          return
+        }
+        if (event.key === 'Escape') {
+          if (cur.kbNodeIdx >= 0) {
+            event.preventDefault()
+            setKbNodeIdx(-1)
+          } else if (cur.filter) {
+            event.preventDefault()
+            setFilter('')
+          }
+        }
+      }
     }
-    setHoverInfo(null)
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [setDetailTab, setFilter, setRegionFilter])
+
+  if (!snapshot) {
+    return (
+      <div style={{ padding: 36 }}>
+        <EmptyState
+          icon={<Waypoints size={18} />}
+          title="正在读取核心状态…"
+          description="如果长时间未响应，请检查 vane-core 是否正常运行。"
+        />
+      </div>
+    )
   }
 
-  const hasActiveFilters = sortMode !== 'default' || hideFailed || onlyNonCn || effectiveRegion !== 'all'
-  const allExpanded = proxyRoutes.length > 0 && proxyRoutes.every((r) => isGroupExpanded(r.id))
-  const visibleNodeNames = Array.from(
-    new Set(proxyRoutes.flatMap((r) => filterNodes(r).map((n) => n.name))),
-  )
+  const activeNodeForSelected = selectedRoute
+    ? routeNodesTick[selectedRoute.id]?.node || selectedRoute.currentNode
+    : ''
 
-  const takeover = snapshot?.takeover
-  const health = snapshot?.health ?? 'untaken'
-  const mode = snapshot?.mode ?? 'rule'
-
-  const toggleTakeover = async (next: boolean) => {
-    if (!takeover || heroBusy) return
-    setHeroBusy(true)
-    try {
-      await api.setTakeover(next, takeover.method)
-      showToast('ok', next ? '已开启流量接管' : '已停止流量接管')
-    } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '切换接管失败')
-    } finally {
-      setHeroBusy(false)
-    }
-  }
-
-  const switchMethod = async (next: TakeoverMethod) => {
-    if (!takeover || next === takeover.method || heroBusy) return
-    setHeroBusy(true)
-    try {
-      await api.setTakeover(takeover.enabled, next)
-      showToast('ok', next === 'tun' ? '已切换为 TUN 虚拟网卡' : '已切换为系统代理')
-    } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '切换接管方式失败')
-    } finally {
-      setHeroBusy(false)
-    }
-  }
-
-  const switchMode = async (next: ProxyMode) => {
-    if (next === mode || heroBusy) return
-    setHeroBusy(true)
-    try {
-      await api.setMode(next)
-    } catch (error) {
-      showToast('error', error instanceof Error ? error.message : '切换模式失败')
-    } finally {
-      setHeroBusy(false)
-    }
-  }
-
-  const takeoverEnabled = takeover?.enabled ?? false
-  const heroTitle = !connected
-    ? '核心连接中断'
-    : !takeoverEnabled
-      ? '未接管'
-      : health === 'error'
-        ? '运行异常'
-        : health === 'degraded'
-          ? '状态降级'
-          : takeover?.method === 'tun'
-            ? 'TUN 已接管'
-            : '系统代理已接管'
+  const anyProbing =
+    probingAll ||
+    Boolean(probingGroupId) ||
+    batchProbing ||
+    bwRunning ||
+    probingNodes.size > 0
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {/* Stash + Surge Calm Hero Control Bar */}
-      <section
-        className="v-surface"
-        style={{
-          padding: '14px 18px',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 14,
-          flexWrap: 'wrap',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
-          <Switch
-            tone="ok"
-            checked={takeoverEnabled}
-            disabled={!takeover || heroBusy}
-            ariaLabel="切换流量接管"
-            onChange={(next) => void toggleTakeover(next)}
-          />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            {!connected || health === 'error' || health === 'degraded' ? (
-              <StatusDot health={connected ? health : 'error'} size={8} />
-            ) : null}
-            <span className="v-text-cap" style={{ fontSize: 14, fontWeight: 650, color: 'var(--text)' }}>
-              {heroTitle}
-            </span>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <SegmentedControl
-            value={mode}
-            options={PROXY_MODES}
-            disabled={heroBusy}
-            onChange={(next) => void switchMode(next)}
-          />
-          <SegmentedControl
-            value={takeover?.method ?? 'system-proxy'}
-            options={TAKEOVER_METHODS}
-            disabled={!takeover || heroBusy}
-            onChange={(next) => void switchMethod(next)}
-          />
-          <Button
-            onClick={() => openRouteDrawer('__all__')}
-            title="管理路由规则、内置服务与匹配优先级"
-          >
-            <Waypoints size={13} />
-            规则与优先级
-          </Button>
-        </div>
-      </section>
-
-      {/* Single Clean Global Top Bar (Option C: Search + Speed Test + ⋯ More) */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: '1 1 260px', minWidth: 0 }}>
-          <SearchInput
-            compact
-            surface
-            value={filter}
-            onChange={setFilter}
-            placeholder="筛选当前页节点或策略组"
-            style={{ width: 248 }}
-          />
-          {hasActiveFilters ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-              {effectiveRegion !== 'all' ? (
-                <button
-                  type="button"
-                  onClick={() => setRegionFilter('all')}
-                  className="v-btn v-btn-sm v-toggle-pill-active"
-                  title="点击清除地区筛选"
-                >
-                  <span className="v-text-cap">
-                    {effectiveRegion === 'OTHER' ? '其他地区' : countryName(effectiveRegion)} ×
-                  </span>
-                </button>
-              ) : null}
-              {sortMode !== 'default' ? (
-                <button
-                  type="button"
-                  onClick={() => setSortMode('default')}
-                  className="v-btn v-btn-sm v-toggle-pill-active"
-                  title="点击恢复默认排序"
-                >
-                  <span className="v-text-cap">{sortMode === 'bandwidth' ? '按带宽 ×' : '按延迟 ×'}</span>
-                </button>
-              ) : null}
-              {hideFailed ? (
-                <button
-                  type="button"
-                  onClick={() => setHideFailed(false)}
-                  className="v-btn v-btn-sm v-toggle-pill-active"
-                  title="点击显示超时节点"
-                >
-                  <span className="v-text-cap">隐藏超时 ×</span>
-                </button>
-              ) : null}
-              {onlyNonCn ? (
-                <button
-                  type="button"
-                  onClick={() => setOnlyNonCn(false)}
-                  className="v-btn v-btn-sm v-toggle-pill-ok"
-                  title="点击取消仅非CN过滤"
-                >
-                  <span className="v-text-cap">仅非CN ×</span>
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 'none' }}>
-          {bwRunning ? (
-            <Button small variant="danger" onClick={() => void stopBandwidthProbe()} title={bwStatus?.current || '停止带宽测试'}>
-              <Square size={10} fill="currentColor" />
-              <span className="tnum">
-                停止 {bwStatus?.completed ?? 0}/{bwStatus?.total ?? 0}
-              </span>
-            </Button>
-          ) : null}
-
-          <Button
-            small
-            variant="primary"
-            loading={probingAll}
-            disabled={proxyRoutes.length === 0}
-            onClick={() => void probeAll()}
-            title="测速全部代理策略组"
-          >
-            <Zap size={12} />
-            测速
-          </Button>
-
-          <button
-            ref={moreBtnRef}
-            type="button"
-            aria-haspopup="menu"
-            aria-expanded={moreOpen}
-            title="筛选、排序、批量核验与展开控制"
-            onClick={(e) => {
-              e.stopPropagation()
-              setGroupMenu(null)
-              setCtxMenu(null)
-              setMoreOpen((v) => !v)
-            }}
-            className={`v-btn v-btn-sm ${moreOpen || hasActiveFilters ? 'v-toggle-pill-active' : 'v-btn-default'}`}
-          >
-            <MoreHorizontal size={14} style={{ flex: 'none', display: 'block' }} />
-            <span className="v-text-cap">更多</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Vertically Stacked Collapsible Route Group Accordions */}
-      {proxyRoutes.length === 0 ? (
-        <div className="v-surface">
-          <EmptyState
-            icon={<Waypoints size={18} />}
-            title="还没有代理路由组"
-            description="请先前往「订阅源」添加订阅或节点文件。"
-            action={
-              <Button small variant="primary" onClick={() => setTab('providers')}>
-                前往订阅源
-              </Button>
-            }
-          />
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {proxyRoutes.map((route) => {
-            const expanded = isGroupExpanded(route.id)
-            const filtered = filterNodes(route)
-            const liveNode = routeNodesTick[route.id]?.node || route.currentNode
-            const isSearching = Boolean(filter.trim() || hasActiveFilters)
-
-            return (
-              <section
-                key={route.id}
-                ref={(el) => {
-                  if (el) groupRefs.current.set(route.id, el)
-                  else groupRefs.current.delete(route.id)
-                }}
-                className={`v-accordion ${expanded ? 'v-accordion-open' : ''}`}
-              >
-                {/* Accordion Header */}
-                <div
-                  role="button"
-                  tabIndex={0}
-                  aria-expanded={expanded}
-                  onClick={() => setProxyGroupExpanded(route.id, !expanded)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      setProxyGroupExpanded(route.id, !expanded)
-                    }
-                  }}
-                  className="v-accordion-header"
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                    <span
-                      style={{
-                        width: 16,
-                        height: 16,
-                        color: 'var(--text-faint)',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flex: 'none',
-                      }}
-                    >
-                      {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                    </span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 78, flex: 'none' }}>
-                      <span className="v-text-cap" style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.2, color: 'var(--text)' }}>
-                        {route.name}
-                      </span>
-                      {route.locked ? (
-                        <span
-                          title={route.lockEffective ? '出口锁定已生效' : route.lockWarning || '出口锁定告警'}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            color: route.lockEffective ? 'var(--ok)' : 'var(--warn)',
-                            flex: 'none',
-                          }}
-                        >
-                          <Lock size={12} />
-                        </span>
-                      ) : null}
-                    </span>
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        height: 20,
-                        padding: '0 7px',
-                        borderRadius: 6,
-                        background: 'var(--surface-raised)',
-                        fontSize: 11,
-                        fontWeight: 500,
-                        lineHeight: 1.2,
-                        color: 'var(--text-muted)',
-                        flex: 'none',
-                      }}
-                    >
-                      <span className="v-text-cap">{POLICY_LABEL[route.policy]}</span>
-                    </span>
-                    {(() => {
-                      const poolTotal = route.poolNodes.length
-                      const hasGroupNarrowing = poolTotal > route.nodes.length
-                      const hasHiddenUpstream = !hasGroupNarrowing && enabledProviderNodes > route.nodes.length && route.nodes.length > 0
-                      const countText = isSearching
-                        ? `${filtered.length} / ${route.nodes.length} 节点`
-                        : hasGroupNarrowing
-                          ? `${route.nodes.length} / ${poolTotal} 节点`
-                          : `${route.nodes.length} 节点`
-                      const countTitle = hasGroupNarrowing
-                        ? `该策略组已筛选保留 ${route.nodes.length} / ${poolTotal} 个候选节点`
-                        : hasHiddenUpstream
-                          ? `当前可用 ${route.nodes.length} 个节点（订阅共 ${enabledProviderNodes} 项，已自动排除订阅信息条或无效条目）`
-                          : undefined
-                      return (
-                        <span
-                          className="tnum v-text-cap"
-                          title={countTitle}
-                          style={{
-                            fontSize: 11.5,
-                            lineHeight: 1.2,
-                            color: 'var(--text-faint)',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {countText}
-                          {!isSearching && hasHiddenUpstream ? ` · 共 ${enabledProviderNodes} 项` : ''}
-                        </span>
-                      )
-                    })()}
-                  </div>
-
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: 'none' }}
-                  >
-                    <GroupHeaderLive route={route} />
-
-                    <span style={{ width: 1, height: 14, background: 'var(--border-strong)', flex: 'none' }} />
-
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' }}>
-                      <button
-                        type="button"
-                        title={`测速「${route.name}」`}
-                        disabled={probingGroupId === route.id || route.nodes.length === 0}
-                        onClick={() => void probeGroup(route)}
-                        className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
-                        style={{ width: 28, height: 28 }}
-                      >
-                        <RefreshCw size={13} className={probingGroupId === route.id ? 'v-spin' : undefined} />
-                      </button>
-
-                      <button
-                        type="button"
-                        title="策略与更多组操作"
-                        aria-haspopup="menu"
-                        onClick={(e) => {
-                          const rect = e.currentTarget.getBoundingClientRect()
-                          setMoreOpen(false)
-                          setCtxMenu(null)
-                          setGroupMenu((prev) => (prev?.route.id === route.id ? null : { route, rect }))
-                        }}
-                        className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
-                        style={{ width: 28, height: 28 }}
-                      >
-                        <MoreHorizontal size={14} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Accordion Body: Option C Ultra-Minimal Single-Line Node Cards */}
-                {expanded ? (
-                  <div style={{ padding: '14px 18px' }}>
-                    {filtered.length === 0 ? (
-                      <div
-                        style={{
-                          padding: '18px 12px',
-                          textAlign: 'center',
-                          fontSize: 12,
-                          color: 'var(--text-faint)',
-                        }}
-                      >
-                        {route.nodes.length === 0
-                          ? '该策略组暂无可用节点，请前往「订阅源」或「路由规则 → 节点池筛选」检查。'
-                          : '当前筛选条件下没有匹配节点。'}
-                      </div>
-                    ) : (
-                      <div
-                        style={{
-                          display: 'grid',
-                          gridTemplateColumns: 'repeat(auto-fill, minmax(236px, 1fr))',
-                          gap: 8,
-                        }}
-                      >
-                        {filtered.map((node) => {
-                          const selected = liveNode ? liveNode === node.name : node.selected
-                          const exit = resolveEffectiveExit(node, exitProbes)
-                          const cleanName = cleanNodeDisplayName(node.name)
-                          const probingExit = isNodeProbing(node)
-                          const switching = busyAction === `node:${route.id}:${node.name}`
-                          const hasWarningDot = !probingExit && ((exit.verified && exit.isCN) || exit.isSpoofed)
-                          const key = `${route.id}:${node.name}`
-
-                          return (
-                            <div
-                              key={node.name}
-                              ref={(el) => {
-                                if (el) nodeRefs.current.set(key, el)
-                                else nodeRefs.current.delete(key)
-                              }}
-                              role="button"
-                              tabIndex={0}
-                              onClick={() => void selectNode(route.id, node.name)}
-                              onMouseEnter={(e) => scheduleHover(e.currentTarget, node)}
-                              onMouseLeave={cancelHover}
-                              onContextMenu={(e) => {
-                                e.preventDefault()
-                                cancelHover()
-                                setMoreOpen(false)
-                                setGroupMenu(null)
-                                setCtxMenu({ clientX: e.clientX, clientY: e.clientY, routeId: route.id, node })
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') {
-                                  e.preventDefault()
-                                  void selectNode(route.id, node.name)
-                                }
-                              }}
-                              className={[
-                                'v-node-row-card',
-                                selected ? 'v-node-row-card-active' : '',
-                                node.failed && !selected ? 'v-node-row-card-dim' : '',
-                                locatedNode === key ? 'v-node-located' : '',
-                              ]
-                                .filter(Boolean)
-                                .join(' ')}
-                            >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
-                                <RegionFlag code={exit.resolved} size={17} />
-                                <span
-                                  className="v-text-cap-ellipsis"
-                                  style={{
-                                    flex: 1,
-                                    minWidth: 0,
-                                    fontSize: 12.5,
-                                    fontWeight: selected ? 600 : 500,
-                                    lineHeight: 1.2,
-                                    color: 'var(--text)',
-                                  }}
-                                >
-                                  {cleanName}
-                                </span>
-                                {switching ? (
-                                  <RefreshCw size={12} className="v-spin" style={{ color: 'var(--accent)', flex: 'none' }} />
-                                ) : selected ? (
-                                  <Check size={13} strokeWidth={2.5} style={{ color: 'var(--accent)', flex: 'none' }} />
-                                ) : null}
-                              </div>
-
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
-                                {(node.bandwidthBps ?? 0) > 0 ? (
-                                  <span
-                                    className="tnum v-text-cap"
-                                    title={`实测下行带宽 ${formatBandwidth(node.bandwidthBps ?? 0)}`}
-                                    style={{
-                                      fontSize: 10.5,
-                                      fontWeight: 550,
-                                      color: 'var(--info)',
-                                      background: 'var(--info-soft)',
-                                      padding: '2px 5px',
-                                      borderRadius: 5,
-                                      whiteSpace: 'nowrap',
-                                    }}
-                                  >
-                                    {formatBandwidth(node.bandwidthBps ?? 0)}
-                                  </span>
-                                ) : null}
-                                {probingExit || node.bandwidthProbing ? (
-                                  <span
-                                    className="v-pulse"
-                                    style={{
-                                      width: 6,
-                                      height: 6,
-                                      borderRadius: '50%',
-                                      background: 'var(--accent)',
-                                    }}
-                                  />
-                                ) : hasWarningDot ? (
-                                  <span
-                                    style={{
-                                      width: 6,
-                                      height: 6,
-                                      borderRadius: '50%',
-                                      background: exit.isCN ? 'var(--danger)' : 'var(--warn)',
-                                    }}
-                                  />
-                                ) : null}
-                                <DelayBadge
-                                  delay={node.delay}
-                                  failed={node.failed}
-                                  refused={node.refused}
-                                  httpStatus={node.httpStatus}
-                                />
-                              </div>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ) : null}
-              </section>
-            )
-          })}
-        </div>
-      )}
-
-      {/* Calm grouped static routes (Direct / Reject) opening directly into the slide-over rules drawer */}
-      {otherRoutes.length > 0 ? (
-        <section className="v-surface" style={{ overflow: 'hidden' }}>
-          <div
+    <div className="v-master-detail">
+      {/* Left Master Pane (264px): Unified Priority List with Direct Drag-to-Reorder */}
+      <aside className="v-master-pane">
+        <div
+          style={{
+            flex: 'none',
+            height: 48,
+            padding: '0 16px',
+            borderBottom: '1px solid var(--border)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span
+            className="v-text-cap"
             style={{
-              padding: '10px 18px',
-              borderBottom: '1px solid var(--border)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
+              fontSize: 11.5,
+              fontWeight: 600,
+              lineHeight: 1.2,
+              letterSpacing: '0.02em',
+              color: 'var(--text-faint)',
             }}
+            title="拖拽策略组可直接调整匹配优先级（越靠前越优先）"
           >
-            <span className="v-text-cap" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)' }}>
-              直连与拦截分流 · {otherRoutes.length} 组
-            </span>
-            <span className="v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-              点击编辑服务与自定义规则
-            </span>
+            策略优先级 ({allRoutes.length})
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginRight: -6 }}>
+            <button
+              type="button"
+              onClick={() => void copyText(`http://127.0.0.1:${snapshot.takeover.mixedPort}`, '本地代理地址')}
+              className="v-btn v-btn-ghost v-btn-sm mono"
+              style={{ height: 28, padding: '0 6px', fontSize: 11.5, color: 'var(--text-faint)' }}
+              title="点击复制本地混合代理地址"
+            >
+              <span className="v-text-cap">:{snapshot.takeover.mixedPort}</span>
+            </button>
+            <Button
+              small
+              variant="ghost"
+              iconOnly
+              loading={probingAll}
+              disabled={proxyRouteCount === 0}
+              onClick={() => void probeAll()}
+              title="全策略组测速"
+            >
+              <Zap size={13} />
+            </Button>
           </div>
-          {otherRoutes.map((route, idx) => {
-            const isReject = route.action === 'reject'
-            const actionLabel = isReject ? '拦截' : '直连'
-            const duplicateName = route.name.trim() === actionLabel
+        </div>
+
+        <div style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto' }}>
+          {allRoutes.map((route, index) => {
+            const active = selectedRoute?.id === route.id
+            const dropClass =
+              dropPos?.index === index ? (dropPos.after ? 'v-drop-after' : 'v-drop-before') : ''
             return (
               <div
                 key={route.id}
                 role="button"
                 tabIndex={0}
-                onClick={() => openRouteDrawer(route.id)}
+                draggable={busyAction !== 'reorder'}
+                onDragStart={(event) => {
+                  setDragIdx(index)
+                  event.dataTransfer.effectAllowed = 'move'
+                  event.dataTransfer.setData('text/plain', route.id)
+                }}
+                onDragOver={(event) => {
+                  if (dragIdx === null || dragIdx === index) return
+                  event.preventDefault()
+                  const rect = event.currentTarget.getBoundingClientRect()
+                  const after = event.clientY > rect.top + rect.height / 2
+                  setDropPos((prev) =>
+                    prev && prev.index === index && prev.after === after ? prev : { index, after },
+                  )
+                }}
+                onDrop={(event) => {
+                  event.preventDefault()
+                  if (dragIdx === null || !dropPos) return
+                  let to = dropPos.index + (dropPos.after ? 1 : 0)
+                  if (dragIdx < to) to -= 1
+                  setDragIdx(null)
+                  setDropPos(null)
+                  if (to !== dragIdx) void reorderRoute(dragIdx, to)
+                }}
+                onDragEnd={() => {
+                  setDragIdx(null)
+                  setDropPos(null)
+                }}
+                onClick={() => {
+                  setActiveGroupId(route.id)
+                  setRegionFilter('all')
+                  setKbNodeIdx(-1)
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
-                    openRouteDrawer(route.id)
+                    setActiveGroupId(route.id)
+                    setRegionFilter('all')
+                    setKbNodeIdx(-1)
                   }
                 }}
-                style={{
-                  padding: '11px 18px',
-                  borderTop: idx === 0 ? 'none' : '1px solid var(--border)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  cursor: 'pointer',
-                }}
-                className="v-row-interactive"
+                className={[
+                  'v-master-row',
+                  active ? 'v-master-row-active' : '',
+                  dropClass,
+                  dragIdx === index ? 'v-drag-origin' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                  <span
-                    aria-hidden
-                    style={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: '50%',
-                      background: isReject ? 'var(--danger)' : 'var(--ok)',
-                      flex: 'none',
-                    }}
-                  />
-                  <span className="v-text-cap" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>
-                    {route.name}
-                  </span>
-                  {!duplicateName ? (
-                    <Pill colour={isReject ? 'var(--danger)' : 'var(--ok)'}>
-                      {actionLabel}
-                    </Pill>
-                  ) : null}
-                  <span className="tnum v-text-cap" style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>
-                    {route.ruleCount} 条规则 · {route.services.length} 项内置服务
-                  </span>
-                </div>
-                <ChevronRight size={14} style={{ color: 'var(--text-faint)', flex: 'none' }} />
+                {route.action === 'proxy' ? (
+                  <GroupRowLive route={route} />
+                ) : (
+                  <>
+                    <GripVertical size={11} className="v-master-grip" aria-hidden="true" />
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span className="v-text-cap" style={{ fontSize: 13, fontWeight: 600, lineHeight: 1.2, color: 'var(--text)' }}>
+                        {route.name}
+                      </span>
+                      <span
+                        className="mono v-text-cap"
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          lineHeight: 1.2,
+                          color: route.action === 'reject' ? 'var(--danger)' : 'var(--ok)',
+                        }}
+                      >
+                        {route.action === 'reject'
+                          ? route.rejectDrop
+                            ? 'REJECT-DROP'
+                            : 'REJECT'
+                          : 'DIRECT'}
+                      </span>
+                    </div>
+                    <div className="v-text-cap" style={{ fontSize: 11, lineHeight: 1.2, color: 'var(--text-faint)' }}>
+                      {route.services.length} 内置服务 · {route.ruleCount} 规则
+                    </div>
+                  </>
+                )}
               </div>
             )
           })}
-        </section>
-      ) : null}
+        </div>
 
-      {/* Global "⋯ 更多" Filter / Sort / Batch Popover */}
-      {moreOpen ? (
+        {/* Subtle keyboard shortcut discovery line */}
         <div
-          ref={moreMenuRef}
-          role="menu"
-          className="v-popover-menu"
-          onClick={(e) => e.stopPropagation()}
           style={{
-            left: morePos.left,
-            top: morePos.top,
-            transformOrigin: morePos.origin,
-            width: 248,
-            padding: 8,
+            padding: '7px 16px',
+            borderTop: '1px solid var(--border)',
+            fontSize: 10.5,
+            color: 'var(--text-faint)',
             display: 'flex',
-            flexDirection: 'column',
-            gap: 2,
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            userSelect: 'none',
           }}
         >
-          <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--text-faint)' }}>
-            排序与过滤
-          </div>
-          <button
-            type="button"
-            className="v-context-item"
-            onClick={() => setSortMode(sortMode === 'delay' ? 'default' : 'delay')}
-          >
-            <ArrowDownUp size={13} style={{ color: sortMode === 'delay' ? 'var(--ok)' : 'var(--text-muted)' }} />
-            <span style={{ flex: 1 }}>按延迟从低到高</span>
-            {sortMode === 'delay' ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
-          </button>
-          <button
-            type="button"
-            className="v-context-item"
-            onClick={() => setSortMode(sortMode === 'bandwidth' ? 'default' : 'bandwidth')}
-          >
-            <Gauge size={13} style={{ color: sortMode === 'bandwidth' ? 'var(--ok)' : 'var(--text-muted)' }} />
-            <span style={{ flex: 1 }}>按实测带宽从高到低</span>
-            {sortMode === 'bandwidth' ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
-          </button>
-          <button type="button" className="v-context-item" onClick={() => setHideFailed(!hideFailed)}>
-            <EyeOff size={13} style={{ color: hideFailed ? 'var(--ok)' : 'var(--text-muted)' }} />
-            <span style={{ flex: 1 }}>隐藏超时节点</span>
-            {hideFailed ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
-          </button>
-          <button type="button" className="v-context-item" onClick={() => setOnlyNonCn(!onlyNonCn)}>
-            <Filter size={13} style={{ color: onlyNonCn ? 'var(--ok)' : 'var(--text-muted)' }} />
-            <span style={{ flex: 1 }}>仅看非送中（CN）</span>
-            {onlyNonCn ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
-          </button>
+          <span className="v-text-cap">[ ] 切组 · ↑↓ 选节点</span>
+          <span className="v-text-cap">T 测速 · R 规则</span>
+        </div>
 
-          {regionChips.length >= 2 ? (
-            <>
-              <div style={{ height: 1, background: 'var(--border)', margin: '5px 4px' }} />
-              <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--text-faint)' }}>
-                按地区筛选
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, padding: '4px 6px 6px' }}>
-                <button
-                  type="button"
-                  onClick={() => setRegionFilter('all')}
-                  className={`v-btn v-btn-sm ${effectiveRegion === 'all' ? 'v-toggle-pill-active' : 'v-btn-default'}`}
-                  style={{ height: 28, padding: '0 8px', fontSize: 11.5 }}
+        <MasterTelemetryFooter onOpenInspect={() => setTab('inspect')} />
+      </aside>
+
+      {/* Right Detail Pane: Unified Nodes + Inline Rules / Pool / Apps */}
+      <section className="v-detail-pane">
+        {!selectedRoute ? (
+          <div style={{ padding: 36 }}>
+            <EmptyState
+              icon={<Layers size={18} />}
+              title="还没有可用的策略组"
+              description="先添加一个订阅源或导入配置文件，即可在此管理节点和分流策略。"
+              action={
+                <Button variant="primary" onClick={() => setTab('providers')}>
+                  前往订阅源
+                </Button>
+              }
+            />
+          </div>
+        ) : (
+          <>
+            {/* Top Group Hero Row (exact 48px height aligned with Left Master Header) */}
+            <div
+              style={{
+                flex: 'none',
+                height: 48,
+                padding: '0 24px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                background: 'var(--bg)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <h2
+                  className="v-text-cap-ellipsis"
+                  style={{
+                    margin: 0,
+                    fontSize: 16.5,
+                    fontWeight: 650,
+                    lineHeight: 1.2,
+                    letterSpacing: '-0.025em',
+                    color: 'var(--text)',
+                  }}
                 >
-                  <span className="v-text-cap">全部</span>
-                </button>
-                {regionChips.slice(0, 10).map((chip) => {
-                  const active = effectiveRegion === chip.code
-                  return (
-                    <button
-                      key={chip.code}
-                      type="button"
-                      onClick={() => setRegionFilter(active ? 'all' : chip.code)}
-                      className={`v-btn v-btn-sm ${active ? 'v-toggle-pill-active' : 'v-btn-default'}`}
-                      style={{ height: 28, padding: '0 8px', fontSize: 11.5, gap: 5 }}
-                    >
-                      <RegionFlag code={chip.code === 'OTHER' ? '' : chip.code} size={17} />
-                      <span className="v-text-cap">{chip.code === 'OTHER' ? '其他' : countryName(chip.code)}</span>
-                    </button>
-                  )
-                })}
+                  {selectedRoute.name}
+                </h2>
+                {selectedRoute.action === 'proxy' ? (
+                  <button
+                    type="button"
+                    disabled={busyAction === `lock:${selectedRoute.id}`}
+                    onClick={() => void toggleLock(selectedRoute)}
+                    className={`v-btn v-btn-sm ${selectedRoute.locked ? 'v-toggle-pill-ok' : 'v-btn-ghost'}`}
+                    title={
+                      selectedRoute.lockWarning ||
+                      (selectedRoute.locked
+                        ? '已锁定出口（仅 TUN / VPN 生效，点击解除）'
+                        : '点击开启出口锁定（仅 TUN / VPN 生效）')
+                    }
+                    style={{
+                      height: 24,
+                      width: selectedRoute.locked ? undefined : 24,
+                      padding: selectedRoute.locked ? '0 7px' : 0,
+                      fontSize: 11,
+                    }}
+                  >
+                    {selectedRoute.locked ? <Lock size={12} /> : <Unlock size={13} />}
+                    {selectedRoute.locked ? (
+                      <span className="v-text-cap">
+                        {selectedRoute.lockEffective ? '已锁' : '需TUN'}
+                      </span>
+                    ) : null}
+                  </button>
+                ) : (
+                  <Pill colour={selectedRoute.action === 'reject' ? 'var(--danger)' : 'var(--ok)'}>
+                    {selectedRoute.action === 'reject'
+                      ? selectedRoute.rejectDrop
+                        ? 'REJECT-DROP'
+                        : 'REJECT'
+                      : 'DIRECT'}
+                  </Pill>
+                )}
+                <span
+                  className="tnum v-text-cap"
+                  style={{ fontSize: 12, lineHeight: 1.2, color: 'var(--text-faint)', whiteSpace: 'nowrap' }}
+                >
+                  {selectedRoute.action === 'proxy'
+                    ? `${selectedRoute.nodes.length} 节点 · ${selectedRoute.services.length} 服务`
+                    : `${selectedRoute.services.length} 内置服务 · ${selectedRoute.ruleCount} 规则`}
+                </span>
               </div>
-            </>
-          ) : null}
 
-          <div style={{ height: 1, background: 'var(--border)', margin: '4px 4px' }} />
-          <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--text-faint)' }}>
-            分组与批量探测
-          </div>
-          <button
-            type="button"
-            className="v-context-item"
-            onClick={() => {
-              setAllProxyGroupsExpanded(
-                proxyRoutes.map((r) => r.id),
-                !allExpanded,
-              )
-              setMoreOpen(false)
-            }}
-          >
-            {allExpanded ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-            <span>{allExpanded ? '全部收起策略组' : '全部展开策略组'}</span>
-          </button>
-          <button
-            type="button"
-            className="v-context-item"
-            disabled={batchProbing || visibleNodeNames.length === 0}
-            onClick={() => {
-              setMoreOpen(false)
-              void probeBatchNodes(undefined, visibleNodeNames, '全部可见')
-            }}
-          >
-            <Globe size={13} style={{ color: 'var(--text-muted)' }} />
-            <span>{batchProbing ? '正在批量验真…' : '批量核验可见节点出口'}</span>
-          </button>
-        </div>
-      ) : null}
+              {selectedRoute.action === 'proxy' ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                  <SegmentedControl
+                    small
+                    value={selectedRoute.policy}
+                    options={POLICIES}
+                    disabled={busyAction === `policy:${selectedRoute.id}`}
+                    onChange={(next) => void setPolicy(selectedRoute, next)}
+                  />
+                  <Button
+                    small
+                    loading={probingGroupId === selectedRoute.id}
+                    disabled={selectedRoute.nodes.length === 0 || Boolean(probingGroupId)}
+                    onClick={() => void probeGroup(selectedRoute)}
+                    title="测本组所有节点延迟 (快捷键 T)"
+                  >
+                    <Zap size={12} />
+                    测速
+                  </Button>
+                  {bwRunning ? (
+                    <Button small variant="danger" onClick={() => void stopBandwidthProbe()}>
+                      <Square size={11} />
+                      停止 ({bwStatus?.completed ?? 0}/{bwStatus?.total ?? 0})
+                    </Button>
+                  ) : null}
+                  <div ref={toolsMenuRef} style={{ position: 'relative' }} onClick={(e) => e.stopPropagation()}>
+                    <Button
+                      small
+                      iconOnly
+                      loading={batchProbing}
+                      onClick={() => setToolsMenuOpen((v) => !v)}
+                      title="更多探测与定位操作"
+                    >
+                      <MoreHorizontal size={14} />
+                    </Button>
+                    {toolsMenuOpen ? (
+                      <div
+                        className="v-context-menu"
+                        style={{ position: 'absolute', right: 0, top: 32, minWidth: 184, zIndex: 60 }}
+                      >
+                        <button
+                          type="button"
+                          className="v-context-item"
+                          disabled={selectedRoute.nodes.length === 0 || bwRunning}
+                          onClick={() => {
+                            setToolsMenuOpen(false)
+                            void probeBandwidthGroup(selectedRoute)
+                          }}
+                        >
+                          <Gauge size={13} />
+                          批量测试下行带宽
+                        </button>
+                        <button
+                          type="button"
+                          className="v-context-item"
+                          disabled={selectedRoute.nodes.length === 0 || batchProbing}
+                          onClick={() => {
+                            setToolsMenuOpen(false)
+                            void probeBatchGroup(selectedRoute)
+                          }}
+                        >
+                          <ShieldCheck size={13} />
+                          批量验证真实出口
+                        </button>
+                        <button
+                          type="button"
+                          className="v-context-item"
+                          disabled={!activeNodeForSelected}
+                          onClick={() => {
+                            setToolsMenuOpen(false)
+                            locateCurrentNode(selectedRoute)
+                          }}
+                        >
+                          <Crosshair size={13} />
+                          定位到当前节点 (L)
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </div>
 
-      {/* Per-Group "⋯" Action Popover */}
-      {groupMenu ? (
-        <div
-          ref={groupMenuRef}
-          role="menu"
-          className="v-popover-menu"
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            left: groupMenuPos.left,
-            top: groupMenuPos.top,
-            transformOrigin: groupMenuPos.origin,
-            width: 214,
-            padding: 6,
-          }}
-        >
-          <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--text-faint)' }}>
-            选路策略
-          </div>
-          {POLICIES.map((p) => {
-            const active = groupMenu.route.policy === p.value
-            return (
-              <button
-                key={p.value}
-                type="button"
-                className="v-context-item"
-                disabled={busyAction === `policy:${groupMenu.route.id}`}
-                onClick={() => {
-                  const r = groupMenu.route
-                  setGroupMenu(null)
-                  void setPolicy(r, p.value)
-                }}
+            {/* Unified In-Place Sub-Tab Bar (Zero Nested Drawer!) + Animated Probe Shimmer */}
+            <div role="tablist" className="v-detail-tabs">
+              {(selectedRoute.action === 'proxy'
+                ? ([
+                    { value: 'nodes' as const, label: `节点 (${selectedRoute.nodes.length})`, icon: <Server size={12.5} /> },
+                    {
+                      value: 'rules' as const,
+                      label: `分流规则 (${selectedRoute.services.length + selectedRoute.ruleCount})`,
+                      icon: <ListChecks size={12.5} />,
+                    },
+                    {
+                      value: 'pool' as const,
+                      label: `节点池筛选 (${selectedRoute.matchedNodes})`,
+                      icon: <Filter size={12.5} />,
+                    },
+                    { value: 'apps' as const, label: '进程与规则集', icon: <Sliders size={12.5} /> },
+                  ])
+                : ([
+                    {
+                      value: 'rules' as const,
+                      label: `分流规则 (${selectedRoute.services.length + selectedRoute.ruleCount})`,
+                      icon: <ListChecks size={12.5} />,
+                    },
+                    { value: 'apps' as const, label: '进程与规则集', icon: <Sliders size={12.5} /> },
+                  ])
+              ).map((item) => {
+                const active = effectiveDetailTab === item.value
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setDetailTab(item.value)}
+                    className={`v-detail-tab ${active ? 'v-detail-tab-active' : ''}`}
+                  >
+                    {item.icon}
+                    <span className="v-text-cap">{item.label}</span>
+                  </button>
+                )
+              })}
+              {anyProbing ? <div className="v-probe-bar" aria-hidden="true" /> : null}
+            </div>
+
+            {/* Active Detail Content */}
+            {effectiveDetailTab === 'nodes' && selectedRoute.action === 'proxy' ? (
+              <div
+                key={`nodes:${selectedRoute.id}`}
+                className="v-pane-fade"
+                style={{ flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' }}
               >
-                <span style={{ flex: 1 }}>{p.label}</span>
-                {active ? <Check size={13} style={{ color: 'var(--ok)' }} /> : null}
-              </button>
-            )
-          })}
+                {/* Compact Filter Toolbar */}
+                <div
+                  style={{
+                    flex: 'none',
+                    padding: '10px 24px',
+                    borderBottom: '1px solid var(--border)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
+                    {regionChips.length > 1 ? (
+                      <>
+                        <button
+                          type="button"
+                          className={`v-region-chip ${effectiveRegion === 'all' ? 'v-region-chip-active' : ''}`}
+                          onClick={() => setRegionFilter('all')}
+                        >
+                          <span className="v-text-cap">全部</span>
+                        </button>
+                        {regionChips.slice(0, 7).map((chip) => (
+                          <button
+                            key={chip.code}
+                            type="button"
+                            className={`v-region-chip ${effectiveRegion === chip.code ? 'v-region-chip-active' : ''}`}
+                            onClick={() => setRegionFilter(effectiveRegion === chip.code ? 'all' : chip.code)}
+                            title={chip.code === 'OTHER' ? '未识别地区' : countryName(chip.code)}
+                          >
+                            {chip.code !== 'OTHER' ? <RegionFlag code={chip.code} size={13} /> : null}
+                            <span className="v-text-cap">{chip.code === 'OTHER' ? '其他' : chip.code}</span>
+                            <span className="tnum v-text-cap" style={{ opacity: 0.65, fontSize: 10.5 }}>
+                              {chip.count}
+                            </span>
+                          </button>
+                        ))}
+                      </>
+                    ) : regionChips.length === 1 ? (
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          height: 28,
+                          fontSize: 12,
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        {regionChips[0]!.code !== 'OTHER' ? <RegionFlag code={regionChips[0]!.code} size={15} /> : null}
+                        <span className="v-text-cap">
+                          {regionChips[0]!.code === 'OTHER' ? '未识别地区' : countryName(regionChips[0]!.code)}
+                        </span>
+                        <span className="tnum v-text-cap" style={{ color: 'var(--text-faint)' }}>
+                          ({regionChips[0]!.count})
+                        </span>
+                      </span>
+                    ) : null}
+                  </div>
 
-          <div style={{ height: 1, background: 'var(--border)', margin: '5px 4px' }} />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                    <button
+                      type="button"
+                      className={`v-region-chip ${sortMode !== 'default' ? 'v-region-chip-active' : ''}`}
+                      onClick={() => {
+                        const idx = SORT_OPTIONS.findIndex((o) => o.value === sortMode)
+                        const next = SORT_OPTIONS[(idx + 1) % SORT_OPTIONS.length]?.value ?? 'default'
+                        setSortMode(next)
+                      }}
+                      title="点击切换排序方式：默认 / 延迟 / 带宽"
+                    >
+                      <ArrowDownUp size={11.5} />
+                      <span className="v-text-cap">{SORT_OPTIONS.find((o) => o.value === sortMode)?.label ?? '默认'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`v-region-chip ${hideFailed ? 'v-region-chip-active' : ''}`}
+                      onClick={() => setHideFailed(!hideFailed)}
+                      title="隐藏测速超时节点"
+                    >
+                      <EyeOff size={11.5} />
+                      <span className="v-text-cap">隐超时</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`v-region-chip ${onlyNonCn ? 'v-region-chip-active' : ''}`}
+                      onClick={() => setOnlyNonCn(!onlyNonCn)}
+                      title="仅显示非中国大陆出口节点"
+                    >
+                      <Globe size={11.5} />
+                      <span className="v-text-cap">非 CN</span>
+                    </button>
+                    <div style={{ width: 185 }}>
+                      <SearchInput
+                        compact
+                        shortcutTarget
+                        value={filter}
+                        onChange={setFilter}
+                        placeholder="筛选节点 / 地区… (/)"
+                      />
+                    </div>
+                  </div>
+                </div>
 
-          <button
-            type="button"
-            className="v-context-item"
-            disabled={busyAction === `lock:${groupMenu.route.id}`}
-            onClick={() => {
-              const r = groupMenu.route
-              setGroupMenu(null)
-              void toggleLock(r)
-            }}
-          >
-            {groupMenu.route.locked ? <Unlock size={13} /> : <Lock size={13} />}
-            <span>{groupMenu.route.locked ? '解除出口锁定' : '锁定出口不回退直连'}</span>
-          </button>
-          <button
-            type="button"
-            className="v-context-item"
-            onClick={() => {
-              const r = groupMenu.route
-              setGroupMenu(null)
-              locateCurrentNode(r)
-            }}
-          >
-            <Crosshair size={13} />
-            <span>定位当前使用节点</span>
-          </button>
-          <button
-            type="button"
-            className="v-context-item"
-            disabled={groupMenu.route.nodes.length === 0 || batchProbing}
-            onClick={() => {
-              const r = groupMenu.route
-              setGroupMenu(null)
-              void probeBatchNodes(r.id, r.nodes.map((n) => n.name), `${r.name} `)
-            }}
-          >
-            <Globe size={13} />
-            <span>核验本组节点出口</span>
-          </button>
-          <button
-            type="button"
-            className="v-context-item"
-            disabled={groupMenu.route.nodes.length === 0 || bwRunning}
-            onClick={() => {
-              const r = groupMenu.route
-              setGroupMenu(null)
-              void probeBandwidthGroup(r)
-            }}
-          >
-            <Gauge size={13} />
-            <span>测试本组下载带宽</span>
-          </button>
+                {bwRunning && bwStatus?.current ? (
+                  <div
+                    className="mono"
+                    style={{
+                      flex: 'none',
+                      margin: '10px 24px 0',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '6px 10px',
+                      borderRadius: 6,
+                      background: 'var(--surface-raised)',
+                      border: '1px solid var(--border)',
+                      fontSize: 11.5,
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <span>
+                      正在测带宽：{cleanNodeDisplayName(bwStatus.current)} ({bwStatus.completed}/{bwStatus.total})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void stopBandwidthProbe()}
+                      style={{
+                        background: 'none',
+                        border: 'none',
+                        color: 'var(--danger)',
+                        cursor: 'pointer',
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                      }}
+                    >
+                      停止
+                    </button>
+                  </div>
+                ) : null}
 
-          <div style={{ height: 1, background: 'var(--border)', margin: '5px 4px' }} />
+                {/* Node Grid */}
+                <div style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '16px 24px 28px' }}>
+                  {selectedRoute.nodes.length === 0 ? (
+                    <EmptyState
+                      icon={<Layers size={18} />}
+                      title="当前策略组没有可用节点"
+                      description="请先在订阅源中添加节点，或检查该策略组的节点池筛选条件。"
+                      action={
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <Button variant="primary" onClick={() => setTab('providers')}>
+                            前往订阅源
+                          </Button>
+                          <Button onClick={() => setDetailTab('pool')}>检查筛选条件</Button>
+                        </div>
+                      }
+                    />
+                  ) : visibleNodes.length === 0 ? (
+                    <EmptyState
+                      icon={<Globe size={18} />}
+                      title="没有匹配的节点"
+                      description="当前搜索词或地区/过滤条件筛掉了所有节点。"
+                      action={
+                        <Button
+                          onClick={() => {
+                            setFilter('')
+                            setRegionFilter('all')
+                            setHideFailed(false)
+                            setOnlyNonCn(false)
+                          }}
+                        >
+                          重置筛选条件
+                        </Button>
+                      }
+                    />
+                  ) : (
+                    <div className="v-node-grid">
+                      {visibleNodes.map((node, idx) => {
+                        const isSelected = activeNodeForSelected
+                          ? node.name === activeNodeForSelected
+                          : node.selected
+                        const exit = resolveEffectiveExit(node, exitProbes)
+                        const probing = isNodeProbing(node)
+                        const bwText = formatBandwidth(node.bandwidthBps ?? 0)
+                        const locateKey = `${selectedRoute.id}:${node.name}`
+                        const isLocated = locatedNode === locateKey
+                        const kbFocused = kbNodeIdx === idx
 
-          <button
-            type="button"
-            className="v-context-item"
-            onClick={() => {
-              const id = groupMenu.route.id
-              setGroupMenu(null)
-              openRouteDrawer(id)
-            }}
-          >
-            <ExternalLink size={13} style={{ color: 'var(--text-muted)' }} />
-            <span>编辑此组规则</span>
-          </button>
-        </div>
-      ) : null}
+                        const metaLeft = node.failed
+                          ? '探测超时'
+                          : node.refused
+                            ? `站点拒绝 (HTTP ${node.httpStatus || 403})`
+                            : exit.verified
+                              ? `${exit.country ?? ''}${exit.colo ? ` · ${exit.colo}` : ''}${exit.ip ? ` · ${exit.ip}` : ''}`
+                              : node.provider || (exit.resolved ? countryName(exit.resolved) : '双击验证真实出口')
 
-      {/* Floating Hover Tooltip */}
-      {hoverInfo && !ctxMenu && !moreOpen && !groupMenu ? (
-        <NodeTooltip
-          anchorRect={hoverInfo.rect}
-          node={hoverInfo.node}
-          exit={resolveEffectiveExit(hoverInfo.node, exitProbes)}
-          probingExit={isNodeProbing(hoverInfo.node)}
-        />
-      ) : null}
+                        return (
+                          <div
+                            key={node.name}
+                            ref={(el) => {
+                              if (el) nodeRefs.current.set(locateKey, el)
+                              else nodeRefs.current.delete(locateKey)
+                            }}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => {
+                              setKbNodeIdx(idx)
+                              void selectNode(selectedRoute, node)
+                            }}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation()
+                              void probeExit(node.name)
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault()
+                                void selectNode(selectedRoute, node)
+                              }
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault()
+                              setCtxMenu({
+                                clientX: e.clientX,
+                                clientY: e.clientY,
+                                routeId: selectedRoute.id,
+                                node,
+                              })
+                            }}
+                            className={[
+                              'v-node-tile',
+                              isSelected ? 'v-node-tile-active' : '',
+                              node.failed && !isSelected ? 'v-node-tile-dim' : '',
+                              isLocated ? 'v-node-located' : '',
+                              kbFocused ? 'v-node-tile-kb' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                                <RegionFlag code={exit.resolved} size={18} />
+                                <span
+                                  title={node.name}
+                                  className="v-text-cap-ellipsis"
+                                  style={{
+                                    fontSize: 13,
+                                    fontWeight: isSelected ? 650 : 550,
+                                    color: 'var(--text)',
+                                  }}
+                                >
+                                  {cleanNodeDisplayName(node.name)}
+                                </span>
+                                {isSelected ? (
+                                  <Check size={13} strokeWidth={2.5} style={{ color: 'var(--ok)', flex: 'none' }} />
+                                ) : null}
+                              </div>
+                              <DelayBadge
+                                delay={node.delay}
+                                failed={node.failed}
+                                refused={node.refused}
+                                httpStatus={node.httpStatus}
+                              />
+                            </div>
 
-      {/* Right-Click Context Menu for Node Cards */}
+                            <div
+                              className="mono"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 6,
+                                minWidth: 0,
+                                fontSize: 11,
+                                lineHeight: 1.2,
+                                color: node.failed || node.refused ? 'var(--danger)' : 'var(--text-faint)',
+                              }}
+                            >
+                              <span className="v-text-cap-ellipsis" style={{ lineHeight: 1.2 }} title={metaLeft}>
+                                {metaLeft}
+                              </span>
+                              {exit.isCN ? (
+                                <span
+                                  className="v-text-cap"
+                                  style={{
+                                    padding: '2px 5px',
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    lineHeight: 1.2,
+                                    fontWeight: 600,
+                                    background: 'var(--danger-soft)',
+                                    color: 'var(--danger)',
+                                    flex: 'none',
+                                  }}
+                                >
+                                  送中
+                                </span>
+                              ) : exit.isSpoofed ? (
+                                <span
+                                  className="v-text-cap"
+                                  title={`名称标称 ${exit.nameGuess}，实测 ${exit.country}`}
+                                  style={{
+                                    padding: '2px 5px',
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    lineHeight: 1.2,
+                                    fontWeight: 600,
+                                    background: 'var(--warn-soft)',
+                                    color: 'var(--warn)',
+                                    flex: 'none',
+                                  }}
+                                >
+                                  偏离
+                                </span>
+                              ) : null}
+                              {bwText ? (
+                                <span
+                                  className="tnum v-text-cap"
+                                  style={{
+                                    padding: '2px 5px',
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    lineHeight: 1.2,
+                                    background: 'var(--surface-raised)',
+                                    border: '1px solid var(--border)',
+                                    color: 'var(--text-muted)',
+                                    flex: 'none',
+                                  }}
+                                >
+                                  {bwText}
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <div
+                              className="v-node-tile-actions"
+                              style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                                <button
+                                  type="button"
+                                  disabled={probing}
+                                  onClick={() => void probeExit(node.name)}
+                                  className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+                                  style={{ width: 22, height: 22 }}
+                                  title="实测真实出口 IP 与机房（也可双击卡片）"
+                                >
+                                  <RefreshCw size={11} className={probing ? 'v-spin' : undefined} />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={bwRunning}
+                                  onClick={() => void probeBandwidthNode(node.name)}
+                                  className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+                                  style={{ width: 22, height: 22 }}
+                                  title="测此节点下行带宽"
+                                >
+                                  <Gauge size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void copyText(node.name, '节点名称')}
+                                  className="v-btn v-btn-ghost v-btn-sm v-btn-icon"
+                                  style={{ width: 22, height: 22 }}
+                                  title="复制节点名称"
+                              >
+                                <Copy size={11} />
+                              </button>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              /* Inline Rules / Node Pool / Apps & RuleSets Editor (Zero Modal Drawer!) */
+              <div
+                key={`editor:${selectedRoute.id}:${effectiveDetailTab}`}
+                className="v-pane-fade"
+                style={{ flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '0 0 24px' }}
+              >
+                <RoutesPage
+                  embedded={{
+                    routeId: selectedRoute.id,
+                    subTab: effectiveDetailTab === 'nodes' ? 'rules' : effectiveDetailTab,
+                  }}
+                />
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Node Context Menu */}
       {ctxMenu ? (
         <div
           ref={ctxMenuRef}
           className="v-context-menu"
-          style={{ left: ctxPos.left, top: ctxPos.top, transformOrigin: ctxPos.origin }}
+          style={{
+            position: 'fixed',
+            left: ctxPos.left,
+            top: ctxPos.top,
+            transformOrigin: ctxPos.origin,
+            minWidth: 184,
+            zIndex: 80,
+          }}
           onClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
             className="v-context-item"
             onClick={() => {
-              const { routeId, node } = ctxMenu
+              const target = ctxMenu
               setCtxMenu(null)
-              void selectNode(routeId, node.name)
+              const r = allRoutes.find((item) => item.id === target.routeId)
+              if (r) void selectNode(r, target.node)
             }}
           >
-            <Check size={13} style={{ color: 'var(--ok)' }} />
-            设为当前固定节点
+            <Check size={13} />
+            设为当前节点
           </button>
           <button
             type="button"
             className="v-context-item"
             onClick={() => {
-              const target = ctxMenu.node
+              const target = ctxMenu
               setCtxMenu(null)
-              void probeExit(target.name)
+              void probeExit(target.node.name)
             }}
           >
-            <Globe size={13} style={{ color: 'var(--accent)' }} />
-            实测 Cloudflare 出口
+            <ShieldCheck size={13} />
+            验证真实出口
           </button>
           <button
             type="button"
             className="v-context-item"
             disabled={bwRunning}
             onClick={() => {
-              const target = ctxMenu.node
+              const target = ctxMenu
               setCtxMenu(null)
-              void probeBandwidthNode(target.name)
+              void probeBandwidthNode(target.node.name)
             }}
           >
-            <Gauge size={13} style={{ color: 'var(--text-muted)' }} />
-            测试下载带宽
+            <Gauge size={13} />
+            测试下行带宽
           </button>
           <button
             type="button"
             className="v-context-item"
             onClick={() => {
-              const target = ctxMenu.node
+              const target = ctxMenu
               setCtxMenu(null)
-              void copyText(target.name, '节点名称')
+              void copyText(target.node.name, '节点名称')
             }}
           >
-            <Copy size={13} style={{ color: 'var(--text-muted)' }} />
+            <Copy size={13} />
             复制节点名称
           </button>
-          {(() => {
-            const exitIp = resolveEffectiveExit(ctxMenu.node, exitProbes).ip
-            if (!exitIp) return null
-            return (
-              <button
-                type="button"
-                className="v-context-item"
-                onClick={() => {
-                  setCtxMenu(null)
-                  void copyText(exitIp, '出口 IP')
-                }}
-              >
-                <Copy size={13} style={{ color: 'var(--text-muted)' }} />
-                复制出口 IP ({exitIp})
-              </button>
-            )
-          })()}
         </div>
       ) : null}
     </div>
