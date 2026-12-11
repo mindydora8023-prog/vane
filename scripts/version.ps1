@@ -1,10 +1,10 @@
-# Single-source version management for Vane (Go Core/CLI/Bridge, Desktop Tauri, Android).
+# Single-source version management for Vane 2.0 (Go Core/Daemon/CLI, Desktop Wails, Android).
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\version.ps1 -Check
-#   powershell -ExecutionPolicy Bypass -File scripts\version.ps1 -Sync
-#   powershell -ExecutionPolicy Bypass -File scripts\version.ps1 -Print
-#   powershell -ExecutionPolicy Bypass -File scripts\version.ps1 -Bump patch
-#   powershell -ExecutionPolicy Bypass -File scripts\version.ps1 -Set 0.3.0 [-VersionCode 6]
+#   pwsh -NoProfile -File scripts/version.ps1 -Check
+#   pwsh -NoProfile -File scripts/version.ps1 -Sync
+#   pwsh -NoProfile -File scripts/version.ps1 -Print
+#   pwsh -NoProfile -File scripts/version.ps1 -Set 2.0.0-alpha.2 [-VersionCode 21]
+#   pwsh -NoProfile -File scripts/version.ps1 -Bump patch
 
 [CmdletBinding()]
 param(
@@ -33,14 +33,14 @@ function Read-VersionManifest {
     $doc = $raw | ConvertFrom-Json
     $ver = [string]$doc.version
     if ($ver -notmatch $semverPattern) {
-        throw "invalid version in version.json: '$ver' (expected SemVer, e.g. 0.2.0)"
+        throw "invalid version in version.json: '$ver' (expected SemVer, e.g. 2.0.0-alpha.1)"
     }
     $code = 0
     if ($null -ne $doc.androidVersionCode) {
         $code = [int]$doc.androidVersionCode
     }
     if ($code -lt 1) {
-        throw "invalid androidVersionCode in version.json: '$($doc.androidVersionCode)' (expected positive integer)"
+        throw "invalid androidVersionCode in version.json: '$($doc.androidVersionCode)' (expected integer >= 1)"
     }
     return [pscustomobject]@{
         version            = $ver
@@ -65,69 +65,103 @@ function Write-VersionManifest([string]$Version, [int]$AndroidCode) {
     [System.IO.File]::WriteAllText($versionPath, $json, $utf8NoBom)
 }
 
-function Update-RegexMatch([string]$RelPath, [string]$Pattern, [string]$Replacement, [bool]$Apply) {
+function Sync-OptionalTarget {
+    param(
+        [string]$RelPath,
+        [string]$Label,
+        [string]$Pattern,
+        [string]$Replacement,
+        [bool]$Apply,
+        [bool]$OptionalPattern = $false
+    )
     $fullPath = Join-Path $repoRoot $RelPath
     if (-not (Test-Path -LiteralPath $fullPath)) {
-        throw "version target file not found: $RelPath"
+        return [pscustomobject]@{ Present = $false; Changed = $false; Label = $Label }
     }
     $raw = [System.IO.File]::ReadAllText($fullPath, $utf8NoBom)
     $rx = [regex]$Pattern
     $m = $rx.Match($raw)
     if (-not $m.Success) {
-        throw "version pattern did not match in $RelPath"
+        if ($OptionalPattern) {
+            return [pscustomobject]@{ Present = $false; Changed = $false; Label = $Label }
+        }
+        throw "version pattern did not match in $RelPath ($Label)"
     }
     $updated = $rx.Replace($raw, $Replacement, 1)
     $changed = ($updated -ne $raw)
     if ($Apply -and $changed) {
         [System.IO.File]::WriteAllText($fullPath, $updated, $utf8NoBom)
     }
-    return $changed
+    return [pscustomobject]@{ Present = $true; Changed = $changed; Label = $Label }
 }
 
-function Run-TargetSync([string]$Version, [int]$AndroidCode, [bool]$Apply) {
+function Invoke-TargetSync([string]$Version, [int]$AndroidCode, [bool]$Apply) {
+    $specs = @(
+        @{
+            RelPath         = 'core\buildinfo\buildinfo.go'
+            Label           = 'core/buildinfo/buildinfo.go (Version)'
+            Pattern         = '(?m)^(\s*var\s+Version\s*=\s*")([^"]+)(")'
+            Replacement     = "`${1}$Version`${3}"
+            OptionalPattern = $false
+        },
+        @{
+            RelPath         = 'desktop\wails.json'
+            Label           = 'desktop/wails.json (productVersion)'
+            Pattern         = '(?m)^(\s*"productVersion"\s*:\s*")([^"]+)(")'
+            Replacement     = "`${1}$Version`${3}"
+            OptionalPattern = $true
+        },
+        @{
+            RelPath         = 'desktop\frontend\package.json'
+            Label           = 'desktop/frontend/package.json (version)'
+            Pattern         = '(?m)^(\s*"version"\s*:\s*")([^"]+)(")'
+            Replacement     = "`${1}$Version`${3}"
+            OptionalPattern = $false
+        },
+        @{
+            RelPath         = 'desktop\package.json'
+            Label           = 'desktop/package.json (version)'
+            Pattern         = '(?m)^(\s*"version"\s*:\s*")([^"]+)(")'
+            Replacement     = "`${1}$Version`${3}"
+            OptionalPattern = $false
+        },
+        @{
+            RelPath         = 'android\app\build.gradle.kts'
+            Label           = 'android/app/build.gradle.kts (versionCode)'
+            Pattern         = '(?m)^(\s*versionCode\s*=\s*)(\d+)'
+            Replacement     = "`${1}$AndroidCode"
+            OptionalPattern = $false
+        },
+        @{
+            RelPath         = 'android\app\build.gradle.kts'
+            Label           = 'android/app/build.gradle.kts (versionName)'
+            Pattern         = '(?m)^(\s*versionName\s*=\s*")([^"]+)(")'
+            Replacement     = "`${1}$Version`${3}"
+            OptionalPattern = $false
+        }
+    )
+
+    $checked = 0
     $drifts = @()
-
-    # 1. desktop/package.json
-    if (Update-RegexMatch -RelPath 'desktop\package.json' `
-            -Pattern '(?m)^(\s*"version"\s*:\s*")([^"]+)(")' `
-            -Replacement "`${1}$Version`${3}" -Apply $Apply) {
-        $drifts += 'desktop/package.json (version)'
+    foreach ($s in $specs) {
+        $res = Sync-OptionalTarget `
+            -RelPath $s.RelPath `
+            -Label $s.Label `
+            -Pattern $s.Pattern `
+            -Replacement $s.Replacement `
+            -Apply $Apply `
+            -OptionalPattern $s.OptionalPattern
+        if ($res.Present) {
+            $checked++
+            if ($res.Changed) {
+                $drifts += $res.Label
+            }
+        }
     }
-
-    # 2. desktop/src-tauri/tauri.conf.json
-    if (Update-RegexMatch -RelPath 'desktop\src-tauri\tauri.conf.json' `
-            -Pattern '(?m)^(\s*"version"\s*:\s*")([^"]+)(")' `
-            -Replacement "`${1}$Version`${3}" -Apply $Apply) {
-        $drifts += 'desktop/src-tauri/tauri.conf.json (version)'
+    return [pscustomobject]@{
+        CheckedCount = $checked
+        Drifts       = $drifts
     }
-
-    # 3. desktop/src-tauri/Cargo.toml ([package] version)
-    if (Update-RegexMatch -RelPath 'desktop\src-tauri\Cargo.toml' `
-            -Pattern '(?ms)(\[package\]\r?\n.*?^version\s*=\s*")([^"]+)(")' `
-            -Replacement "`${1}$Version`${3}" -Apply $Apply) {
-        $drifts += 'desktop/src-tauri/Cargo.toml (version)'
-    }
-
-    # 4. desktop/src-tauri/Cargo.lock (only the vane crate entry)
-    if (Update-RegexMatch -RelPath 'desktop\src-tauri\Cargo.lock' `
-            -Pattern '(?ms)(\[\[package\]\]\r?\nname\s*=\s*"vane"\r?\nversion\s*=\s*")([^"]+)(")' `
-            -Replacement "`${1}$Version`${3}" -Apply $Apply) {
-        $drifts += 'desktop/src-tauri/Cargo.lock (vane package version)'
-    }
-
-    # 5. android/app/build.gradle.kts (versionCode + versionName)
-    if (Update-RegexMatch -RelPath 'android\app\build.gradle.kts' `
-            -Pattern '(?m)^(\s*versionCode\s*=\s*)(\d+)' `
-            -Replacement "`${1}$AndroidCode" -Apply $Apply) {
-        $drifts += 'android/app/build.gradle.kts (versionCode)'
-    }
-    if (Update-RegexMatch -RelPath 'android\app\build.gradle.kts' `
-            -Pattern '(?m)^(\s*versionName\s*=\s*")([^"]+)(")' `
-            -Replacement "`${1}$Version`${3}" -Apply $Apply) {
-        $drifts += 'android/app/build.gradle.kts (versionName)'
-    }
-
-    return $drifts
 }
 
 $manifest = Read-VersionManifest
@@ -172,28 +206,28 @@ elseif ($VersionCode -gt 0) {
 }
 
 if ($Sync) {
-    $changed = Run-TargetSync -Version $manifest.version -AndroidCode $manifest.androidVersionCode -Apply $true
-    if ($changed.Count -eq 0) {
-        Write-Host ("version {0} (androidVersionCode={1}): already in sync" -f $manifest.version, $manifest.androidVersionCode) -ForegroundColor Green
+    $res = Invoke-TargetSync -Version $manifest.version -AndroidCode $manifest.androidVersionCode -Apply $true
+    if ($res.Drifts.Count -eq 0) {
+        Write-Host ("ok: version {0} (androidVersionCode={1}) already in sync ({2} active targets)" -f $manifest.version, $manifest.androidVersionCode, $res.CheckedCount) -ForegroundColor Green
     }
     else {
-        Write-Host ("synced version {0} (androidVersionCode={1}) -> updated: {2}" -f $manifest.version, $manifest.androidVersionCode, ($changed -join ', ')) -ForegroundColor Green
+        Write-Host ("synced version {0} (androidVersionCode={1}) -> updated: {2}" -f $manifest.version, $manifest.androidVersionCode, ($res.Drifts -join ', ')) -ForegroundColor Green
     }
     if ($Print) { Write-Output $manifest.version }
     exit 0
 }
 
 # Default action: -Check
-$drifts = Run-TargetSync -Version $manifest.version -AndroidCode $manifest.androidVersionCode -Apply $false
-if ($drifts.Count -gt 0) {
+$res = Invoke-TargetSync -Version $manifest.version -AndroidCode $manifest.androidVersionCode -Apply $false
+if ($res.Drifts.Count -gt 0) {
     Write-Host ("FAIL: version drift against version.json ({0}, androidVersionCode={1}):" -f $manifest.version, $manifest.androidVersionCode) -ForegroundColor Red
-    foreach ($d in $drifts) {
+    foreach ($d in $res.Drifts) {
         Write-Host "  - $d" -ForegroundColor Red
     }
-    Write-Host 'Run: powershell -ExecutionPolicy Bypass -File scripts\version.ps1 -Sync' -ForegroundColor Yellow
+    Write-Host 'Run: pwsh -NoProfile -File scripts/version.ps1 -Sync' -ForegroundColor Yellow
     exit 1
 }
 
-Write-Host ("ok: version {0} (androidVersionCode={1}) synced across all manifests" -f $manifest.version, $manifest.androidVersionCode) -ForegroundColor Green
+Write-Host ("ok: version {0} (androidVersionCode={1}) verified across {2} active target(s)" -f $manifest.version, $manifest.androidVersionCode, $res.CheckedCount) -ForegroundColor Green
 if ($Print) { Write-Output $manifest.version }
 exit 0

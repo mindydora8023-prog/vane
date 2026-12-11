@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">Vane</string>
-    <string name="vpn_channel_name">VPN 运行状态</string>
-    <string name="vpn_channel_description">Vane 接管设备流量时显示的常驻状态通知。</string>
-    <string name="vpn_notification_title">Vane 正在运行</string>
-    <string name="vpn_notification_text">设备流量正通过本地安全隧道转发。</string>
-    <string name="vpn_notification_stop">断开</string>
-</resources>

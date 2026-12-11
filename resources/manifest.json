@@ -1,180 +1,107 @@
 {
-    "mihomoVersion":  "v1.19.33",
-    "generatedAt":  "2026-12-07T07:23:30Z",
-    "files":  [
-                  {
-                      "name":  "geoip.metadb",
-                      "kind":  "geoip",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/1c24a5c3e5fe263cf34cb6c0b57fa1fdd69d47e6/geoip.metadb",
-                      "size":  8529730,
-                      "sha256":  "a8b03070b656169be7d6441205c14baf6ebce39779565f64a79057aba97e9649"
-                  },
-                  {
-                      "name":  "geoip-cn.mrs",
-                      "kind":  "geoip",
-                      "rule":  "cn",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geoip/cn.mrs",
-                      "size":  24653,
-                      "sha256":  "dc397cd816482fc2e294f8e882dcb7865518adab537f16ffd3a3057ce7ef3604"
-                  },
-                  {
-                      "name":  "geoip-private.mrs",
-                      "kind":  "geoip",
-                      "rule":  "private",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geoip/private.mrs",
-                      "size":  236,
-                      "sha256":  "65027bee3076ec49024935c0eb9e4b85a447687db384d4b8d2763b6c2566ec1f"
-                  },
-                  {
-                      "name":  "geoip-telegram.mrs",
-                      "kind":  "geoip",
-                      "rule":  "telegram",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geoip/telegram.mrs",
-                      "size":  145,
-                      "sha256":  "d121af95b9aeca3d8c29b2112d5e6685b2a6716383df8ae31b5fbb3408c527b3"
-                  },
-                  {
-                      "name":  "geosite-anthropic.mrs",
-                      "kind":  "geosite",
-                      "rule":  "anthropic",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/anthropic.mrs",
-                      "size":  356,
-                      "sha256":  "fd237979b2ee3132ce2003fdca9331e2abcdbfed52d1e6bbebfe06432182ffc6"
-                  },
-                  {
-                      "name":  "geosite-apple.mrs",
-                      "kind":  "geosite",
-                      "rule":  "apple",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/apple.mrs",
-                      "size":  16519,
-                      "sha256":  "bd54ab13897ee21d8f980bfa388a1c0d7a01043fda8340756b3e90607b872e4c"
-                  },
-                  {
-                      "name":  "geosite-category-ads-all.mrs",
-                      "kind":  "geosite",
-                      "rule":  "category-ads-all",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/category-ads-all.mrs",
-                      "size":  8258,
-                      "sha256":  "97445d3f4e09b1b11f6d4edf05e6ec98bc9b3664bcad094a1e69f4a40303a9c6"
-                  },
-                  {
-                      "name":  "geosite-category-ai-!cn.mrs",
-                      "kind":  "geosite",
-                      "rule":  "category-ai-!cn",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/category-ai-!cn.mrs",
-                      "size":  2408,
-                      "sha256":  "2e0efd812916c5d64dd9df3d3d6b73498d8300bb2189fec48f7f147eb88fc93f"
-                  },
-                  {
-                      "name":  "geosite-cn.mrs",
-                      "kind":  "geosite",
-                      "rule":  "cn",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/cn.mrs",
-                      "size":  532882,
-                      "sha256":  "0b8c7c4d9773471991dd65737fdb16f3bf1baf2512c8b764d4c235318f01b7c6"
-                  },
-                  {
-                      "name":  "geosite-disney.mrs",
-                      "kind":  "geosite",
-                      "rule":  "disney",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/disney.mrs",
-                      "size":  2508,
-                      "sha256":  "6c6da49c66ab6f8d0c84a969828315199e258cf5316b91aeb8c6bd9259898577"
-                  },
-                  {
-                      "name":  "geosite-github.mrs",
-                      "kind":  "geosite",
-                      "rule":  "github",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/github.mrs",
-                      "size":  890,
-                      "sha256":  "a15bd2cdd84db2ebcdca1ae3041265f90172445ebd6c07a6eb3118e5929e5fac"
-                  },
-                  {
-                      "name":  "geosite-google.mrs",
-                      "kind":  "geosite",
-                      "rule":  "google",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/google.mrs",
-                      "size":  8984,
-                      "sha256":  "17f6b7046ff13ddf0ef3174deba102b1a1decc50c0d4fa1ef306da11d9756848"
-                  },
-                  {
-                      "name":  "geosite-google-gemini.mrs",
-                      "kind":  "geosite",
-                      "rule":  "google-gemini",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/google-gemini.mrs",
-                      "size":  625,
-                      "sha256":  "99cdec803047d200ee14ad2ad7cc3d0389d265d710557ecf19c95cfbc8c14b2e"
-                  },
-                  {
-                      "name":  "geosite-microsoft.mrs",
-                      "kind":  "geosite",
-                      "rule":  "microsoft",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/microsoft.mrs",
-                      "size":  8131,
-                      "sha256":  "06cff380c68739a6702a2e8f63cc97821291a3817fc8a1f580dedd7dbd884ab5"
-                  },
-                  {
-                      "name":  "geosite-netflix.mrs",
-                      "kind":  "geosite",
-                      "rule":  "netflix",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/netflix.mrs",
-                      "size":  295,
-                      "sha256":  "daecea060b67af1c82fe9624e7a164f59d16be6ee4d61257526e0be0e9a5b57c"
-                  },
-                  {
-                      "name":  "geosite-openai.mrs",
-                      "kind":  "geosite",
-                      "rule":  "openai",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/openai.mrs",
-                      "size":  439,
-                      "sha256":  "842a11bfebd1078258407617ac14380529e1f3873e0e01a87d9dc64300a4ba63"
-                  },
-                  {
-                      "name":  "geosite-private.mrs",
-                      "kind":  "geosite",
-                      "rule":  "private",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/private.mrs",
-                      "size":  781,
-                      "sha256":  "df452ab1bfb572f366f00001fa4525f16f137dc670aed2c60af0100dc397d3ec"
-                  },
-                  {
-                      "name":  "geosite-spotify.mrs",
-                      "kind":  "geosite",
-                      "rule":  "spotify",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/spotify.mrs",
-                      "size":  429,
-                      "sha256":  "a13485a346bf4add7f8d3859453b11c9a03f34e1bf047c991f13dbe57c2a7e3f"
-                  },
-                  {
-                      "name":  "geosite-steam.mrs",
-                      "kind":  "geosite",
-                      "rule":  "steam",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/steam.mrs",
-                      "size":  889,
-                      "sha256":  "edfe30eb85f9e6b2b480b0a251bf4f72ace6a1b0d63aff584cb8f69698c7ee48"
-                  },
-                  {
-                      "name":  "geosite-telegram.mrs",
-                      "kind":  "geosite",
-                      "rule":  "telegram",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/telegram.mrs",
-                      "size":  274,
-                      "sha256":  "ffa4d1d3e8649965e529c1c570d8add75a0d6f70aa8503ece8add841ce48c0e7"
-                  },
-                  {
-                      "name":  "geosite-youtube.mrs",
-                      "kind":  "geosite",
-                      "rule":  "youtube",
-                      "source":  "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/153578760b18c9f01ad2e60ec98c59534c88c98e/geo/geosite/youtube.mrs",
-                      "size":  1366,
-                      "sha256":  "e212b2ce9f39b30f4e2ab57da9ed0937673606bc56bb46e5d55ad7dd9af00aef"
-                  },
-                  {
-                      "name":  "mihomo.exe",
-                      "kind":  "engine",
-                      "source":  "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-windows-amd64-v1.19.33.zip",
-                      "size":  61247488,
-                      "sha256":  "1cde41cfffd3de0aedad63c0a8515e1ce5eea507e8133aed0f637d316c93800a"
-                  }
-              ]
+  "repository": "MetaCubeX/meta-rules-dat",
+  "branch": "sing",
+  "commit": "c23902cd520da6af2ae0a4edb8e9ae19e1058a21",
+  "files": [
+    {
+      "path": "resources/rules/geosite-category-ads-all.srs",
+      "size": 7482,
+      "sha256": "5de35fe3eec8d722836c85b4d0b80e712a21394b62cbdd366e166e64106c92f1"
+    },
+    {
+      "path": "resources/rules/geosite-openai.srs",
+      "size": 505,
+      "sha256": "e8dd5d7123dfd39b9b54d35f2ed52d6a03538bbb0db89d6e9bfec1e2df66a36c"
+    },
+    {
+      "path": "resources/rules/geosite-anthropic.srs",
+      "size": 324,
+      "sha256": "75692a78a8ce5a1b0c0058b70e7c115b2a8539a4b145a964db692f2197c86881"
+    },
+    {
+      "path": "resources/rules/geosite-google-gemini.srs",
+      "size": 570,
+      "sha256": "d7d58a395703803cdc0a9b459f185db9abef3116036b887af1003608c22f3a06"
+    },
+    {
+      "path": "resources/rules/geosite-category-ai-!cn.srs",
+      "size": 2277,
+      "sha256": "badb3957c79d4d635ed25c9a6a4ac5d566bb1ac5a4896a2ab40fc502d618c3da"
+    },
+    {
+      "path": "resources/rules/geosite-netflix.srs",
+      "size": 344,
+      "sha256": "e0691de1344e2715ffc323412b820b7d877fd493cec929fb18cf1256cf9479b7"
+    },
+    {
+      "path": "resources/rules/geosite-youtube.srs",
+      "size": 1144,
+      "sha256": "ae9a576c046627c01bc1488f526775dfe919f1152c3ce6f75b678fce92498b3f"
+    },
+    {
+      "path": "resources/rules/geosite-disney.srs",
+      "size": 2269,
+      "sha256": "8a3c9a6b8b3c82d593e42bf42d8ca78a8d8ab4e9d9029f354103bf0ebbf8ff12"
+    },
+    {
+      "path": "resources/rules/geosite-spotify.srs",
+      "size": 401,
+      "sha256": "586ead22ab0325cc85cb8ac0397734945891c787b23614365e331f64083e0fdd"
+    },
+    {
+      "path": "resources/rules/geosite-github.srs",
+      "size": 812,
+      "sha256": "d63d6c10f29bc6f5003079397d334a11ee5913c58180c461faa243021a741e6b"
+    },
+    {
+      "path": "resources/rules/geosite-google.srs",
+      "size": 8021,
+      "sha256": "ab93f066570c04d23b1449d08e7f9260d02e61fb746c2e842093402746d80351"
+    },
+    {
+      "path": "resources/rules/geosite-telegram.srs",
+      "size": 248,
+      "sha256": "30cd392b1d79b0569af077874b36c6892bf13a94dce0d8e4410c3b1976d62ea2"
+    },
+    {
+      "path": "resources/rules/geosite-steam.srs",
+      "size": 818,
+      "sha256": "8a19fa63f5c4cb3d3d716fd04ab8dfa1dffcefadd95b52c68c7f64d2d61feefc"
+    },
+    {
+      "path": "resources/rules/geosite-apple.srs",
+      "size": 14681,
+      "sha256": "d781d1acab886e814d37dca9b30452670a0c7e6beec97f981f9ab1e83484d644"
+    },
+    {
+      "path": "resources/rules/geosite-microsoft.srs",
+      "size": 7079,
+      "sha256": "e2446f6a3c58ec05f541e6f0c739d020601e336d740f523258b299c5e95be393"
+    },
+    {
+      "path": "resources/rules/geosite-cn.srs",
+      "size": 440027,
+      "sha256": "0e8a3bf62266fedd8b4dd7c11bb0bfb16ae34e86728b747179411e0dfbdcf1cb"
+    },
+    {
+      "path": "resources/rules/geosite-private.srs",
+      "size": 717,
+      "sha256": "112364970a8b0901c4cf2dcf839accc661b5b443d2d75c2d2a8e955d68ca3995"
+    },
+    {
+      "path": "resources/rules/geoip-cn.srs",
+      "size": 20107,
+      "sha256": "0b86ac30b8d9aa625665317b6e04b3e634f0cd00a90c9ce2faa07d06877ec580"
+    },
+    {
+      "path": "resources/rules/geoip-private.srs",
+      "size": 225,
+      "sha256": "1d58c04f581fcdd678549e6ed1ae21519637cc31818d11a0de1eb7a4eaf0444e"
+    },
+    {
+      "path": "resources/rules/geoip-telegram.srs",
+      "size": 127,
+      "sha256": "c5ae208004b0752baee307348ef820b9fe9e8aa3a14556f54af68791b6d4030b"
+    }
+  ]
 }

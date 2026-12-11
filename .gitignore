@@ -1,52 +1,42 @@
-# Build outputs and downloaded assets
-resources/bin/*.exe
-resources/rules/*.mrs
-resources/rules/*.txt
-resources/geo/*.metadb
-resources/geo/*.dat
+# Downloaded binary rule-sets (.srs); resources/manifest.json stays tracked.
+resources/rules/*.srs
+!resources/manifest.json
 
-# The portable release folder build-win.ps1 -Release assembles.
+# Release & Go build outputs
 /dist/
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
 
-# Node / Tauri
-desktop/node_modules/
-desktop/dist/
-desktop/src-tauri/target/
-desktop/src-tauri/gen/
-desktop/src-tauri/bin/
+# Desktop frontend / Wails artifacts
+desktop/frontend/node_modules/
+desktop/frontend/dist/
+desktop/build/bin/
 
-# Android
+# Android / gomobile artifacts
 android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
 android/app/libs/*.aar
 android/app/libs/*.jar
+android/app/src/main/assets/vane/
 
-# Signing material never enters this repository. The personal keystore lives outside
-# the checkout (.\local-secrets) and reaches CI only as a GitHub Secret, because a
-# committed key cannot be rotated away from the artifacts it already signed.
+# Signing material (stored outside repo at .\local-secrets)
 *.jks
 *.keystore
 *.p12
 *.pfx
 keystore.properties
 
-# The native bridge comes from `go build -buildmode=c-shared`, and the rule data from
-# scripts/fetch-android-assets.sh. Both are build outputs: committing them would put a
-# 20-megabyte .so and 9 megabytes of rule data in the history, and a stale copy would
-# silently be packaged instead of a fresh one.
-android/app/src/main/jniLibs/
-android/app/src/main/assets/vane/
-
-# Go
-*.exe
-!resources/bin/
-*.test
-
 # Runtime scratch
 .tmp/
-runtime.json
 *.log
 *.bak
 *.old
+cache.db

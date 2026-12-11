@@ -1,54 +1,55 @@
-# Vane
+# Vane 2.0
 
-A private, cross-platform mihomo (Clash Meta) client tailored for two devices:
+Single-core, dual-device (`Windows 11 2560×1600 @ 150%` + `Xiaomi 18 Fold arm64-v8a`) proxy workstation built around an **embedded `sing-box` engine** and a comment-preserving **`vane.yaml`** multi-source node pool.
 
-- **Windows Desktop** (`desktop/`): Tauri v2 (Rust) + React 19 + TypeScript + Tailwind CSS v4, with main window, tray popover, and optional elevated Windows Service (`cmd/vane-service`) for TUN mode.
-- **Android** (`android/`): Kotlin + Jetpack Compose (`arm64-v8a`), `:vpn` process running an embedded mihomo core (`cmd/android-bridge`, 16 KB ELF page aligned) with 3-posture adaptive layout for Xiaomi 18 Fold.
+> Legacy `v0.6.0` (Tauri + external `mihomo` + JNI `c-shared`) is archived intact under tag `v0.6.0` and branch `v1-archive`.
 
-All business logic lives in a shared Go core (`core/`) that is strictly decoupled from `metacubex/mihomo`.
+## Pinned Core & Asset Baseline
 
-## Architecture Overview
+| Component | Pinned Version / Revision | Notes |
+| :--- | :--- | :--- |
+| Go Toolchain | `go1.27.3` (`E:\tools\go\bin`) | Single root module `github.com/vane-proxy/vane` |
+| Embedded Engine | `github.com/sagernet/sing-box v1.12.25` | Native `v1.12+` Rule Actions (`route`/`reject`/`hijack-dns`/`sniff`/`resolve`) & DNS Transports (`golang.org/x/net` locked at `v0.43.0` for `v2rayhttp` linkname compatibility) |
+| Windows Build `-tags` | `with_gvisor,with_quic,with_utls,with_wireguard` | Excludes `with_tailscale` (`tsnet` is never linked into `vaned.exe`; Windows coexists with native Tailscale via `route_exclude_address`) |
+| Android Build `-tags` | `with_gvisor,with_quic,with_utls,with_wireguard,with_tailscale` | Enables embedded `tsnet` endpoint for single-`VpnService` proxy + Tailnet on Android (`arm64-v8a`, 16 KB page aligned) |
+| Binary Rule-Sets (`.srs`) | `MetaCubeX/meta-rules-dat@c23902cd520da6af2ae0a4edb8e9ae19e1058a21` | 20 `.srs` files (`17 geosite + 3 geoip`) verified by SHA-256 against `resources/manifest.json` |
 
-| Directory | Role |
-| --- | --- |
-| `core/` | Shared Go core (no mihomo dependency): local HTTP/WS API, routing compiler, providers, speed/exit/bandwidth probes, DevNet, WebDAV E2E encrypted sync, MCP server, Tailnet, monitor/history. |
-| `cmd/vane` | CLI client (`status`, `dns`, `mcp`, etc.) talking to the local API via `runtime.json`. |
-| `cmd/vane-core` | Standalone Windows core daemon supervising `mihomo.exe` (or `vane-service`). |
-| `cmd/vane-service` | Elevated Windows Service owning TUN mode. |
-| `cmd/android-bridge` | Separate Go module embedding `mihomo` (`-tags "with_gvisor,cmfa"`) as `libvane_bridge.so` via JNI. |
-| `desktop/` | Windows Tauri v2 shell (`src-tauri/`) + React UI (`src/`). |
-| `android/` | Android Kotlin/Compose client + `VaneVpnService`. |
-| `resources/` | Offline `.mrs` rulesets, `geoip.metadb`, pinned engine binary, and SHA-256 `manifest.json`. |
-| `scripts/` | Toolchain setup (`env.ps1`), version sync (`version.ps1`), build/install/smoke scripts. |
-| `docs/` | Architecture plan (`docs/PLAN.md`) and design notes (`docs/phase5c-tailnet.md`). |
+## Production vs `--dev` Isolation
 
-## Core Invariants
+`--dev` runs safely alongside an active `v0.6.0` host installation without touching `17890` or Windows system proxy settings:
 
-1. **`core/` and `cmd/` never import `metacubex/mihomo`** — enforced by `core/engine/driver_test.go` and CI gates.
-2. **Ephemeral API/controller ports (`127.0.0.1:0`)** published atomically via `runtime.json`, with a fixed default mixed proxy port (`17890`).
-3. **Binary rule assets only** (`.mrs` + `geoip.metadb`), checksummed in `resources/manifest.json`.
-4. **Contract-verified API** — Go structs in `core/api` are verified against both `desktop/src/api/types.ts` and `android/.../VaneModels.kt`.
-5. **Single version source** — `version.json` drives all manifests via `scripts/version.ps1`.
+| Parameter | Production Default | `--dev` Isolated Default |
+| :--- | :--- | :--- |
+| Mixed Port | `17890` | `17891` |
+| Named Pipe | `\\.\pipe\vane` | `\\.\pipe\vane-dev` |
+| Data Directory | `%LOCALAPPDATA%\Vane` | `%LOCALAPPDATA%\VaneDev` |
+| Windows Service | `VaneServiceV2` | `VaneServiceDev` |
+| System Proxy Mutation | Allowed (`NoSystemProxy = false`) | Disabled (`NoSystemProxy = true`) |
+| Android Application ID | `dev.vane.android` | `dev.vane.android.dev` |
 
-## Local Development & Verification
+## Repository Layout
+
+- `core/` — Pure Go shared core (`buildinfo`, `engine`, and upcoming config/compiler/provider/sysproxy/sync packages)
+- `cmd/vaned/` — Windows service & Named Pipe daemon entrypoint
+- `cmd/vane/` — CLI & redacted MCP server entrypoint
+- `cmd/androidbind/` — `gomobile bind` primitive boundary package for Android `:vpn`
+- `resources/` — Tracked `manifest.json` + local downloaded `resources/rules/*.srs`
+- `scripts/` — Toolchain loader (`env.ps1`), single-source version sync (`version.ps1`), and immutable `.srs` asset fetcher (`fetch-assets.ps1`)
+
+## Local Commands (PowerShell)
 
 ```powershell
-# Load Go, Rust, GCC, JDK, Android SDK, and Gradle onto PATH
 . .\scripts\env.ps1
 
-# Verify version consistency across all manifests
+# Verify version manifest and .srs SHA-256 manifest
 pwsh -NoProfile -File scripts/version.ps1 -Check
+pwsh -NoProfile -File scripts/fetch-assets.ps1 -Check
 
-# Go core & CLI tests
-Push-Location core; go vet ./...; go test -count=1 ./...; Pop-Location
-Push-Location cmd;  go vet ./...; go test -count=1 ./...; Pop-Location
+# Windows vet & unit tests (no with_tailscale)
+go vet -tags "with_gvisor,with_quic,with_utls,with_wireguard" ./...
+go test -tags "with_gvisor,with_quic,with_utls,with_wireguard" -count=1 ./...
 
-# Desktop Rust shell + React frontend checks
-Push-Location desktop\src-tauri; cargo test --lib; Pop-Location
-Push-Location desktop; pnpm typecheck; pnpm lint; pnpm test; pnpm build; Pop-Location
-
-# Android JVM unit tests
-Push-Location android; gradle :app:testDebugUnitTest; Pop-Location
+# Android arm64 compile check (includes with_tailscale)
+$env:GOOS = 'android'; $env:GOARCH = 'arm64'; $env:CGO_ENABLED = '0'
+go build -tags "with_gvisor,with_quic,with_utls,with_wireguard,with_tailscale" ./cmd/androidbind
 ```
-
-See [docs/PLAN.md](docs/PLAN.md) for the full architectural specification and [CHANGELOG.md](CHANGELOG.md) for release history.
