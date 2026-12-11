@@ -666,11 +666,74 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setMode(mode: String) = mutate("切换模式") { it.setMode(mode) }
+    fun setMode(mode: String) {
+        val prevMode = _state.value.snapshot.mode
+        if (prevMode == mode) return
+        _state.update { s -> s.copy(snapshot = s.snapshot.copy(mode = mode)) }
+        mutate(
+            label = "切换模式",
+            showToast = false,
+            onError = { _state.update { s -> s.copy(snapshot = s.snapshot.copy(mode = prevMode)) } },
+        ) { it.setMode(mode) }
+    }
 
-    fun selectNode(groupId: String, node: String) = mutate("选择节点") { it.selectNode(groupId, node) }
+    fun selectNode(groupId: String, node: String) {
+        val prevSnapshot = _state.value.snapshot
+        val prevTick = _tick.value
+        val targetRoute = prevSnapshot.routes.firstOrNull { it.id == groupId }
+        val pickedNode = targetRoute?.nodes?.firstOrNull { it.name == node }
+        if (targetRoute != null) {
+            val nextDelay = pickedNode?.delay ?: targetRoute.currentDelay
+            _state.update { s ->
+                s.copy(
+                    snapshot = s.snapshot.copy(
+                        routes = s.snapshot.routes.map { r ->
+                            if (r.id != groupId) r
+                            else r.copy(
+                                currentNode = node,
+                                currentDelay = nextDelay,
+                                nodes = r.nodes.map { n -> n.copy(selected = n.name == node) },
+                            )
+                        },
+                    ),
+                )
+            }
+            _tick.update { t ->
+                val cur = t.routeNodes[groupId]
+                t.copy(
+                    routeNodes = t.routeNodes + (groupId to dev.vane.data.TickRoute(
+                        node = node,
+                        delay = nextDelay,
+                        failedNodes = cur?.failedNodes ?: targetRoute.failedNodes,
+                    )),
+                )
+            }
+        }
+        mutate(
+            label = "选择节点",
+            showToast = false,
+            onError = {
+                _state.update { s -> s.copy(snapshot = prevSnapshot) }
+                _tick.value = prevTick
+            },
+        ) { it.selectNode(groupId, node) }
+    }
 
-    fun setPolicy(groupId: String, policy: String) = mutate("切换策略") { it.setPolicy(groupId, policy) }
+    fun setPolicy(groupId: String, policy: String) {
+        val prevRoutes = _state.value.snapshot.routes
+        _state.update { s ->
+            s.copy(
+                snapshot = s.snapshot.copy(
+                    routes = s.snapshot.routes.map { r -> if (r.id == groupId) r.copy(policy = policy) else r },
+                ),
+            )
+        }
+        mutate(
+            label = "切换策略",
+            showToast = false,
+            onError = { _state.update { s -> s.copy(snapshot = s.snapshot.copy(routes = prevRoutes)) } },
+        ) { it.setPolicy(groupId, policy) }
+    }
 
     fun setLock(groupId: String, locked: Boolean) {
         val api = client ?: run {
@@ -1344,6 +1407,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
         successMessage: String? = null,
         successActionLabel: String? = null,
         successAction: (() -> Unit)? = null,
+        onError: (() -> Unit)? = null,
         block: (VaneApiClient) -> Unit,
     ) {
         val api = client ?: run {
@@ -1367,6 +1431,7 @@ class VaneViewModel(app: Application) : AndroidViewModel(app) {
                     showToast -> toast("$label 完成")
                 }
             } catch (error: Throwable) {
+                onError?.invoke()
                 _state.update { it.copy(busy = null) }
                 if (!recoverFromUnauthorized(error)) {
                     toast(error.message ?: "$label 失败", error = true)

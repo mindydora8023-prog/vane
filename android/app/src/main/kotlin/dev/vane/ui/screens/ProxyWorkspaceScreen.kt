@@ -487,6 +487,13 @@ fun ProxyWorkspaceScreen(
                         }
                     }
                 }
+
+                item(key = "landscape_telemetry_left") {
+                    LandscapeTelemetryCard(
+                        tickFlow = tickFlow,
+                        onOpenInspect = { onSelectTab(VaneTab.Inspect) },
+                    )
+                }
             }
 
             Box(Modifier.width(1.dp).fillMaxHeight().background(colors.border))
@@ -1001,6 +1008,10 @@ private fun InnerProxyModeCard(
     onSetMode: (String) -> Unit,
 ) {
     val colors = LocalVaneColors.current
+    if (tunnelActive && coreError == null) {
+        ModeSegmentedBar(mode = mode, onSetMode = onSetMode)
+        return
+    }
     VaneCard(Modifier.fillMaxWidth(), containerColor = colors.surface) {
         Column(
             Modifier
@@ -1008,16 +1019,14 @@ private fun InnerProxyModeCard(
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (!tunnelActive || coreError != null) {
-                Text(
-                    coreError ?: if (coreReady) "点击左下角开关启动 VPN 接管" else "正在等待本地内核就绪",
-                    style = VaneCaption,
-                    color = if (coreError != null) colors.danger else colors.textMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 2.dp),
-                )
-            }
+            Text(
+                coreError ?: if (coreReady) "点击左下角开关启动 VPN 接管" else "正在等待本地内核就绪",
+                style = VaneCaption,
+                color = if (coreError != null) colors.danger else colors.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            )
             ModeSegmentedBar(mode = mode, onSetMode = onSetMode)
         }
     }
@@ -1701,21 +1710,21 @@ private fun ProxyNodeCard(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalVaneColors.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(9.dp)
     val hasWarningDot = !probing && ((eff.source == "probe" && eff.isCn) || eff.isSpoof)
     val bg = if (selected) colors.nodeActiveBg else colors.surface
-    val border = if (selected) colors.nodeActiveBorder else colors.borderStrong
+    val border = if (selected) colors.nodeActiveBorder else colors.border
     val bwText = formatBandwidthText(node.bandwidthBps)
 
     Row(
         modifier = modifier
-            .height(44.dp)
+            .height(46.dp)
             .alpha(if (node.failed && !selected) 0.55f else 1f)
             .clip(shape)
             .background(bg, shape)
-            .border(1.dp, border, shape)
+            .border(if (selected) 1.5.dp else 1.dp, border, shape)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
@@ -1726,11 +1735,19 @@ private fun ProxyNodeCard(
                 fontSize = 13.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             ),
-            color = if (selected) colors.accent else colors.text,
+            color = colors.text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (selected) {
+            Icon(
+                VaneIcons.Check,
+                contentDescription = "已选中",
+                tint = colors.ok,
+                modifier = Modifier.size(13.dp),
+            )
+        }
         if (bwText.isNotEmpty()) {
             Text(
                 bwText,
@@ -1864,6 +1881,109 @@ private fun NodeInspectorBottomSheet(
                         onCopied(node.name)
                     },
                     modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+/** Isolated 1Hz telemetry card for Fold ExpandedLandscape left pane, matching Desktop v0.6.0. */
+@Composable
+private fun LandscapeTelemetryCard(
+    tickFlow: StateFlow<VaneTickState>,
+    onOpenInspect: () -> Unit,
+) {
+    val colors = LocalVaneColors.current
+    val tick by tickFlow.collectAsState()
+    val last = tick.speed.lastOrNull()
+    val downBps = last?.downBps ?: 0L
+    val upBps = last?.upBps ?: 0L
+    val c = tick.counters
+
+    VaneCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpenInspect),
+        containerColor = colors.surface,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "实时流量",
+                    style = VaneLabel.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = colors.textFaint,
+                )
+                Text(
+                    "${c.activeConns} 连接 ↗",
+                    style = VaneTnumCaption.copy(fontSize = 11.sp),
+                    color = colors.textMuted,
+                )
+            }
+
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .background(colors.raised, RoundedCornerShape(7.dp))
+                        .border(1.dp, colors.border, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text("↓ 实时下行", style = VaneCaption.copy(fontSize = 10.sp), color = colors.textFaint)
+                    Text(
+                        formatRate(downBps),
+                        style = VaneMono.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = colors.text,
+                        maxLines = 1,
+                    )
+                }
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .background(colors.raised, RoundedCornerShape(7.dp))
+                        .border(1.dp, colors.border, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text("↑ 实时上行", style = VaneCaption.copy(fontSize = 10.sp), color = colors.textFaint)
+                    Text(
+                        formatRate(upBps),
+                        style = VaneMono.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = colors.text,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            dev.vane.ui.theme.Sparkline(
+                samples = tick.speed,
+                height = 38.dp,
+                showPeak = true,
+            )
+
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("今日统计", style = VaneCaption.copy(fontSize = 11.sp), color = colors.textFaint)
+                Text(
+                    "↓ ${formatBytes(c.downToday)}  ↑ ${formatBytes(c.upToday)}",
+                    style = VaneMono.copy(fontSize = 11.sp),
+                    color = colors.textMuted,
+                    maxLines = 1,
                 )
             }
         }

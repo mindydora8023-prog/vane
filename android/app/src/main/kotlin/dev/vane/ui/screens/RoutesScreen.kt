@@ -1224,7 +1224,7 @@ private fun NodeCheckRowCard(
             Checkbox(
                 checked = checked,
                 onCheckedChange = { onToggle() },
-                colors = CheckboxDefaults.colors(checkedColor = colors.accent, uncheckedColor = colors.borderStrong),
+                colors = CheckboxDefaults.colors(checkedColor = colors.accent, uncheckedColor = colors.borderStrong, checkmarkColor = colors.accentFg),
             )
             if (!stale) {
                 RegionFlag(code = flagCode, width = 16.dp)

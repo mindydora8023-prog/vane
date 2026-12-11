@@ -430,9 +430,9 @@ private fun TopBar(
     Box(
         Modifier
             .fillMaxWidth()
-            .background(colors.surface)
+            .background(colors.bg)
             .statusBarsPadding()
-            .height(44.dp),
+            .height(46.dp),
     ) {
         Row(
             Modifier
@@ -468,16 +468,38 @@ private fun TopBar(
                 Spacer(Modifier.width(10.dp))
             }
 
+            val healthToneBg = when (state.snapshot.health.lowercase()) {
+                "ok" -> colors.okSoft
+                "degraded" -> colors.warnSoft
+                "error" -> colors.dangerSoft
+                else -> colors.raised
+            }
+            val healthToneFg = when (state.snapshot.health.lowercase()) {
+                "ok" -> colors.ok
+                "degraded" -> colors.warn
+                "error" -> colors.danger
+                else -> colors.textMuted
+            }
+            val healthToneBorder = when (state.snapshot.health.lowercase()) {
+                "ok" -> colors.ok.copy(alpha = 0.28f)
+                "degraded" -> colors.warn.copy(alpha = 0.3f)
+                "error" -> colors.danger.copy(alpha = 0.3f)
+                else -> colors.border
+            }
             Row(
                 Modifier
-                    .background(colors.raised, RoundedCornerShape(999.dp))
-                    .border(1.dp, colors.border, RoundedCornerShape(999.dp))
+                    .background(healthToneBg, RoundedCornerShape(999.dp))
+                    .border(1.dp, healthToneBorder, RoundedCornerShape(999.dp))
                     .padding(horizontal = 8.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusDot(state.snapshot.health, size = 6.dp)
                 Spacer(Modifier.width(5.dp))
-                Text(healthLabel(state.snapshot.health), style = VaneCaption, color = colors.textMuted)
+                Text(
+                    healthLabel(state.snapshot.health),
+                    style = VaneCaption.copy(fontWeight = FontWeight.Medium),
+                    color = healthToneFg,
+                )
             }
 
             Spacer(Modifier.weight(1f))
@@ -495,20 +517,44 @@ private fun TopBar(
     }
 }
 
-/** Isolated leaf subscriber so 1Hz ticks never recompose parent chrome. */
+/** Isolated fixed-width bunk-bed Up/Down rate readout (zero horizontal jitter on 1Hz ticks). */
 @Composable
 private fun TopBarRateReadout(tickFlow: StateFlow<VaneTickState>) {
     val colors = LocalVaneColors.current
     val tick by tickFlow.collectAsState()
     val last = tick.speed.lastOrNull()
-    Text(
-        "↓ ${formatRate(last?.downBps ?: 0)}  ↑ ${formatRate(last?.upBps ?: 0)}",
-        style = VaneMono.copy(fontSize = 10.5.sp),
-        color = colors.textMuted,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Clip,
-    )
+    Column(
+        modifier = Modifier.width(78.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalAlignment = Alignment.End,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("↑", style = VaneMono.copy(fontSize = 9.5.sp, lineHeight = 11.sp), color = colors.info)
+            Text(
+                formatRate(last?.upBps ?: 0),
+                style = VaneMono.copy(fontSize = 9.5.sp, lineHeight = 11.sp),
+                color = colors.textMuted,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("↓", style = VaneMono.copy(fontSize = 9.5.sp, lineHeight = 11.sp), color = colors.ok)
+            Text(
+                formatRate(last?.downBps ?: 0),
+                style = VaneMono.copy(fontSize = 9.5.sp, lineHeight = 11.sp, fontWeight = FontWeight.SemiBold),
+                color = colors.text,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
 }
 
 @Composable

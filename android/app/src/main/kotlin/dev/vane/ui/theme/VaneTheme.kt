@@ -99,6 +99,7 @@ data class VaneColors(
     val warn: Color,
     val danger: Color,
     val accent: Color,
+    val accentFg: Color,
     val okSoft: Color,
     val infoSoft: Color,
     val warnSoft: Color,
@@ -111,61 +112,65 @@ data class VaneColors(
     val isDark: Boolean,
 )
 
+// Scheme A (Vercel Geist) OLED high-contrast dark palette, value-for-value with Desktop v0.6.0.
 private val Dark = VaneColors(
-    bg = Color(0xFF0D0F13),
-    sidebar = Color(0xFF11141B),
-    surface = Color(0xFF161920),
-    raised = Color(0xFF1E222D),
-    hover = Color(0xFF252A37),
-    surfaceActive = Color(0xFF2C3242),
-    border = Color(0x10FFFFFF),
-    borderStrong = Color(0x1FFFFFFF),
-    text = Color(0xFFF3F5F8),
-    textMuted = Color(0xFF949EB0),
-    textFaint = Color(0xFF606A7C),
-    ok = Color(0xFF10B981),
-    info = Color(0xFF5294FF),
-    warn = Color(0xFFF59E0B),
-    danger = Color(0xFFF43F5E),
-    accent = Color(0xFFFF5722),
-    okSoft = Color(0x2110B981),
-    infoSoft = Color(0x215294FF),
-    warnSoft = Color(0x21F59E0B),
-    dangerSoft = Color(0x21F43F5E),
-    accentSoft = Color(0x24FF5722),
-    nodeActiveBg = Color(0xFF231814),
-    nodeActiveBorder = Color(0x75FF5722),
-    heroOkBg = Color(0xFF101F1B),
-    heroOkBorder = Color(0x5C10B981),
+    bg = Color(0xFF000000),
+    sidebar = Color(0xFF0A0A0A),
+    surface = Color(0xFF0A0A0A),
+    raised = Color(0xFF141414),
+    hover = Color(0xFF18181B),
+    surfaceActive = Color(0xFF202025),
+    border = Color(0xFF1F1F23),
+    borderStrong = Color(0xFF323238),
+    text = Color(0xFFFAFAFA),
+    textMuted = Color(0xFFA1A1AA),
+    textFaint = Color(0xFF686873),
+    ok = Color(0xFF34D399),
+    info = Color(0xFF60A5FA),
+    warn = Color(0xFFFBBF24),
+    danger = Color(0xFFFB7185),
+    accent = Color(0xFFFAFAFA),
+    accentFg = Color(0xFF09090B),
+    okSoft = Color(0x1F34D399),
+    infoSoft = Color(0x1F60A5FA),
+    warnSoft = Color(0x1FFBBF24),
+    dangerSoft = Color(0x1FFB7185),
+    accentSoft = Color(0xFF18181B),
+    nodeActiveBg = Color(0xFF111114),
+    nodeActiveBorder = Color(0xFFFAFAFA),
+    heroOkBg = Color(0xFF0A0A0A),
+    heroOkBorder = Color(0xFF1F1F23),
     isDark = true,
 )
 
+// Scheme A (Vercel Geist) crisp paper-white light palette, value-for-value with Desktop v0.6.0.
 private val Light = VaneColors(
-    bg = Color(0xFFF3F4F7),
-    sidebar = Color(0xFFECEEF2),
+    bg = Color(0xFFFFFFFF),
+    sidebar = Color(0xFFF7F7F8),
     surface = Color(0xFFFFFFFF),
-    raised = Color(0xFFF5F6F9),
-    hover = Color(0xFFECEEF3),
-    surfaceActive = Color(0xFFE4E7EE),
-    border = Color(0x110F172A),
-    borderStrong = Color(0x200F172A),
-    text = Color(0xFF0F172A),
-    textMuted = Color(0xFF526071),
-    textFaint = Color(0xFF8894A6),
-    ok = Color(0xFF059669),
+    raised = Color(0xFFF5F5F5),
+    hover = Color(0xFFF3F3F4),
+    surfaceActive = Color(0xFFEAEAEA),
+    border = Color(0xFFEAEAEA),
+    borderStrong = Color(0xFFD4D4D8),
+    text = Color(0xFF0A0A0A),
+    textMuted = Color(0xFF52525B),
+    textFaint = Color(0xFF8A8A93),
+    ok = Color(0xFF10B981),
     info = Color(0xFF2563EB),
     warn = Color(0xFFD97706),
     danger = Color(0xFFE11D48),
-    accent = Color(0xFFE83800),
-    okSoft = Color(0x17059669),
+    accent = Color(0xFF0A0A0A),
+    accentFg = Color(0xFFFFFFFF),
+    okSoft = Color(0x1A10B981),
     infoSoft = Color(0x172563EB),
-    warnSoft = Color(0x17D97706),
-    dangerSoft = Color(0x17E11D48),
-    accentSoft = Color(0x16FF3D00),
-    nodeActiveBg = Color(0xFFFFF6F3),
-    nodeActiveBorder = Color(0x6BFF3D00),
-    heroOkBg = Color(0xFFF1FBF6),
-    heroOkBorder = Color(0x52059669),
+    warnSoft = Color(0x1AD97706),
+    dangerSoft = Color(0x1AE11D48),
+    accentSoft = Color(0xFFF4F4F5),
+    nodeActiveBg = Color(0xFFF7F7F8),
+    nodeActiveBorder = Color(0xFF0A0A0A),
+    heroOkBg = Color(0xFFFFFFFF),
+    heroOkBorder = Color(0xFFEAEAEA),
     isDark = false,
 )
 
@@ -292,7 +297,7 @@ fun VaneCard(
     content: @Composable () -> Unit,
 ) {
     val colors = LocalVaneColors.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(10.dp)
     Box(
         modifier = modifier
             .clip(shape)
@@ -425,29 +430,34 @@ fun DelayBadge(
 
 enum class VaneButtonVariant { Primary, Secondary, Danger, Ghost }
 
-/** Sleek Stash/Surge 38x22dp pill switch (17dp white thumb, 2.5dp inset) for all settings & cards. */
+/** Scheme A crisp 38x22dp pill switch aligned with Desktop v0.6.0 high-contrast ink. */
 @Composable
 fun VaneSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    toneOk: Boolean = false,
 ) {
     val colors = LocalVaneColors.current
     val thumbOffset by animateDpAsState(targetValue = if (checked) 16.dp else 0.dp, label = "vaneSwitch")
     val shape = RoundedCornerShape(999.dp)
-    val uncheckedTrack = if (colors.isDark) Color(0xFF2D3340) else Color(0xFFD5DAE3)
+    val trackColor = when {
+        !checked -> colors.borderStrong
+        toneOk -> colors.ok
+        else -> colors.accent
+    }
+    val thumbColor = when {
+        !checked -> Color.White
+        toneOk -> Color.White
+        else -> colors.accentFg
+    }
     Box(
         modifier = modifier
             .size(width = 38.dp, height = 22.dp)
-            .alpha(if (enabled) 1f else 0.5f)
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(shape)
-            .background(if (checked) colors.ok else uncheckedTrack, shape)
-            .border(
-                1.dp,
-                if (checked) colors.ok else colors.border,
-                shape,
-            )
+            .background(trackColor, shape)
             .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(2.5.dp),
         contentAlignment = Alignment.CenterStart,
@@ -456,7 +466,7 @@ fun VaneSwitch(
             Modifier
                 .offset(x = thumbOffset)
                 .size(17.dp)
-                .background(Color.White, CircleShape),
+                .background(thumbColor, CircleShape),
         )
     }
 }
@@ -473,11 +483,11 @@ fun VaneButton(
 ) {
     val colors = LocalVaneColors.current
     val (baseBg, baseFg, baseBorder) = when (variant) {
-        VaneButtonVariant.Primary -> Triple(colors.accent, Color.White, Color.Transparent)
+        VaneButtonVariant.Primary -> Triple(colors.accent, colors.accentFg, colors.accent)
         VaneButtonVariant.Secondary -> Triple(
             colors.raised,
             colors.text,
-            if (colors.isDark) colors.border else colors.borderStrong,
+            if (colors.isDark) colors.borderStrong else colors.border,
         )
         VaneButtonVariant.Danger -> Triple(colors.dangerSoft, colors.danger, colors.danger.copy(alpha = 0.3f))
         VaneButtonVariant.Ghost -> Triple(Color.Transparent, colors.textMuted, Color.Transparent)
@@ -849,16 +859,28 @@ fun VaneConfirmDialog(
     )
 }
 
-/** Dual-series (download + upload) smooth Bezier sparkline matching Desktop flagship telemetry. */
+/** Dual-series (download + upload) smooth Bezier sparkline matching Desktop v0.6.0 telemetry. */
 @Composable
-fun Sparkline(samples: List<SpeedSample>, modifier: Modifier = Modifier, height: Dp = 44.dp) {
+fun Sparkline(
+    samples: List<SpeedSample>,
+    modifier: Modifier = Modifier,
+    height: Dp = 44.dp,
+    showPeak: Boolean = false,
+) {
     val colors = LocalVaneColors.current
     if (samples.isEmpty()) {
         Box(modifier.fillMaxWidth().height(height))
         return
     }
     val peak = samples.maxOfOrNull { maxOf(it.downBps, it.upBps) }?.coerceAtLeast(1024L) ?: 1024L
-    Canvas(modifier = modifier.fillMaxWidth().height(height)) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        if (showPeak) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("60s 速率", style = VaneTnumCaption.copy(fontSize = 10.sp), color = colors.textFaint)
+                Text("峰值 ${formatRate(peak)}", style = VaneTnumCaption.copy(fontSize = 10.sp), color = colors.textFaint)
+            }
+        }
+        Canvas(modifier = Modifier.fillMaxWidth().height(height)) {
         val padBottom = 2.dp.toPx()
         val usableH = (size.height - 5.dp.toPx()).coerceAtLeast(4f)
         val stepX = if (samples.size <= 1) size.width else size.width / (samples.size - 1)
@@ -933,6 +955,7 @@ fun Sparkline(samples: List<SpeedSample>, modifier: Modifier = Modifier, height:
         val endPt = downPoints.last()
         drawCircle(color = colors.ok.copy(alpha = 0.28f), radius = 4.5.dp.toPx(), center = endPt)
         drawCircle(color = colors.ok, radius = 2.2.dp.toPx(), center = endPt)
+        }
     }
 }
 

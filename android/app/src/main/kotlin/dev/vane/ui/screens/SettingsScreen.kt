@@ -1041,7 +1041,7 @@ private fun AppRow(app: InstalledApp, checked: Boolean, onToggle: (Boolean) -> U
         Checkbox(
             checked = checked,
             onCheckedChange = onToggle,
-            colors = CheckboxDefaults.colors(checkedColor = colors.accent, uncheckedColor = colors.borderStrong),
+            colors = CheckboxDefaults.colors(checkedColor = colors.accent, uncheckedColor = colors.borderStrong, checkmarkColor = colors.accentFg),
         )
         VaneAppIcon(packageName = app.packageName, size = 28.dp)
         Column(Modifier.weight(1f)) {
