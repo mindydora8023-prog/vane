@@ -254,6 +254,19 @@ object VaneIcons {
             moveTo(8f, 12f); lineTo(16f, 12f)
         }
     }
+
+    val Pin: ImageVector by lazy {
+        strokeIcon("Pin", 1.9f) {
+            // Crisp target-pin ring + center lock dot + bottom anchor stem
+            moveTo(12f, 16.5f)
+            arcTo(6.5f, 6.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 3.5f)
+            arcTo(6.5f, 6.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 16.5f)
+            moveTo(12f, 12f)
+            arcTo(2f, 2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 8f)
+            arcTo(2f, 2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 12f)
+            moveTo(12f, 16.5f); lineTo(12f, 21f)
+        }
+    }
 }
 
 private val VALID_ISO_REGION_CODES: Set<String> = setOf(
@@ -498,6 +511,7 @@ fun RegionOrSemanticLead(
         } else {
             val icon = when (codeOrId.lowercase()) {
                 "auto" -> VaneIcons.Bolt
+                "pin" -> VaneIcons.Pin
                 "direct" -> VaneIcons.Direct
                 "block", "reject" -> VaneIcons.Block
                 else -> VaneIcons.Proxy

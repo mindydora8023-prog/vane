@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +87,7 @@ import dev.vane.ui.theme.VaneTheme
 import dev.vane.ui.theme.VaneTypo
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 private sealed interface OutboundSheetContext {
     data class Selector(val groupId: String) : OutboundSheetContext
@@ -96,6 +99,8 @@ private data class StrategyRowItem(
     val label: String,
     val subtitle: String? = null,
     val editableGroup: GroupViewDto? = null,
+    val leadCodeOrId: String = id,
+    val leadFallbackName: String = label,
 )
 
 @Composable
@@ -124,7 +129,7 @@ fun ProxyScreen(
         onDone: (() -> Unit)?,
     ) -> Unit,
     onRemoveRoute: (index: Int) -> Unit,
-    onUpsertOutboundGroup: (id: String, name: String, mode: String, nodes: List<String>, onDone: (() -> Unit)?) -> Unit,
+    onUpsertOutboundGroup: (id: String, name: String, type: String, mode: String, nodes: List<String>, onDone: (() -> Unit)?) -> Unit,
     onRemoveOutboundGroup: (id: String, onDone: (() -> Unit)?) -> Unit,
 ) {
     var sheetContext by remember { mutableStateOf<OutboundSheetContext?>(null) }
@@ -142,7 +147,9 @@ fun ProxyScreen(
             ?: selectorGroups.firstOrNull()
     }
     val extraSelectorGroups = remember(selectorGroups, mainProxyGroup) {
-        selectorGroups.filter { it.id != mainProxyGroup?.id }
+        selectorGroups.filter { grp ->
+            grp.id != mainProxyGroup?.id && !UiHumanizers.isPinnedSingleNodeGroup(grp)
+        }
     }
     val activeMainTarget = remember(mainProxyGroup, optimistic, snapshot) {
         mainProxyGroup?.let { optimistic.effectiveSelection(it, snapshot) }
@@ -303,8 +310,8 @@ fun ProxyScreen(
                 showCreateGroupSheet = false
                 editingGroup = null
             },
-            onSave = { id, name, mode, nodes ->
-                onUpsertOutboundGroup(id, name, mode, nodes) {
+            onSave = { id, name, type, mode, nodes ->
+                onUpsertOutboundGroup(id, name, type, mode, nodes) {
                     showCreateGroupSheet = false
                     editingGroup = null
                 }
@@ -792,26 +799,7 @@ private fun OutboundSelectionSheet(
 
     val primaryFlowHeader = if (context is OutboundSheetContext.RouteRule) "基础流向" else "选点方式"
 
-    val primaryFlowOptions = remember(context, selectorGroup) {
-        when (context) {
-            is OutboundSheetContext.Selector -> {
-                val members = selectorGroup?.members?.toHashSet().orEmpty()
-                val restrict = members.isNotEmpty()
-                if (!restrict || members.contains("auto")) {
-                    listOf(StrategyRowItem(id = "auto", label = "自动优选"))
-                } else {
-                    emptyList()
-                }
-            }
-            is OutboundSheetContext.RouteRule -> listOf(
-                StrategyRowItem(id = "proxy", label = "主出口"),
-                StrategyRowItem(id = "direct", label = "直连"),
-                StrategyRowItem(id = "block", label = "拦截"),
-            )
-        }
-    }
-
-    val customGroupOptions = remember(context, snapshot.groups, selectorGroup) {
+    val customGroupOptions = remember(context, snapshot, selectorGroup) {
         val members = (context as? OutboundSheetContext.Selector)
             ?.let { selectorGroup?.members?.toHashSet() }
             .orEmpty()
@@ -825,14 +813,106 @@ private fun OutboundSelectionSheet(
                     (!restrict || members.contains(g.id) || selectorGroup?.id.equals("proxy", ignoreCase = true))
             }
             .map { g ->
+                val pinnedTag = if (UiHumanizers.isPinnedSingleNodeGroup(g)) {
+                    g.members.firstOrNull()?.takeIf { it.isNotBlank() }
+                        ?: g.configuredNodes.firstOrNull().orEmpty()
+                } else {
+                    ""
+                }
+                val pinnedMemberNode = if (pinnedTag.isNotEmpty()) {
+                    snapshot.nodes.firstOrNull {
+                        it.tag.equals(pinnedTag, ignoreCase = true) ||
+                            it.id.equals(pinnedTag, ignoreCase = true)
+                    }
+                } else {
+                    null
+                }
+                val pinnedProvName = pinnedMemberNode?.let { pn ->
+                    snapshot.providers.firstOrNull { it.id == pn.sourceId }?.name.orEmpty()
+                }.orEmpty()
                 StrategyRowItem(
                     id = g.id,
                     label = g.name,
-                    subtitle = UiHumanizers.formatCustomGroupSubtitle(g),
+                    subtitle = UiHumanizers.formatCustomGroupSubtitle(g, snapshot),
                     editableGroup = g,
+                    leadCodeOrId = pinnedMemberNode?.let { UiHumanizers.effectiveNodeRegion(it) } ?: g.id,
+                    leadFallbackName = pinnedMemberNode?.let { "${it.name} ${it.sourceBadge} $pinnedProvName" } ?: g.name,
                 )
             }
             .distinctBy { it.id }
+    }
+
+    val isAutoSelected = currentSelectedId.equals("auto", ignoreCase = true)
+    val isCustomGroupSelected = remember(currentSelectedId, customGroupOptions) {
+        customGroupOptions.any { it.id.equals(currentSelectedId, ignoreCase = true) }
+    }
+    val pinnedSingleNode = remember(context, currentSelectedId, isAutoSelected, isCustomGroupSelected, snapshot.nodes) {
+        if (context !is OutboundSheetContext.Selector || isAutoSelected || isCustomGroupSelected) {
+            null
+        } else {
+            snapshot.nodes.firstOrNull {
+                it.tag.equals(currentSelectedId, ignoreCase = true) ||
+                    it.id.equals(currentSelectedId, ignoreCase = true)
+            }
+        }
+    }
+
+    val primaryFlowOptions = remember(context, selectorGroup, snapshot, pinnedSingleNode) {
+        when (context) {
+            is OutboundSheetContext.Selector -> {
+                val members = selectorGroup?.members?.toHashSet().orEmpty()
+                val restrict = members.isNotEmpty()
+                buildList {
+                    if (!restrict || members.contains("auto")) {
+                        val autoWinTag = snapshot.groups
+                            .firstOrNull { it.id.equals("auto", ignoreCase = true) }
+                            ?.selected
+                            .orEmpty()
+                        val autoWinLabel = if (autoWinTag.isNotEmpty()) {
+                            UiHumanizers.displayOutboundName(snapshot, autoWinTag)
+                        } else {
+                            ""
+                        }
+                        add(
+                            StrategyRowItem(
+                                id = "auto",
+                                label = "自动选择",
+                                subtitle = if (autoWinLabel.isNotBlank() && autoWinLabel != "自动选择") {
+                                    "按延迟自动切换 · 当前 $autoWinLabel"
+                                } else {
+                                    "按延迟在可用节点间自动切换"
+                                },
+                            ),
+                        )
+                    }
+                    val pinned = pinnedSingleNode
+                    val pinnedProviderName = pinned?.let { pn ->
+                        snapshot.providers.firstOrNull { it.id == pn.sourceId }?.name.orEmpty()
+                    }.orEmpty()
+                    val pinSubtitle = if (pinned != null) {
+                        val cleanName = VaneFormatters.stripLeadingFlagEmoji(pinned.name)
+                        val latSuffix = if (pinned.latencyMs > 0) " · ${pinned.latencyMs} ms" else ""
+                        "当前锁定：$cleanName$latSuffix"
+                    } else {
+                        "在下方列表点选任意节点即可锁定"
+                    }
+                    add(
+                        StrategyRowItem(
+                            id = "pin",
+                            label = "固定单节点",
+                            subtitle = pinSubtitle,
+                            leadCodeOrId = pinned?.let { UiHumanizers.effectiveNodeRegion(it) } ?: "pin",
+                            leadFallbackName = pinned?.let { "${it.name} ${it.sourceBadge} $pinnedProviderName" } ?: "",
+                        ),
+                    )
+                }
+            }
+            is OutboundSheetContext.RouteRule -> listOf(
+                StrategyRowItem(id = "proxy", label = "主出口"),
+                StrategyRowItem(id = "direct", label = "直连"),
+                StrategyRowItem(id = "block", label = "拦截"),
+            )
+        }
     }
 
     val filteredNodes = remember(
@@ -1013,7 +1093,16 @@ private fun OutboundSelectionSheet(
                 Spacer(Modifier.height(10.dp))
             }
 
+            val listState = rememberLazyListState()
+            val sheetScope = rememberCoroutineScope()
+            val preNodesItemCount = if (uiState.nodeSearchQuery.isBlank()) {
+                (if (primaryFlowOptions.isNotEmpty()) 2 else 0) + 2
+            } else {
+                0
+            }
+
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .fillMaxWidth()
@@ -1043,18 +1132,37 @@ private fun OutboundSelectionSheet(
                         item(key = "primary_flow_card", contentType = "primary_flow_card") {
                             VaneGroupedCard(inSheet = true) {
                                 primaryFlowOptions.forEachIndexed { idx, item ->
-                                    val selected = if (item.id.equals("block", ignoreCase = true)) {
-                                        currentSelectedId.equals("block", ignoreCase = true) ||
-                                            currentSelectedId.equals("reject", ignoreCase = true)
-                                    } else {
-                                        currentSelectedId.equals(item.id, ignoreCase = true)
+                                    val selected = when {
+                                        item.id.equals("pin", ignoreCase = true) -> pinnedSingleNode != null
+                                        item.id.equals("block", ignoreCase = true) ->
+                                            currentSelectedId.equals("block", ignoreCase = true) ||
+                                                currentSelectedId.equals("reject", ignoreCase = true)
+                                        else -> currentSelectedId.equals(item.id, ignoreCase = true)
                                     }
                                     StrategySheetRow(
                                         targetId = item.id,
                                         label = item.label,
                                         subtitle = item.subtitle,
                                         selected = selected,
-                                        onClick = { onPickTarget(item.id) },
+                                        leadCodeOrId = item.leadCodeOrId,
+                                        leadFallbackName = item.leadFallbackName,
+                                        onClick = {
+                                            if (item.id.equals("pin", ignoreCase = true)) {
+                                                sheetScope.launch {
+                                                    val pinnedIdx = pinnedSingleNode?.let { pn ->
+                                                        filteredNodes.indexOfFirst { it.tag == pn.tag }
+                                                    } ?: -1
+                                                    val targetIdx = if (pinnedIdx >= 0) {
+                                                        preNodesItemCount + 1 + pinnedIdx
+                                                    } else {
+                                                        preNodesItemCount
+                                                    }
+                                                    listState.animateScrollToItem(targetIdx.coerceAtLeast(0))
+                                                }
+                                            } else {
+                                                onPickTarget(item.id)
+                                            }
+                                        },
                                     )
                                     if (idx < primaryFlowOptions.lastIndex) {
                                         VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
@@ -1123,6 +1231,8 @@ private fun OutboundSelectionSheet(
                                         label = item.label,
                                         subtitle = item.subtitle,
                                         selected = selected,
+                                        leadCodeOrId = item.leadCodeOrId,
+                                        leadFallbackName = item.leadFallbackName,
                                         onClick = {
                                             if (editable != null && editable.members.isEmpty()) {
                                                 onEditGroup(editable)
@@ -1143,11 +1253,7 @@ private fun OutboundSelectionSheet(
                 }
 
                 item(key = "nodes_header", contentType = "header") {
-                    val nodesHeaderTitle = if (context is OutboundSheetContext.RouteRule) {
-                        "指定单节点 (${filteredNodes.size})"
-                    } else {
-                        "全部节点 (${filteredNodes.size})"
-                    }
+                    val nodesHeaderTitle = "固定单节点 (${filteredNodes.size})"
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1229,6 +1335,8 @@ private fun StrategySheetRow(
     selected: Boolean,
     onClick: () -> Unit,
     subtitle: String? = null,
+    leadCodeOrId: String = targetId,
+    leadFallbackName: String = label,
     onEdit: (() -> Unit)? = null,
 ) {
     val colors = VaneTheme.colors
@@ -1242,8 +1350,8 @@ private fun StrategySheetRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RegionOrSemanticLead(
-            codeOrId = targetId,
-            fallbackName = label,
+            codeOrId = leadCodeOrId,
+            fallbackName = leadFallbackName,
             tint = if (targetId.equals("block", ignoreCase = true)) colors.danger else colors.textSecondary,
         )
         Spacer(Modifier.width(12.dp))
@@ -1310,7 +1418,7 @@ private fun OutboundGroupEditorSheet(
     initialGroup: GroupViewDto?,
     snapshot: SnapshotDto,
     onDismiss: () -> Unit,
-    onSave: (id: String, name: String, mode: String, nodes: List<String>) -> Unit,
+    onSave: (id: String, name: String, type: String, mode: String, nodes: List<String>) -> Unit,
     onDelete: (id: String) -> Unit,
 ) {
     val colors = VaneTheme.colors
@@ -1319,15 +1427,28 @@ private fun OutboundGroupEditorSheet(
 
     var groupName by remember(initialGroup) { mutableStateOf(initialGroup?.name.orEmpty()) }
     var groupMode by remember(initialGroup) {
-        mutableStateOf(
-            if (initialGroup?.mode.equals("exclude", ignoreCase = true)) "exclude" else "include",
-        )
+        val initMode = when {
+            initialGroup != null && UiHumanizers.isPinnedSingleNodeGroup(initialGroup) -> "pin"
+            initialGroup?.mode.equals("exclude", ignoreCase = true) -> "exclude"
+            else -> "include"
+        }
+        mutableStateOf(initMode)
     }
     var selectedTags by remember(initialGroup, snapshot.nodes) {
-        val initialTags = if (initialGroup != null) {
-            UiHumanizers.resolveMatchedNodeTags(snapshot.nodes, initialGroup.configuredNodes)
+        val refs = if (initialGroup != null) {
+            initialGroup.configuredNodes.ifEmpty { initialGroup.members }
+        } else {
+            emptyList()
+        }
+        val matched = if (initialGroup != null) {
+            UiHumanizers.resolveMatchedNodeTags(snapshot.nodes, refs)
         } else {
             emptySet()
+        }
+        val initialTags = if (initialGroup != null && UiHumanizers.isPinnedSingleNodeGroup(initialGroup) && matched.size > 1) {
+            setOf(matched.first())
+        } else {
+            matched
         }
         mutableStateOf(initialTags)
     }
@@ -1409,12 +1530,23 @@ private fun OutboundGroupEditorSheet(
                             val orderedNodes = snapshot.nodes
                                 .filter { selectedTags.contains(it.tag) }
                                 .map { it.tag }
-                            onSave(
-                                initialGroup?.id.orEmpty(),
-                                cleanName,
-                                groupMode,
-                                orderedNodes,
-                            )
+                            if (groupMode == "pin") {
+                                onSave(
+                                    initialGroup?.id.orEmpty(),
+                                    cleanName,
+                                    "select",
+                                    "include",
+                                    orderedNodes.take(1),
+                                )
+                            } else {
+                                onSave(
+                                    initialGroup?.id.orEmpty(),
+                                    cleanName,
+                                    "auto",
+                                    groupMode,
+                                    orderedNodes,
+                                )
+                            }
                         }
                         .padding(horizontal = 6.dp, vertical = 6.dp),
                 )
@@ -1446,9 +1578,17 @@ private fun OutboundGroupEditorSheet(
                                 options = listOf(
                                     "include" to "仅选定节点",
                                     "exclude" to "排除选定节点",
+                                    "pin" to "固定单节点",
                                 ),
                                 selected = groupMode,
-                                onSelect = { groupMode = it },
+                                onSelect = { nextMode ->
+                                    groupMode = nextMode
+                                    if (nextMode == "pin" && selectedTags.size > 1) {
+                                        val firstOrdered = snapshot.nodes.firstOrNull { selectedTags.contains(it.tag) }?.tag
+                                            ?: selectedTags.first()
+                                        selectedTags = setOf(firstOrdered)
+                                    }
+                                },
                                 height = 34.dp,
                                 onCard = true,
                                 modifier = Modifier.fillMaxWidth(),
@@ -1456,9 +1596,10 @@ private fun OutboundGroupEditorSheet(
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 text = when {
+                                    groupMode == "pin" -> "固定锁定下方所选的 1 个节点，不自动切换"
                                     excludesAllNodes -> "不能排除全部节点，请至少保留 1 个可用节点"
-                                    groupMode == "exclude" -> "排除下方勾选节点后，在其余节点间自动测速优选"
-                                    else -> "仅在下方勾选的节点之间自动测速优选"
+                                    groupMode == "exclude" -> "排除下方勾选节点后，在其余节点间自动选择"
+                                    else -> "仅在下方勾选的节点之间自动选择"
                                 },
                                 style = VaneTypo.tabular(
                                     size = 12.sp,
@@ -1478,7 +1619,11 @@ private fun OutboundGroupEditorSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "选择节点 (已选 ${selectedTags.size} 个)",
+                            text = if (groupMode == "pin") {
+                                "选择要固定的节点"
+                            } else {
+                                "选择节点 (已选 ${selectedTags.size} 个)"
+                            },
                             style = VaneTypo.tabular(
                                 size = 12.sp,
                                 weight = FontWeight.Medium,
@@ -1565,9 +1710,13 @@ private fun OutboundGroupEditorSheet(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
-                                    .clickable(role = Role.Checkbox) {
-                                        selectedTags = LinkedHashSet(selectedTags).apply {
-                                            if (checked) remove(node.tag) else add(node.tag)
+                                    .clickable(role = if (groupMode == "pin") Role.RadioButton else Role.Checkbox) {
+                                        selectedTags = if (groupMode == "pin") {
+                                            setOf(node.tag)
+                                        } else {
+                                            LinkedHashSet(selectedTags).apply {
+                                                if (checked) remove(node.tag) else add(node.tag)
+                                            }
                                         }
                                     }
                                     .padding(horizontal = 16.dp),
@@ -1898,7 +2047,7 @@ private fun AddRouteBottomSheet(
                             StrategySheetRow(
                                 targetId = grp.id,
                                 label = grp.name,
-                                subtitle = UiHumanizers.formatCustomGroupSubtitle(grp),
+                                subtitle = UiHumanizers.formatCustomGroupSubtitle(grp, snapshot),
                                 selected = targetId.equals(grp.id, ignoreCase = true),
                                 onClick = { targetId = grp.id },
                             )

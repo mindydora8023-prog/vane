@@ -406,7 +406,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		validOutbounds["auto"] = "auto"
 		groupViews = append(groupViews, GroupView{
 			ID:       "auto",
-			Name:     "自动优选",
+			Name:     "自动选择",
 			Type:     "urltest",
 			Builtin:  true,
 			Members:  append([]string(nil), allNodeTags...),

@@ -664,6 +664,16 @@ func (s *Service) UpsertOutboundGroup(ctx context.Context, g config.OutboundGrou
 	}); err != nil {
 		return err
 	}
+	if targetID := strings.TrimSpace(g.ID); targetID != "" && strings.EqualFold(strings.TrimSpace(g.Type), config.OutboundTypeSelect) && len(g.Nodes) == 1 {
+		_ = s.localStore.Update(func(c *config.LocalConfig) error {
+			for k := range c.Selected {
+				if strings.EqualFold(k, targetID) {
+					delete(c.Selected, k)
+				}
+			}
+			return nil
+		})
+	}
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}

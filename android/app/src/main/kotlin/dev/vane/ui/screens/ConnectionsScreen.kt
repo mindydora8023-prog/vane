@@ -349,7 +349,6 @@ private fun ConnectionActionSheet(
     val targetOptions = remember(snapshot.groups) {
         buildList {
             add("proxy" to "主出口")
-            add("auto" to "自动优选")
             snapshot.groups
                 .filter { !it.id.equals("proxy", ignoreCase = true) && !it.id.equals("auto", ignoreCase = true) && it.members.isNotEmpty() }
                 .forEach { add(it.id to it.name) }

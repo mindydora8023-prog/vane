@@ -238,11 +238,11 @@ object UiHumanizers {
         when (t.lowercase()) {
             "direct" -> return "直连"
             "block", "reject" -> return "拦截"
-            "auto" -> return "自动优选"
+            "auto" -> return "自动选择"
             "proxy" -> return "主出口"
         }
         snapshot.groups.firstOrNull { it.id.equals(t, ignoreCase = true) }?.let { grp ->
-            return if (grp.id.equals("auto", ignoreCase = true)) "自动优选" else grp.name
+            return if (grp.id.equals("auto", ignoreCase = true)) "自动选择" else grp.name
         }
         snapshot.nodes.firstOrNull { it.tag.equals(t, ignoreCase = true) || it.id.equals(t, ignoreCase = true) }
             ?.let { node ->
@@ -360,13 +360,42 @@ object UiHumanizers {
         ).joinToString(" · ")
     }
 
-    /** Formats the secondary summary line for user-defined strategy groups (`3 个节点 · 自动优选` / `已排除 7 个节点`). */
-    fun formatCustomGroupSubtitle(group: GroupViewDto): String {
+    /**
+     * Reports whether [group] is a user-defined single-node pinned strategy group
+     * (`type == "selector"`, non-builtin, non-exclude, locking strictly 1 node).
+     */
+    fun isPinnedSingleNodeGroup(group: GroupViewDto): Boolean {
+        if (group.builtin || group.id.equals("proxy", ignoreCase = true) || group.id.equals("auto", ignoreCase = true)) {
+            return false
+        }
+        if (!group.isSelector) return false
+        if (group.mode.equals("exclude", ignoreCase = true)) return false
+        val hasSingleConfigured = group.configuredNodes.size == 1 && group.members.size <= 1
+        val hasSingleMemberOnly = group.configuredNodes.isEmpty() && group.members.size == 1
+        return hasSingleConfigured || hasSingleMemberOnly
+    }
+
+    /** Formats the secondary summary line for user-defined strategy groups (`3 个节点 · 自动选择` / `已排除 7 个节点` / `固定单节点 · 美国 01`). */
+    fun formatCustomGroupSubtitle(group: GroupViewDto, snapshot: SnapshotDto? = null): String {
+        if (isPinnedSingleNodeGroup(group)) {
+            val pinRef = group.members.firstOrNull()?.takeIf { it.isNotBlank() }
+                ?: group.configuredNodes.firstOrNull()?.takeIf { it.isNotBlank() }
+                .orEmpty()
+            val cleanTarget = if (pinRef.isEmpty()) {
+                ""
+            } else if (snapshot != null) {
+                displayOutboundName(snapshot, pinRef)
+            } else {
+                val stripped = if (pinRef.contains(':')) pinRef.substringAfter(':') else pinRef
+                VaneFormatters.stripLeadingFlagEmoji(stripped)
+            }
+            return if (cleanTarget.isNotBlank()) "固定单节点 · $cleanTarget" else "固定单节点"
+        }
         return if (group.mode.equals("exclude", ignoreCase = true)) {
             "已排除 ${group.configuredNodes.size} 个节点"
         } else {
             val count = if (group.members.isNotEmpty()) group.members.size else group.configuredNodes.size
-            "$count 个节点 · 自动优选"
+            "$count 个节点 · 自动选择"
         }
     }
 
@@ -377,7 +406,8 @@ object UiHumanizers {
         if (tokens.isEmpty()) return emptySet()
         val matched = LinkedHashSet<String>()
         for (n in nodes) {
-            if (tokens.contains(n.tag) || tokens.contains(n.id) || tokens.contains(n.name.trim())) {
+            val cleanName = VaneFormatters.stripLeadingFlagEmoji(n.name)
+            if (tokens.contains(n.tag) || tokens.contains(n.id) || tokens.contains(n.name.trim()) || tokens.contains(cleanName)) {
                 matched.add(n.tag)
             }
         }

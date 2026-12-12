@@ -11,7 +11,7 @@ import {
 } from '../utils/format';
 
 export function buildRouteTargetOptions(snap: SnapshotView | undefined): SelectOption[] {
-  const opts: SelectOption[] = [{ value: 'auto', label: '自动优选' }];
+  const opts: SelectOption[] = [{ value: 'auto', label: '自动选择' }];
   const seen = new Set<string>(['auto', 'proxy']);
 
   for (const g of snap?.groups ?? []) {
@@ -75,7 +75,7 @@ function resolveEffectiveMainNode(snap: SnapshotView | undefined): {
 
   const grp = snap.groups.find((g) => g.id === rawSel);
   return {
-    selectedLabel: grp?.name || (rawSel === 'auto' ? '自动优选' : rawSel),
+    selectedLabel: grp?.name || (rawSel === 'auto' ? '自动选择' : rawSel),
     isAuto,
   };
 }
@@ -319,7 +319,7 @@ export const ProxyPage: React.FC<{
                 void handleSelectTarget('proxy', 'auto');
               }}
             >
-              <span className="v-text-cap">{mainResolved.isAuto ? '自动优选中' : '切回自动'}</span>
+              <span className="v-text-cap">{mainResolved.isAuto ? '自动选择中' : '切回自动'}</span>
             </button>
           </div>
 

@@ -264,7 +264,7 @@ function createPreviewState(): {
         selected: 'hk-auto',
         members: ['auto', 'hk-auto', 'jp-auto', 'us-auto', 'sg-auto', 'ai-clean', 'main:香港 IEPL 01', 'main:东京 BGP 01', 'self-us-lax'],
       },
-      { id: 'auto', name: '自动优选', type: 'urltest', builtin: true, selected: 'main:香港 IEPL 01', members: ['main:香港 IEPL 01', 'main:香港 IEPL 02'] },
+      { id: 'auto', name: '自动选择', type: 'urltest', builtin: true, selected: 'main:香港 IEPL 01', members: ['main:香港 IEPL 01', 'main:香港 IEPL 02'] },
       { id: 'hk-auto', name: '香港自动', type: 'urltest', builtin: true, selected: 'main:香港 IEPL 01', members: ['main:香港 IEPL 01', 'main:香港 IEPL 02'] },
       { id: 'jp-auto', name: '日本自动', type: 'urltest', builtin: true, selected: 'main:东京 BGP 01', members: ['main:东京 BGP 01', 'backup:大阪 IIJ 01'] },
       { id: 'us-auto', name: '美国自动', type: 'urltest', builtin: true, selected: 'self-us-lax', members: ['main:圣何塞 CN2 01', 'self-us-lax'] },

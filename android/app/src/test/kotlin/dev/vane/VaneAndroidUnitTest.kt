@@ -187,9 +187,17 @@ class VaneAndroidUnitTest {
             ),
         )
         assertEquals(
-            "主出口：自动优选 · 今日 1.25 GB",
+            "主出口：自动选择 · 今日 1.25 GB",
             VaneVpnService.formatLiveNotificationContent(
-                outboundName = "自动优选",
+                outboundName = "自动选择",
+                todayTotalBytes = (1.25 * 1024 * 1024 * 1024).toLong(),
+                tailnetActive = false,
+            ),
+        )
+        assertEquals(
+            "主出口：自动选择 · 今日 1.25 GB",
+            VaneVpnService.formatLiveNotificationContent(
+                outboundName = "",
                 todayTotalBytes = (1.25 * 1024 * 1024 * 1024).toLong(),
                 tailnetActive = false,
             ),
@@ -266,7 +274,7 @@ class VaneAndroidUnitTest {
               "providers": [{"id": "gcp", "name": "GCP", "badge": "GCP", "url": "https://example.com/s", "enabled": true}],
               "groups": [
                 {"id": "proxy", "name": "主出口", "type": "selector", "builtin": true, "members": ["auto", "gcp:GCP-Reality"], "selected": "auto"},
-                {"id": "auto", "name": "自动优选", "type": "urltest", "builtin": true, "members": ["gcp:GCP-Reality"], "selected": "gcp:GCP-Reality"}
+                {"id": "auto", "name": "自动选择", "type": "urltest", "builtin": true, "members": ["gcp:GCP-Reality"], "selected": "gcp:GCP-Reality"}
               ],
               "nodes": [
                 {
@@ -442,26 +450,34 @@ class VaneAndroidUnitTest {
             """
             {
               "groups": [
-                {"id": "auto", "name": "自动优选", "type": "urltest", "builtin": true, "members": ["gcp:TW-01", "tag:US-01", "tag:JP-01"]},
+                {"id": "auto", "name": "自动选择", "type": "urltest", "builtin": true, "members": ["gcp:TW-01", "tag:US-01", "tag:JP-01"]},
                 {"id": "ai", "name": "AI 服务", "type": "urltest", "builtin": false, "mode": "include", "configuredNodes": ["gcp:TW-01", "tag:US-01"], "members": ["gcp:TW-01", "tag:US-01"]},
-                {"id": "non-hk", "name": "非港自动", "type": "urltest", "builtin": false, "mode": "exclude", "configuredNodes": ["tag:HK-01", "tag:HK-02"], "members": ["gcp:TW-01", "tag:US-01"]}
+                {"id": "non-hk", "name": "非港自动", "type": "urltest", "builtin": false, "mode": "exclude", "configuredNodes": ["tag:HK-01", "tag:HK-02"], "members": ["gcp:TW-01", "tag:US-01"]},
+                {"id": "pinned-us", "name": "美区固定", "type": "selector", "builtin": false, "mode": "include", "configuredNodes": ["tag:US-01"], "members": ["tag:US-01"], "selected": "tag:US-01"}
               ],
               "nodes": [
                 {"tag": "gcp:TW-01", "id": "TW-01", "name": "台湾 01", "sourceId": "gcp", "sourceBadge": "GCP", "protocol": "vless", "region": "TW"},
-                {"tag": "tag:US-01", "id": "US-01", "name": "美国 01", "sourceId": "tag", "sourceBadge": "TAG", "protocol": "trojan", "region": "US"}
+                {"tag": "tag:US-01", "id": "US-01", "name": "🇺🇸 美国 01", "sourceId": "tag", "sourceBadge": "TAG", "protocol": "trojan", "region": "US"}
               ]
             }
             """.trimIndent(),
         )
+        assertEquals("自动选择", UiHumanizers.displayOutboundName(customGroupSnap, "auto"))
         val includeGrp = customGroupSnap.groups.first { it.id == "ai" }
         assertFalse(includeGrp.builtin)
+        assertFalse(UiHumanizers.isPinnedSingleNodeGroup(includeGrp))
         assertEquals("include", includeGrp.mode)
         assertEquals(listOf("gcp:TW-01", "tag:US-01"), includeGrp.configuredNodes)
-        assertEquals("2 个节点 · 自动优选", UiHumanizers.formatCustomGroupSubtitle(includeGrp))
+        assertEquals("2 个节点 · 自动选择", UiHumanizers.formatCustomGroupSubtitle(includeGrp, customGroupSnap))
 
         val excludeGrp = customGroupSnap.groups.first { it.id == "non-hk" }
         assertEquals("exclude", excludeGrp.mode)
-        assertEquals("已排除 2 个节点", UiHumanizers.formatCustomGroupSubtitle(excludeGrp))
+        assertFalse(UiHumanizers.isPinnedSingleNodeGroup(excludeGrp))
+        assertEquals("已排除 2 个节点", UiHumanizers.formatCustomGroupSubtitle(excludeGrp, customGroupSnap))
+
+        val pinnedGrp = customGroupSnap.groups.first { it.id == "pinned-us" }
+        assertTrue(UiHumanizers.isPinnedSingleNodeGroup(pinnedGrp))
+        assertEquals("固定单节点 · 美国 01", UiHumanizers.formatCustomGroupSubtitle(pinnedGrp, customGroupSnap))
 
         val matchedTags = UiHumanizers.resolveMatchedNodeTags(
             nodes = customGroupSnap.nodes,

@@ -560,20 +560,24 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
     fun upsertOutboundGroup(
         id: String,
         name: String,
+        type: String,
         mode: String,
         nodes: List<String>,
         onDone: (() -> Unit)? = null,
     ) {
         val cleanId = id.trim()
         val cleanName = name.trim()
-        val cleanMode = if (mode.equals("exclude", ignoreCase = true)) "exclude" else "include"
-        val cleanNodes = nodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val cleanType = if (type.equals("select", ignoreCase = true)) "select" else "auto"
+        val cleanMode = if (cleanType == "select" || !mode.equals("exclude", ignoreCase = true)) "include" else "exclude"
+        val cleanNodes = nodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct().let {
+            if (cleanType == "select") it.take(1) else it
+        }
         if (cleanName.isEmpty()) {
             showBanner("请输入策略组名称", isError = true)
             return
         }
         if (cleanNodes.isEmpty()) {
-            showBanner("请至少勾选 1 个节点", isError = true)
+            showBanner(if (cleanType == "select") "请选择要固定的节点" else "请至少勾选 1 个节点", isError = true)
             return
         }
         viewModelScope.launch {
@@ -582,7 +586,7 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
                 buildJsonObj {
                     if (cleanId.isNotEmpty()) put("id", cleanId)
                     put("name", cleanName)
-                    put("type", "auto")
+                    put("type", cleanType)
                     put("mode", cleanMode)
                     putStrings("nodes", cleanNodes)
                 },

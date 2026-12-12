@@ -894,7 +894,7 @@ class VaneVpnService : VpnService() {
             todayTotalBytes: Long,
             tailnetActive: Boolean,
         ): String = buildString {
-            append("主出口：").append(outboundName.ifBlank { "自动优选" })
+            append("主出口：").append(outboundName.ifBlank { "自动选择" })
             append(" · 今日 ").append(VaneFormatters.formatBytes(todayTotalBytes))
             if (tailnetActive) {
                 append(" · Tailnet")
