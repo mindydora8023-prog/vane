@@ -1,17 +1,22 @@
 package dev.vane
 
+import dev.vane.data.ConnectionRecordDto
 import dev.vane.data.ConnectionsViewDto
 import dev.vane.data.CoreEventDto
 import dev.vane.data.FoldPosture
 import dev.vane.data.OptimisticOverrides
+import dev.vane.data.ProviderViewDto
 import dev.vane.data.RpcEnvelope
 import dev.vane.data.SnapshotDto
 import dev.vane.data.SyncConflictDto
 import dev.vane.data.TickDto
 import dev.vane.data.TunOpenOptionsDto
+import dev.vane.data.UsageInfoDto
 import dev.vane.data.VaneFormatters
 import dev.vane.data.resolveEffectiveSplitTunnel
 import dev.vane.data.resolveFoldPosture
+import dev.vane.ui.components.UiHumanizers
+import dev.vane.ui.theme.resolveRegionFlagEmoji
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -35,7 +40,7 @@ class VaneAndroidUnitTest {
         assertEquals(FoldPosture.INNER_PORTRAIT, resolveFoldPosture(679, 620))
         assertEquals(FoldPosture.INNER_PORTRAIT, resolveFoldPosture(720, 880))
 
-        // 3. Inner unfolded landscape (~860 x 608dp, isomorphic to Desktop 880x620)
+        // 3. Inner unfolded landscape (~860 x 608dp, isomorphic 2-pane workspace)
         assertEquals(FoldPosture.INNER_LANDSCAPE, resolveFoldPosture(860, 608))
         assertEquals(FoldPosture.INNER_LANDSCAPE, resolveFoldPosture(680, 580))
         assertEquals(FoldPosture.INNER_LANDSCAPE, resolveFoldPosture(920, 640))
@@ -73,7 +78,7 @@ class VaneAndroidUnitTest {
         assertFalse(VaneFormatters.formatBytes(123456789L).contains("0000"))
         assertEquals("1.5 KB/s", VaneFormatters.formatRate(1536))
 
-        // Mandatory space between digits and Chinese units (Craft Playbook §4)
+        // Mandatory space between digits and Chinese units
         val now = 1_800_000_000L
         assertEquals("刚刚", VaneFormatters.formatRelativeTimeCn(now - 3, now))
         assertEquals("25 秒前", VaneFormatters.formatRelativeTimeCn(now - 25, now))
@@ -92,6 +97,100 @@ class VaneAndroidUnitTest {
         assertEquals("🇹🇼", VaneFormatters.stripLeadingFlagEmoji("🇹🇼"))
         assertEquals("anthropic.com", VaneFormatters.extractRootDomain("api.claude.anthropic.com"))
         assertEquals("example.co.uk", VaneFormatters.extractRootDomain("a.b.example.co.uk"))
+    }
+
+    @Test
+    fun routeAndSettingsHumanizersEliminateRawCodePrefixesAndAsciiMonoViolations() {
+        val ads = UiHumanizers.humanizeRouteMatch(listOf("ruleset:ads"))
+        assertEquals("广告拦截", ads.title)
+        assertEquals("规则集", ads.kindLabel)
+
+        val ai = UiHumanizers.humanizeRouteMatch(listOf("ruleset:ai"))
+        assertEquals("AI 服务", ai.title)
+        assertEquals("规则集", ai.kindLabel)
+
+        val tg = UiHumanizers.humanizeRouteMatch(listOf("ruleset:telegram"))
+        assertEquals("Telegram", tg.title)
+        assertEquals("规则集", tg.kindLabel)
+
+        val suffix = UiHumanizers.humanizeRouteMatch(listOf("suffix:claude.ai"))
+        assertEquals("claude.ai", suffix.title)
+        assertEquals("后缀", suffix.kindLabel)
+
+        val cidr = UiHumanizers.humanizeRouteMatch(listOf("cidr:160.79.104.0/21"))
+        assertEquals("160.79.104.0/21", cidr.title)
+        assertEquals("网段", cidr.kindLabel)
+
+        val multi = UiHumanizers.humanizeRouteMatch(listOf("domain:claude.ai", "suffix:anthropic.com"))
+        assertEquals("claude.ai", multi.title)
+        assertEquals("域名 +1", multi.kindLabel)
+
+        // Pure ASCII guard for FontFamily.Monospace placeholders and inputs
+        assertTrue(UiHumanizers.isPureAscii("https://dav.example.com/dav"))
+        assertTrue(UiHumanizers.isPureAscii("vane-phone"))
+        assertFalse(UiHumanizers.isPureAscii("例如 claude.ai"))
+        assertFalse(UiHumanizers.isPureAscii("已密封保存，留空保持不变"))
+        assertFalse(UiHumanizers.isPureAscii(""))
+
+        // Auto provider ID generation (collision-free & non-reserved)
+        assertEquals(
+            "sub1",
+            UiHumanizers.generateProviderId("主力专线", "https://sub1.example.com/api?token=xyz", emptySet()),
+        )
+        assertEquals(
+            "gcp-taiwan",
+            UiHumanizers.generateProviderId("GCP Taiwan", "https://203.0.113.10.sslip.io/a", emptySet()),
+        )
+        assertEquals(
+            "gcp-taiwan-2",
+            UiHumanizers.generateProviderId("GCP Taiwan", "https://203.0.113.10.sslip.io/a", setOf("gcp-taiwan")),
+        )
+        assertEquals(
+            "sub-proxy",
+            UiHumanizers.generateProviderId("proxy", "", emptySet()),
+        )
+        assertEquals(
+            "sub1.example.com",
+            UiHumanizers.defaultProviderName("", "https://sub1.example.com/api?token=xyz", "sub1"),
+        )
+
+        assertEquals("🇹🇼", resolveRegionFlagEmoji("OTHER", "GCP Taiwan"))
+        assertEquals("🇺🇸", resolveRegionFlagEmoji("us-auto", "美国自动"))
+
+        val now = 1_800_000_000L
+        val prov = ProviderViewDto(
+            id = "gcp",
+            name = "GCP Taiwan",
+            badge = "GCP",
+            url = "https://203.0.113.10.sslip.io/sub?token=secret",
+            enabled = true,
+            nodeCount = 2,
+            updatedAtEpochSec = now - 5,
+            usage = UsageInfoDto(
+                upload = 10L * 1024 * 1024 * 1024,
+                download = 54L * 1024 * 1024 * 1024,
+                total = 200L * 1024 * 1024 * 1024,
+            ),
+        )
+        assertEquals(
+            "https://203.0.113.10.sslip.io · 剩余 136 GB · 刚刚",
+            UiHumanizers.formatProviderSubtitle(prov, now),
+        )
+
+        val conn = ConnectionRecordDto(
+            id = "c1",
+            network = "tcp",
+            protocol = "tls",
+            inbound = "tun-in",
+            source = "172.19.0.1:1234",
+            destination = "www.google.com:443",
+            domain = "www.google.com",
+            port = 443,
+            app = "com.android.chrome",
+            outbound = "p-23e53a60:GCP-Hy2",
+        )
+        assertEquals("www.google.com", UiHumanizers.displayConnectionHost(conn))
+        assertEquals("GCP-Hy2", UiHumanizers.displayConnectionOutbound(SnapshotDto(), conn))
     }
 
     @Test
@@ -168,6 +267,11 @@ class VaneAndroidUnitTest {
         assertEquals("香港自动", snap.displayTargetLabel(snap.activeProxyTarget()))
         assertEquals("HK", snap.nodes.first().exit?.country)
 
+        val summary = UiHumanizers.resolveActiveOutboundSummary(snap, "hk-auto")
+        assertEquals("香港自动", summary.label)
+        assertEquals("🇭🇰", summary.flagEmoji)
+        assertEquals(34, summary.latencyMs)
+
         // Optimistic 0ms override & reconciliation
         val proxyGroup = snap.groups.first { it.id == "proxy" }
         var opt = OptimisticOverrides(mode = "global", selections = mapOf("proxy" to "self-us"))
@@ -243,7 +347,7 @@ class VaneAndroidUnitTest {
     }
 
     @Test
-    fun architectureAndComposeCraftRedlinesHoldAcrossSourceTree() {
+    fun architectureBorderlessDesignAndComposeRedlinesHoldAcrossSourceTree() {
         val projectAppDir = sequenceOf(
             File("."),
             File("app"),
@@ -273,7 +377,26 @@ class VaneAndroidUnitTest {
             assertFalse("${file.name} must not use IntrinsicSize.Min", text.contains("IntrinsicSize.Min"))
             assertFalse("${file.name} must not use WindowInsets.safeDrawing", text.contains("safeDrawing"))
 
-            // 3. 1Hz tickFlow leaf isolation: only TelemetryLeaves.kt may collect tickFlow!
+            // 3. Vane 2.0 borderless redesign & foldable sheet safety redlines across UI tree:
+            if (file.path.replace('\\', '/').contains("/dev/vane/ui/")) {
+                assertFalse("${file.name} must not retain legacy 74dp TabRail", text.contains("TabRail"))
+                assertFalse("${file.name} must not retain 74.dp side rail width", text.contains("74.dp"))
+                assertFalse("${file.name} must not retain legacy NodeGridCard wall", text.contains("NodeGridCard"))
+                assertFalse("${file.name} must not use 1.dp Modifier.border box clutter", text.contains(".border("))
+                assertFalse("${file.name} must not render node.protocol.uppercase() noise", text.contains("protocol.uppercase()"))
+                assertFalse("${file.name} must not render per-row MoreHorizontal icon", text.contains("MoreHorizontal"))
+                assertFalse("${file.name} must not hardcode 580.dp sheet height", text.contains(".height(580.dp)"))
+                assertFalse("${file.name} must not hardcode 540.dp sheet height", text.contains(".height(540.dp)"))
+            }
+
+            if (file.name == "VaneComponents.kt") {
+                assertTrue(
+                    "VaneComponents.kt must guard asciiMono placeholders with UiHumanizers.isPureAscii",
+                    text.contains("UiHumanizers.isPureAscii(placeholder)"),
+                )
+            }
+
+            // 4. 1Hz tickFlow leaf isolation: only TelemetryLeaves.kt may collect tickFlow!
             if (file.name != "TelemetryLeaves.kt") {
                 assertFalse(
                     "${file.name} must not collect tickFlow outside TelemetryLeaves.kt",

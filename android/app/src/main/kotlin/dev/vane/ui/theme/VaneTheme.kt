@@ -19,16 +19,22 @@ import androidx.compose.ui.unit.sp
 data class VaneColors(
     val isDark: Boolean,
     val bg: Color,
-    val sidebar: Color,
     val surface: Color,
-    val raised: Color,
-    val border: Color,
-    val borderStrong: Color,
+    val sheetBg: Color,
+    val sheetSurface: Color,
+    val groove: Color,
+    val cardGroove: Color,
+    val switchOffTrack: Color,
+    val grooveThumb: Color,
+    val hairline: Color,
     val textPrimary: Color,
     val textSecondary: Color,
     val textMuted: Color,
+    val chevron: Color,
     val accent: Color,
     val accentSoft: Color,
+    val connectedGreen: Color,
+    val latencyGood: Color,
     val warning: Color,
     val warningSoft: Color,
     val danger: Color,
@@ -37,40 +43,52 @@ data class VaneColors(
 
 private val LightVaneColors = VaneColors(
     isDark = false,
-    bg = Color(0xFFF5F6F8),
-    sidebar = Color(0xFFEDEFF3),
+    bg = Color(0xFFF2F3F7),
     surface = Color(0xFFFFFFFF),
-    raised = Color(0xFFF1F3F7),
-    border = Color(0xFFE3E6EC),
-    borderStrong = Color(0xFFC7CED9),
-    textPrimary = Color(0xFF13161C),
-    textSecondary = Color(0xFF4E5664),
-    textMuted = Color(0xFF768091),
-    accent = Color(0xFF0D9F6E),
-    accentSoft = Color(0xFFE6F7F1),
+    sheetBg = Color(0xFFF2F3F7),
+    sheetSurface = Color(0xFFFFFFFF),
+    groove = Color(0xFFE0E3EB),
+    cardGroove = Color(0xFFE3E6EE),
+    switchOffTrack = Color(0xFFD8DCE6),
+    grooveThumb = Color(0xFFFFFFFF),
+    hairline = Color(0xFFE6E8EE),
+    textPrimary = Color(0xFF111318),
+    textSecondary = Color(0xFF636A78),
+    textMuted = Color(0xFF8E95A3),
+    chevron = Color(0xFFB8BEC9),
+    accent = Color(0xFF007AFF),
+    accentSoft = Color(0xFFE8F2FF),
+    connectedGreen = Color(0xFF34C759),
+    latencyGood = Color(0xFF248A3D),
     warning = Color(0xFFD97706),
     warningSoft = Color(0xFFFEF3C7),
-    danger = Color(0xFFDC2626),
-    dangerSoft = Color(0xFFFEE2E2),
+    danger = Color(0xFFDC3545),
+    dangerSoft = Color(0xFFFEECEC),
 )
 
 private val DarkVaneColors = VaneColors(
     isDark = true,
-    bg = Color(0xFF111215),
-    sidebar = Color(0xFF15171B),
-    surface = Color(0xFF1A1C20),
-    raised = Color(0xFF22262C),
-    border = Color(0xFF272B33),
-    borderStrong = Color(0xFF363C47),
-    textPrimary = Color(0xFFF1F3F7),
-    textSecondary = Color(0xFFA3ACB9),
-    textMuted = Color(0xFF6E7786),
-    accent = Color(0xFF10B981),
-    accentSoft = Color(0xFF132E26),
+    bg = Color(0xFF0B0C0F),
+    surface = Color(0xFF17191E),
+    sheetBg = Color(0xFF121317),
+    sheetSurface = Color(0xFF1B1D24),
+    groove = Color(0xFF22252C),
+    cardGroove = Color(0xFF232630),
+    switchOffTrack = Color(0xFF323744),
+    grooveThumb = Color(0xFF323642),
+    hairline = Color(0xFF262932),
+    textPrimary = Color(0xFFF3F4F7),
+    textSecondary = Color(0xFF9BA2B0),
+    textMuted = Color(0xFF6B7280),
+    chevron = Color(0xFF4E5461),
+    accent = Color(0xFF3B82F6),
+    accentSoft = Color(0xFF17253B),
+    connectedGreen = Color(0xFF30D158),
+    latencyGood = Color(0xFF32D74B),
     warning = Color(0xFFF59E0B),
-    warningSoft = Color(0xFF2F2412),
-    danger = Color(0xFFEF4444),
-    dangerSoft = Color(0xFF31181B),
+    warningSoft = Color(0xFF292011),
+    danger = Color(0xFFF87171),
+    dangerSoft = Color(0xFF2C1619),
 )
 
 val LocalVaneColors = staticCompositionLocalOf { LightVaneColors }
@@ -81,13 +99,13 @@ object VaneTheme {
 }
 
 /**
- * Typography helpers enforcing Craft Playbook §4:
- * - [tabular]: sans-serif body font + `tnum` for ALL Chinese + number mixed copy & badges.
- * - [asciiMono]: `FontFamily.Monospace` strictly limited to pure ASCII identifiers & YAML code.
+ * Typography helpers:
+ * - [tabular]: sans-serif body font + `tnum` for Chinese/Latin + number mixed copy.
+ * - [asciiMono]: `FontFamily.Monospace` strictly limited to pure ASCII code / YAML / raw endpoints.
  */
 object VaneTypo {
     fun body(
-        size: TextUnit = 13.sp,
+        size: TextUnit = 14.sp,
         weight: FontWeight = FontWeight.Normal,
         color: Color = Color.Unspecified,
     ): TextStyle = TextStyle(
@@ -98,7 +116,7 @@ object VaneTypo {
     )
 
     fun tabular(
-        size: TextUnit = 13.sp,
+        size: TextUnit = 14.sp,
         weight: FontWeight = FontWeight.Normal,
         color: Color = Color.Unspecified,
     ): TextStyle = TextStyle(

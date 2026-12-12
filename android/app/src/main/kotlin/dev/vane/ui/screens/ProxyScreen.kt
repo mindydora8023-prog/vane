@@ -2,31 +2,31 @@ package dev.vane.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -41,6 +41,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,23 +56,33 @@ import dev.vane.data.SnapshotDto
 import dev.vane.data.TickDto
 import dev.vane.data.VaneFormatters
 import dev.vane.state.UiTransientState
+import dev.vane.ui.components.HeroSpeedSubtitleLeaf
 import dev.vane.ui.components.TrafficSparklineCard
+import dev.vane.ui.components.UiHumanizers
 import dev.vane.ui.components.VaneButton
 import dev.vane.ui.components.VaneButtonStyle
-import dev.vane.ui.components.VaneCard
-import dev.vane.ui.components.VaneCompactButton
-import dev.vane.ui.components.VaneCompactHeight
-import dev.vane.ui.components.VaneControlShape
-import dev.vane.ui.components.VaneFilterChip
+import dev.vane.ui.components.VaneGroupedCard
+import dev.vane.ui.components.VaneHeroSwitch
+import dev.vane.ui.components.VaneInsetDivider
 import dev.vane.ui.components.VaneSearchBar
+import dev.vane.ui.components.VaneSectionHeader
+import dev.vane.ui.components.VaneSegmentedControl
+import dev.vane.ui.components.VaneSheetDragHandle
 import dev.vane.ui.components.VaneTextField
+import dev.vane.ui.components.groupedItemShape
+import dev.vane.ui.postureHorizontalPadding
+import dev.vane.ui.postureMaxWidth
 import dev.vane.ui.theme.RegionOrSemanticLead
 import dev.vane.ui.theme.VaneIcons
 import dev.vane.ui.theme.VaneTheme
 import dev.vane.ui.theme.VaneTypo
 import kotlinx.coroutines.flow.StateFlow
 
-@OptIn(ExperimentalMaterial3Api::class)
+private sealed interface OutboundSheetContext {
+    data class Selector(val groupId: String) : OutboundSheetContext
+    data class RouteRule(val route: RouteViewDto) : OutboundSheetContext
+}
+
 @Composable
 fun ProxyScreen(
     posture: FoldPosture,
@@ -78,6 +90,8 @@ fun ProxyScreen(
     optimistic: OptimisticOverrides,
     uiState: UiTransientState,
     tickFlow: StateFlow<TickDto>,
+    onToggleVpn: (Boolean) -> Unit,
+    onSelectMode: (String) -> Unit,
     onSelectGroup: (String) -> Unit,
     onSelectOutbound: (groupId: String, targetId: String) -> Unit,
     onSearchChange: (String) -> Unit,
@@ -88,184 +102,75 @@ fun ProxyScreen(
     onUpsertRoute: (matchTokens: List<String>, to: String) -> Unit,
     onRemoveRoute: (index: Int) -> Unit,
 ) {
-    val colors = VaneTheme.colors
-    var outerPickerGroupId by remember { mutableStateOf<String?>(null) }
-    var routeTargetPicker by remember { mutableStateOf<RouteViewDto?>(null) }
-    var showQuickAddRoute by remember { mutableStateOf(false) }
+    var sheetContext by remember { mutableStateOf<OutboundSheetContext?>(null) }
+    var showAddRouteSheet by remember { mutableStateOf(false) }
 
+    val effectiveMode = optimistic.effectiveMode(snapshot)
     val selectorGroups = remember(snapshot.groups) {
         snapshot.groups.filter { it.isSelector }
     }
-    val focusedGroup = remember(selectorGroups, uiState.activeGroupId) {
-        selectorGroups.firstOrNull { it.id.equals(uiState.activeGroupId, ignoreCase = true) }
-            ?: selectorGroups.firstOrNull { it.id.equals("proxy", ignoreCase = true) }
+    val mainProxyGroup = remember(selectorGroups) {
+        selectorGroups.firstOrNull { it.id.equals("proxy", ignoreCase = true) }
             ?: selectorGroups.firstOrNull()
     }
-    val focusedSelectedTarget = remember(focusedGroup, optimistic, snapshot) {
-        focusedGroup?.let { optimistic.effectiveSelection(it, snapshot) }.orEmpty()
+    val extraSelectorGroups = remember(selectorGroups, mainProxyGroup) {
+        selectorGroups.filter { it.id != mainProxyGroup?.id }
+    }
+    val activeMainTarget = remember(mainProxyGroup, optimistic, snapshot) {
+        mainProxyGroup?.let { optimistic.effectiveSelection(it, snapshot) }
+            ?: snapshot.activeProxyTarget()
     }
 
-    val filteredNodes = remember(snapshot.nodes, focusedGroup, uiState.sourceFilterBadge, uiState.nodeSearchQuery) {
-        val allowedSet = focusedGroup?.members?.toHashSet()
-        val query = uiState.nodeSearchQuery.trim().lowercase()
-        val badgeFilter = uiState.sourceFilterBadge
-        snapshot.nodes.filter { node ->
-            val inGroup = allowedSet == null || allowedSet.isEmpty() || allowedSet.contains(node.tag)
-            val matchesSource = badgeFilter == null || node.sourceBadge.equals(badgeFilter, ignoreCase = true)
-            val matchesQuery = query.isEmpty() ||
-                node.name.lowercase().contains(query) ||
-                node.sourceBadge.lowercase().contains(query) ||
-                node.region.lowercase().contains(query) ||
-                node.protocol.lowercase().contains(query)
-            inGroup && matchesSource && matchesQuery
-        }
-    }
+    val hPad = postureHorizontalPadding(posture)
+    val maxW = postureMaxWidth(posture)
 
-    val quickGroupShortcuts = remember(snapshot.groups, focusedGroup) {
-        val members = focusedGroup?.members?.toHashSet().orEmpty()
-        buildList {
-            if (members.contains("auto")) add("auto" to "全局自动")
-            snapshot.groups
-                .filter { !it.id.equals("proxy", ignoreCase = true) && members.contains(it.id) }
-                .forEach { g ->
-                    if (g.id != "auto") add(g.id to g.name)
-                }
-            if (members.contains("direct")) add("direct" to "直连")
-        }
-    }
-
-    when (posture) {
-        FoldPosture.OUTER_PORTRAIT -> {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (snapshot.warnings.isNotEmpty()) {
-                    item(key = "warnings") {
-                        WarningsStrip(snapshot.warnings)
-                    }
-                }
-                item(key = "main_outbound") {
-                    OutboundSelectorsCard(
-                        snapshot = snapshot,
-                        optimistic = optimistic,
-                        selectorGroups = selectorGroups,
-                        focusedGroupId = focusedGroup?.id.orEmpty(),
-                        showDrawerChevron = true,
-                        onGroupClick = { grp ->
-                            onSelectGroup(grp.id)
-                            outerPickerGroupId = grp.id
-                        },
-                    )
-                }
-                item(key = "routes") {
-                    ExceptionRoutesCard(
-                        snapshot = snapshot,
-                        onPickTarget = { routeTargetPicker = it },
-                        onRemoveRoute = onRemoveRoute,
-                        onOpenQuickAdd = { showQuickAddRoute = true },
-                    )
-                }
-            }
-        }
-
-        FoldPosture.INNER_PORTRAIT -> {
-            val nodeRows = remember(filteredNodes) { filteredNodes.chunked(2) }
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (snapshot.warnings.isNotEmpty()) {
-                    item(key = "warnings") {
-                        WarningsStrip(snapshot.warnings)
-                    }
-                }
-                item(key = "selectors_and_routes") {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutboundSelectorsCard(
-                            snapshot = snapshot,
-                            optimistic = optimistic,
-                            selectorGroups = selectorGroups,
-                            focusedGroupId = focusedGroup?.id.orEmpty(),
-                            showDrawerChevron = false,
-                            onGroupClick = { onSelectGroup(it.id) },
-                        )
-                        ExceptionRoutesCard(
-                            snapshot = snapshot,
-                            onPickTarget = { routeTargetPicker = it },
-                            onRemoveRoute = onRemoveRoute,
-                            onOpenQuickAdd = { showQuickAddRoute = true },
-                        )
-                    }
-                }
-                item(key = "pool_header") {
-                    NodePoolHeader(
-                        groupName = focusedGroup?.name ?: "节点池",
-                        selectedTarget = focusedSelectedTarget,
-                        shortcuts = quickGroupShortcuts,
-                        activeSourceBadges = snapshot.activeSourceBadges,
-                        selectedSourceBadge = uiState.sourceFilterBadge,
-                        searchQuery = uiState.nodeSearchQuery,
-                        probingLatency = uiState.probingLatency,
-                        onSelectShortcut = { target ->
-                            focusedGroup?.let { onSelectOutbound(it.id, target) }
-                        },
-                        onSourceFilterChange = onSourceFilterChange,
-                        onSearchChange = onSearchChange,
-                        onProbeLatency = { onProbeLatency(focusedGroup?.id.orEmpty()) },
-                    )
-                }
-                if (nodeRows.isEmpty()) {
-                    item(key = "empty_nodes") {
-                        EmptyPoolPlaceholder(hasProviders = snapshot.providers.isNotEmpty())
-                    }
-                } else {
-                    items(items = nodeRows, key = { row -> row.first().tag }) { row ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            row.forEach { node ->
-                                NodeGridCard(
-                                    node = node,
-                                    selected = focusedSelectedTarget.equals(node.tag, ignoreCase = true),
-                                    probingExit = uiState.probingExitTag == node.tag,
-                                    onSelect = {
-                                        focusedGroup?.let { onSelectOutbound(it.id, node.tag) }
-                                    },
-                                    onProbeExit = { onProbeExit(node.tag) },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            if (row.size == 1) {
-                                Spacer(Modifier.weight(1f))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        FoldPosture.INNER_LANDSCAPE -> {
+    if (posture == FoldPosture.INNER_LANDSCAPE) {
+        // Inner Landscape (~860x608dp): centered 2-column layout (0.44f Hero + Sparkline | 0.56f Routes)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = hPad),
+            contentAlignment = Alignment.TopCenter,
+        ) {
             Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .widthIn(max = maxW)
+                    .fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                // Left column: leaf-isolated throughput + 60s Sparkline, Main Outbound, Exception Routes
                 LazyColumn(
                     modifier = Modifier
-                        .width(276.dp)
+                        .weight(0.44f)
                         .fillMaxHeight(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     if (snapshot.warnings.isNotEmpty()) {
                         item(key = "warnings") {
-                            WarningsStrip(snapshot.warnings)
+                            WarningsBanner(snapshot.warnings)
                         }
+                    }
+                    item(key = "hero") {
+                        HeroConnectionCard(
+                            snapshot = snapshot,
+                            optimistic = optimistic,
+                            vpnTransitioning = uiState.vpnTransitioning,
+                            effectiveMode = effectiveMode,
+                            activeMainTarget = activeMainTarget,
+                            extraSelectorGroups = extraSelectorGroups,
+                            tickFlow = tickFlow,
+                            onToggleVpn = onToggleVpn,
+                            onSelectMode = onSelectMode,
+                            onOpenMainPicker = {
+                                val gid = mainProxyGroup?.id ?: "proxy"
+                                onSelectGroup(gid)
+                                sheetContext = OutboundSheetContext.Selector(gid)
+                            },
+                            onOpenExtraGroupPicker = { grp ->
+                                onSelectGroup(grp.id)
+                                sheetContext = OutboundSheetContext.Selector(grp.id)
+                            },
+                        )
                     }
                     item(key = "sparkline") {
                         TrafficSparklineCard(
@@ -273,258 +178,130 @@ fun ProxyScreen(
                             initialHistory = snapshot.traffic.history,
                         )
                     }
-                    item(key = "selectors") {
-                        OutboundSelectorsCard(
-                            snapshot = snapshot,
-                            optimistic = optimistic,
-                            selectorGroups = selectorGroups,
-                            focusedGroupId = focusedGroup?.id.orEmpty(),
-                            showDrawerChevron = false,
-                            onGroupClick = { onSelectGroup(it.id) },
-                        )
-                    }
-                    item(key = "routes") {
-                        ExceptionRoutesCard(
-                            snapshot = snapshot,
-                            onPickTarget = { routeTargetPicker = it },
-                            onRemoveRoute = onRemoveRoute,
-                            onOpenQuickAdd = { showQuickAddRoute = true },
-                        )
-                    }
                 }
 
-                // Right column: Desktop-isomorphic 2-3 column node workspace
-                BoxWithConstraints(
+                LazyColumn(
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(0.56f)
                         .fillMaxHeight(),
+                    contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
                 ) {
-                    val columns = if (maxWidth >= 640.dp) 3 else 2
-                    val nodeRows = remember(filteredNodes, columns) { filteredNodes.chunked(columns) }
-
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        item(key = "toolbar") {
-                            NodePoolHeader(
-                                groupName = focusedGroup?.name ?: "节点池",
-                                selectedTarget = focusedSelectedTarget,
-                                shortcuts = quickGroupShortcuts,
-                                activeSourceBadges = snapshot.activeSourceBadges,
-                                selectedSourceBadge = uiState.sourceFilterBadge,
-                                searchQuery = uiState.nodeSearchQuery,
-                                probingLatency = uiState.probingLatency,
-                                onSelectShortcut = { target ->
-                                    focusedGroup?.let { onSelectOutbound(it.id, target) }
-                                },
-                                onSourceFilterChange = onSourceFilterChange,
-                                onSearchChange = onSearchChange,
-                                onProbeLatency = { onProbeLatency(focusedGroup?.id.orEmpty()) },
-                            )
-                        }
-
-                        if (nodeRows.isEmpty()) {
-                            item(key = "empty_nodes") {
-                                EmptyPoolPlaceholder(hasProviders = snapshot.providers.isNotEmpty())
-                            }
-                        } else {
-                            items(items = nodeRows, key = { row -> row.first().tag }) { row ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    row.forEach { node ->
-                                        NodeGridCard(
-                                            node = node,
-                                            selected = focusedSelectedTarget.equals(node.tag, ignoreCase = true),
-                                            probingExit = uiState.probingExitTag == node.tag,
-                                            onSelect = {
-                                                focusedGroup?.let { onSelectOutbound(it.id, node.tag) }
-                                            },
-                                            onProbeExit = { onProbeExit(node.tag) },
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                    repeat(columns - row.size) {
-                                        Spacer(Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Outer Portrait Node Selection Bottom Sheet
-    val activeDrawerGroupId = outerPickerGroupId
-    if (activeDrawerGroupId != null) {
-        val sheetGroup = selectorGroups.firstOrNull { it.id.equals(activeDrawerGroupId, ignoreCase = true) } ?: focusedGroup
-        val sheetSelected = sheetGroup?.let { optimistic.effectiveSelection(it, snapshot) }.orEmpty()
-        ModalBottomSheet(
-            onDismissRequest = { outerPickerGroupId = null },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = colors.surface,
-        ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item(key = "sheet_header") {
-                    NodePoolHeader(
-                        groupName = sheetGroup?.name ?: "选择出口",
-                        selectedTarget = sheetSelected,
-                        shortcuts = quickGroupShortcuts,
-                        activeSourceBadges = snapshot.activeSourceBadges,
-                        selectedSourceBadge = uiState.sourceFilterBadge,
-                        searchQuery = uiState.nodeSearchQuery,
-                        probingLatency = uiState.probingLatency,
-                        onSelectShortcut = { target ->
-                            sheetGroup?.let { onSelectOutbound(it.id, target) }
-                            outerPickerGroupId = null
-                        },
-                        onSourceFilterChange = onSourceFilterChange,
-                        onSearchChange = onSearchChange,
-                        onProbeLatency = { onProbeLatency(sheetGroup?.id.orEmpty()) },
-                    )
-                }
-                if (filteredNodes.isEmpty()) {
-                    item(key = "empty") {
-                        EmptyPoolPlaceholder(hasProviders = snapshot.providers.isNotEmpty())
-                    }
-                } else {
-                    items(items = filteredNodes, key = { it.tag }) { node ->
-                        NodeGridCard(
-                            node = node,
-                            selected = sheetSelected.equals(node.tag, ignoreCase = true),
-                            probingExit = uiState.probingExitTag == node.tag,
-                            onSelect = {
-                                sheetGroup?.let { onSelectOutbound(it.id, node.tag) }
-                                outerPickerGroupId = null
+                    item(key = "routes_section") {
+                        RouteAssignmentsSection(
+                            snapshot = snapshot,
+                            onPickRoute = { route ->
+                                sheetContext = OutboundSheetContext.RouteRule(route)
                             },
-                            onProbeExit = { onProbeExit(node.tag) },
+                            onOpenAddRoute = { showAddRouteSheet = true },
                         )
                     }
                 }
             }
         }
-    }
-
-    // Route Target Quick-Switch Sheet
-    val editingRoute = routeTargetPicker
-    if (editingRoute != null) {
-        val candidateTargets = remember(snapshot.groups, snapshot.nodes) {
-            buildList {
-                add("proxy" to "主出口")
-                add("auto" to "全局自动")
-                snapshot.groups
-                    .filter { !it.id.equals("proxy", ignoreCase = true) && !it.id.equals("auto", ignoreCase = true) }
-                    .forEach { add(it.id to it.name) }
-                add("direct" to "直连")
-                add("block" to "拦截")
-                snapshot.nodes.take(40).forEach {
-                    add(it.tag to "${VaneFormatters.stripLeadingFlagEmoji(it.name)} (${it.sourceBadge})")
-                }
-            }.distinctBy { it.first }
-        }
-        ModalBottomSheet(
-            onDismissRequest = { routeTargetPicker = null },
-            containerColor = colors.surface,
+    } else {
+        // Outer Portrait (<560dp) & Inner Portrait (~608x860dp): centered flowing single column (maxWidth = 540.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = hPad),
+            contentAlignment = Alignment.TopCenter,
         ) {
             LazyColumn(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    .widthIn(max = maxW)
+                    .fillMaxSize(),
+                contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                item {
-                    Text(
-                        text = "切换分流出口",
-                        style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                    )
-                    Text(
-                        text = editingRoute.match.joinToString(" · "),
-                        style = VaneTypo.asciiMono(size = 12.sp, color = colors.textSecondary),
-                        modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
+                if (snapshot.warnings.isNotEmpty()) {
+                    item(key = "warnings") {
+                        WarningsBanner(snapshot.warnings)
+                    }
+                }
+                item(key = "hero") {
+                    HeroConnectionCard(
+                        snapshot = snapshot,
+                        optimistic = optimistic,
+                        vpnTransitioning = uiState.vpnTransitioning,
+                        effectiveMode = effectiveMode,
+                        activeMainTarget = activeMainTarget,
+                        extraSelectorGroups = extraSelectorGroups,
+                        tickFlow = tickFlow,
+                        onToggleVpn = onToggleVpn,
+                        onSelectMode = onSelectMode,
+                        onOpenMainPicker = {
+                            val gid = mainProxyGroup?.id ?: "proxy"
+                            onSelectGroup(gid)
+                            sheetContext = OutboundSheetContext.Selector(gid)
+                        },
+                        onOpenExtraGroupPicker = { grp ->
+                            onSelectGroup(grp.id)
+                            sheetContext = OutboundSheetContext.Selector(grp.id)
+                        },
                     )
                 }
-                items(items = candidateTargets, key = { it.first }) { (targetId, label) ->
-                    val isCurrent = editingRoute.configuredTarget.equals(targetId, ignoreCase = true)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(42.dp)
-                            .clip(VaneControlShape)
-                            .background(if (isCurrent) colors.accentSoft else colors.raised)
-                            .border(
-                                width = 1.dp,
-                                color = if (isCurrent) colors.accent else colors.borderStrong,
-                                shape = VaneControlShape,
-                            )
-                            .clickable {
-                                onSetRouteTarget(editingRoute.index, targetId)
-                                routeTargetPicker = null
-                            }
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val leadCode = snapshot.nodes.firstOrNull { it.tag.equals(targetId, ignoreCase = true) }?.region ?: targetId
-                        RegionOrSemanticLead(codeOrId = leadCode)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = label,
-                            style = VaneTypo.tabular(
-                                size = 13.sp,
-                                weight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
-                                color = colors.textPrimary,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (isCurrent) {
-                            Icon(
-                                imageVector = VaneIcons.Check,
-                                contentDescription = null,
-                                tint = colors.accent,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
+                item(key = "routes_section") {
+                    RouteAssignmentsSection(
+                        snapshot = snapshot,
+                        onPickRoute = { route ->
+                            sheetContext = OutboundSheetContext.RouteRule(route)
+                        },
+                        onOpenAddRoute = { showAddRouteSheet = true },
+                    )
                 }
             }
         }
     }
 
-    if (showQuickAddRoute) {
-        QuickAddRouteSheet(
+    val activeCtx = sheetContext
+    if (activeCtx != null) {
+        OutboundSelectionSheet(
+            context = activeCtx,
             snapshot = snapshot,
-            onDismiss = { showQuickAddRoute = false },
+            optimistic = optimistic,
+            uiState = uiState,
+            onDismiss = { sheetContext = null },
+            onSelectGroupTarget = { groupId, targetId ->
+                onSelectOutbound(groupId, targetId)
+                sheetContext = null
+            },
+            onSelectRouteTarget = { routeIndex, targetId ->
+                onSetRouteTarget(routeIndex, targetId)
+                sheetContext = null
+            },
+            onDeleteRoute = { routeIndex ->
+                onRemoveRoute(routeIndex)
+                sheetContext = null
+            },
+            onSearchChange = onSearchChange,
+            onSourceFilterChange = onSourceFilterChange,
+            onProbeLatency = onProbeLatency,
+            onProbeExit = onProbeExit,
+        )
+    }
+
+    if (showAddRouteSheet) {
+        AddRouteBottomSheet(
+            snapshot = snapshot,
+            onDismiss = { showAddRouteSheet = false },
             onSubmit = { tokens, to ->
                 onUpsertRoute(tokens, to)
-                showQuickAddRoute = false
+                showAddRouteSheet = false
             },
         )
     }
 }
 
 @Composable
-private fun WarningsStrip(warnings: List<String>) {
+private fun WarningsBanner(warnings: List<String>) {
     val colors = VaneTheme.colors
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(colors.warningSoft)
-            .border(1.dp, colors.warning.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         warnings.take(3).forEach { w ->
             Text(
@@ -535,314 +312,290 @@ private fun WarningsStrip(warnings: List<String>) {
     }
 }
 
+/**
+ * Hero Connection Visual Card (single borderless 18.dp rounded white card, 20.dp padding):
+ * 1. Top status block: 22.sp SemiBold connection status + leaf-isolated live throughput + 48x28.dp switch.
+ * 2. Middle 50.dp `主出口` row (separated by 0.5.dp hairline): `[Flag] Current Node · 120 ms  ›`.
+ * 3. Bottom embedded 34.dp borderless mode groove: `规则 | 全局 | 直连`.
+ */
 @Composable
-private fun OutboundSelectorsCard(
+private fun HeroConnectionCard(
     snapshot: SnapshotDto,
     optimistic: OptimisticOverrides,
-    selectorGroups: List<GroupViewDto>,
-    focusedGroupId: String,
-    showDrawerChevron: Boolean,
-    onGroupClick: (GroupViewDto) -> Unit,
+    vpnTransitioning: Boolean,
+    effectiveMode: String,
+    activeMainTarget: String,
+    extraSelectorGroups: List<GroupViewDto>,
+    tickFlow: StateFlow<TickDto>,
+    onToggleVpn: (Boolean) -> Unit,
+    onSelectMode: (String) -> Unit,
+    onOpenMainPicker: () -> Unit,
+    onOpenExtraGroupPicker: (GroupViewDto) -> Unit,
 ) {
     val colors = VaneTheme.colors
-    VaneCard {
+    val summary = remember(snapshot, activeMainTarget) {
+        UiHumanizers.resolveActiveOutboundSummary(snapshot, activeMainTarget)
+    }
+
+    VaneGroupedCard {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "出口指派",
-                style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = VaneFormatters.formatNodeCountCn(snapshot.nodes.size),
-                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = when {
+                        vpnTransitioning -> "正在切换…"
+                        snapshot.tunEnabled -> "已连接"
+                        else -> "未连接"
+                    },
+                    style = VaneTypo.tabular(
+                        size = 22.sp,
+                        weight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                    ),
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(4.dp))
+                if (snapshot.tunEnabled) {
+                    HeroSpeedSubtitleLeaf(tickFlow = tickFlow)
+                } else {
+                    Text(
+                        text = "轻触右侧开关启动系统 VPN",
+                        style = VaneTypo.tabular(size = 13.sp, color = colors.textSecondary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Spacer(Modifier.width(16.dp))
+            VaneHeroSwitch(
+                checked = snapshot.tunEnabled,
+                enabled = !vpnTransitioning,
+                onCheckedChange = onToggleVpn,
             )
         }
 
-        Spacer(Modifier.height(10.dp))
+        VaneInsetDivider(startIndent = 20.dp, endIndent = 20.dp)
 
-        if (selectorGroups.isEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(VaneControlShape)
-                    .background(colors.raised)
-                    .border(1.dp, colors.borderStrong, VaneControlShape)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RegionOrSemanticLead(codeOrId = "direct")
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "主出口",
-                        style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.textPrimary),
-                    )
-                    Text(
-                        text = "节点池为空，已安全降级至直连",
-                        style = VaneTypo.tabular(size = 11.sp, color = colors.textSecondary),
-                    )
-                }
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                selectorGroups.forEach { group ->
-                    val currentTarget = optimistic.effectiveSelection(group, snapshot)
-                    val targetLabel = snapshot.displayTargetLabel(currentTarget)
-                    val isFocused = !showDrawerChevron && group.id.equals(focusedGroupId, ignoreCase = true)
+        OutboundSummaryRow(
+            title = "主出口",
+            flagEmoji = summary.flagEmoji,
+            targetLabel = if (snapshot.nodes.isEmpty() && snapshot.groups.isEmpty()) "直连" else summary.label,
+            latencyMs = summary.latencyMs,
+            onClick = onOpenMainPicker,
+        )
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(VaneControlShape)
-                            .background(if (isFocused) colors.accentSoft else colors.raised)
-                            .border(
-                                width = 1.dp,
-                                color = if (isFocused) colors.accent else colors.borderStrong,
-                                shape = VaneControlShape,
-                            )
-                            .clickable { onGroupClick(group) }
-                            .padding(horizontal = 11.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val nodeRegion = snapshot.nodes.firstOrNull { it.tag == currentTarget }?.region ?: currentTarget
-                        RegionOrSemanticLead(codeOrId = nodeRegion)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = group.name,
-                            style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .widthIn(min = 76.dp)
-                                .weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = targetLabel,
-                            style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (showDrawerChevron) {
-                            Spacer(Modifier.width(4.dp))
-                            Icon(
-                                imageVector = VaneIcons.ChevronRight,
-                                contentDescription = null,
-                                tint = colors.textMuted,
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
-                    }
-                }
-            }
+        extraSelectorGroups.forEach { grp ->
+            val sel = optimistic.effectiveSelection(grp, snapshot)
+            val grpSummary = UiHumanizers.resolveActiveOutboundSummary(snapshot, sel)
+            VaneInsetDivider(startIndent = 20.dp, endIndent = 20.dp)
+            OutboundSummaryRow(
+                title = grp.name,
+                flagEmoji = grpSummary.flagEmoji,
+                targetLabel = grpSummary.label,
+                latencyMs = grpSummary.latencyMs,
+                onClick = { onOpenExtraGroupPicker(grp) },
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 6.dp, bottom = 20.dp),
+        ) {
+            VaneSegmentedControl(
+                options = listOf(
+                    "rule" to "规则",
+                    "global" to "全局",
+                    "direct" to "直连",
+                ),
+                selected = effectiveMode.lowercase(),
+                onSelect = onSelectMode,
+                height = 34.dp,
+                onCard = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
     }
 }
 
 @Composable
-private fun ExceptionRoutesCard(
-    snapshot: SnapshotDto,
-    onPickTarget: (RouteViewDto) -> Unit,
-    onRemoveRoute: (Int) -> Unit,
-    onOpenQuickAdd: () -> Unit,
+private fun OutboundSummaryRow(
+    title: String,
+    flagEmoji: String?,
+    targetLabel: String,
+    latencyMs: Int,
+    onClick: () -> Unit,
 ) {
     val colors = VaneTheme.colors
-    VaneCard {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.Medium, color = colors.textPrimary),
+            maxLines = 1,
+        )
+        Spacer(Modifier.width(12.dp))
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (!flagEmoji.isNullOrBlank()) {
+                Text(text = flagEmoji, fontSize = 14.sp)
+                Spacer(Modifier.width(6.dp))
+            }
             Text(
-                text = "例外指派",
-                style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                modifier = Modifier.weight(1f),
+                text = targetLabel,
+                style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Normal, color = colors.textPrimary),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
-            VaneCompactButton(
-                text = "快加",
-                icon = VaneIcons.Plus,
-                onClick = onOpenQuickAdd,
+            if (latencyMs > 0) {
+                Text(
+                    text = " · $latencyMs ms",
+                    style = VaneTypo.tabular(
+                        size = 13.sp,
+                        weight = FontWeight.Normal,
+                        color = latencyTextColor(latencyMs),
+                    ),
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(5.dp))
+            Icon(
+                imageVector = VaneIcons.ChevronRight,
+                contentDescription = null,
+                tint = colors.chevron,
+                modifier = Modifier.size(16.dp),
             )
         }
+    }
+}
 
-        Spacer(Modifier.height(10.dp))
+/**
+ * Borderless Inset-Grouped `分流指派` List:
+ * - Outside header aligned to 16.dp card text baseline: `分流指派` + right borderless `+ 添加`
+ * - Single #FFFFFF / #17191E 18.dp rounded card hosting 50.dp rows separated by 0.5.dp inset hairlines
+ * - Right target text capped with `widthIn(max = 168.dp)` + `Ellipsis` so long target names never crush left titles.
+ */
+@Composable
+private fun RouteAssignmentsSection(
+    snapshot: SnapshotDto,
+    onPickRoute: (RouteViewDto) -> Unit,
+    onOpenAddRoute: () -> Unit,
+) {
+    val colors = VaneTheme.colors
 
-        if (snapshot.routes.isEmpty()) {
-            Text(
-                text = "暂无例外分流规则，其余流量按顶部模式转发",
-                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
-            )
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                snapshot.routes.forEach { route ->
-                    var menuOpen by remember { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        VaneSectionHeader(
+            title = "分流指派",
+            actionText = "+ 添加",
+            onAction = onOpenAddRoute,
+        )
+
+        VaneGroupedCard {
+            if (snapshot.routes.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                ) {
+                    Text(
+                        text = "暂无自定义分流指派，轻触右上角「+ 添加」按域名、规则集或应用指派出口",
+                        style = VaneTypo.tabular(size = 13.sp, color = colors.textMuted),
+                    )
+                }
+            } else {
+                snapshot.routes.forEachIndexed { index, route ->
+                    val humanized = remember(route.match) {
+                        UiHumanizers.humanizeRouteMatch(route.match)
+                    }
+                    val targetLabel = remember(snapshot, route.effectiveTarget) {
+                        UiHumanizers.displayOutboundName(snapshot, route.effectiveTarget)
+                    }
+                    val targetColor = when (route.effectiveTarget.lowercase()) {
+                        "block", "reject" -> colors.danger
+                        "direct" -> colors.textSecondary
+                        else -> colors.textPrimary
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(VaneControlShape)
-                            .background(colors.raised)
-                            .border(1.dp, colors.borderStrong, VaneControlShape)
-                            .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                            .heightIn(min = 50.dp)
+                            .clickable(role = Role.Button) { onPickRoute(route) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RegionOrSemanticLead(codeOrId = route.effectiveTarget)
-                        Spacer(Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = route.match.joinToString(" · "),
-                                style = VaneTypo.asciiMono(size = 12.sp, weight = FontWeight.Medium, color = colors.textPrimary),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (route.degraded) {
-                                Text(
-                                    text = "原目标 ${route.configuredTarget} 不可用，已降级",
-                                    style = VaneTypo.tabular(size = 11.sp, color = colors.warning),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            } else if (route.skipped) {
-                                Text(
-                                    text = "其他平台条目（本机自动跳过）",
-                                    style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .widthIn(min = 76.dp)
-                                .height(VaneCompactHeight)
-                                .clip(VaneControlShape)
-                                .background(colors.surface)
-                                .border(1.dp, colors.borderStrong, VaneControlShape)
-                                .clickable { onPickTarget(route) }
-                                .padding(horizontal = 9.dp),
-                            contentAlignment = Alignment.Center,
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = snapshot.displayTargetLabel(route.effectiveTarget),
-                                style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textPrimary),
+                                text = humanized.title,
+                                style = VaneTypo.tabular(
+                                    size = 15.sp,
+                                    weight = FontWeight.Normal,
+                                    color = if (route.skipped) colors.textMuted else colors.textPrimary,
+                                ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
-                        }
-                        Spacer(Modifier.width(2.dp))
-                        Box {
-                            Box(
-                                modifier = Modifier
-                                    .size(VaneCompactHeight)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { menuOpen = true },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = VaneIcons.MoreHorizontal,
-                                    contentDescription = "分流菜单",
-                                    tint = colors.textSecondary,
-                                    modifier = Modifier.size(16.dp),
+                            if (humanized.kindLabel.isNotEmpty()) {
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = humanized.kindLabel,
+                                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                    maxLines = 1,
                                 )
                             }
-                            DropdownMenu(
-                                expanded = menuOpen,
-                                onDismissRequest = { menuOpen = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("切换出口", style = VaneTypo.tabular(size = 13.sp)) },
-                                    onClick = {
-                                        menuOpen = false
-                                        onPickTarget(route)
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("删除此规则", style = VaneTypo.tabular(size = 13.sp, color = colors.danger)) },
-                                    onClick = {
-                                        menuOpen = false
-                                        onRemoveRoute(route.index)
-                                    },
+                            if (route.degraded) {
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "已降级",
+                                    style = VaneTypo.tabular(size = 11.sp, color = colors.warning),
+                                    maxLines = 1,
                                 )
                             }
                         }
+
+                        Spacer(Modifier.width(12.dp))
+
+                        Text(
+                            text = targetLabel,
+                            style = VaneTypo.tabular(
+                                size = 14.sp,
+                                weight = FontWeight.Normal,
+                                color = targetColor,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 168.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            imageVector = VaneIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.chevron,
+                            modifier = Modifier.size(15.dp),
+                        )
                     }
-                }
-            }
-        }
-    }
-}
 
-@Composable
-private fun NodePoolHeader(
-    groupName: String,
-    selectedTarget: String,
-    shortcuts: List<Pair<String, String>>,
-    activeSourceBadges: List<String>,
-    selectedSourceBadge: String?,
-    searchQuery: String,
-    probingLatency: Boolean,
-    onSelectShortcut: (String) -> Unit,
-    onSourceFilterChange: (String?) -> Unit,
-    onSearchChange: (String) -> Unit,
-    onProbeLatency: () -> Unit,
-) {
-    val colors = VaneTheme.colors
-    VaneCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            VaneSearchBar(
-                query = searchQuery,
-                onQueryChange = onSearchChange,
-                placeholder = "搜索 $groupName 节点 / 地区 / 协议",
-                modifier = Modifier.weight(1f),
-            )
-            VaneButton(
-                text = if (probingLatency) "测速中" else "测延迟",
-                icon = VaneIcons.Bolt,
-                enabled = !probingLatency,
-                onClick = onProbeLatency,
-            )
-        }
-
-        // Strategy group shortcuts (auto / regional auto / custom groups / direct)
-        if (shortcuts.isNotEmpty()) {
-            Spacer(Modifier.height(8.dp))
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                items(items = shortcuts, key = { "sc_${it.first}" }) { (id, label) ->
-                    VaneFilterChip(
-                        label = label,
-                        selected = selectedTarget.equals(id, ignoreCase = true),
-                        onClick = { onSelectShortcut(id) },
-                    )
-                }
-            }
-        }
-
-        // Per-source filter pills (30.dp) shown automatically when >= 2 sources are active
-        if (activeSourceBadges.size >= 2) {
-            Spacer(Modifier.height(8.dp))
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                item(key = "src_all") {
-                    VaneFilterChip(
-                        label = "全部",
-                        selected = selectedSourceBadge == null,
-                        onClick = { onSourceFilterChange(null) },
-                    )
-                }
-                items(items = activeSourceBadges, key = { "src_$it" }) { badge ->
-                    VaneFilterChip(
-                        label = badge,
-                        selected = selectedSourceBadge.equals(badge, ignoreCase = true),
-                        onClick = { onSourceFilterChange(badge) },
-                    )
+                    if (index < snapshot.routes.lastIndex) {
+                        VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                    }
                 }
             }
         }
@@ -850,164 +603,364 @@ private fun NodePoolHeader(
 }
 
 /**
- * Uniform 2-line 68.dp Node Card (Craft Playbook §4):
- * - Left: 20.dp fixed flag / semantic icon axis.
- * - Middle: `Modifier.weight(1f)` 2-line block (Line 1 = node name, Line 2 = `sourceBadge` + protocol + exit IP).
- * - Right: vertically centered 6.dp latency dot + 13.sp SemiBold `tnum` latency + `⋯` solid-circle menu for on-demand Exit IP probe.
+ * Clean Single-Column Node & Strategy Group Selection Bottom Sheet (`ModalBottomSheet`):
+ * - Applies explicit `navigationBarsPadding()` + `imePadding()` + responsive max height so bottom rows
+ *   never collide with the system gesture handle across all 3 foldable postures.
+ * - Eliminates the unselected right ghost column so latencies hug the 16.dp card right axis cleanly.
  */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun NodeGridCard(
-    node: NodeStatusDto,
-    selected: Boolean,
-    probingExit: Boolean,
-    onSelect: () -> Unit,
-    onProbeExit: () -> Unit,
-    modifier: Modifier = Modifier,
+private fun OutboundSelectionSheet(
+    context: OutboundSheetContext,
+    snapshot: SnapshotDto,
+    optimistic: OptimisticOverrides,
+    uiState: UiTransientState,
+    onDismiss: () -> Unit,
+    onSelectGroupTarget: (groupId: String, targetId: String) -> Unit,
+    onSelectRouteTarget: (routeIndex: Int, targetId: String) -> Unit,
+    onDeleteRoute: (routeIndex: Int) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onSourceFilterChange: (String?) -> Unit,
+    onProbeLatency: (String) -> Unit,
+    onProbeExit: (String) -> Unit,
 ) {
     val colors = VaneTheme.colors
-    var menuOpen by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(10.dp)
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
+    val maxSheetHeight = (screenHeightDp * 0.85f).coerceAtLeast(360.dp)
 
-    val latencyColor = when {
-        node.latencyMs <= 0 -> colors.textMuted.copy(alpha = 0.45f)
-        node.latencyMs < 180 -> colors.accent
-        node.latencyMs < 420 -> colors.warning
-        else -> colors.danger
+    val selectorGroup = remember(context, snapshot.groups) {
+        when (context) {
+            is OutboundSheetContext.Selector -> {
+                snapshot.groups.firstOrNull { it.id.equals(context.groupId, ignoreCase = true) }
+                    ?: snapshot.groups.firstOrNull { it.id.equals("proxy", ignoreCase = true) }
+            }
+            is OutboundSheetContext.RouteRule -> null
+        }
     }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(68.dp)
-            .clip(shape)
-            .background(if (selected) colors.accentSoft else colors.surface)
-            .border(
-                width = if (selected) 1.5.dp else 1.dp,
-                color = if (selected) colors.accent else colors.borderStrong,
-                shape = shape,
-            )
-            .combinedClickable(
-                onClick = onSelect,
-                onLongClick = onProbeExit,
-            )
-            .padding(start = 11.dp, end = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RegionOrSemanticLead(codeOrId = node.region)
-        Spacer(Modifier.width(9.dp))
+    val currentSelectedId = remember(context, selectorGroup, optimistic, snapshot) {
+        when (context) {
+            is OutboundSheetContext.Selector -> {
+                selectorGroup?.let { optimistic.effectiveSelection(it, snapshot) }
+                    ?: snapshot.activeProxyTarget()
+            }
+            is OutboundSheetContext.RouteRule -> context.route.configuredTarget
+        }
+    }
 
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text(
-                text = VaneFormatters.stripLeadingFlagEmoji(node.name),
-                style = VaneTypo.tabular(
-                    size = 13.sp,
-                    weight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = colors.textPrimary,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(3.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(colors.raised)
-                        .border(1.dp, colors.borderStrong, RoundedCornerShape(4.dp))
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                ) {
-                    Text(
-                        text = node.sourceBadge,
-                        style = VaneTypo.tabular(size = 10.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-                        maxLines = 1,
-                    )
-                }
-                Text(
-                    text = node.protocol.uppercase(),
-                    style = VaneTypo.asciiMono(size = 10.sp, color = colors.textMuted),
-                    maxLines = 1,
-                )
-                val exit = node.exit
-                if (probingExit) {
-                    Text(
-                        text = "探测中…",
-                        style = VaneTypo.tabular(size = 10.sp, color = colors.accent),
-                        maxLines = 1,
-                    )
-                } else if (exit != null) {
-                    Text(
-                        text = "${exit.country.ifBlank { exit.ip }}",
-                        style = VaneTypo.asciiMono(size = 10.sp, weight = FontWeight.Medium, color = colors.accent),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+    val sheetTitle = remember(context, selectorGroup) {
+        when (context) {
+            is OutboundSheetContext.Selector -> {
+                val gName = selectorGroup?.name ?: "主出口"
+                if (gName.startsWith("选择")) gName else "选择$gName"
+            }
+            is OutboundSheetContext.RouteRule -> {
+                UiHumanizers.humanizeRouteMatch(context.route.match).title
             }
         }
+    }
 
-        Spacer(Modifier.width(6.dp))
+    val strategyOptions = remember(context, snapshot.groups, selectorGroup) {
+        when (context) {
+            is OutboundSheetContext.Selector -> {
+                val members = selectorGroup?.members?.toHashSet().orEmpty()
+                val restrict = members.isNotEmpty()
+                buildList {
+                    if (!restrict || members.contains("auto")) {
+                        add("auto" to "自动优选")
+                    }
+                    snapshot.groups
+                        .filter { g ->
+                            !g.id.equals(selectorGroup?.id.orEmpty(), ignoreCase = true) &&
+                                !g.id.equals("proxy", ignoreCase = true) &&
+                                !g.id.equals("auto", ignoreCase = true) &&
+                                g.members.isNotEmpty() &&
+                                (!restrict || members.contains(g.id))
+                        }
+                        .forEach { g -> add(g.id to g.name) }
+                    if (members.contains("direct")) {
+                        add("direct" to "直连")
+                    }
+                }
+            }
+            is OutboundSheetContext.RouteRule -> {
+                buildList {
+                    add("proxy" to "主出口")
+                    add("auto" to "自动优选")
+                    snapshot.groups
+                        .filter { g ->
+                            !g.id.equals("proxy", ignoreCase = true) &&
+                                !g.id.equals("auto", ignoreCase = true) &&
+                                g.members.isNotEmpty()
+                        }
+                        .forEach { g -> add(g.id to g.name) }
+                    add("direct" to "直连")
+                    add("block" to "拦截")
+                }.distinctBy { it.first }
+            }
+        }
+    }
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
+    val filteredNodes = remember(
+        snapshot.nodes,
+        selectorGroup,
+        uiState.sourceFilterBadge,
+        uiState.nodeSearchQuery,
+    ) {
+        val allowedSet = selectorGroup?.members?.toHashSet()
+        val query = uiState.nodeSearchQuery.trim().lowercase()
+        val badgeFilter = uiState.sourceFilterBadge
+        snapshot.nodes.filter { node ->
+            val inGroup = allowedSet == null || allowedSet.isEmpty() || allowedSet.contains(node.tag)
+            val matchesSource = badgeFilter == null || node.sourceBadge.equals(badgeFilter, ignoreCase = true)
+            val matchesQuery = query.isEmpty() ||
+                node.name.lowercase().contains(query) ||
+                node.sourceBadge.lowercase().contains(query) ||
+                node.region.lowercase().contains(query)
+            inGroup && matchesSource && matchesQuery
+        }
+    }
+
+    val onPickTarget: (String) -> Unit = { targetId ->
+        when (context) {
+            is OutboundSheetContext.Selector -> {
+                onSelectGroupTarget(selectorGroup?.id ?: context.groupId, targetId)
+            }
+            is OutboundSheetContext.RouteRule -> {
+                onSelectRouteTarget(context.route.index, targetId)
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            Column(
                 modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(latencyColor),
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(
-                text = if (node.latencyMs > 0) "${node.latencyMs} ms" else "—",
-                style = VaneTypo.tabular(
-                    size = 13.sp,
-                    weight = FontWeight.SemiBold,
-                    color = if (node.latencyMs > 0) colors.textPrimary else colors.textMuted,
-                ),
-                maxLines = 1,
-            )
-            Box {
-                Box(
-                    modifier = Modifier
-                        .size(VaneCompactHeight)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { menuOpen = true },
-                    contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = VaneIcons.MoreHorizontal,
-                        contentDescription = "节点更多操作",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(15.dp),
+                    Text(
+                        text = sheetTitle,
+                        style = VaneTypo.tabular(
+                            size = 18.sp,
+                            weight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    if (context is OutboundSheetContext.RouteRule) {
+                        Text(
+                            text = "删除此规则",
+                            style = VaneTypo.tabular(
+                                size = 14.sp,
+                                weight = FontWeight.Medium,
+                                color = colors.danger,
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button) { onDeleteRoute(context.route.index) }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(
+                                enabled = !uiState.probingLatency,
+                                role = Role.Button,
+                            ) { onProbeLatency(selectorGroup?.id.orEmpty()) }
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = VaneIcons.Bolt,
+                            contentDescription = null,
+                            tint = if (uiState.probingLatency) colors.textMuted else colors.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (uiState.probingLatency) "测速中…" else "测延迟",
+                            style = VaneTypo.tabular(
+                                size = 14.sp,
+                                weight = FontWeight.Medium,
+                                color = if (uiState.probingLatency) colors.textMuted else colors.accent,
+                            ),
+                        )
+                    }
+                }
+
+                if (context is OutboundSheetContext.RouteRule) {
+                    val detail = remember(context.route.match) {
+                        UiHumanizers.humanizeRouteMatch(context.route.match).detailSubtitle
+                    }
+                    if (detail.isNotEmpty()) {
+                        Text(
+                            text = detail,
+                            style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                VaneSearchBar(
+                    query = uiState.nodeSearchQuery,
+                    onQueryChange = onSearchChange,
+                    placeholder = "搜索节点名称或地区",
+                    height = 38.dp,
+                )
+
+                val sources = snapshot.activeSourceBadges
+                if (sources.size >= 2) {
+                    Spacer(Modifier.height(10.dp))
+                    val sourceOptions = remember(sources) {
+                        buildList<Pair<String?, String>> {
+                            add(null to "全部")
+                            sources.forEach { badge -> add(badge to badge) }
+                        }
+                    }
+                    val currentSource = sources.firstOrNull {
+                        it.equals(uiState.sourceFilterBadge, ignoreCase = true)
+                    }
+                    VaneSegmentedControl(
+                        options = sourceOptions,
+                        selected = currentSource,
+                        onSelect = onSourceFilterChange,
+                        height = 32.dp,
+                        onCard = false,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                DropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("查出口 IP / 地区", style = VaneTypo.tabular(size = 13.sp)) },
-                        onClick = {
-                            menuOpen = false
-                            onProbeExit()
-                        },
-                    )
-                    val ex = node.exit
-                    if (ex != null) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = "${ex.ip} (${ex.country})",
-                                    style = VaneTypo.asciiMono(size = 12.sp, color = colors.textSecondary),
-                                )
-                            },
-                            onClick = { menuOpen = false },
+
+                Spacer(Modifier.height(10.dp))
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 20.dp),
+            ) {
+                if (strategyOptions.isNotEmpty() && uiState.nodeSearchQuery.isBlank()) {
+                    item(key = "strategy_header") {
+                        Text(
+                            text = "策略组",
+                            style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
                         )
+                    }
+                    item(key = "strategy_card") {
+                        VaneGroupedCard(inSheet = true) {
+                            strategyOptions.forEachIndexed { idx, (id, label) ->
+                                val selected = currentSelectedId.equals(id, ignoreCase = true)
+                                StrategySheetRow(
+                                    targetId = id,
+                                    label = label,
+                                    selected = selected,
+                                    onClick = { onPickTarget(id) },
+                                )
+                                if (idx < strategyOptions.lastIndex) {
+                                    VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(16.dp))
+                    }
+                }
+
+                item(key = "nodes_header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "全部节点 (${filteredNodes.size})",
+                            style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "长按查出口 IP",
+                            style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                        )
+                    }
+                }
+
+                if (filteredNodes.isEmpty()) {
+                    item(key = "empty_nodes") {
+                        VaneGroupedCard(inSheet = true) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(18.dp),
+                            ) {
+                                Text(
+                                    text = if (snapshot.providers.isNotEmpty()) {
+                                        "未找到匹配节点，请调整搜索词或源筛选"
+                                    } else {
+                                        "尚未配置节点源，请前往「配置」添加订阅"
+                                    },
+                                    style = VaneTypo.tabular(size = 13.sp, color = colors.textSecondary),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    itemsIndexed(
+                        items = filteredNodes,
+                        key = { _, node -> node.tag },
+                    ) { index, node ->
+                        val shape = groupedItemShape(index, filteredNodes.size)
+                        val selected = currentSelectedId.equals(node.tag, ignoreCase = true)
+                        val providerName = remember(snapshot.providers, node.sourceId) {
+                            snapshot.providers.firstOrNull { it.id == node.sourceId }?.name.orEmpty()
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(colors.sheetSurface),
+                        ) {
+                            PureNodeSheetRow(
+                                node = node,
+                                providerHint = providerName,
+                                selected = selected,
+                                probingExit = uiState.probingExitTag == node.tag,
+                                onSelect = { onPickTarget(node.tag) },
+                                onProbeExit = { onProbeExit(node.tag) },
+                            )
+                            if (index < filteredNodes.lastIndex) {
+                                VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                            }
+                        }
                     }
                 }
             }
@@ -1016,95 +969,265 @@ private fun NodeGridCard(
 }
 
 @Composable
-private fun EmptyPoolPlaceholder(hasProviders: Boolean) {
+private fun StrategySheetRow(
+    targetId: String,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
     val colors = VaneTheme.colors
-    VaneCard {
-        Text(
-            text = if (hasProviders) "未匹配到符合筛选条件的节点" else "尚未配置订阅源或自建节点",
-            style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.textPrimary),
+    val titleColor = if (targetId.equals("block", ignoreCase = true)) colors.danger else colors.textPrimary
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RegionOrSemanticLead(
+            codeOrId = targetId,
+            fallbackName = label,
+            tint = if (targetId.equals("block", ignoreCase = true)) colors.danger else colors.textSecondary,
         )
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.width(12.dp))
         Text(
-            text = if (hasProviders) "请尝试清除搜索词或切换来源胶囊" else "前往「配置」页添加机场订阅或通过 WebDAV 拉取 vane.yaml",
-            style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
+            text = label,
+            style = VaneTypo.tabular(
+                size = 15.sp,
+                weight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                color = titleColor,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
+        if (selected) {
+            Spacer(Modifier.width(10.dp))
+            Icon(
+                imageVector = VaneIcons.Check,
+                contentDescription = "已选中",
+                tint = colors.accent,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Pure 48.dp single-column node row:
+ * - Unselected rows anchor latency flush-right at 16.dp (aligning directly under `长按查出口 IP`).
+ * - Selected row appends a single crisp accent `✓` right beside latency with zero ghost gap on other rows.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PureNodeSheetRow(
+    node: NodeStatusDto,
+    providerHint: String,
+    selected: Boolean,
+    probingExit: Boolean,
+    onSelect: () -> Unit,
+    onProbeExit: () -> Unit,
+) {
+    val colors = VaneTheme.colors
+    val cleanName = remember(node.name) { VaneFormatters.stripLeadingFlagEmoji(node.name) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .combinedClickable(
+                onClick = onSelect,
+                onLongClick = onProbeExit,
+            )
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RegionOrSemanticLead(
+            codeOrId = node.region,
+            fallbackName = "$cleanName $providerHint",
+        )
+        Spacer(Modifier.width(12.dp))
+
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = cleanName,
+                style = VaneTypo.tabular(
+                    size = 15.sp,
+                    weight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    color = colors.textPrimary,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (node.sourceBadge.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = node.sourceBadge,
+                    style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                    maxLines = 1,
+                )
+            }
+            val exit = node.exit
+            if (probingExit) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "查询出口…",
+                    style = VaneTypo.tabular(size = 11.sp, color = colors.accent),
+                    maxLines = 1,
+                )
+            } else if (exit != null && exit.country.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = exit.country,
+                    style = VaneTypo.tabular(size = 11.sp, weight = FontWeight.Medium, color = colors.accent),
+                    maxLines = 1,
+                )
+            }
+        }
+
+        Spacer(Modifier.width(10.dp))
+
+        Text(
+            text = if (node.latencyMs > 0) "${node.latencyMs} ms" else "—",
+            style = VaneTypo.tabular(
+                size = 13.sp,
+                weight = FontWeight.Normal,
+                color = latencyTextColor(node.latencyMs),
+            ),
+            maxLines = 1,
+        )
+
+        if (selected) {
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = VaneIcons.Check,
+                contentDescription = "已选中",
+                tint = colors.accent,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun latencyTextColor(latencyMs: Int): Color {
+    val colors = VaneTheme.colors
+    return when {
+        latencyMs <= 0 -> colors.textMuted.copy(alpha = 0.55f)
+        latencyMs < 200 -> colors.latencyGood
+        latencyMs < 420 -> colors.warning
+        else -> colors.danger
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun QuickAddRouteSheet(
+private fun AddRouteBottomSheet(
     snapshot: SnapshotDto,
     onDismiss: () -> Unit,
     onSubmit: (List<String>, String) -> Unit,
 ) {
     val colors = VaneTheme.colors
-    var matchInput by remember { mutableStateOf("suffix:") }
+    var selectedKind by remember { mutableStateOf("suffix") }
+    var ruleValue by remember { mutableStateOf("") }
     var targetId by remember { mutableStateOf("proxy") }
 
-    val quickKinds = listOf("suffix:", "domain:", "keyword:", "ruleset:", "app:", "cidr:")
+    val kindOptions = listOf(
+        "suffix" to "后缀",
+        "domain" to "域名",
+        "ruleset" to "规则集",
+        "app" to "应用",
+        "cidr" to "网段",
+    )
+
     val targetChoices = remember(snapshot.groups) {
         buildList {
             add("proxy" to "主出口")
+            add("auto" to "自动优选")
+            snapshot.groups
+                .filter { !it.id.equals("proxy", ignoreCase = true) && !it.id.equals("auto", ignoreCase = true) && it.members.isNotEmpty() }
+                .forEach { add(it.id to it.name) }
             add("direct" to "直连")
             add("block" to "拦截")
-            snapshot.groups.filter { !it.id.equals("proxy", ignoreCase = true) }.forEach {
-                add(it.id to it.name)
-            }
         }.distinctBy { it.first }
     }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = colors.surface,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
                 .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = "添加例外分流规则",
-                style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                text = "添加分流指派",
+                style = VaneTypo.tabular(size = 18.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
             )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(quickKinds) { prefix ->
-                    VaneFilterChip(
-                        label = prefix,
-                        selected = matchInput.startsWith(prefix),
-                        onClick = {
-                            val afterColon = matchInput.substringAfter(':', "")
-                            matchInput = prefix + afterColon
-                        },
-                    )
-                }
+
+            VaneSegmentedControl(
+                options = kindOptions,
+                selected = selectedKind,
+                onSelect = { selectedKind = it },
+                height = 34.dp,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            val placeholder = when (selectedKind) {
+                "suffix" -> "例如 claude.ai"
+                "domain" -> "例如 api.anthropic.com"
+                "ruleset" -> "例如 ai、telegram、ads、steam"
+                "app" -> "例如 org.telegram.messenger"
+                else -> "例如 160.79.104.0/21"
             }
+
             VaneTextField(
-                value = matchInput,
-                onValueChange = { matchInput = it },
-                label = "匹配令牌（支持逗号分隔多条，如 domain:claude.ai, suffix:anthropic.com）",
-                placeholder = "suffix:anthropic.com",
+                value = ruleValue,
+                onValueChange = { ruleValue = it },
+                label = "匹配目标",
+                placeholder = placeholder,
                 asciiMono = true,
             )
-            Text(
-                text = "指派目标出口",
-                style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-            )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(items = targetChoices, key = { it.first }) { (id, label) ->
-                    VaneFilterChip(
-                        label = label,
-                        selected = targetId.equals(id, ignoreCase = true),
-                        onClick = { targetId = id },
-                    )
+
+            Column {
+                Text(
+                    text = "指派出口",
+                    style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                    modifier = Modifier.padding(start = 16.dp, bottom = 6.dp),
+                )
+                VaneGroupedCard(inSheet = true) {
+                    targetChoices.forEachIndexed { idx, (id, label) ->
+                        StrategySheetRow(
+                            targetId = id,
+                            label = label,
+                            selected = targetId.equals(id, ignoreCase = true),
+                            onClick = { targetId = id },
+                        )
+                        if (idx < targetChoices.lastIndex) {
+                            VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                        }
+                    }
                 }
             }
-            Spacer(Modifier.height(4.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneButton(
                     text = "取消",
@@ -1112,10 +1235,15 @@ private fun QuickAddRouteSheet(
                     modifier = Modifier.weight(1f),
                 )
                 VaneButton(
-                    text = "写入 vane.yaml",
+                    text = "添加规则",
                     style = VaneButtonStyle.PRIMARY,
+                    enabled = ruleValue.trim().isNotEmpty(),
                     onClick = {
-                        val tokens = matchInput.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                        val tokens = ruleValue
+                            .split(',')
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .map { raw -> if (raw.contains(':')) raw else "$selectedKind:$raw" }
                         onSubmit(tokens, targetId)
                     },
                     modifier = Modifier.weight(1f),

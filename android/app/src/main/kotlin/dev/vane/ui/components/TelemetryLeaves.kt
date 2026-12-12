@@ -1,19 +1,12 @@
 package dev.vane.ui.components
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -22,12 +15,14 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -39,59 +34,49 @@ import dev.vane.ui.theme.VaneTypo
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Craft Playbook §1.3: ONLY leaf components in this file subscribe to 1Hz `tickFlow`.
- * Page roots (`VaneAppShell`, `ProxyScreen`, `ConnectionsScreen`, `ConfigScreen`)
- * NEVER collect `tickFlow`, eliminating whole-screen 1Hz recompositions.
+ * Strict 1Hz `tickFlow` leaf isolation:
+ * ONLY leaf composables in this file collect `tickFlow`, so page trees (`MainActivity`,
+ * `ProxyScreen`, `ConnectionsScreen`, `ConfigScreen`) never recompose every second.
  */
 @Composable
-fun SpeedTickerLeaf(
+fun HeroSpeedSubtitleLeaf(
     tickFlow: StateFlow<TickDto>,
-    compact: Boolean = false,
 ) {
     val tick by tickFlow.collectAsStateWithLifecycle()
     val colors = VaneTheme.colors
-
-    Row(
-        modifier = Modifier
-            .height(VaneCompactHeight)
-            .widthIn(min = if (compact) 128.dp else 156.dp)
-            .clip(VaneControlShape)
-            .background(colors.raised)
-            .border(1.dp, colors.borderStrong, VaneControlShape)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = "↓ ${VaneFormatters.formatRate(tick.downBps)}",
-            style = VaneTypo.tabular(size = 11.sp, weight = FontWeight.Medium, color = colors.textPrimary),
-            maxLines = 1,
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = "↑ ${VaneFormatters.formatRate(tick.upBps)}",
-            style = VaneTypo.tabular(size = 11.sp, weight = FontWeight.Normal, color = colors.textSecondary),
-            maxLines = 1,
-        )
-    }
+    Text(
+        text = "↓ ${VaneFormatters.formatRate(tick.downBps)}  ·  ↑ ${VaneFormatters.formatRate(tick.upBps)}",
+        style = VaneTypo.tabular(
+            size = 13.sp,
+            weight = FontWeight.Medium,
+            color = colors.textSecondary,
+        ),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
 fun ActiveConnCountLeaf(
     tickFlow: StateFlow<TickDto>,
+    selected: Boolean = false,
 ) {
     val tick by tickFlow.collectAsStateWithLifecycle()
     val colors = VaneTheme.colors
     if (tick.activeConns <= 0) return
     Text(
         text = "${tick.activeConns}",
-        style = VaneTypo.tabular(size = 11.sp, weight = FontWeight.SemiBold, color = colors.textSecondary),
+        style = VaneTypo.tabular(
+            size = 11.sp,
+            weight = FontWeight.SemiBold,
+            color = if (selected) colors.accent else colors.textMuted,
+        ),
         maxLines = 1,
     )
 }
 
 /**
- * 60-second live throughput card + Canvas sparkline for InnerLandscape left column.
+ * Borderless 18.dp soft throughput micro-curve card for InnerLandscape left column.
  * Collects [tickFlow] strictly inside this leaf card.
  */
 @Composable
@@ -121,95 +106,110 @@ fun TrafficSparklineCard(
         }
     }
 
-    VaneCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "下行速率",
-                    style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
-                )
-                Text(
-                    text = VaneFormatters.formatRate(tick.downBps),
-                    style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                )
+    VaneGroupedCard {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "实时吞吐",
+                        style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "↓ ${VaneFormatters.formatRate(tick.downBps)}",
+                        style = VaneTypo.tabular(size = 17.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "上行",
+                        style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "↑ ${VaneFormatters.formatRate(tick.upBps)}",
+                        style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                    )
+                }
             }
-            Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    text = "上行速率",
-                    style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
-                )
-                Text(
-                    text = VaneFormatters.formatRate(tick.upBps),
-                    style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-                )
-            }
-        }
 
-        Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(14.dp))
 
-        val downColor = colors.accent
-        val upColor = colors.textMuted.copy(alpha = 0.65f)
-        val gridColor = colors.border
+            val lineColor = colors.accent
+            val upColor = colors.textMuted.copy(alpha = 0.45f)
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.raised)
-                .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-        ) {
-            Canvas(modifier = Modifier.fillMaxWidth().height(40.dp)) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+            ) {
                 val w = size.width
                 val h = size.height
-                drawLine(
-                    color = gridColor,
-                    start = Offset(0f, h * 0.5f),
-                    end = Offset(w, h * 0.5f),
-                    strokeWidth = 1f,
-                )
                 val pts = if (samples.size >= 2) samples.toList() else listOf(0L to 0L, 0L to 0L)
                 val peak = pts.maxOf { maxOf(it.first, it.second) }.coerceAtLeast(1024L).toFloat()
                 val stepX = w / (pts.size - 1).coerceAtLeast(1)
 
-                val downPath = Path()
-                val upPath = Path()
+                val downStroke = Path()
+                val downFill = Path()
+                val upStroke = Path()
+
                 pts.forEachIndexed { i, (dn, up) ->
                     val x = i * stepX
-                    val yDn = h - (dn.toFloat() / peak).coerceIn(0f, 1f) * (h - 4f) - 2f
-                    val yUp = h - (up.toFloat() / peak).coerceIn(0f, 1f) * (h - 4f) - 2f
+                    val yDn = h - (dn.toFloat() / peak).coerceIn(0f, 1f) * (h - 6f) - 3f
+                    val yUp = h - (up.toFloat() / peak).coerceIn(0f, 1f) * (h - 6f) - 3f
                     if (i == 0) {
-                        downPath.moveTo(x, yDn)
-                        upPath.moveTo(x, yUp)
+                        downStroke.moveTo(x, yDn)
+                        downFill.moveTo(x, h)
+                        downFill.lineTo(x, yDn)
+                        upStroke.moveTo(x, yUp)
                     } else {
-                        downPath.lineTo(x, yDn)
-                        upPath.lineTo(x, yUp)
+                        downStroke.lineTo(x, yDn)
+                        downFill.lineTo(x, yDn)
+                        upStroke.lineTo(x, yUp)
                     }
                 }
-                drawPath(upPath, color = upColor, style = Stroke(width = 1.4.dp.toPx(), cap = StrokeCap.Round))
-                drawPath(downPath, color = downColor, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
+                downFill.lineTo(w, h)
+                downFill.close()
+
+                drawPath(
+                    path = downFill,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(lineColor.copy(alpha = 0.18f), Color.Transparent),
+                        startY = 0f,
+                        endY = h,
+                    ),
+                )
+                drawPath(
+                    path = upStroke,
+                    color = upColor,
+                    style = Stroke(width = 1.3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+                drawPath(
+                    path = downStroke,
+                    color = lineColor,
+                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
             }
-        }
 
-        Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "今日 ${VaneFormatters.formatBytes(tick.todayDown + tick.todayUp)}",
-                style = VaneTypo.tabular(size = 11.sp, color = colors.textSecondary),
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = "活动 ${tick.activeConns} 连接",
-                style = VaneTypo.tabular(size = 11.sp, color = colors.textSecondary),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "今日 ${VaneFormatters.formatBytes(tick.todayDown + tick.todayUp)}",
+                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${tick.activeConns} 条活动连接",
+                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                )
+            }
         }
     }
 }

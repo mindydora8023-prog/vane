@@ -117,7 +117,11 @@ fun VaneLogo(size: Dp = 24.dp, modifier: Modifier = Modifier) {
     }
 }
 
-private fun strokeIcon(name: String, builder: PathBuilder.() -> Unit): ImageVector =
+private fun strokeIcon(
+    name: String,
+    strokeWidth: Float = 2f,
+    builder: PathBuilder.() -> Unit,
+): ImageVector =
     ImageVector.Builder(
         name = name,
         defaultWidth = 24.dp,
@@ -127,7 +131,7 @@ private fun strokeIcon(name: String, builder: PathBuilder.() -> Unit): ImageVect
     ).path(
         fill = null,
         stroke = SolidColor(Color.Black),
-        strokeLineWidth = 2f,
+        strokeLineWidth = strokeWidth,
         strokeLineCap = StrokeCap.Round,
         strokeLineJoin = StrokeJoin.Round,
         pathBuilder = builder,
@@ -135,85 +139,70 @@ private fun strokeIcon(name: String, builder: PathBuilder.() -> Unit): ImageVect
 
 object VaneIcons {
     val Proxy: ImageVector by lazy {
-        strokeIcon("Proxy") {
-            moveTo(12f, 2f)
-            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 22f)
-            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 2f)
-            moveTo(2f, 12f); lineTo(22f, 12f)
-            moveTo(12f, 2f); quadTo(17f, 12f, 12f, 22f)
-            moveTo(12f, 2f); quadTo(7f, 12f, 12f, 22f)
-        }
-    }
-
-    val Connections: ImageVector by lazy {
-        strokeIcon("Connections") {
-            moveTo(22f, 12f); lineTo(18f, 12f); lineTo(15f, 20f); lineTo(9f, 4f); lineTo(6f, 12f); lineTo(2f, 12f)
-        }
-    }
-
-    val Config: ImageVector by lazy {
-        strokeIcon("Config") {
-            moveTo(4f, 6f); lineTo(20f, 6f)
-            moveTo(4f, 12f); lineTo(20f, 12f)
-            moveTo(4f, 18f); lineTo(20f, 18f)
-            moveTo(9f, 4f); lineTo(9f, 8f)
-            moveTo(15f, 10f); lineTo(15f, 14f)
-            moveTo(10f, 16f); lineTo(10f, 20f)
+        strokeIcon("Proxy", 1.85f) {
+            moveTo(12f, 2.5f)
+            arcTo(9.5f, 9.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 21.5f)
+            arcTo(9.5f, 9.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 2.5f)
+            moveTo(2.8f, 12f); lineTo(21.2f, 12f)
+            moveTo(12f, 2.5f); quadTo(16.6f, 12f, 12f, 21.5f)
+            moveTo(12f, 2.5f); quadTo(7.4f, 12f, 12f, 21.5f)
         }
     }
 
     val Search: ImageVector by lazy {
-        strokeIcon("Search") {
-            moveTo(18f, 11f)
-            arcTo(7f, 7f, 0f, isMoreThanHalf = true, isPositiveArc = true, 4f, 11f)
-            arcTo(7f, 7f, 0f, isMoreThanHalf = true, isPositiveArc = true, 18f, 11f)
-            moveTo(16.5f, 16.5f); lineTo(21f, 21f)
+        strokeIcon("Search", 2f) {
+            moveTo(17.5f, 11f)
+            arcTo(6.5f, 6.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 4.5f, 11f)
+            arcTo(6.5f, 6.5f, 0f, isMoreThanHalf = true, isPositiveArc = true, 17.5f, 11f)
+            moveTo(16f, 16f); lineTo(20.5f, 20.5f)
         }
     }
 
     val Refresh: ImageVector by lazy {
-        strokeIcon("Refresh") {
-            moveTo(21f, 4f); lineTo(21f, 10f); lineTo(15f, 10f)
-            moveTo(20.49f, 15f)
-            arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 18.36f, 5.64f)
-            lineTo(21f, 10f)
+        strokeIcon("Refresh", 1.9f) {
+            moveTo(18.55f, 16.59f)
+            arcTo(8f, 8f, 0f, isMoreThanHalf = false, isPositiveArc = true, 4f, 12f)
+            arcTo(8f, 8f, 0f, isMoreThanHalf = false, isPositiveArc = true, 19.16f, 8.43f)
+            moveTo(19.16f, 3.8f)
+            lineTo(19.16f, 8.43f)
+            lineTo(14.53f, 8.43f)
         }
     }
 
     val Bolt: ImageVector by lazy {
-        strokeIcon("Bolt") {
-            moveTo(13f, 2f); lineTo(4f, 14f); lineTo(12f, 14f); lineTo(11f, 22f); lineTo(20f, 10f); lineTo(12f, 10f); close()
+        strokeIcon("Bolt", 1.9f) {
+            moveTo(13f, 2.5f); lineTo(4.5f, 13.8f); lineTo(12f, 13.8f); lineTo(11f, 21.5f); lineTo(19.5f, 10.2f); lineTo(12f, 10.2f); close()
         }
     }
 
     val Plus: ImageVector by lazy {
-        strokeIcon("Plus") {
+        strokeIcon("Plus", 2f) {
             moveTo(12f, 5f); lineTo(12f, 19f)
             moveTo(5f, 12f); lineTo(19f, 12f)
         }
     }
 
     val Close: ImageVector by lazy {
-        strokeIcon("Close") {
-            moveTo(18f, 6f); lineTo(6f, 18f)
-            moveTo(6f, 6f); lineTo(18f, 18f)
+        strokeIcon("Close", 2f) {
+            moveTo(17.5f, 6.5f); lineTo(6.5f, 17.5f)
+            moveTo(6.5f, 6.5f); lineTo(17.5f, 17.5f)
         }
     }
 
     val Check: ImageVector by lazy {
-        strokeIcon("Check") {
-            moveTo(20f, 6f); lineTo(9f, 17f); lineTo(4f, 12f)
+        strokeIcon("Check", 2.3f) {
+            moveTo(19.5f, 6.5f); lineTo(9.2f, 17f); lineTo(4.5f, 12.3f)
         }
     }
 
     val ChevronRight: ImageVector by lazy {
-        strokeIcon("ChevronRight") {
-            moveTo(9f, 6f); lineTo(15f, 12f); lineTo(9f, 18f)
+        strokeIcon("ChevronRight", 2.1f) {
+            moveTo(9.5f, 6.5f); lineTo(15f, 12f); lineTo(9.5f, 17.5f)
         }
     }
 
     val Eye: ImageVector by lazy {
-        strokeIcon("Eye") {
+        strokeIcon("Eye", 1.9f) {
             moveTo(2f, 12f); quadTo(12f, 4f, 22f, 12f); quadTo(12f, 20f, 2f, 12f); close()
             moveTo(15f, 12f)
             arcTo(3f, 3f, 0f, isMoreThanHalf = true, isPositiveArc = true, 9f, 12f)
@@ -222,86 +211,78 @@ object VaneIcons {
     }
 
     val EyeOff: ImageVector by lazy {
-        strokeIcon("EyeOff") {
+        strokeIcon("EyeOff", 1.9f) {
             moveTo(2f, 12f); quadTo(12f, 4f, 22f, 12f); quadTo(12f, 20f, 2f, 12f); close()
             moveTo(3f, 3f); lineTo(21f, 21f)
         }
     }
 
     val Direct: ImageVector by lazy {
-        strokeIcon("Direct") {
-            moveTo(12f, 22f)
-            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 2f)
-            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 22f)
-            moveTo(8.5f, 15.5f); lineTo(15.5f, 8.5f)
-            moveTo(9.5f, 8.5f); lineTo(15.5f, 8.5f); lineTo(15.5f, 14.5f)
+        strokeIcon("Direct", 1.9f) {
+            moveTo(7f, 17f); lineTo(17f, 7f)
+            moveTo(8.5f, 7f); lineTo(17f, 7f); lineTo(17f, 15.5f)
         }
     }
 
     val Block: ImageVector by lazy {
-        strokeIcon("Block") {
-            moveTo(12f, 22f)
-            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 2f)
-            arcTo(10f, 10f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 22f)
-            moveTo(5f, 5f); lineTo(19f, 19f)
+        strokeIcon("Block", 1.9f) {
+            moveTo(12f, 21f)
+            arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 3f)
+            arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 21f)
+            moveTo(5.7f, 5.7f); lineTo(18.3f, 18.3f)
         }
-    }
-
-    val Code: ImageVector by lazy {
-        strokeIcon("Code") {
-            moveTo(16f, 18f); lineTo(22f, 12f); lineTo(16f, 6f)
-            moveTo(8f, 6f); lineTo(2f, 12f); lineTo(8f, 18f)
-        }
-    }
-
-    /**
-     * Craft Playbook §3: Solid filled circles (radius 1.65f on 24f viewport) —
-     * NEVER 0.01f tiny stroke segments.
-     */
-    val MoreHorizontal: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "MoreHorizontal",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f,
-        ).path(
-            fill = SolidColor(Color.Black),
-            stroke = null,
-        ) {
-            listOf(5f, 12f, 19f).forEach { cx ->
-                moveTo(cx + 1.65f, 12f)
-                arcTo(1.65f, 1.65f, 0f, isMoreThanHalf = true, isPositiveArc = true, cx - 1.65f, 12f)
-                arcTo(1.65f, 1.65f, 0f, isMoreThanHalf = true, isPositiveArc = true, cx + 1.65f, 12f)
-                close()
-            }
-        }.build()
     }
 }
 
+fun resolveRegionFlagEmoji(codeOrId: String, fallbackName: String = ""): String? {
+    val norm = codeOrId.trim().uppercase()
+    when (norm) {
+        "HK", "HK-AUTO" -> return "🇭🇰"
+        "JP", "JP-AUTO" -> return "🇯🇵"
+        "US", "US-AUTO" -> return "🇺🇸"
+        "SG", "SG-AUTO" -> return "🇸🇬"
+        "TW", "TW-AUTO" -> return "🇹🇼"
+        "KR", "KR-AUTO" -> return "🇰🇷"
+        "DE", "DE-AUTO" -> return "🇩🇪"
+        "GB", "UK", "GB-AUTO", "UK-AUTO" -> return "🇬🇧"
+        "CA", "CA-AUTO" -> return "🇨🇦"
+        "AU", "AU-AUTO" -> return "🇦🇺"
+        "FR", "FR-AUTO" -> return "🇫🇷"
+        "NL", "NL-AUTO" -> return "🇳🇱"
+        "IN", "IN-AUTO" -> return "🇮🇳"
+        "TR", "TR-AUTO" -> return "🇹🇷"
+        "RU", "RU-AUTO" -> return "🇷🇺"
+    }
+    if (fallbackName.isNotBlank()) {
+        val hint = fallbackName.uppercase()
+        when {
+            fallbackName.contains("台湾") || hint.contains("TAIWAN") -> return "🇹🇼"
+            fallbackName.contains("香港") || hint.contains("HONG KONG") -> return "🇭🇰"
+            fallbackName.contains("日本") || hint.contains("JAPAN") || hint.contains("TOKYO") -> return "🇯🇵"
+            fallbackName.contains("美国") || hint.contains("UNITED STATES") -> return "🇺🇸"
+            fallbackName.contains("新加坡") || hint.contains("SINGAPORE") -> return "🇸🇬"
+            fallbackName.contains("韩国") || hint.contains("KOREA") -> return "🇰🇷"
+            fallbackName.contains("德国") || hint.contains("GERMANY") -> return "🇩🇪"
+            fallbackName.contains("英国") || hint.contains("LONDON") -> return "🇬🇧"
+        }
+    }
+    return null
+}
+
 /**
- * Fixed 20.dp leading slot for node & group lists (Craft Playbook §4):
- * renders region flag emoji when available, or an equal-width 18.dp semantic icon
- * so every row title starts on the exact same left vertical axis.
+ * Fixed 18.dp leading slot for node & strategy group rows in the bottom sheet:
+ * renders region flag emoji when available, or a clean 16.dp semantic icon so
+ * every row title and inset hairline starts on the exact same vertical axis.
  */
 @Composable
 fun RegionOrSemanticLead(
     codeOrId: String,
+    fallbackName: String = "",
     tint: Color = VaneTheme.colors.textSecondary,
 ) {
-    val flag = when (codeOrId.uppercase()) {
-        "HK", "HK-AUTO" -> "🇭🇰"
-        "JP", "JP-AUTO" -> "🇯🇵"
-        "US", "US-AUTO" -> "🇺🇸"
-        "SG", "SG-AUTO" -> "🇸🇬"
-        "TW", "TW-AUTO" -> "🇹🇼"
-        "KR", "KR-AUTO" -> "🇰🇷"
-        "DE", "DE-AUTO" -> "🇩🇪"
-        "GB", "GB-AUTO" -> "🇬🇧"
-        else -> null
-    }
+    val flag = resolveRegionFlagEmoji(codeOrId, fallbackName)
     Box(
-        modifier = Modifier.size(20.dp),
+        modifier = Modifier.size(18.dp),
         contentAlignment = Alignment.Center,
     ) {
         if (flag != null) {
@@ -317,7 +298,7 @@ fun RegionOrSemanticLead(
                 imageVector = icon,
                 contentDescription = null,
                 tint = tint,
-                modifier = Modifier.size(17.dp),
+                modifier = Modifier.size(15.dp),
             )
         }
     }

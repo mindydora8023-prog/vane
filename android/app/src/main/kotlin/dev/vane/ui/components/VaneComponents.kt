@@ -4,7 +4,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -34,8 +33,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -44,6 +45,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.vane.ui.theme.VaneIcons
@@ -51,35 +53,104 @@ import dev.vane.ui.theme.VaneTheme
 import dev.vane.ui.theme.VaneTypo
 
 /**
- * Strict Two-Tier Even Height Rulers & Flat Self-Drawn Controls (Craft Playbook §3):
- * - Standard tier: 38.dp (TextField / SecretField / SearchBar / SegmentedControl / Button)
- * - Compact tier:  30.dp (FilterChip / CompactButton / TargetCapsule)
- * - Switch:        40x22.dp (18.dp thumb, 2.dp padding)
+ * Tailscale / Apple Inset-Grouped Zero-Border Surface System:
+ * - Grouped panel radius: 18.dp, 0.dp border
+ * - Recessed groove height: 34.dp (concentric 10.dp outer -> 3.dp inset -> 7.dp floating thumb)
+ * - Search slot height: 38.dp (10.dp radius, soft gray groove, 0.dp border)
+ * - Hero VPN switch: 48 x 28.dp (24.dp circle thumb with soft 1.5.dp elevation)
+ * - Setting row switch: 44 x 26.dp (22.dp circle thumb with soft 1.5.dp elevation)
  */
-val VaneStandardHeight = 38.dp
-val VaneCompactHeight = 30.dp
-val VaneControlShape = RoundedCornerShape(8.dp)
-val VaneCardShape = RoundedCornerShape(12.dp)
+val VaneGroupedRadius = 18.dp
+val VaneGroupedShape = RoundedCornerShape(VaneGroupedRadius)
+val VaneSlotShape = RoundedCornerShape(10.dp)
+
+fun groupedItemShape(index: Int, totalCount: Int): Shape = when {
+    totalCount <= 1 -> VaneGroupedShape
+    index == 0 -> RoundedCornerShape(topStart = VaneGroupedRadius, topEnd = VaneGroupedRadius)
+    index == totalCount - 1 -> RoundedCornerShape(bottomStart = VaneGroupedRadius, bottomEnd = VaneGroupedRadius)
+    else -> RectangleShape
+}
 
 @Composable
-fun VaneCard(
+fun VaneGroupedCard(
     modifier: Modifier = Modifier,
+    inSheet: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = VaneTheme.colors
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(VaneCardShape)
-            .background(colors.surface)
-            .border(1.dp, colors.border, VaneCardShape)
-            .padding(14.dp),
+            .clip(VaneGroupedShape)
+            .background(if (inSheet) colors.sheetSurface else colors.surface),
         content = content,
     )
 }
 
+/**
+ * Section header strictly aligned to the 16.dp left/right vertical baseline of card row content.
+ */
 @Composable
-fun VaneSwitch(
+fun VaneSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    actionText: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    val colors = VaneTheme.colors
+    val hasAction = !actionText.isNullOrBlank() && onAction != null
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(
+                start = 16.dp,
+                end = if (hasAction) 10.dp else 16.dp,
+                top = 4.dp,
+                bottom = 7.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (hasAction && actionText != null && onAction != null) {
+            Text(
+                text = actionText,
+                style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.accent),
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(role = Role.Button, onClick = onAction)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+fun VaneInsetDivider(
+    startIndent: Dp = 16.dp,
+    endIndent: Dp = 16.dp,
+) {
+    val colors = VaneTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = startIndent, end = endIndent)
+            .height(0.5.dp)
+            .background(colors.hairline),
+    )
+}
+
+/**
+ * 48 x 28.dp smooth borderless Hero VPN Switch (24.dp tactile thumb, #34C759 active track).
+ */
+@Composable
+fun VaneHeroSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -88,29 +159,23 @@ fun VaneSwitch(
     val colors = VaneTheme.colors
     val trackColor by animateColorAsState(
         targetValue = when {
-            !enabled -> colors.raised
-            checked -> colors.accent
-            else -> colors.raised
+            !enabled -> colors.switchOffTrack.copy(alpha = 0.65f)
+            checked -> colors.connectedGreen
+            else -> colors.switchOffTrack
         },
-        animationSpec = tween(150),
-        label = "switchTrack",
+        animationSpec = tween(160),
+        label = "heroSwitchTrack",
     )
     val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 20.dp else 2.dp,
-        animationSpec = tween(150),
-        label = "switchThumb",
+        targetValue = if (checked) 22.dp else 2.dp,
+        animationSpec = tween(160),
+        label = "heroSwitchThumb",
     )
-    val trackShape = RoundedCornerShape(11.dp)
     Box(
         modifier = modifier
-            .size(width = 40.dp, height = 22.dp)
-            .clip(trackShape)
+            .size(width = 48.dp, height = 28.dp)
+            .clip(RoundedCornerShape(14.dp))
             .background(trackColor)
-            .border(
-                width = 1.dp,
-                color = if (checked && enabled) colors.accent else colors.borderStrong,
-                shape = trackShape,
-            )
             .clickable(
                 enabled = enabled,
                 role = Role.Switch,
@@ -122,27 +187,216 @@ fun VaneSwitch(
         Box(
             modifier = Modifier
                 .offset(x = thumbOffset)
-                .size(18.dp)
-                .clip(CircleShape)
-                .background(
-                    when {
-                        !enabled -> colors.textMuted
-                        checked -> Color.White
-                        colors.isDark -> Color(0xFFD5DAE2)
-                        else -> Color.White
-                    },
-                )
-                .border(
-                    width = if (checked) 0.dp else 1.dp,
-                    color = if (checked) Color.Transparent else colors.borderStrong,
+                .size(24.dp)
+                .shadow(
+                    elevation = 1.5.dp,
                     shape = CircleShape,
-                ),
+                    ambientColor = Color.Black.copy(alpha = 0.18f),
+                    spotColor = Color.Black.copy(alpha = 0.22f),
+                )
+                .clip(CircleShape)
+                .background(if (enabled) Color.White else Color.White.copy(alpha = 0.8f)),
         )
     }
 }
 
+/**
+ * 44 x 26.dp smooth borderless setting row switch (22.dp tactile thumb, #34C759 active track).
+ */
+@Composable
+fun VaneSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val colors = VaneTheme.colors
+    val trackColor by animateColorAsState(
+        targetValue = when {
+            !enabled -> colors.switchOffTrack.copy(alpha = 0.65f)
+            checked -> colors.connectedGreen
+            else -> colors.switchOffTrack
+        },
+        animationSpec = tween(150),
+        label = "rowSwitchTrack",
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 20.dp else 2.dp,
+        animationSpec = tween(150),
+        label = "rowSwitchThumb",
+    )
+    Box(
+        modifier = modifier
+            .size(width = 44.dp, height = 26.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .background(trackColor)
+            .clickable(
+                enabled = enabled,
+                role = Role.Switch,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onCheckedChange(!checked) },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(22.dp)
+                .shadow(
+                    elevation = 1.5.dp,
+                    shape = CircleShape,
+                    ambientColor = Color.Black.copy(alpha = 0.18f),
+                    spotColor = Color.Black.copy(alpha = 0.22f),
+                )
+                .clip(CircleShape)
+                .background(if (enabled) Color.White else Color.White.copy(alpha = 0.8f)),
+        )
+    }
+}
+
+/**
+ * Borderless recessed groove segmented control (34.dp default, concentric 10.dp -> 7.dp radii,
+ * soft 1.5.dp floating slider elevation, zero border).
+ */
+@Composable
+fun <T> VaneSegmentedControl(
+    options: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    height: Dp = 34.dp,
+    onCard: Boolean = false,
+) {
+    val colors = VaneTheme.colors
+    val outerShape = RoundedCornerShape(10.dp)
+    val innerShape = RoundedCornerShape(7.dp)
+    val trackBg = if (onCard) colors.cardGroove else colors.groove
+
+    Row(
+        modifier = modifier
+            .height(height)
+            .clip(outerShape)
+            .background(trackBg)
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        options.forEach { (value, title) ->
+            val isSelected = value == selected
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .then(
+                        if (isSelected) {
+                            Modifier.shadow(
+                                elevation = 1.5.dp,
+                                shape = innerShape,
+                                ambientColor = Color.Black.copy(alpha = 0.14f),
+                                spotColor = Color.Black.copy(alpha = 0.18f),
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .clip(innerShape)
+                    .background(if (isSelected) colors.grooveThumb else Color.Transparent)
+                    .clickable(
+                        role = Role.Tab,
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { onSelect(value) }
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = title,
+                    style = VaneTypo.tabular(
+                        size = if (height <= 32.dp) 12.sp else 13.sp,
+                        weight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (isSelected) colors.textPrimary else colors.textSecondary,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 38.dp borderless soft gray search slot (10.dp radius, 0.dp border).
+ */
+@Composable
+fun VaneSearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    height: Dp = 38.dp,
+) {
+    val colors = VaneTheme.colors
+
+    BasicTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        singleLine = true,
+        textStyle = VaneTypo.tabular(size = 14.sp, color = colors.textPrimary),
+        cursorBrush = SolidColor(colors.accent),
+        modifier = modifier,
+        decorationBox = { innerTextField ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(height)
+                    .clip(VaneSlotShape)
+                    .background(colors.groove)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = VaneIcons.Search,
+                    contentDescription = null,
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            style = VaneTypo.tabular(size = 14.sp, color = colors.textMuted),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    innerTextField()
+                }
+                if (query.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable { onQueryChange("") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = VaneIcons.Close,
+                            contentDescription = "清除搜索",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+
 enum class VaneButtonStyle { PRIMARY, SECONDARY, DANGER }
 
+/**
+ * Borderless action button used inside bottom sheets and modals.
+ */
 @Composable
 fun VaneButton(
     text: String,
@@ -154,29 +408,23 @@ fun VaneButton(
 ) {
     val colors = VaneTheme.colors
     val bgColor = when (style) {
-        VaneButtonStyle.PRIMARY -> if (enabled) colors.textPrimary else colors.raised
-        VaneButtonStyle.SECONDARY -> colors.raised
+        VaneButtonStyle.PRIMARY -> if (enabled) colors.accent else colors.groove
+        VaneButtonStyle.SECONDARY -> colors.groove
         VaneButtonStyle.DANGER -> colors.dangerSoft
     }
     val fgColor = when (style) {
-        VaneButtonStyle.PRIMARY -> if (enabled) colors.surface else colors.textMuted
+        VaneButtonStyle.PRIMARY -> if (enabled) Color.White else colors.textMuted
         VaneButtonStyle.SECONDARY -> if (enabled) colors.textPrimary else colors.textMuted
         VaneButtonStyle.DANGER -> if (enabled) colors.danger else colors.textMuted
-    }
-    val borderColor = when (style) {
-        VaneButtonStyle.PRIMARY -> if (enabled) colors.textPrimary else colors.borderStrong
-        VaneButtonStyle.SECONDARY -> colors.borderStrong
-        VaneButtonStyle.DANGER -> colors.danger.copy(alpha = 0.35f)
     }
 
     Row(
         modifier = modifier
-            .height(VaneStandardHeight)
-            .clip(VaneControlShape)
+            .height(42.dp)
+            .clip(RoundedCornerShape(12.dp))
             .background(bgColor)
-            .border(1.dp, borderColor, VaneControlShape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -192,7 +440,7 @@ fun VaneButton(
         if (text.isNotEmpty()) {
             Text(
                 text = text,
-                style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = fgColor),
+                style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.SemiBold, color = fgColor),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -200,141 +448,9 @@ fun VaneButton(
     }
 }
 
-@Composable
-fun VaneCompactButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    danger: Boolean = false,
-    icon: ImageVector? = null,
-) {
-    val colors = VaneTheme.colors
-    val bgColor = if (danger) colors.dangerSoft else colors.raised
-    val fgColor = when {
-        !enabled -> colors.textMuted
-        danger -> colors.danger
-        else -> colors.textPrimary
-    }
-    val borderColor = if (danger) colors.danger.copy(alpha = 0.35f) else colors.borderStrong
-
-    Row(
-        modifier = modifier
-            .height(VaneCompactHeight)
-            .clip(VaneControlShape)
-            .background(bgColor)
-            .border(1.dp, borderColor, VaneControlShape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
-    ) {
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = fgColor,
-                modifier = Modifier.size(14.dp),
-            )
-            if (text.isNotEmpty()) Spacer(Modifier.width(5.dp))
-        }
-        if (text.isNotEmpty()) {
-            Text(
-                text = text,
-                style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = fgColor),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-fun VaneFilterChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = VaneTheme.colors
-    val bg = if (selected) colors.textPrimary else colors.raised
-    val fg = if (selected) colors.surface else colors.textSecondary
-    val border = if (selected) colors.textPrimary else colors.borderStrong
-
-    Box(
-        modifier = modifier
-            .height(VaneCompactHeight)
-            .clip(VaneControlShape)
-            .background(bg)
-            .border(1.dp, border, VaneControlShape)
-            .clickable(role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = fg),
-            maxLines = 1,
-        )
-    }
-}
-
 /**
- * Concentric 38.dp segmented control: outer radius 9.dp, inner padding 3.dp, segment radius 6.dp.
- */
-@Composable
-fun <T> VaneSegmentedControl(
-    options: List<Pair<T, String>>,
-    selected: T,
-    onSelect: (T) -> Unit,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false,
-) {
-    val colors = VaneTheme.colors
-    val outerShape = RoundedCornerShape(9.dp)
-    val innerShape = RoundedCornerShape(6.dp)
-    val barHeight = if (compact) VaneCompactHeight else VaneStandardHeight
-
-    Row(
-        modifier = modifier
-            .height(barHeight)
-            .clip(outerShape)
-            .background(colors.raised)
-            .border(1.dp, colors.borderStrong, outerShape)
-            .padding(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        options.forEach { (value, title) ->
-            val isSelected = value == selected
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clip(innerShape)
-                    .background(if (isSelected) colors.surface else Color.Transparent)
-                    .then(
-                        if (isSelected) Modifier.border(1.dp, colors.borderStrong, innerShape) else Modifier,
-                    )
-                    .clickable(role = Role.Tab) { onSelect(value) }
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = title,
-                    style = VaneTypo.tabular(
-                        size = if (compact) 12.sp else 13.sp,
-                        weight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (isSelected) colors.textPrimary else colors.textSecondary,
-                    ),
-                    maxLines = 1,
-                )
-            }
-        }
-    }
-}
-
-/**
- * Self-drawn 38.dp flat input field with optional top single-line label.
+ * Borderless 40.dp input field for bottom sheet forms.
+ * Strictly guards [VaneTypo.asciiMono] so non-ASCII placeholders always use sans-serif [VaneTypo.tabular].
  */
 @Composable
 fun VaneTextField(
@@ -347,7 +463,6 @@ fun VaneTextField(
     keyboardType: KeyboardType = KeyboardType.Text,
 ) {
     val colors = VaneTheme.colors
-    var focused by remember { mutableStateOf(false) }
 
     Column(modifier = modifier) {
         if (!label.isNullOrBlank()) {
@@ -356,42 +471,38 @@ fun VaneTextField(
                 style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 5.dp),
+                modifier = Modifier.padding(start = 4.dp, bottom = 5.dp),
             )
         }
-        val textStyle = if (asciiMono) {
+        val useMonoInput = asciiMono && (value.isEmpty() || UiHumanizers.isPureAscii(value))
+        val textStyle = if (useMonoInput) {
             VaneTypo.asciiMono(size = 13.sp, color = colors.textPrimary)
         } else {
-            VaneTypo.tabular(size = 13.sp, color = colors.textPrimary)
+            VaneTypo.tabular(size = 14.sp, color = colors.textPrimary)
         }
+        val useMonoPlaceholder = asciiMono && UiHumanizers.isPureAscii(placeholder)
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
             singleLine = true,
             textStyle = textStyle,
-            cursorBrush = SolidColor(colors.textPrimary),
+            cursorBrush = SolidColor(colors.accent),
             keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
-            modifier = Modifier.onFocusChanged { focused = it.isFocused },
             decorationBox = { innerTextField ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(VaneStandardHeight)
-                        .clip(VaneControlShape)
-                        .background(colors.raised)
-                        .border(
-                            width = 1.dp,
-                            color = if (focused) colors.textPrimary else colors.borderStrong,
-                            shape = VaneControlShape,
-                        )
-                        .padding(horizontal = 11.dp),
+                        .height(40.dp)
+                        .clip(VaneSlotShape)
+                        .background(colors.sheetSurface)
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         if (value.isEmpty() && placeholder.isNotEmpty()) {
                             Text(
                                 text = placeholder,
-                                style = if (asciiMono) {
+                                style = if (useMonoPlaceholder) {
                                     VaneTypo.asciiMono(size = 12.sp, color = colors.textMuted)
                                 } else {
                                     VaneTypo.tabular(size = 13.sp, color = colors.textMuted)
@@ -409,7 +520,7 @@ fun VaneTextField(
 }
 
 /**
- * Self-drawn 38.dp flat password/secret field matching [VaneTextField] height pixel-for-pixel.
+ * Borderless 40.dp secret field for bottom sheet forms, matching [VaneTextField] height.
  */
 @Composable
 fun VaneSecretField(
@@ -420,7 +531,6 @@ fun VaneSecretField(
     placeholder: String = "",
 ) {
     val colors = VaneTheme.colors
-    var focused by remember { mutableStateOf(false) }
     var visible by remember { mutableStateOf(false) }
 
     Column(modifier = modifier) {
@@ -430,38 +540,37 @@ fun VaneSecretField(
                 style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 5.dp),
+                modifier = Modifier.padding(start = 4.dp, bottom = 5.dp),
             )
         }
+        val useMonoPlaceholder = UiHumanizers.isPureAscii(placeholder)
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
             singleLine = true,
             textStyle = VaneTypo.asciiMono(size = 13.sp, color = colors.textPrimary),
-            cursorBrush = SolidColor(colors.textPrimary),
+            cursorBrush = SolidColor(colors.accent),
             visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.onFocusChanged { focused = it.isFocused },
             decorationBox = { innerTextField ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(VaneStandardHeight)
-                        .clip(VaneControlShape)
-                        .background(colors.raised)
-                        .border(
-                            width = 1.dp,
-                            color = if (focused) colors.textPrimary else colors.borderStrong,
-                            shape = VaneControlShape,
-                        )
-                        .padding(start = 11.dp, end = 6.dp),
+                        .height(40.dp)
+                        .clip(VaneSlotShape)
+                        .background(colors.sheetSurface)
+                        .padding(start = 12.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                         if (value.isEmpty() && placeholder.isNotEmpty()) {
                             Text(
                                 text = placeholder,
-                                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                style = if (useMonoPlaceholder) {
+                                    VaneTypo.asciiMono(size = 12.sp, color = colors.textMuted)
+                                } else {
+                                    VaneTypo.tabular(size = 13.sp, color = colors.textMuted)
+                                },
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -470,8 +579,8 @@ fun VaneSecretField(
                     }
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
+                            .size(30.dp)
+                            .clip(CircleShape)
                             .clickable { visible = !visible },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -489,120 +598,19 @@ fun VaneSecretField(
 }
 
 @Composable
-fun VaneSearchBar(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    placeholder: String,
-    modifier: Modifier = Modifier,
-) {
+fun VaneSheetDragHandle() {
     val colors = VaneTheme.colors
-    var focused by remember { mutableStateOf(false) }
-
-    BasicTextField(
-        value = query,
-        onValueChange = onQueryChange,
-        singleLine = true,
-        textStyle = VaneTypo.tabular(size = 13.sp, color = colors.textPrimary),
-        cursorBrush = SolidColor(colors.textPrimary),
-        modifier = modifier.onFocusChanged { focused = it.isFocused },
-        decorationBox = { innerTextField ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(VaneStandardHeight)
-                    .clip(VaneControlShape)
-                    .background(colors.raised)
-                    .border(
-                        width = 1.dp,
-                        color = if (focused) colors.textPrimary else colors.borderStrong,
-                        shape = VaneControlShape,
-                    )
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = VaneIcons.Search,
-                    contentDescription = null,
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
-                        Text(
-                            text = placeholder,
-                            style = VaneTypo.tabular(size = 13.sp, color = colors.textMuted),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    innerTextField()
-                }
-                if (query.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { onQueryChange("") },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = VaneIcons.Close,
-                            contentDescription = "清除搜索",
-                            tint = colors.textSecondary,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-                }
-            }
-        },
-    )
-}
-
-/**
- * Two-end aligned key-value row (Craft Playbook §4): left label gets `weight(1f)`
- * so labels never wrap due to a hardcoded narrow width, while right value stays anchored.
- */
-@Composable
-fun VaneKeyValueRow(
-    label: String,
-    value: String,
-    asciiValue: Boolean = false,
-    showDivider: Boolean = true,
-) {
-    val colors = VaneTheme.colors
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp, bottom = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = label,
-                style = VaneTypo.tabular(size = 13.sp, color = colors.textSecondary),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(12.dp))
-            Text(
-                text = value,
-                style = if (asciiValue) {
-                    VaneTypo.asciiMono(size = 12.sp, weight = FontWeight.Medium, color = colors.textPrimary)
-                } else {
-                    VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.textPrimary)
-                },
-                maxLines = 1,
-            )
-        }
-        if (showDivider) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(1.dp)
-                    .background(colors.border),
-            )
-        }
+                .size(width = 36.dp, height = 4.dp)
+                .clip(CircleShape)
+                .background(colors.chevron.copy(alpha = 0.55f)),
+        )
     }
 }

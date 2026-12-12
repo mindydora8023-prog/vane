@@ -1,7 +1,6 @@
 package dev.vane.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,20 +8,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -38,11 +42,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.vane.BuildConfig
 import dev.vane.data.FoldPosture
 import dev.vane.data.ProviderViewDto
 import dev.vane.data.SnapshotDto
@@ -50,23 +55,33 @@ import dev.vane.data.SyncConflictDto
 import dev.vane.data.VaneFormatters
 import dev.vane.state.InstalledAppInfo
 import dev.vane.state.UiTransientState
+import dev.vane.ui.components.UiHumanizers
 import dev.vane.ui.components.VaneButton
 import dev.vane.ui.components.VaneButtonStyle
-import dev.vane.ui.components.VaneCard
-import dev.vane.ui.components.VaneCompactButton
-import dev.vane.ui.components.VaneCompactHeight
-import dev.vane.ui.components.VaneControlShape
-import dev.vane.ui.components.VaneKeyValueRow
+import dev.vane.ui.components.VaneGroupedCard
+import dev.vane.ui.components.VaneInsetDivider
 import dev.vane.ui.components.VaneSearchBar
 import dev.vane.ui.components.VaneSecretField
+import dev.vane.ui.components.VaneSectionHeader
 import dev.vane.ui.components.VaneSegmentedControl
+import dev.vane.ui.components.VaneSheetDragHandle
 import dev.vane.ui.components.VaneSwitch
 import dev.vane.ui.components.VaneTextField
+import dev.vane.ui.components.groupedItemShape
+import dev.vane.ui.postureHorizontalPadding
+import dev.vane.ui.postureMaxWidth
 import dev.vane.ui.theme.VaneIcons
 import dev.vane.ui.theme.VaneTheme
 import dev.vane.ui.theme.VaneTypo
 import kotlinx.coroutines.delay
 
+/**
+ * Pure Apple Settings / Tailscale Inset-Grouped Config Screen:
+ * - Zero exposed input forms or multi-button footers on the main page.
+ * - Group 1 (`节点源`): single borderless white card with clean subscription rows + `+ 添加订阅源` bottom row.
+ * - Group 2 (`网络与隧道`): `分应用代理`, `Tailscale 内网节点`, `开机自动连接`, `清空 DNS 与 Fake-IP 缓存`.
+ * - Group 3 (`同步与配置`): `WebDAV 加密同步`, `vane.yaml 配置文件`, `外观主题` + minimal footer version.
+ */
 @Composable
 fun ConfigScreen(
     posture: FoldPosture,
@@ -93,146 +108,142 @@ fun ConfigScreen(
 ) {
     var editingProvider by remember { mutableStateOf<ProviderViewDto?>(null) }
     var showAddProvider by remember { mutableStateOf(false) }
-    var showSyncConfigSheet by remember { mutableStateOf(false) }
+    var showTailscaleSheet by remember { mutableStateOf(false) }
+    var showSyncSheet by remember { mutableStateOf(false) }
     var showSplitTunnelSheet by remember { mutableStateOf(false) }
     var showYamlEditorSheet by remember { mutableStateOf(false) }
 
+    val existingProviderIds = remember(snapshot.providers) {
+        snapshot.providers.map { it.id }.toSet()
+    }
+
+    val hPad = postureHorizontalPadding(posture)
+    val maxW = postureMaxWidth(posture)
+
     if (posture == FoldPosture.INNER_LANDSCAPE) {
-        // Desktop-isomorphic 2-column Bento layout on Xiaomi 18 Fold inner landscape
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = hPad),
+            contentAlignment = Alignment.TopCenter,
         ) {
-            LazyColumn(
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .widthIn(max = maxW)
+                    .fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                item(key = "providers") {
-                    ProvidersSectionCard(
-                        providers = snapshot.providers,
-                        onAdd = { showAddProvider = true },
-                        onRefreshAll = { onRefreshProviders(emptyList()) },
-                        onRefreshOne = { onRefreshProviders(listOf(it)) },
-                        onToggleEnabled = onToggleProviderEnabled,
-                        onEdit = { editingProvider = it },
-                        onRemove = onRemoveProvider,
-                    )
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    item(key = "providers_group") {
+                        ProvidersGroupedSection(
+                            providers = snapshot.providers,
+                            onRefreshAll = { onRefreshProviders(emptyList()) },
+                            onRefreshOne = { onRefreshProviders(listOf(it)) },
+                            onToggleEnabled = onToggleProviderEnabled,
+                            onOpenDetail = { editingProvider = it },
+                            onOpenAdd = { showAddProvider = true },
+                        )
+                    }
+                    item(key = "version_footer") {
+                        ConfigVersionFooter(snapshot)
+                    }
                 }
-                item(key = "webdav") {
-                    WebDavSyncSectionCard(
-                        snapshot = snapshot,
-                        syncing = uiState.syncing,
-                        onOpenConfigure = { showSyncConfigSheet = true },
-                        onRunSync = { act -> onRunSync(act, false) },
-                    )
-                }
-            }
 
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                item(key = "splittunnel") {
-                    SplitTunnelSectionCard(
-                        snapshot = snapshot,
-                        onOpenPicker = {
-                            onOpenSplitTunnelApps()
-                            showSplitTunnelSheet = true
-                        },
-                    )
-                }
-                item(key = "tailscale") {
-                    TailscaleSectionCard(
-                        snapshot = snapshot,
-                        onSave = onConfigureTailscale,
-                        onReset = onResetTailscale,
-                    )
-                }
-                item(key = "system_cache") {
-                    SystemAndCacheSectionCard(
-                        snapshot = snapshot,
-                        autoStart = uiState.autoStartOnBoot,
-                        onSetAutoStart = onSetAutoStart,
-                        onSetTheme = onSetTheme,
-                        onFlushDnsCache = onFlushDnsCache,
-                    )
-                }
-                item(key = "yaml_editor") {
-                    YamlEditorEntryCard(
-                        snapshot = snapshot,
-                        onOpenEditor = { showYamlEditorSheet = true },
-                    )
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    item(key = "network_group") {
+                        NetworkAndTunnelGroupedSection(
+                            snapshot = snapshot,
+                            autoStart = uiState.autoStartOnBoot,
+                            onOpenSplitTunnel = {
+                                onOpenSplitTunnelApps()
+                                showSplitTunnelSheet = true
+                            },
+                            onOpenTailscale = { showTailscaleSheet = true },
+                            onSetAutoStart = onSetAutoStart,
+                            onFlushDnsCache = onFlushDnsCache,
+                        )
+                    }
+                    item(key = "sync_group") {
+                        SyncAndConfigGroupedSection(
+                            snapshot = snapshot,
+                            syncing = uiState.syncing,
+                            onOpenWebDav = { showSyncSheet = true },
+                            onOpenYamlEditor = { showYamlEditorSheet = true },
+                            onSetTheme = onSetTheme,
+                        )
+                    }
                 }
             }
         }
     } else {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(if (posture == FoldPosture.OUTER_PORTRAIT) 12.dp else 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = hPad),
+            contentAlignment = Alignment.TopCenter,
         ) {
-            item(key = "providers") {
-                ProvidersSectionCard(
-                    providers = snapshot.providers,
-                    onAdd = { showAddProvider = true },
-                    onRefreshAll = { onRefreshProviders(emptyList()) },
-                    onRefreshOne = { onRefreshProviders(listOf(it)) },
-                    onToggleEnabled = onToggleProviderEnabled,
-                    onEdit = { editingProvider = it },
-                    onRemove = onRemoveProvider,
-                )
-            }
-            item(key = "webdav") {
-                WebDavSyncSectionCard(
-                    snapshot = snapshot,
-                    syncing = uiState.syncing,
-                    onOpenConfigure = { showSyncConfigSheet = true },
-                    onRunSync = { act -> onRunSync(act, false) },
-                )
-            }
-            item(key = "splittunnel") {
-                SplitTunnelSectionCard(
-                    snapshot = snapshot,
-                    onOpenPicker = {
-                        onOpenSplitTunnelApps()
-                        showSplitTunnelSheet = true
-                    },
-                )
-            }
-            item(key = "tailscale") {
-                TailscaleSectionCard(
-                    snapshot = snapshot,
-                    onSave = onConfigureTailscale,
-                    onReset = onResetTailscale,
-                )
-            }
-            item(key = "system_cache") {
-                SystemAndCacheSectionCard(
-                    snapshot = snapshot,
-                    autoStart = uiState.autoStartOnBoot,
-                    onSetAutoStart = onSetAutoStart,
-                    onSetTheme = onSetTheme,
-                    onFlushDnsCache = onFlushDnsCache,
-                )
-            }
-            item(key = "yaml_editor") {
-                YamlEditorEntryCard(
-                    snapshot = snapshot,
-                    onOpenEditor = { showYamlEditorSheet = true },
-                )
+            LazyColumn(
+                modifier = Modifier
+                    .widthIn(max = maxW)
+                    .fillMaxSize(),
+                contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                item(key = "providers_group") {
+                    ProvidersGroupedSection(
+                        providers = snapshot.providers,
+                        onRefreshAll = { onRefreshProviders(emptyList()) },
+                        onRefreshOne = { onRefreshProviders(listOf(it)) },
+                        onToggleEnabled = onToggleProviderEnabled,
+                        onOpenDetail = { editingProvider = it },
+                        onOpenAdd = { showAddProvider = true },
+                    )
+                }
+                item(key = "network_group") {
+                    NetworkAndTunnelGroupedSection(
+                        snapshot = snapshot,
+                        autoStart = uiState.autoStartOnBoot,
+                        onOpenSplitTunnel = {
+                            onOpenSplitTunnelApps()
+                            showSplitTunnelSheet = true
+                        },
+                        onOpenTailscale = { showTailscaleSheet = true },
+                        onSetAutoStart = onSetAutoStart,
+                        onFlushDnsCache = onFlushDnsCache,
+                    )
+                }
+                item(key = "sync_group") {
+                    SyncAndConfigGroupedSection(
+                        snapshot = snapshot,
+                        syncing = uiState.syncing,
+                        onOpenWebDav = { showSyncSheet = true },
+                        onOpenYamlEditor = { showYamlEditorSheet = true },
+                        onSetTheme = onSetTheme,
+                    )
+                }
+                item(key = "version_footer") {
+                    ConfigVersionFooter(snapshot)
+                }
             }
         }
     }
 
     if (showAddProvider || editingProvider != null) {
-        ProviderEditSheet(
+        ProviderDetailSheet(
             initial = editingProvider,
+            existingIds = existingProviderIds,
             onDismiss = {
                 showAddProvider = false
                 editingProvider = null
@@ -243,16 +254,37 @@ fun ConfigScreen(
                     editingProvider = null
                 }
             },
+            onDelete = { id ->
+                onRemoveProvider(id)
+                editingProvider = null
+            },
         )
     }
 
-    if (showSyncConfigSheet) {
-        SyncConfigSheet(
+    if (showTailscaleSheet) {
+        TailscaleConfigSheet(
             snapshot = snapshot,
-            onDismiss = { showSyncConfigSheet = false },
+            onDismiss = { showTailscaleSheet = false },
+            onSave = { enabled, hostname, magic, authKey ->
+                onConfigureTailscale(enabled, hostname, magic, authKey)
+                showTailscaleSheet = false
+            },
+            onReset = {
+                onResetTailscale()
+                showTailscaleSheet = false
+            },
+        )
+    }
+
+    if (showSyncSheet) {
+        WebDavSyncSheet(
+            snapshot = snapshot,
+            syncing = uiState.syncing,
+            onDismiss = { showSyncSheet = false },
+            onRunSync = { act -> onRunSync(act, false) },
             onSave = { baseUrl, remotePath, username, deviceName, password, passphrase, autoSync ->
                 onConfigureSync(baseUrl, remotePath, username, deviceName, password, passphrase, autoSync) {
-                    showSyncConfigSheet = false
+                    showSyncSheet = false
                 }
             },
         )
@@ -297,265 +329,256 @@ fun ConfigScreen(
 }
 
 @Composable
-private fun ProvidersSectionCard(
+private fun ProvidersGroupedSection(
     providers: List<ProviderViewDto>,
-    onAdd: () -> Unit,
     onRefreshAll: () -> Unit,
     onRefreshOne: (String) -> Unit,
     onToggleEnabled: (String, Boolean) -> Unit,
-    onEdit: (ProviderViewDto) -> Unit,
-    onRemove: (String) -> Unit,
+    onOpenDetail: (ProviderViewDto) -> Unit,
+    onOpenAdd: () -> Unit,
 ) {
     val colors = VaneTheme.colors
-    VaneCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "订阅节点源",
-                style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                modifier = Modifier.weight(1f),
-            )
-            if (providers.isNotEmpty()) {
-                VaneCompactButton(
-                    text = "全刷",
-                    icon = VaneIcons.Refresh,
-                    onClick = onRefreshAll,
-                )
-                Spacer(Modifier.width(6.dp))
-            }
-            VaneCompactButton(
-                text = "添加",
-                icon = VaneIcons.Plus,
-                onClick = onAdd,
-            )
-        }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        VaneSectionHeader(
+            title = "节点源",
+            actionText = if (providers.size >= 2) "全部刷新" else null,
+            onAction = onRefreshAll,
+        )
 
-        Spacer(Modifier.height(10.dp))
-
-        if (providers.isEmpty()) {
-            Text(
-                text = "尚未添加订阅源。支持 Clash Meta YAML、Base64/明文分享链接与 sing-box JSON",
-                style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
-            )
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                providers.forEach { p ->
-                    var menuOpen by remember { mutableStateOf(false) }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(colors.raised)
-                            .border(1.dp, colors.borderStrong, RoundedCornerShape(10.dp))
-                            .padding(11.dp),
-                    ) {
-                        // Title row: Name + badge (weight(1f)) + Refresh icon + More menu + 40x22 VaneSwitch
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = p.name,
-                                    style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(colors.surface)
-                                        .border(1.dp, colors.borderStrong, RoundedCornerShape(4.dp))
-                                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                                ) {
-                                    Text(
-                                        text = p.badge,
-                                        style = VaneTypo.tabular(size = 10.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(6.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(VaneCompactHeight)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { onRefreshOne(p.id) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = VaneIcons.Refresh,
-                                    contentDescription = "刷新订阅",
-                                    tint = colors.textSecondary,
-                                    modifier = Modifier.size(15.dp),
-                                )
-                            }
-                            Box {
-                                Box(
-                                    modifier = Modifier
-                                        .size(VaneCompactHeight)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable { menuOpen = true },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = VaneIcons.MoreHorizontal,
-                                        contentDescription = "订阅菜单",
-                                        tint = colors.textSecondary,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = menuOpen,
-                                    onDismissRequest = { menuOpen = false },
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("编辑订阅", style = VaneTypo.tabular(size = 13.sp)) },
-                                        onClick = {
-                                            menuOpen = false
-                                            onEdit(p)
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("删除订阅", style = VaneTypo.tabular(size = 13.sp, color = colors.danger)) },
-                                        onClick = {
-                                            menuOpen = false
-                                            onRemove(p.id)
-                                        },
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            VaneSwitch(
-                                checked = p.enabled,
-                                onCheckedChange = { onToggleEnabled(p.id, it) },
+        VaneGroupedCard {
+            providers.forEach { p ->
+                val subtitle = remember(p) { UiHumanizers.formatProviderSubtitle(p) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button) { onOpenDetail(p) }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = p.name,
+                                style = VaneTypo.tabular(
+                                    size = 15.sp,
+                                    weight = FontWeight.Medium,
+                                    color = colors.textPrimary,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
                             )
+                            if (p.badge.isNotBlank() && !p.badge.equals(p.name, ignoreCase = true)) {
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = p.badge,
+                                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                    maxLines = 1,
+                                )
+                            }
                         }
-
-                        Spacer(Modifier.height(4.dp))
-
-                        // Scrubbed URL (never leaks subscription token!)
+                        Spacer(Modifier.height(3.dp))
                         Text(
-                            text = VaneFormatters.redactUrlToOrigin(p.url),
-                            style = VaneTypo.asciiMono(size = 11.sp, color = colors.textMuted),
+                            text = subtitle,
+                            style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-
-                        Spacer(Modifier.height(6.dp))
-
-                        // Craft Playbook §4: neutral description when disabled; error only when enabled & errored!
-                        if (!p.enabled) {
-                            Text(
-                                text = "已停用 · 缓存 ${VaneFormatters.formatNodeCountCn(p.nodeCount)} 暂不汇入节点池",
-                                style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
-                            )
-                        } else {
-                            val metaParts = buildList {
-                                add(VaneFormatters.formatNodeCountCn(p.nodeCount))
-                                if (p.usage.hasTrafficQuota) {
-                                    add("${VaneFormatters.formatBytes(p.usage.used)} / ${VaneFormatters.formatBytes(p.usage.total)}")
-                                }
-                                if (p.usage.expire > 0L) {
-                                    add(VaneFormatters.formatExpireDaysCn(p.usage.expire))
-                                }
-                                add(VaneFormatters.formatRelativeTimeCn(p.updatedAtEpochSec))
-                            }
-                            Text(
-                                text = metaParts.joinToString(" · "),
-                                style = VaneTypo.tabular(size = 11.sp, color = colors.textSecondary),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (p.lastError.isNotBlank()) {
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = VaneFormatters.cleanBackendDetail(p.lastError),
-                                    style = VaneTypo.tabular(size = 11.sp, color = colors.warning),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
                     }
+
+                    Spacer(Modifier.width(10.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) { onRefreshOne(p.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = VaneIcons.Refresh,
+                            contentDescription = "刷新订阅",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+
+                    Spacer(Modifier.width(6.dp))
+
+                    VaneSwitch(
+                        checked = p.enabled,
+                        onCheckedChange = { onToggleEnabled(p.id, it) },
+                    )
                 }
+
+                VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .clickable(role = Role.Button, onClick = onOpenAdd)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "+ 添加订阅源",
+                    style = VaneTypo.tabular(
+                        size = 15.sp,
+                        weight = FontWeight.Medium,
+                        color = colors.accent,
+                    ),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun WebDavSyncSectionCard(
+private fun NetworkAndTunnelGroupedSection(
+    snapshot: SnapshotDto,
+    autoStart: Boolean,
+    onOpenSplitTunnel: () -> Unit,
+    onOpenTailscale: () -> Unit,
+    onSetAutoStart: (Boolean) -> Unit,
+    onFlushDnsCache: () -> Unit,
+) {
+    val colors = VaneTheme.colors
+    val splitCount = snapshot.local.splitTunnelApps.size
+    val splitValue = if (snapshot.local.splitTunnelMode.equals("include", ignoreCase = true)) {
+        "仅代理 $splitCount 个应用"
+    } else {
+        "排除 $splitCount 个应用"
+    }
+    val ts = snapshot.local.tailscale
+    val tsValue = if (ts.enabled) ts.hostname.ifBlank { "已开启" } else "已关闭"
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        VaneSectionHeader(title = "网络与隧道")
+
+        VaneGroupedCard {
+            SettingsNavRow(
+                title = "分应用代理",
+                value = splitValue,
+                onClick = onOpenSplitTunnel,
+            )
+            VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+
+            SettingsNavRow(
+                title = "Tailscale 内网节点",
+                value = tsValue,
+                onClick = onOpenTailscale,
+            )
+            VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "开机自动连接",
+                    style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(12.dp))
+                VaneSwitch(
+                    checked = autoStart,
+                    onCheckedChange = onSetAutoStart,
+                )
+            }
+            VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .clickable(role = Role.Button, onClick = onFlushDnsCache)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "清空 DNS 与 Fake-IP 缓存",
+                    style = VaneTypo.tabular(
+                        size = 15.sp,
+                        weight = FontWeight.Normal,
+                        color = colors.accent,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncAndConfigGroupedSection(
     snapshot: SnapshotDto,
     syncing: Boolean,
-    onOpenConfigure: () -> Unit,
-    onRunSync: (String) -> Unit,
+    onOpenWebDav: () -> Unit,
+    onOpenYamlEditor: () -> Unit,
+    onSetTheme: (String) -> Unit,
 ) {
     val colors = VaneTheme.colors
-    val sync = snapshot.sync
+    val syncStatus = when {
+        syncing -> "同步中…"
+        !snapshot.sync.configured -> "未配置"
+        snapshot.sync.lastSyncAt > 0L -> VaneFormatters.formatRelativeTimeCn(snapshot.sync.lastSyncAt)
+        else -> "已配置"
+    }
+    val currentTheme = snapshot.local.theme.lowercase().let {
+        if (it == "light" || it == "dark") it else "system"
+    }
 
-    VaneCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "WebDAV 端到端加密同步",
-                style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                modifier = Modifier.weight(1f),
-            )
-            VaneCompactButton(
-                text = "设置凭据",
-                onClick = onOpenConfigure,
-            )
-        }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        VaneSectionHeader(title = "同步与配置")
 
-        Spacer(Modifier.height(8.dp))
+        VaneGroupedCard {
+            SettingsNavRow(
+                title = "WebDAV 加密同步",
+                value = syncStatus,
+                onClick = onOpenWebDav,
+            )
+            VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
 
-        if (!sync.configured) {
-            Text(
-                text = "仅加密同步 vane.yaml（保留注释，绝不同步本地端口、分应用列表与节点缓存）",
-                style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
+            SettingsNavRow(
+                title = "vane.yaml 配置文件",
+                value = "${snapshot.routes.size} 条规则",
+                onClick = onOpenYamlEditor,
             )
-        } else {
-            VaneKeyValueRow(
-                label = "远端地址",
-                value = VaneFormatters.redactUrlToOrigin(sync.baseUrl),
-                asciiValue = true,
-            )
-            VaneKeyValueRow(
-                label = "上次同步",
-                value = VaneFormatters.formatRelativeTimeCn(sync.lastSyncAt),
-                showDivider = false,
-            )
-            Spacer(Modifier.height(8.dp))
+            VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                VaneCompactButton(
-                    text = if (syncing) "同步中…" else "智能同步",
-                    enabled = !syncing,
-                    onClick = { onRunSync("sync") },
+                Text(
+                    text = "外观主题",
+                    style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
+                    maxLines = 1,
                     modifier = Modifier.weight(1f),
                 )
-                VaneCompactButton(
-                    text = "推送",
-                    enabled = !syncing,
-                    onClick = { onRunSync("push") },
-                    modifier = Modifier.weight(1f),
-                )
-                VaneCompactButton(
-                    text = "拉取",
-                    enabled = !syncing,
-                    onClick = { onRunSync("pull") },
-                    modifier = Modifier.weight(1f),
+                Spacer(Modifier.width(12.dp))
+                VaneSegmentedControl(
+                    options = listOf(
+                        "system" to "自动",
+                        "light" to "浅色",
+                        "dark" to "深色",
+                    ),
+                    selected = currentTheme,
+                    onSelect = onSetTheme,
+                    height = 30.dp,
+                    onCard = true,
+                    modifier = Modifier.width(150.dp),
                 )
             }
         }
@@ -563,42 +586,235 @@ private fun WebDavSyncSectionCard(
 }
 
 @Composable
-private fun SplitTunnelSectionCard(
-    snapshot: SnapshotDto,
-    onOpenPicker: () -> Unit,
+private fun SettingsNavRow(
+    title: String,
+    value: String,
+    onClick: () -> Unit,
 ) {
     val colors = VaneTheme.colors
-    val modeLabel = if (snapshot.local.splitTunnelMode.equals("include", ignoreCase = true)) {
-        "仅代理选中应用"
-    } else {
-        "绕过选中应用"
-    }
-    val count = snapshot.local.splitTunnelApps.size
-
-    VaneCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "分应用代理",
-                style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                modifier = Modifier.weight(1f),
-            )
-            VaneCompactButton(
-                text = "管理应用",
-                onClick = onOpenPicker,
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        VaneKeyValueRow(label = "分流策略", value = modeLabel)
-        VaneKeyValueRow(label = "已选应用", value = "$count 个应用", showDivider = false)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(50.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = VaneTypo.tabular(size = 14.sp, color = colors.textSecondary),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 172.dp),
+        )
+        Spacer(Modifier.width(5.dp))
+        Icon(
+            imageVector = VaneIcons.ChevronRight,
+            contentDescription = null,
+            tint = colors.chevron,
+            modifier = Modifier.size(15.dp),
+        )
     }
 }
 
 @Composable
-private fun TailscaleSectionCard(
+private fun ConfigVersionFooter(snapshot: SnapshotDto) {
+    val colors = VaneTheme.colors
+    Text(
+        text = "Vane ${snapshot.version}  ·  本地端口 ${snapshot.local.mixedPort}",
+        style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+        textAlign = TextAlign.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, bottom = 12.dp),
+    )
+}
+
+/**
+ * Frictionless Subscription Detail Sheet:
+ * - Never exposes raw internal engineering `标识 ID` (auto-derived from name/URL on add, preserved on edit).
+ * - Uses a clean borderless segmented groove (`手动 | 6h | 12h | 24h | 72h`) for auto-update cadence.
+ * - Scrollable + `navigationBarsPadding()` + `imePadding()` for landscape & soft-keyboard safety.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProviderDetailSheet(
+    initial: ProviderViewDto?,
+    existingIds: Set<String>,
+    onDismiss: () -> Unit,
+    onSave: (id: String, name: String, badge: String, url: String, update: String, enabled: Boolean) -> Unit,
+    onDelete: (id: String) -> Unit,
+) {
+    val colors = VaneTheme.colors
+    var name by remember(initial) { mutableStateOf(initial?.name.orEmpty()) }
+    var badge by remember(initial) { mutableStateOf(initial?.badge.orEmpty()) }
+    var url by remember(initial) { mutableStateOf(initial?.url.orEmpty()) }
+    val initialInterval = remember(initial) {
+        val raw = initial?.update?.trim().orEmpty()
+        when {
+            initial == null -> "24h"
+            raw == "0" -> ""
+            else -> raw
+        }
+    }
+    var updateInterval by remember(initialInterval) { mutableStateOf(initialInterval) }
+    val enabled = initial?.enabled ?: true
+
+    val intervalOptions = remember(initialInterval) {
+        val standard = listOf(
+            "" to "手动",
+            "6h" to "6h",
+            "12h" to "12h",
+            "24h" to "24h",
+            "72h" to "72h",
+        )
+        if (standard.any { it.first.equals(initialInterval, ignoreCase = true) }) {
+            standard
+        } else {
+            standard + (initialInterval to initialInterval)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (initial == null) "添加订阅源" else initial.name,
+                    style = VaneTypo.tabular(size = 18.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (initial != null) {
+                    Text(
+                        text = "删除订阅",
+                        style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Medium, color = colors.danger),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button) { onDelete(initial.id) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            if (initial != null && initial.enabled && initial.lastError.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.warningSoft)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = "上次拉取提示：${VaneFormatters.cleanBackendDetail(initial.lastError)}",
+                        style = VaneTypo.tabular(size = 12.sp, color = colors.warning),
+                    )
+                }
+            }
+
+            VaneTextField(
+                value = url,
+                onValueChange = { url = it },
+                label = "订阅地址",
+                placeholder = "https://...",
+                asciiMono = true,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                VaneTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "名称（选填）",
+                    placeholder = "例如 主力专线",
+                    modifier = Modifier.weight(0.62f),
+                )
+                VaneTextField(
+                    value = badge,
+                    onValueChange = { badge = it },
+                    label = "短标（选填）",
+                    placeholder = "主力",
+                    modifier = Modifier.weight(0.38f),
+                )
+            }
+
+            Column {
+                Text(
+                    text = "自动更新周期",
+                    style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                    modifier = Modifier.padding(start = 4.dp, bottom = 5.dp),
+                )
+                VaneSegmentedControl(
+                    options = intervalOptions,
+                    selected = intervalOptions.firstOrNull { it.first.equals(updateInterval, ignoreCase = true) }?.first ?: updateInterval,
+                    onSelect = { updateInterval = it },
+                    height = 34.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                VaneButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                )
+                VaneButton(
+                    text = "保存并更新",
+                    style = VaneButtonStyle.PRIMARY,
+                    enabled = url.trim().isNotEmpty(),
+                    onClick = {
+                        val finalId = initial?.id?.takeIf { it.isNotBlank() }
+                            ?: UiHumanizers.generateProviderId(name, url, existingIds)
+                        val finalName = UiHumanizers.defaultProviderName(name, url, finalId)
+                        onSave(finalId, finalName, badge, url, updateInterval, enabled)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TailscaleConfigSheet(
     snapshot: SnapshotDto,
+    onDismiss: () -> Unit,
     onSave: (enabled: Boolean, hostname: String, magicDnsSuffix: String, authKey: String) -> Unit,
     onReset: () -> Unit,
 ) {
@@ -609,346 +825,118 @@ private fun TailscaleSectionCard(
     var hostname by remember(ts.hostname) { mutableStateOf(ts.hostname) }
     var magicSuffix by remember(ts.magicDnsSuffix) { mutableStateOf(ts.magicDnsSuffix) }
     var authKeyInput by remember { mutableStateOf("") }
-    var menuOpen by remember { mutableStateOf(false) }
-
-    VaneCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "内置 Tailscale (tsnet)",
-                style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                modifier = Modifier.weight(1f),
-            )
-            Box {
-                Box(
-                    modifier = Modifier
-                        .size(VaneCompactHeight)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { menuOpen = true },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = VaneIcons.MoreHorizontal,
-                        contentDescription = "Tailscale 更多操作",
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false },
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "清除凭据并重置身份",
-                                style = VaneTypo.tabular(size = 13.sp, color = colors.danger),
-                            )
-                        },
-                        onClick = {
-                            menuOpen = false
-                            authKeyInput = ""
-                            onReset()
-                        },
-                    )
-                }
-            }
-            Spacer(Modifier.width(4.dp))
-            VaneSwitch(
-                checked = enabled,
-                onCheckedChange = { next ->
-                    enabled = next
-                    onSave(next, hostname, magicSuffix, authKeyInput)
-                    authKeyInput = ""
-                },
-            )
-        }
-
-        Spacer(Modifier.height(5.dp))
-
-        // Craft Playbook §4 & §5 #7: When switch is OFF, show neutral text — NEVER warning color!
-        val hasKey = ts.credentialStored || authKeyInput.isNotBlank()
-        when {
-            !enabled -> {
-                Text(
-                    text = if (ts.credentialStored) {
-                        "当前未启用 · Keystore 已密封保存 AuthKey，开启后单隧道同时接入 Tailnet"
-                    } else {
-                        "当前未启用 · 关闭时不注入 tsnet 端点，可预先密封保存 AuthKey"
-                    },
-                    style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
-                )
-            }
-            !hasKey -> {
-                Text(
-                    text = "已开启但尚未保存 AuthKey，请填入密钥并点击保存后生效",
-                    style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.warning),
-                )
-            }
-            else -> {
-                Text(
-                    text = "已就绪 · 单 VpnService 同时承载翻墙代理与 100.64.0.0/10 / MagicDNS",
-                    style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.accent),
-                )
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            VaneTextField(
-                value = hostname,
-                onValueChange = { hostname = it },
-                label = "设备主机名",
-                placeholder = "vane-phone",
-                asciiMono = true,
-                modifier = Modifier.weight(1f),
-            )
-            VaneTextField(
-                value = magicSuffix,
-                onValueChange = { magicSuffix = it },
-                label = "MagicDNS 后缀",
-                placeholder = "tailxxxx.ts.net",
-                asciiMono = true,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        Spacer(Modifier.height(8.dp))
-
-        VaneSecretField(
-            value = authKeyInput,
-            onValueChange = { authKeyInput = it },
-            label = "AuthKey（只写密封至 Android Keystore）",
-            placeholder = if (ts.credentialStored) "已密封保存（留空保持不变）" else "tskey-auth-...",
-        )
-
-        Spacer(Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            VaneCompactButton(
-                text = "保存 Tailscale 设置",
-                onClick = {
-                    onSave(enabled, hostname, magicSuffix, authKeyInput)
-                    authKeyInput = ""
-                },
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SystemAndCacheSectionCard(
-    snapshot: SnapshotDto,
-    autoStart: Boolean,
-    onSetAutoStart: (Boolean) -> Unit,
-    onSetTheme: (String) -> Unit,
-    onFlushDnsCache: () -> Unit,
-) {
-    val colors = VaneTheme.colors
-    val pkgLabel = if (BuildConfig.DEBUG) "dev.vane.android.dev" else "dev.vane.android"
-
-    VaneCard {
-        Text(
-            text = "系统与缓存",
-            style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-        )
-        Spacer(Modifier.height(8.dp))
-
-        // Switch row without cramming unrelated buttons (Craft Playbook §4)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "开机自动恢复连接",
-                    style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.textPrimary),
-                )
-                Text(
-                    text = if (autoStart) "设备重启后自动拉起前台 VPN 隧道" else "设备重启后保持未连接状态",
-                    style = VaneTypo.tabular(size = 11.sp, color = colors.textSecondary),
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            VaneSwitch(
-                checked = autoStart,
-                onCheckedChange = onSetAutoStart,
-            )
-        }
-
-        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
-        Spacer(Modifier.height(10.dp))
-
-        Text(
-            text = "界面主题",
-            style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-            modifier = Modifier.padding(bottom = 6.dp),
-        )
-        VaneSegmentedControl(
-            options = listOf(
-                "system" to "跟随系统",
-                "light" to "浅色",
-                "dark" to "深色",
-            ),
-            selected = snapshot.local.theme.lowercase().let {
-                if (it == "light" || it == "dark") it else "system"
-            },
-            onSelect = onSetTheme,
-        )
-
-        Spacer(Modifier.height(8.dp))
-        VaneKeyValueRow(
-            label = "本地混合端口",
-            value = "127.0.0.1:${snapshot.local.mixedPort}",
-            asciiValue = true,
-        )
-        VaneKeyValueRow(
-            label = "应用包名",
-            value = pkgLabel,
-            asciiValue = true,
-        )
-        VaneKeyValueRow(
-            label = "内核版本",
-            value = "${snapshot.version} (arm64 · 16KB)",
-            asciiValue = true,
-            showDivider = false,
-        )
-
-        Spacer(Modifier.height(10.dp))
-        VaneButton(
-            text = "清空 DNS / Fake-IP 缓存",
-            icon = VaneIcons.Refresh,
-            onClick = onFlushDnsCache,
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
-}
-
-@Composable
-private fun YamlEditorEntryCard(
-    snapshot: SnapshotDto,
-    onOpenEditor: () -> Unit,
-) {
-    val colors = VaneTheme.colors
-    VaneCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "声明式配置 vane.yaml",
-                    style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "${snapshot.providers.size} 个订阅源 · ${snapshot.inlineNodeCount} 个自建节点 · ${snapshot.routes.size} 条分流",
-                    style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            VaneButton(
-                text = "编辑源码",
-                icon = VaneIcons.Code,
-                onClick = onOpenEditor,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ProviderEditSheet(
-    initial: ProviderViewDto?,
-    onDismiss: () -> Unit,
-    onSave: (id: String, name: String, badge: String, url: String, update: String, enabled: Boolean) -> Unit,
-) {
-    val colors = VaneTheme.colors
-    var id by remember(initial) { mutableStateOf(initial?.id.orEmpty()) }
-    var name by remember(initial) { mutableStateOf(initial?.name.orEmpty()) }
-    var badge by remember(initial) { mutableStateOf(initial?.badge.orEmpty()) }
-    var url by remember(initial) { mutableStateOf(initial?.url.orEmpty()) }
-    var update by remember(initial) { mutableStateOf(initial?.update?.ifBlank { "24h" } ?: "24h") }
-    val enabled = initial?.enabled ?: true
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surface,
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
                 .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Tailscale 内网节点",
+                    style = VaneTypo.tabular(size = 18.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                    modifier = Modifier.weight(1f),
+                )
+                if (ts.credentialStored) {
+                    Text(
+                        text = "重置身份",
+                        style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Medium, color = colors.danger),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = onReset)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            VaneGroupedCard(inSheet = true) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "启用内置 tsnet 节点",
+                        style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaneSwitch(
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                    )
+                }
+            }
+
+            val hasKey = ts.credentialStored || authKeyInput.isNotBlank()
             Text(
-                text = if (initial == null) "添加订阅节点源" else "编辑订阅节点源",
-                style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                text = when {
+                    !enabled -> if (ts.credentialStored) {
+                        "当前已关闭 · Android Keystore 已密封保存凭据，开启后单隧道同时接入内网"
+                    } else {
+                        "当前已关闭 · 可预先填入 AuthKey 密封保存，开启后免装独立客户端直连 Tailnet"
+                    }
+                    !hasKey -> "已开启但尚未保存 AuthKey，请填入密钥后保存"
+                    else -> "单系统 VPN 隧道同时承载代理分流与 100.64.0.0/10 内网路由"
+                },
+                style = VaneTypo.tabular(
+                    size = 12.sp,
+                    color = if (enabled && !hasKey) colors.warning else colors.textSecondary,
+                ),
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneTextField(
-                    value = id,
-                    onValueChange = { if (initial == null) id = it },
-                    label = "唯一 ID（英文/数字）",
-                    placeholder = "main",
+                    value = hostname,
+                    onValueChange = { hostname = it },
+                    label = "设备主机名",
+                    placeholder = "vane-phone",
                     asciiMono = true,
                     modifier = Modifier.weight(1f),
                 )
                 VaneTextField(
-                    value = badge,
-                    onValueChange = { badge = it },
-                    label = "来源短标",
-                    placeholder = "主力",
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                VaneTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = "显示名称",
-                    placeholder = "主力专线",
-                    modifier = Modifier.weight(1f),
-                )
-                VaneTextField(
-                    value = update,
-                    onValueChange = { update = it },
-                    label = "自动刷新周期",
-                    placeholder = "24h",
+                    value = magicSuffix,
+                    onValueChange = { magicSuffix = it },
+                    label = "MagicDNS 后缀",
+                    placeholder = "tailxxxx.ts.net",
                     asciiMono = true,
                     modifier = Modifier.weight(1f),
                 )
             }
-            VaneTextField(
-                value = url,
-                onValueChange = { url = it },
-                label = "订阅链接 URL",
-                placeholder = "https://...",
-                asciiMono = true,
+
+            VaneSecretField(
+                value = authKeyInput,
+                onValueChange = { authKeyInput = it },
+                label = "AuthKey（Keystore 硬件密封）",
+                placeholder = if (ts.credentialStored) "已密封保存，留空保持不变" else "tskey-auth-...",
             )
+
+            Spacer(Modifier.height(4.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneButton(
                     text = "取消",
@@ -956,10 +944,9 @@ private fun ProviderEditSheet(
                     modifier = Modifier.weight(1f),
                 )
                 VaneButton(
-                    text = "保存并拉取",
+                    text = "保存",
                     style = VaneButtonStyle.PRIMARY,
-                    enabled = id.isNotBlank() && url.isNotBlank(),
-                    onClick = { onSave(id, name.ifBlank { id }, badge, url, update, enabled) },
+                    onClick = { onSave(enabled, hostname, magicSuffix, authKeyInput) },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -969,9 +956,11 @@ private fun ProviderEditSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SyncConfigSheet(
+private fun WebDavSyncSheet(
     snapshot: SnapshotDto,
+    syncing: Boolean,
     onDismiss: () -> Unit,
+    onRunSync: (String) -> Unit,
     onSave: (baseUrl: String, remotePath: String, username: String, deviceName: String, password: String, passphrase: String, autoSync: Boolean) -> Unit,
 ) {
     val colors = VaneTheme.colors
@@ -987,29 +976,64 @@ private fun SyncConfigSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surface,
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
                 .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "配置 WebDAV 端到端加密同步",
-                style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                text = "WebDAV 加密同步",
+                style = VaneTypo.tabular(size = 18.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
             )
+
+            if (sync.configured) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    VaneButton(
+                        text = if (syncing) "同步中…" else "智能同步",
+                        style = VaneButtonStyle.PRIMARY,
+                        enabled = !syncing,
+                        onClick = { onRunSync("sync") },
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaneButton(
+                        text = "推送",
+                        enabled = !syncing,
+                        onClick = { onRunSync("push") },
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaneButton(
+                        text = "拉取",
+                        enabled = !syncing,
+                        onClick = { onRunSync("pull") },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
             VaneTextField(
                 value = baseUrl,
                 onValueChange = { baseUrl = it },
-                label = "WebDAV 服务器地址",
+                label = "服务器地址",
                 placeholder = "https://dav.example.com/dav",
                 asciiMono = true,
             )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneTextField(
                     value = username,
@@ -1022,16 +1046,16 @@ private fun SyncConfigSheet(
                 VaneTextField(
                     value = remotePath,
                     onValueChange = { remotePath = it },
-                    label = "远端加密文件路径",
+                    label = "远端路径",
                     placeholder = "vane/vane.yaml.enc",
                     asciiMono = true,
                     modifier = Modifier.weight(1f),
                 )
             }
-            // Paired 38.dp side-by-side secret fields — guaranteed pixel-identical height!
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneSecretField(
                     value = password,
@@ -1043,40 +1067,48 @@ private fun SyncConfigSheet(
                 VaneSecretField(
                     value = passphrase,
                     onValueChange = { passphrase = it },
-                    label = "E2EE 加密口令",
+                    label = "端到端加密口令",
                     placeholder = if (sync.hasSecrets) "已保存" else "双端一致口令",
                     modifier = Modifier.weight(1f),
                 )
             }
+
             VaneTextField(
                 value = deviceName,
                 onValueChange = { deviceName = it },
-                label = "本机设备标识",
+                label = "设备标识",
                 placeholder = "Xiaomi-18-Fold",
                 asciiMono = true,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "配置变更后自动同步",
-                    style = VaneTypo.tabular(size = 13.sp, color = colors.textPrimary),
-                    modifier = Modifier.weight(1f),
-                )
-                VaneSwitch(checked = autoSync, onCheckedChange = { autoSync = it })
+
+            VaneGroupedCard(inSheet = true) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "配置变更后自动同步",
+                        style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
+                        modifier = Modifier.weight(1f),
+                    )
+                    VaneSwitch(checked = autoSync, onCheckedChange = { autoSync = it })
+                }
             }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneButton(
-                    text = "取消",
+                    text = "关闭",
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 )
                 VaneButton(
-                    text = "加密保存",
+                    text = "保存凭据",
                     style = VaneButtonStyle.PRIMARY,
                     enabled = baseUrl.isNotBlank() && username.isNotBlank(),
                     onClick = {
@@ -1102,27 +1134,27 @@ private fun SyncConflictDialog(
         containerColor = colors.surface,
         title = {
             Text(
-                text = "检测到双端并发修改冲突",
-                style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                text = "同步冲突保护",
+                style = VaneTypo.tabular(size = 17.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "本机 vane.yaml 与远端设备（${conflict.remoteDevice}）均发生了未合并修改。",
-                    style = VaneTypo.tabular(size = 13.sp, color = colors.textSecondary),
+                    text = "本机配置与远端设备（${conflict.remoteDevice}）均存在未合并改动。",
+                    style = VaneTypo.tabular(size = 14.sp, color = colors.textSecondary),
                 )
                 Text(
-                    text = "安全保护：若选择「拉取远端」，系统会先将本机当前配置原子备份为 vane.yaml.bak，绝不静默丢失手写规则。",
-                    style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.accent),
+                    text = "选择拉取远端时，系统会自动将本机配置备份为 vane.yaml.bak，确保手写规则零丢失。",
+                    style = VaneTypo.tabular(size = 13.sp, color = colors.accent),
                 )
             }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                VaneCompactButton(text = "取消", onClick = onDismiss)
-                VaneCompactButton(text = "推送本机覆盖", onClick = onForcePush)
-                VaneCompactButton(text = "备份并拉取远端", onClick = onForcePull)
+                VaneButton(text = "取消", onClick = onDismiss)
+                VaneButton(text = "推送本机", onClick = onForcePush)
+                VaneButton(text = "备份并拉取", style = VaneButtonStyle.PRIMARY, onClick = onForcePull)
             }
         },
     )
@@ -1159,14 +1191,19 @@ private fun SplitTunnelPickerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surface,
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(540.dp)
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp),
+                .fillMaxHeight(0.84f)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -1175,13 +1212,17 @@ private fun SplitTunnelPickerSheet(
             ) {
                 Text(
                     text = "分应用代理 (${selectedSet.size})",
-                    style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                    style = VaneTypo.tabular(size = 18.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
                     modifier = Modifier.weight(1f),
                 )
                 if (selectedSet.isNotEmpty()) {
-                    VaneCompactButton(
+                    Text(
                         text = "清空选择",
-                        onClick = { selectedSet = hashSetOf() },
+                        style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Medium, color = colors.accent),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { selectedSet = hashSetOf() }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                     )
                 }
             }
@@ -1193,22 +1234,26 @@ private fun SplitTunnelPickerSheet(
                 ),
                 selected = mode,
                 onSelect = { mode = it },
+                height = 34.dp,
+                modifier = Modifier.fillMaxWidth(),
             )
 
             VaneSearchBar(
                 query = searchQuery,
                 onQueryChange = { searchQuery = it },
                 placeholder = "搜索应用名称或包名",
+                height = 38.dp,
             )
 
-            // Dedicated switch row with zero unrelated action buttons (Craft Playbook §4)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = "显示系统应用",
-                    style = VaneTypo.tabular(size = 13.sp, color = colors.textSecondary),
+                    style = VaneTypo.tabular(size = 14.sp, color = colors.textSecondary),
                     modifier = Modifier.weight(1f),
                 )
                 VaneSwitch(
@@ -1221,59 +1266,73 @@ private fun SplitTunnelPickerSheet(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (installedApps.isEmpty()) {
                     item {
-                        Text(
-                            text = "正在读取已安装应用列表…",
-                            style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
-                        )
-                    }
-                } else {
-                    items(items = filteredApps, key = { it.packageName }) { app ->
-                        val checked = selectedSet.contains(app.packageName)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(VaneControlShape)
-                                .background(if (checked) colors.accentSoft else colors.raised)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (checked) colors.accent else colors.borderStrong,
-                                    shape = VaneControlShape,
-                                )
-                                .clickable {
-                                    selectedSet = HashSet(selectedSet).apply {
-                                        if (checked) remove(app.packageName) else add(app.packageName)
-                                    }
-                                }
-                                .padding(horizontal = 11.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                        VaneGroupedCard(inSheet = true) {
+                            Box(modifier = Modifier.padding(16.dp)) {
                                 Text(
-                                    text = app.label,
-                                    style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.textPrimary),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = app.packageName,
-                                    style = VaneTypo.asciiMono(size = 11.sp, color = colors.textMuted),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = "正在加载已安装应用…",
+                                    style = VaneTypo.tabular(size = 13.sp, color = colors.textMuted),
                                 )
                             }
-                            Spacer(Modifier.width(8.dp))
-                            VaneSwitch(
-                                checked = checked,
-                                onCheckedChange = { next ->
-                                    selectedSet = HashSet(selectedSet).apply {
-                                        if (next) add(app.packageName) else remove(app.packageName)
+                        }
+                    }
+                } else {
+                    itemsIndexed(
+                        items = filteredApps,
+                        key = { _, app -> app.packageName },
+                    ) { index, app ->
+                        val checked = selectedSet.contains(app.packageName)
+                        val shape = groupedItemShape(index, filteredApps.size)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(colors.sheetSurface),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedSet = HashSet(selectedSet).apply {
+                                            if (checked) remove(app.packageName) else add(app.packageName)
+                                        }
                                     }
-                                },
-                            )
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = app.label,
+                                        style = VaneTypo.tabular(
+                                            size = 15.sp,
+                                            weight = FontWeight.Normal,
+                                            color = colors.textPrimary,
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = app.packageName,
+                                        style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                VaneSwitch(
+                                    checked = checked,
+                                    onCheckedChange = { next ->
+                                        selectedSet = HashSet(selectedSet).apply {
+                                            if (next) add(app.packageName) else remove(app.packageName)
+                                        }
+                                    },
+                                )
+                            }
+                            if (index < filteredApps.lastIndex) {
+                                VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                            }
                         }
                     }
                 }
@@ -1281,7 +1340,7 @@ private fun SplitTunnelPickerSheet(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneButton(
                     text = "取消",
@@ -1289,7 +1348,7 @@ private fun SplitTunnelPickerSheet(
                     modifier = Modifier.weight(1f),
                 )
                 VaneButton(
-                    text = "保存并生效",
+                    text = "保存应用列表",
                     style = VaneButtonStyle.PRIMARY,
                     onClick = { onSave(mode, selectedSet.sorted()) },
                     modifier = Modifier.weight(1f),
@@ -1318,7 +1377,7 @@ private fun RawYamlEditorSheet(
             yamlText = loadedYaml
             loaded = true
             validOk = true
-            validMsg = "已加载当前配置（保存完整保留注释）"
+            validMsg = "语法就绪（保存时完整保留注释）"
         }
     }
 
@@ -1334,44 +1393,46 @@ private fun RawYamlEditorSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surface,
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(540.dp)
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .fillMaxHeight(0.84f)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "vane.yaml 编辑器",
-                    style = VaneTypo.tabular(size = 15.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+                    text = "vane.yaml 配置文件",
+                    style = VaneTypo.tabular(size = 18.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
                     modifier = Modifier.weight(1f),
                 )
-                VaneCompactButton(
+                Text(
                     text = "重新加载",
-                    onClick = {
-                        onLoadRawYaml { yamlText = it }
-                    },
+                    style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Medium, color = colors.accent),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onLoadRawYaml { yamlText = it } }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(10.dp))
                     .background(if (validOk) colors.accentSoft else colors.dangerSoft)
-                    .border(
-                        width = 1.dp,
-                        color = if (validOk) colors.accent.copy(alpha = 0.4f) else colors.danger.copy(alpha = 0.4f),
-                        shape = RoundedCornerShape(8.dp),
-                    )
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Text(
                     text = validMsg,
@@ -1387,23 +1448,24 @@ private fun RawYamlEditorSheet(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.raised)
-                    .border(1.dp, colors.borderStrong, RoundedCornerShape(10.dp))
-                    .padding(12.dp),
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.sheetSurface)
+                    .padding(14.dp),
             ) {
                 BasicTextField(
                     value = yamlText,
                     onValueChange = { yamlText = it },
                     textStyle = VaneTypo.asciiMono(size = 12.sp, color = colors.textPrimary),
-                    cursorBrush = SolidColor(colors.textPrimary),
-                    modifier = Modifier.fillMaxSize(),
+                    cursorBrush = SolidColor(colors.accent),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
                 )
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 VaneButton(
                     text = "取消",
@@ -1411,7 +1473,7 @@ private fun RawYamlEditorSheet(
                     modifier = Modifier.weight(1f),
                 )
                 VaneButton(
-                    text = "校验语法",
+                    text = "校验",
                     onClick = {
                         onValidateYaml(yamlText) { ok, msg ->
                             validOk = ok
@@ -1421,7 +1483,7 @@ private fun RawYamlEditorSheet(
                     modifier = Modifier.weight(1f),
                 )
                 VaneButton(
-                    text = "保存并应用",
+                    text = "保存应用",
                     style = VaneButtonStyle.PRIMARY,
                     enabled = loaded && validOk,
                     onClick = { onSaveRawYaml(yamlText) },
