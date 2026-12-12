@@ -80,7 +80,7 @@ outbounds:
   - id: clean-us
     type: detour
     node: self-us
-    via: hk-auto
+    via: auto
 routes:
   - match: DOMAIN:claude.ai
     to: clean-us
@@ -143,11 +143,21 @@ outbounds:
 `,
 		},
 		{
-			name: "reserved regional outbound id hk-auto",
+			name: "reserved builtin outbound id proxy",
 			yaml: `
 outbounds:
-  - id: hk-auto
+  - id: proxy
     type: auto
+`,
+		},
+		{
+			name: "invalid outbound selection mode",
+			yaml: `
+outbounds:
+  - id: ai
+    type: auto
+    mode: fuzzy
+    nodes: [HK-01]
 `,
 		},
 		{
@@ -247,8 +257,53 @@ routes:
 	if err != nil {
 		t.Fatalf("RemoveProvider: %v", err)
 	}
+	// UpsertOutboundGroup when top-level outbounds: does not exist yet (inserts before routes:, auto-derives ID when omitted).
+	step6b, err := config.UpsertOutboundGroup(step6, config.OutboundGroupConfig{
+		Name:  "AI 服务",
+		Type:  config.OutboundTypeAuto,
+		Mode:  config.OutboundModeInclude,
+		Nodes: []string{"main:US-01", "main:SG-01"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertOutboundGroup insert: %v", err)
+	}
+	// Update existing outbound group in-place to exclude mode.
+	step6c, err := config.UpsertOutboundGroup(step6b, config.OutboundGroupConfig{
+		ID:    "ai",
+		Name:  "AI 优选",
+		Mode:  "EXCLUDE",
+		Nodes: []string{"main:HK-01"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertOutboundGroup update: %v", err)
+	}
+	// Auto-generate g-<hash6> ID for pure-Chinese group name, then remove it.
+	step6d, err := config.UpsertOutboundGroup(step6c, config.OutboundGroupConfig{
+		Name:  "流媒体纯中文组",
+		Mode:  config.OutboundModeInclude,
+		Nodes: []string{"main:JP-01"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertOutboundGroup pure-Chinese insert: %v", err)
+	}
+	parsedWithOutbounds, err := config.ParseAndValidate(step6d)
+	if err != nil {
+		t.Fatalf("ParseAndValidate after UpsertOutboundGroup: %v", err)
+	}
+	if len(parsedWithOutbounds.Outbounds) != 2 ||
+		parsedWithOutbounds.Outbounds[0].ID != "ai" ||
+		parsedWithOutbounds.Outbounds[0].Name != "AI 优选" ||
+		parsedWithOutbounds.Outbounds[0].Mode != config.OutboundModeExclude ||
+		!slices.Equal(parsedWithOutbounds.Outbounds[0].Nodes, []string{"main:HK-01"}) ||
+		!strings.HasPrefix(parsedWithOutbounds.Outbounds[1].ID, "g-") {
+		t.Fatalf("unexpected outbounds after UpsertOutboundGroup: %+v", parsedWithOutbounds.Outbounds)
+	}
+	step6e, err := config.RemoveOutboundGroup(step6d, parsedWithOutbounds.Outbounds[1].ID)
+	if err != nil {
+		t.Fatalf("RemoveOutboundGroup: %v", err)
+	}
 
-	rendered := string(step6)
+	rendered := string(step6e)
 	mustKeep := []string{
 		"# Vane 2.0 个人核心配置（顶部手写注释第一行）",
 		"# 顶部手写注释第二行：请勿丢失",
@@ -270,18 +325,21 @@ routes:
 		}
 	}
 
-	parsed, err := config.ParseAndValidate(step6)
+	parsed, err := config.ParseAndValidate(step6e)
 	if err != nil {
 		t.Fatalf("ParseAndValidate after AST mutations: %v", err)
 	}
 	if len(parsed.Providers) != 2 || parsed.Providers[0].ID != "main" || parsed.Providers[0].IsEnabled() || parsed.Providers[1].ID != "third" {
 		t.Fatalf("unexpected providers after AST mutations: %+v", parsed.Providers)
 	}
+	if len(parsed.Outbounds) != 1 || parsed.Outbounds[0].ID != "ai" {
+		t.Fatalf("unexpected outbounds after AST mutations: %+v", parsed.Outbounds)
+	}
 	if len(parsed.Routes) != 3 || parsed.Routes[1].To != "proxy" || parsed.Routes[2].To != "direct" {
 		t.Fatalf("unexpected routes after AST mutations: %+v", parsed.Routes)
 	}
 
-	step7, err := config.RemoveRoute(step6, 2)
+	step7, err := config.RemoveRoute(step6e, 2)
 	if err != nil {
 		t.Fatalf("RemoveRoute: %v", err)
 	}

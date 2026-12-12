@@ -1,16 +1,19 @@
 # Builds the Vane 2.0 Android arm64-v8a gomobile AAR (16 KB ELF page-aligned),
 # syncs the 20 verified binary .srs rule-sets into Android assets, assembles the
-# debug (dev.vane.android.dev) or release (dev.vane.android) APK, and verifies
+# debug (dev.vane.android.dev), R8-optimized devRelease (dev.vane.android.dev) or
+# release (dev.vane.android) APK, and verifies
 # 16 KB ELF LOAD alignment, uncompressed 16 KB APK zip alignment, and signature.
 #
 # Usage:
 #   pwsh -NoProfile -File scripts/build-android.ps1 -DebugApk
+#   pwsh -NoProfile -File scripts/build-android.ps1 -DevRelease
 #   pwsh -NoProfile -File scripts/build-android.ps1 -Release
 #   pwsh -NoProfile -File scripts/build-android.ps1 -AarOnly
 
 [CmdletBinding()]
 param(
     [switch]$Release,
+    [switch]$DevRelease,
     [switch]$DebugApk,
     [switch]$AarOnly,
     [switch]$Install,
@@ -19,9 +22,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if ($Release -and $DevRelease) {
+    throw '-Release and -DevRelease are mutually exclusive'
+}
 $isRelease = if ($Release) { $true } else { $false }
+$isDevRelease = if ($DevRelease) { $true } else { $false }
 
-Write-Host ('Vane 2.0: Android build ({0})' -f $(if ($AarOnly) { 'aar-only' } elseif ($isRelease) { 'release (dev.vane.android)' } else { 'debug (dev.vane.android.dev)' })) -ForegroundColor Cyan
+Write-Host ('Vane 2.0: Android build ({0})' -f $(if ($AarOnly) { 'aar-only' } elseif ($isRelease) { 'release (dev.vane.android)' } elseif ($isDevRelease) { 'devRelease R8 (dev.vane.android.dev)' } else { 'debug (dev.vane.android.dev)' })) -ForegroundColor Cyan
 
 # --- 0. Toolchain & Preflight ------------------------------------------------
 . (Join-Path $PSScriptRoot 'env.ps1')
@@ -265,7 +272,7 @@ if ($AarOnly) {
 
 # --- 4. Assemble APK via Gradle ----------------------------------------------
 $gradleCmd = (Get-Command 'gradle').Source
-$gradleTask = if ($isRelease) { ':app:assembleRelease' } else { ':app:assembleDebug' }
+$gradleTask = if ($isRelease) { ':app:assembleRelease' } elseif ($isDevRelease) { ':app:assembleDevRelease' } else { ':app:assembleDebug' }
 $gradleArgs = @('-p', (Join-Path $root 'android'), $gradleTask, '--no-daemon')
 if ($Offline) { $gradleArgs += '--offline' }
 
@@ -318,6 +325,9 @@ finally {
 
 $apkPath = if ($isRelease) {
     Join-Path $root 'android\app\build\outputs\apk\release\app-release.apk'
+}
+elseif ($isDevRelease) {
+    Join-Path $root 'android\app\build\outputs\apk\devRelease\app-devRelease.apk'
 }
 else {
     Join-Path $root 'android\app\build\outputs\apk\debug\app-debug.apk'

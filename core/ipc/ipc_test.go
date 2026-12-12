@@ -223,12 +223,22 @@ func TestNamedPipeEndToEndRPCSDDLAntiSquatAnd1HzStream(t *testing.T) {
 		t.Fatalf("unexpected provider views: %+v", pViews)
 	}
 
-	snap, err := client.SelectOutbound(ctx, "proxy", "hk-auto")
+	snap, err := client.UpsertOutboundGroup(ctx, config.OutboundGroupConfig{
+		ID:    "ai",
+		Name:  "AI 服务",
+		Type:  config.OutboundTypeAuto,
+		Mode:  config.OutboundModeInclude,
+		Nodes: []string{"main:JP-01"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertOutboundGroup: %v", err)
+	}
+	snap, err = client.SelectOutbound(ctx, "proxy", "ai")
 	if err != nil {
 		t.Fatalf("SelectOutbound: %v", err)
 	}
-	if snap.Local.MainOutbound != "hk-auto" {
-		t.Fatalf("MainOutbound = %q, want hk-auto", snap.Local.MainOutbound)
+	if snap.Local.MainOutbound != "ai" {
+		t.Fatalf("MainOutbound = %q, want ai", snap.Local.MainOutbound)
 	}
 
 	// Verify RedactedSnapshot scrubs the provider token over IPC.
@@ -245,8 +255,15 @@ func TestNamedPipeEndToEndRPCSDDLAntiSquatAnd1HzStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FlushDNSCache: %v", err)
 	}
-	if !afterFlush.Running || afterFlush.Local.MainOutbound != "hk-auto" {
+	if !afterFlush.Running || afterFlush.Local.MainOutbound != "ai" {
 		t.Fatalf("unexpected state after FlushDNSCache: running=%v main=%s", afterFlush.Running, afterFlush.Local.MainOutbound)
+	}
+	afterRemove, err := client.RemoveOutboundGroup(ctx, "ai")
+	if err != nil {
+		t.Fatalf("RemoveOutboundGroup: %v", err)
+	}
+	if afterRemove.Local.MainOutbound != "auto" {
+		t.Fatalf("expected MainOutbound fallback to auto after RemoveOutboundGroup, got %q", afterRemove.Local.MainOutbound)
 	}
 
 	// 4. Confirm the live subscription stream received both snapshot updates and >=1 1Hz tick.

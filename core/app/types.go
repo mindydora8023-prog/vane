@@ -102,6 +102,7 @@ func (s SnapshotView) Redacted() SnapshotView {
 		out.Groups = make([]compiler.GroupView, len(s.Groups))
 		for i, g := range s.Groups {
 			g.Members = append([]string(nil), g.Members...)
+			g.ConfiguredNodes = append([]string(nil), g.ConfiguredNodes...)
 			out.Groups[i] = g
 		}
 	}

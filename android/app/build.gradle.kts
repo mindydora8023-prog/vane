@@ -14,6 +14,9 @@ android {
         targetSdk = 35
         versionCode = 20
         versionName = "2.0.0-alpha.1"
+        // Core dev profile (isolated mixed port / data profile), decoupled from isDebuggable so the
+        // R8-optimized devRelease keeps the exact same core profile as the debug install.
+        buildConfigField("boolean", "VANE_DEV_PROFILE", "false")
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -84,6 +87,7 @@ android {
             // with active daily-driver dev.vane.android (v0.6.0) on Xiaomi 18 Fold.
             applicationIdSuffix = ".dev"
             resValue("string", "app_name", "Vane Dev")
+            buildConfigField("boolean", "VANE_DEV_PROFILE", "true")
             if (hasFixedSigning) {
                 signingConfig = signingConfigs.getByName("vane")
             }
@@ -95,6 +99,21 @@ android {
             if (hasFixedSigning) {
                 signingConfig = signingConfigs.getByName("vane")
             }
+        }
+        // R8-optimized isolated package (dev.vane.android.dev): no debuggable Compose hooks,
+        // full inlining. Signed exactly like `debug` so `adb install -r` upgrades in place
+        // and keeps existing subscriptions/config data.
+        create("devRelease") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".dev"
+            resValue("string", "app_name", "Vane Dev")
+            buildConfigField("boolean", "VANE_DEV_PROFILE", "true")
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = if (hasFixedSigning) signingConfigs.getByName("vane") else signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release", "debug")
         }
     }
 }

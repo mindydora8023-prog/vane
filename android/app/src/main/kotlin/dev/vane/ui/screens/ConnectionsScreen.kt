@@ -162,7 +162,7 @@ fun ConnectionsScreen(
                 contentPadding = PaddingValues(bottom = 28.dp),
             ) {
                 if (filtered.isEmpty()) {
-                    item(key = "conn_empty") {
+                    item(key = "conn_empty", contentType = "empty") {
                         VaneGroupedCard {
                             Column(
                                 modifier = Modifier
@@ -193,6 +193,7 @@ fun ConnectionsScreen(
                     itemsIndexed(
                         items = filtered,
                         key = { _, c -> c.id },
+                        contentType = { _, _ -> "conn_row" },
                     ) { index, conn ->
                         val shape = groupedItemShape(index, filtered.size)
                         Column(

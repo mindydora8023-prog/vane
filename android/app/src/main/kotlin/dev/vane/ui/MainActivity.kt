@@ -2,6 +2,7 @@ package dev.vane.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -10,6 +11,19 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -25,6 +39,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -66,6 +81,7 @@ import dev.vane.state.InstalledAppInfo
 import dev.vane.state.UiTransientState
 import dev.vane.state.VaneViewModel
 import dev.vane.ui.components.ActiveConnCountLeaf
+import dev.vane.ui.components.applyWindowHighRefreshRate
 import dev.vane.ui.screens.ConfigScreen
 import dev.vane.ui.screens.ConnectionsScreen
 import dev.vane.ui.screens.ProxyScreen
@@ -105,6 +121,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        applyHighestRefreshRate()
 
         setContent {
             val snapshot by viewModel.snapshotFlow.collectAsStateWithLifecycle()
@@ -170,6 +187,30 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyHighestRefreshRate()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyHighestRefreshRate()
+    }
+
+    private fun applyHighestRefreshRate() {
+        @Suppress("DEPRECATION")
+        val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { display }.getOrNull() ?: windowManager.defaultDisplay
+        } else {
+            windowManager.defaultDisplay
+        }
+        applyWindowHighRefreshRate(
+            window = window,
+            rootView = window.decorView,
+            fallbackDisplay = currentDisplay,
+        )
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -244,60 +285,83 @@ private fun VaneAppShell(
                     .fillMaxWidth()
                     .navigationBarsPadding(),
             ) {
-                when (uiState.selectedTab) {
-                    MainTab.PROXY -> ProxyScreen(
-                        posture = posture,
-                        snapshot = snapshot,
-                        optimistic = optimistic,
-                        uiState = uiState,
-                        tickFlow = tickFlow,
-                        onToggleVpn = onToggleVpn,
-                        onSelectMode = onSelectMode,
-                        onSelectGroup = viewModel::setActiveGroup,
-                        onSelectOutbound = viewModel::selectOutbound,
-                        onSearchChange = viewModel::setNodeSearchQuery,
-                        onSourceFilterChange = viewModel::setSourceFilter,
-                        onProbeLatency = viewModel::probeLatency,
-                        onProbeExit = viewModel::probeExit,
-                        onSetRouteTarget = viewModel::setRouteTarget,
-                        onUpsertRoute = { tokens, to -> viewModel.upsertRoute(tokens, to) },
-                        onRemoveRoute = viewModel::removeRoute,
-                    )
+                AnimatedContent(
+                    targetState = uiState.selectedTab,
+                    transitionSpec = {
+                        val direction = if (targetState.ordinal >= initialState.ordinal) 1 else -1
+                        (
+                            slideInHorizontally(
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            ) { fullWidth -> direction * (fullWidth / 14) } + fadeIn(
+                                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                            )
+                            ).togetherWith(
+                            slideOutHorizontally(
+                                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                            ) { fullWidth -> -direction * (fullWidth / 18) } + fadeOut(
+                                animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                            ),
+                        ).using(SizeTransform(clip = false))
+                    },
+                    label = "MainTabTransition",
+                ) { currentTab ->
+                    when (currentTab) {
+                        MainTab.PROXY -> ProxyScreen(
+                            posture = posture,
+                            snapshot = snapshot,
+                            optimistic = optimistic,
+                            uiState = uiState,
+                            tickFlow = tickFlow,
+                            onToggleVpn = onToggleVpn,
+                            onSelectMode = onSelectMode,
+                            onSelectGroup = viewModel::setActiveGroup,
+                            onSelectOutbound = viewModel::selectOutbound,
+                            onSearchChange = viewModel::setNodeSearchQuery,
+                            onSourceFilterChange = viewModel::setSourceFilter,
+                            onProbeLatency = viewModel::probeLatency,
+                            onProbeExit = viewModel::probeExit,
+                            onSetRouteTarget = viewModel::setRouteTarget,
+                            onUpsertRoute = { tokens, to -> viewModel.upsertRoute(tokens, to) },
+                            onRemoveRoute = viewModel::removeRoute,
+                            onUpsertOutboundGroup = viewModel::upsertOutboundGroup,
+                            onRemoveOutboundGroup = viewModel::removeOutboundGroup,
+                        )
 
-                    MainTab.CONNECTIONS -> ConnectionsScreen(
-                        posture = posture,
-                        snapshot = snapshot,
-                        connections = connections,
-                        onCloseConnection = viewModel::closeConnection,
-                        onCloseAllConnections = viewModel::closeAllConnections,
-                        onQuickAssignRoute = { tokens, to -> viewModel.upsertRoute(tokens, to) },
-                    )
+                        MainTab.CONNECTIONS -> ConnectionsScreen(
+                            posture = posture,
+                            snapshot = snapshot,
+                            connections = connections,
+                            onCloseConnection = viewModel::closeConnection,
+                            onCloseAllConnections = viewModel::closeAllConnections,
+                            onQuickAssignRoute = { tokens, to -> viewModel.upsertRoute(tokens, to) },
+                        )
 
-                    MainTab.CONFIG -> ConfigScreen(
-                        posture = posture,
-                        snapshot = snapshot,
-                        uiState = uiState,
-                        installedApps = installedApps,
-                        onRefreshProviders = viewModel::refreshProviders,
-                        onToggleProviderEnabled = viewModel::setProviderEnabled,
-                        onUpsertProvider = viewModel::upsertProvider,
-                        onRemoveProvider = viewModel::removeProvider,
-                        onConfigureSync = viewModel::configureSync,
-                        onRunSync = viewModel::runSync,
-                        onDismissConflict = viewModel::dismissConflict,
-                        onOpenSplitTunnelApps = viewModel::loadInstalledAppsIfNeeded,
-                        onSaveSplitTunnel = viewModel::setSplitTunnel,
-                        onConfigureTailscale = { en, host, magic, key ->
-                            viewModel.configureTailscale(en, host, magic, key)
-                        },
-                        onResetTailscale = viewModel::resetTailscale,
-                        onSetAutoStart = viewModel::setAutoStart,
-                        onSetTheme = viewModel::setTheme,
-                        onFlushDnsCache = viewModel::flushDnsCache,
-                        onLoadRawYaml = viewModel::loadRawYaml,
-                        onValidateYaml = viewModel::validateYaml,
-                        onSaveRawYaml = viewModel::saveRawYaml,
-                    )
+                        MainTab.CONFIG -> ConfigScreen(
+                            posture = posture,
+                            snapshot = snapshot,
+                            uiState = uiState,
+                            installedApps = installedApps,
+                            onRefreshProviders = viewModel::refreshProviders,
+                            onToggleProviderEnabled = viewModel::setProviderEnabled,
+                            onUpsertProvider = viewModel::upsertProvider,
+                            onRemoveProvider = viewModel::removeProvider,
+                            onConfigureSync = viewModel::configureSync,
+                            onRunSync = viewModel::runSync,
+                            onDismissConflict = viewModel::dismissConflict,
+                            onOpenSplitTunnelApps = viewModel::loadInstalledAppsIfNeeded,
+                            onSaveSplitTunnel = viewModel::setSplitTunnel,
+                            onConfigureTailscale = { en, host, magic, key ->
+                                viewModel.configureTailscale(en, host, magic, key)
+                            },
+                            onResetTailscale = viewModel::resetTailscale,
+                            onSetAutoStart = viewModel::setAutoStart,
+                            onSetTheme = viewModel::setTheme,
+                            onFlushDnsCache = viewModel::flushDnsCache,
+                            onLoadRawYaml = viewModel::loadRawYaml,
+                            onValidateYaml = viewModel::validateYaml,
+                            onSaveRawYaml = viewModel::saveRawYaml,
+                        )
+                    }
                 }
             }
         }
@@ -348,57 +412,82 @@ private fun VaneUnifiedTopBar(
 
             Spacer(Modifier.width(12.dp))
 
-            // 34.dp borderless recessed groove navigation: concentric 10.dp -> 7.dp radii, zero border.
-            Row(
+            // 34.dp borderless recessed groove navigation: concentric 10.dp -> 7.dp radii, spring thumb.
+            val tabs = MainTab.entries
+            val selectedIdx = tabs.indexOf(selectedTab).coerceAtLeast(0)
+            val innerShape = RoundedCornerShape(7.dp)
+
+            BoxWithConstraints(
                 modifier = Modifier
                     .width(navWidth)
                     .height(34.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(colors.groove)
                     .padding(3.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
-                MainTab.entries.forEach { tab ->
-                    val selected = tab == selectedTab
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .then(
-                                if (selected) {
-                                    Modifier.shadow(
-                                        elevation = 1.5.dp,
-                                        shape = RoundedCornerShape(7.dp),
-                                        ambientColor = Color.Black.copy(alpha = 0.14f),
-                                        spotColor = Color.Black.copy(alpha = 0.18f),
-                                    )
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (selected) colors.grooveThumb else Color.Transparent)
-                            .clickable(
-                                role = Role.Tab,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) { onSelectTab(tab) }
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                    ) {
-                        Text(
-                            text = tab.title,
-                            style = VaneTypo.tabular(
-                                size = 13.sp,
-                                weight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (selected) colors.textPrimary else colors.textSecondary,
-                            ),
-                            maxLines = 1,
+                val segmentWidth = maxWidth / tabs.size
+                val thumbOffset by animateDpAsState(
+                    targetValue = segmentWidth * selectedIdx,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                    label = "topNavThumbOffset",
+                )
+
+                Box(
+                    modifier = Modifier
+                        .offset(x = thumbOffset)
+                        .width(segmentWidth)
+                        .fillMaxHeight()
+                        .shadow(
+                            elevation = 1.5.dp,
+                            shape = innerShape,
+                            ambientColor = Color.Black.copy(alpha = 0.14f),
+                            spotColor = Color.Black.copy(alpha = 0.18f),
                         )
-                        if (tab == MainTab.CONNECTIONS) {
-                            Spacer(Modifier.width(3.dp))
-                            ActiveConnCountLeaf(tickFlow = tickFlow, selected = selected)
+                        .clip(innerShape)
+                        .background(colors.grooveThumb),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    tabs.forEach { tab ->
+                        val selected = tab == selectedTab
+                        val labelColor by animateColorAsState(
+                            targetValue = if (selected) colors.textPrimary else colors.textSecondary,
+                            animationSpec = tween(160),
+                            label = "topNavLabelColor",
+                        )
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .clip(innerShape)
+                                .clickable(
+                                    role = Role.Tab,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { onSelectTab(tab) }
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = tab.title,
+                                style = VaneTypo.tabular(
+                                    size = 13.sp,
+                                    weight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = labelColor,
+                                ),
+                                maxLines = 1,
+                            )
+                            if (tab == MainTab.CONNECTIONS) {
+                                Spacer(Modifier.width(3.dp))
+                                ActiveConnCountLeaf(tickFlow = tickFlow, selected = selected)
+                            }
                         }
                     }
                 }

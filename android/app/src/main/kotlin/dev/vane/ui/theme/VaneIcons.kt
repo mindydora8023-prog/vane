@@ -232,6 +232,28 @@ object VaneIcons {
             moveTo(5.7f, 5.7f); lineTo(18.3f, 18.3f)
         }
     }
+
+    val Edit: ImageVector by lazy {
+        strokeIcon("Edit", 1.85f) {
+            moveTo(16.5f, 3.8f)
+            lineTo(20.2f, 7.5f)
+            lineTo(8.3f, 19.4f)
+            lineTo(4.2f, 20.2f)
+            lineTo(5f, 16.1f)
+            close()
+            moveTo(14.3f, 6f)
+            lineTo(18f, 9.7f)
+        }
+    }
+
+    val MinusCircle: ImageVector by lazy {
+        strokeIcon("MinusCircle", 2f) {
+            moveTo(12f, 21f)
+            arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 3f)
+            arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 12f, 21f)
+            moveTo(8f, 12f); lineTo(16f, 12f)
+        }
+    }
 }
 
 fun resolveRegionFlagEmoji(codeOrId: String, fallbackName: String = ""): String? {

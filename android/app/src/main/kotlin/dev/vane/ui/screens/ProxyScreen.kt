@@ -1,5 +1,7 @@
 package dev.vane.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -83,6 +86,13 @@ private sealed interface OutboundSheetContext {
     data class RouteRule(val route: RouteViewDto) : OutboundSheetContext
 }
 
+private data class StrategyRowItem(
+    val id: String,
+    val label: String,
+    val subtitle: String? = null,
+    val editableGroup: GroupViewDto? = null,
+)
+
 @Composable
 fun ProxyScreen(
     posture: FoldPosture,
@@ -101,9 +111,13 @@ fun ProxyScreen(
     onSetRouteTarget: (index: Int, to: String) -> Unit,
     onUpsertRoute: (matchTokens: List<String>, to: String) -> Unit,
     onRemoveRoute: (index: Int) -> Unit,
+    onUpsertOutboundGroup: (id: String, name: String, mode: String, nodes: List<String>, onDone: (() -> Unit)?) -> Unit,
+    onRemoveOutboundGroup: (id: String, onDone: (() -> Unit)?) -> Unit,
 ) {
     var sheetContext by remember { mutableStateOf<OutboundSheetContext?>(null) }
     var showAddRouteSheet by remember { mutableStateOf(false) }
+    var showCreateGroupSheet by remember { mutableStateOf(false) }
+    var editingGroup by remember { mutableStateOf<GroupViewDto?>(null) }
 
     val effectiveMode = optimistic.effectiveMode(snapshot)
     val selectorGroups = remember(snapshot.groups) {
@@ -146,11 +160,11 @@ fun ProxyScreen(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     if (snapshot.warnings.isNotEmpty()) {
-                        item(key = "warnings") {
+                        item(key = "warnings", contentType = "warnings") {
                             WarningsBanner(snapshot.warnings)
                         }
                     }
-                    item(key = "hero") {
+                    item(key = "hero", contentType = "hero") {
                         HeroConnectionCard(
                             snapshot = snapshot,
                             optimistic = optimistic,
@@ -172,7 +186,7 @@ fun ProxyScreen(
                             },
                         )
                     }
-                    item(key = "sparkline") {
+                    item(key = "sparkline", contentType = "sparkline") {
                         TrafficSparklineCard(
                             tickFlow = tickFlow,
                             initialHistory = snapshot.traffic.history,
@@ -186,7 +200,7 @@ fun ProxyScreen(
                         .fillMaxHeight(),
                     contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
                 ) {
-                    item(key = "routes_section") {
+                    item(key = "routes_section", contentType = "routes") {
                         RouteAssignmentsSection(
                             snapshot = snapshot,
                             onPickRoute = { route ->
@@ -214,11 +228,11 @@ fun ProxyScreen(
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 if (snapshot.warnings.isNotEmpty()) {
-                    item(key = "warnings") {
+                    item(key = "warnings", contentType = "warnings") {
                         WarningsBanner(snapshot.warnings)
                     }
                 }
-                item(key = "hero") {
+                item(key = "hero", contentType = "hero") {
                     HeroConnectionCard(
                         snapshot = snapshot,
                         optimistic = optimistic,
@@ -240,7 +254,7 @@ fun ProxyScreen(
                         },
                     )
                 }
-                item(key = "routes_section") {
+                item(key = "routes_section", contentType = "routes") {
                     RouteAssignmentsSection(
                         snapshot = snapshot,
                         onPickRoute = { route ->
@@ -254,7 +268,29 @@ fun ProxyScreen(
     }
 
     val activeCtx = sheetContext
-    if (activeCtx != null) {
+    val currentEditingGroup = editingGroup
+    if (showCreateGroupSheet || currentEditingGroup != null) {
+        OutboundGroupEditorSheet(
+            initialGroup = currentEditingGroup,
+            snapshot = snapshot,
+            onDismiss = {
+                showCreateGroupSheet = false
+                editingGroup = null
+            },
+            onSave = { id, name, mode, nodes ->
+                onUpsertOutboundGroup(id, name, mode, nodes) {
+                    showCreateGroupSheet = false
+                    editingGroup = null
+                }
+            },
+            onDelete = { id ->
+                onRemoveOutboundGroup(id) {
+                    showCreateGroupSheet = false
+                    editingGroup = null
+                }
+            },
+        )
+    } else if (activeCtx != null) {
         OutboundSelectionSheet(
             context = activeCtx,
             snapshot = snapshot,
@@ -272,6 +308,14 @@ fun ProxyScreen(
             onDeleteRoute = { routeIndex ->
                 onRemoveRoute(routeIndex)
                 sheetContext = null
+            },
+            onCreateGroup = {
+                editingGroup = null
+                showCreateGroupSheet = true
+            },
+            onEditGroup = { group ->
+                showCreateGroupSheet = false
+                editingGroup = group
             },
             onSearchChange = onSearchChange,
             onSourceFilterChange = onSourceFilterChange,
@@ -344,6 +388,15 @@ private fun HeroConnectionCard(
                 .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val statusColor by animateColorAsState(
+                targetValue = when {
+                    vpnTransitioning -> colors.textSecondary
+                    snapshot.tunEnabled -> colors.connectedGreen
+                    else -> colors.textPrimary
+                },
+                animationSpec = tween(200),
+                label = "heroStatusTitleColor",
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = when {
@@ -354,7 +407,7 @@ private fun HeroConnectionCard(
                     style = VaneTypo.tabular(
                         size = 22.sp,
                         weight = FontWeight.SemiBold,
-                        color = colors.textPrimary,
+                        color = statusColor,
                     ),
                     maxLines = 1,
                 )
@@ -619,6 +672,8 @@ private fun OutboundSelectionSheet(
     onSelectGroupTarget: (groupId: String, targetId: String) -> Unit,
     onSelectRouteTarget: (routeIndex: Int, targetId: String) -> Unit,
     onDeleteRoute: (routeIndex: Int) -> Unit,
+    onCreateGroup: () -> Unit,
+    onEditGroup: (GroupViewDto) -> Unit,
     onSearchChange: (String) -> Unit,
     onSourceFilterChange: (String?) -> Unit,
     onProbeLatency: (String) -> Unit,
@@ -667,36 +722,53 @@ private fun OutboundSelectionSheet(
                 val restrict = members.isNotEmpty()
                 buildList {
                     if (!restrict || members.contains("auto")) {
-                        add("auto" to "自动优选")
+                        add(StrategyRowItem(id = "auto", label = "自动优选"))
                     }
                     snapshot.groups
                         .filter { g ->
                             !g.id.equals(selectorGroup?.id.orEmpty(), ignoreCase = true) &&
                                 !g.id.equals("proxy", ignoreCase = true) &&
                                 !g.id.equals("auto", ignoreCase = true) &&
-                                g.members.isNotEmpty() &&
-                                (!restrict || members.contains(g.id))
+                                (!g.builtin || (g.members.isNotEmpty() && (!restrict || members.contains(g.id))))
                         }
-                        .forEach { g -> add(g.id to g.name) }
+                        .forEach { g ->
+                            add(
+                                StrategyRowItem(
+                                    id = g.id,
+                                    label = g.name,
+                                    subtitle = if (!g.builtin) UiHumanizers.formatCustomGroupSubtitle(g) else null,
+                                    editableGroup = g.takeIf { !it.builtin },
+                                ),
+                            )
+                        }
                     if (members.contains("direct")) {
-                        add("direct" to "直连")
+                        add(StrategyRowItem(id = "direct", label = "直连"))
                     }
-                }
+                }.distinctBy { it.id }
             }
             is OutboundSheetContext.RouteRule -> {
                 buildList {
-                    add("proxy" to "主出口")
-                    add("auto" to "自动优选")
+                    add(StrategyRowItem(id = "proxy", label = "主出口"))
+                    add(StrategyRowItem(id = "auto", label = "自动优选"))
                     snapshot.groups
                         .filter { g ->
                             !g.id.equals("proxy", ignoreCase = true) &&
                                 !g.id.equals("auto", ignoreCase = true) &&
-                                g.members.isNotEmpty()
+                                (!g.builtin || g.members.isNotEmpty())
                         }
-                        .forEach { g -> add(g.id to g.name) }
-                    add("direct" to "直连")
-                    add("block" to "拦截")
-                }.distinctBy { it.first }
+                        .forEach { g ->
+                            add(
+                                StrategyRowItem(
+                                    id = g.id,
+                                    label = g.name,
+                                    subtitle = if (!g.builtin) UiHumanizers.formatCustomGroupSubtitle(g) else null,
+                                    editableGroup = g.takeIf { !it.builtin },
+                                ),
+                            )
+                        }
+                    add(StrategyRowItem(id = "direct", label = "直连"))
+                    add(StrategyRowItem(id = "block", label = "拦截"))
+                }.distinctBy { it.id }
             }
         }
     }
@@ -868,22 +940,47 @@ private fun OutboundSelectionSheet(
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 20.dp),
             ) {
                 if (strategyOptions.isNotEmpty() && uiState.nodeSearchQuery.isBlank()) {
-                    item(key = "strategy_header") {
-                        Text(
-                            text = "策略组",
-                            style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
-                        )
+                    item(key = "strategy_header", contentType = "header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 10.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "策略组",
+                                style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "+ 新建策略组",
+                                style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.accent),
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(role = Role.Button, onClick = onCreateGroup)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
                     }
-                    item(key = "strategy_card") {
+                    item(key = "strategy_card", contentType = "strategy_card") {
                         VaneGroupedCard(inSheet = true) {
-                            strategyOptions.forEachIndexed { idx, (id, label) ->
-                                val selected = currentSelectedId.equals(id, ignoreCase = true)
+                            strategyOptions.forEachIndexed { idx, item ->
+                                val selected = currentSelectedId.equals(item.id, ignoreCase = true)
+                                val editable = item.editableGroup
                                 StrategySheetRow(
-                                    targetId = id,
-                                    label = label,
+                                    targetId = item.id,
+                                    label = item.label,
+                                    subtitle = item.subtitle,
                                     selected = selected,
-                                    onClick = { onPickTarget(id) },
+                                    onClick = {
+                                        if (editable != null && editable.members.isEmpty()) {
+                                            onEditGroup(editable)
+                                        } else {
+                                            onPickTarget(item.id)
+                                        }
+                                    },
+                                    onEdit = editable?.let { grp -> { onEditGroup(grp) } },
                                 )
                                 if (idx < strategyOptions.lastIndex) {
                                     VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
@@ -894,7 +991,7 @@ private fun OutboundSelectionSheet(
                     }
                 }
 
-                item(key = "nodes_header") {
+                item(key = "nodes_header", contentType = "header") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -915,7 +1012,7 @@ private fun OutboundSelectionSheet(
                 }
 
                 if (filteredNodes.isEmpty()) {
-                    item(key = "empty_nodes") {
+                    item(key = "empty_nodes", contentType = "empty") {
                         VaneGroupedCard(inSheet = true) {
                             Box(
                                 modifier = Modifier
@@ -937,6 +1034,7 @@ private fun OutboundSelectionSheet(
                     itemsIndexed(
                         items = filteredNodes,
                         key = { _, node -> node.tag },
+                        contentType = { _, _ -> "node_row" },
                     ) { index, node ->
                         val shape = groupedItemShape(index, filteredNodes.size)
                         val selected = currentSelectedId.equals(node.tag, ignoreCase = true)
@@ -974,15 +1072,17 @@ private fun StrategySheetRow(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
+    subtitle: String? = null,
+    onEdit: (() -> Unit)? = null,
 ) {
     val colors = VaneTheme.colors
     val titleColor = if (targetId.equals("block", ignoreCase = true)) colors.danger else colors.textPrimary
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .heightIn(min = if (subtitle.isNullOrBlank()) 48.dp else 54.dp)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp),
+            .padding(start = 16.dp, end = if (onEdit != null) 10.dp else 16.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RegionOrSemanticLead(
@@ -991,25 +1091,422 @@ private fun StrategySheetRow(
             tint = if (targetId.equals("block", ignoreCase = true)) colors.danger else colors.textSecondary,
         )
         Spacer(Modifier.width(12.dp))
-        Text(
-            text = label,
-            style = VaneTypo.tabular(
-                size = 15.sp,
-                weight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                color = titleColor,
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = VaneTypo.tabular(
+                    size = 15.sp,
+                    weight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    color = titleColor,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         if (selected) {
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(8.dp))
             Icon(
                 imageVector = VaneIcons.Check,
                 contentDescription = "已选中",
                 tint = colors.accent,
                 modifier = Modifier.size(17.dp),
             )
+        }
+        if (onEdit != null) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClick = onEdit),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = VaneIcons.Edit,
+                    contentDescription = "编辑策略组",
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Pure Borderless Apple Settings Strategy Group Editor Sheet (`新建策略组` / `编辑策略组`):
+ * - Zero stroke outlines, zero regex or exclude-keyword text inputs.
+ * - Card 1: group name field + inset hairline + spring segmented groove (`仅选定节点 | 排除选定节点`) + 12.sp hint.
+ * - Section 2: `选择节点 (已选 N 个)` (+ optional source filter groove when >=2 sources) + pure node checklist card.
+ * - Edit mode footer: borderless red `删除此策略组` card row.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OutboundGroupEditorSheet(
+    initialGroup: GroupViewDto?,
+    snapshot: SnapshotDto,
+    onDismiss: () -> Unit,
+    onSave: (id: String, name: String, mode: String, nodes: List<String>) -> Unit,
+    onDelete: (id: String) -> Unit,
+) {
+    val colors = VaneTheme.colors
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
+    val maxSheetHeight = (screenHeightDp * 0.86f).coerceAtLeast(380.dp)
+
+    var groupName by remember(initialGroup) { mutableStateOf(initialGroup?.name.orEmpty()) }
+    var groupMode by remember(initialGroup) {
+        mutableStateOf(
+            if (initialGroup?.mode.equals("exclude", ignoreCase = true)) "exclude" else "include",
+        )
+    }
+    var selectedTags by remember(initialGroup, snapshot.nodes) {
+        val initialTags = if (initialGroup != null) {
+            UiHumanizers.resolveMatchedNodeTags(snapshot.nodes, initialGroup.configuredNodes)
+        } else {
+            emptySet()
+        }
+        mutableStateOf(initialTags)
+    }
+    var editorSourceBadge by remember { mutableStateOf<String?>(null) }
+
+    val sources = snapshot.activeSourceBadges
+    val editorNodes = remember(snapshot.nodes, editorSourceBadge) {
+        val badge = editorSourceBadge
+        if (badge == null) {
+            snapshot.nodes
+        } else {
+            snapshot.nodes.filter { it.sourceBadge.equals(badge, ignoreCase = true) }
+        }
+    }
+
+    val cleanName = groupName.trim()
+    val excludesAllNodes = groupMode == "exclude" &&
+        snapshot.nodes.isNotEmpty() &&
+        snapshot.nodes.all { selectedTags.contains(it.tag) }
+    val canSave = cleanName.isNotEmpty() && selectedTags.isNotEmpty() && !excludesAllNodes
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            // Top Header: Cancel | Title | Save
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "取消",
+                    style = VaneTypo.tabular(
+                        size = 15.sp,
+                        weight = FontWeight.Normal,
+                        color = colors.textSecondary,
+                    ),
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button, onClick = onDismiss)
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                )
+
+                Text(
+                    text = if (initialGroup == null) "新建策略组" else "编辑策略组",
+                    style = VaneTypo.tabular(
+                        size = 17.sp,
+                        weight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                    ),
+                    maxLines = 1,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+
+                Text(
+                    text = "保存",
+                    style = VaneTypo.tabular(
+                        size = 15.sp,
+                        weight = FontWeight.SemiBold,
+                        color = if (canSave) colors.accent else colors.textMuted,
+                    ),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = canSave, role = Role.Button) {
+                            val orderedNodes = snapshot.nodes
+                                .filter { selectedTags.contains(it.tag) }
+                                .map { it.tag }
+                            onSave(
+                                initialGroup?.id.orEmpty(),
+                                cleanName,
+                                groupMode,
+                                orderedNodes,
+                            )
+                        }
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                )
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 24.dp),
+            ) {
+                item(key = "editor_meta_card", contentType = "meta_card") {
+                    VaneGroupedCard(inSheet = true) {
+                        VaneTextField(
+                            value = groupName,
+                            onValueChange = { groupName = it },
+                            placeholder = "策略组名称，如 AI 服务",
+                            height = 48.dp,
+                            horizontalPadding = 16.dp,
+                        )
+                        VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            VaneSegmentedControl(
+                                options = listOf(
+                                    "include" to "仅选定节点",
+                                    "exclude" to "排除选定节点",
+                                ),
+                                selected = groupMode,
+                                onSelect = { groupMode = it },
+                                height = 34.dp,
+                                onCard = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = when {
+                                    excludesAllNodes -> "不能排除全部节点，请至少保留 1 个可用节点"
+                                    groupMode == "exclude" -> "排除下方勾选节点后，在其余节点间自动测速优选"
+                                    else -> "仅在下方勾选的节点之间自动测速优选"
+                                },
+                                style = VaneTypo.tabular(
+                                    size = 12.sp,
+                                    color = if (excludesAllNodes) colors.warning else colors.textMuted,
+                                ),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+
+                item(key = "editor_nodes_header", contentType = "header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 10.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "选择节点 (已选 ${selectedTags.size} 个)",
+                            style = VaneTypo.tabular(
+                                size = 12.sp,
+                                weight = FontWeight.Medium,
+                                color = colors.textSecondary,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (selectedTags.isNotEmpty()) {
+                            Text(
+                                text = "清空",
+                                style = VaneTypo.tabular(
+                                    size = 12.sp,
+                                    weight = FontWeight.Medium,
+                                    color = colors.accent,
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(role = Role.Button) { selectedTags = emptySet() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
+                    if (sources.size >= 2) {
+                        val sourceOptions = remember(sources) {
+                            buildList<Pair<String?, String>> {
+                                add(null to "全部")
+                                sources.forEach { badge -> add(badge to badge) }
+                            }
+                        }
+                        val currentSource = sources.firstOrNull {
+                            it.equals(editorSourceBadge, ignoreCase = true)
+                        }
+                        VaneSegmentedControl(
+                            options = sourceOptions,
+                            selected = currentSource,
+                            onSelect = { editorSourceBadge = it },
+                            height = 32.dp,
+                            onCard = false,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp),
+                        )
+                    }
+                }
+
+                if (editorNodes.isEmpty()) {
+                    item(key = "editor_empty_nodes", contentType = "empty") {
+                        VaneGroupedCard(inSheet = true) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(18.dp),
+                            ) {
+                                Text(
+                                    text = "暂无可选节点，请先在「配置」中添加并更新订阅源",
+                                    style = VaneTypo.tabular(size = 13.sp, color = colors.textSecondary),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    itemsIndexed(
+                        items = editorNodes,
+                        key = { _, node -> node.tag },
+                        contentType = { _, _ -> "editor_node_row" },
+                    ) { index, node ->
+                        val shape = groupedItemShape(index, editorNodes.size)
+                        val checked = selectedTags.contains(node.tag)
+                        val providerName = remember(snapshot.providers, node.sourceId) {
+                            snapshot.providers.firstOrNull { it.id == node.sourceId }?.name.orEmpty()
+                        }
+                        val cleanNodeName = remember(node.name) {
+                            VaneFormatters.stripLeadingFlagEmoji(node.name)
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(colors.sheetSurface),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clickable(role = Role.Checkbox) {
+                                        selectedTags = LinkedHashSet(selectedTags).apply {
+                                            if (checked) remove(node.tag) else add(node.tag)
+                                        }
+                                    }
+                                    .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RegionOrSemanticLead(
+                                    codeOrId = node.region,
+                                    fallbackName = "$cleanNodeName $providerName",
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = cleanNodeName,
+                                        style = VaneTypo.tabular(
+                                            size = 15.sp,
+                                            weight = if (checked) FontWeight.Medium else FontWeight.Normal,
+                                            color = if (checked && groupMode == "exclude") {
+                                                colors.textSecondary
+                                            } else {
+                                                colors.textPrimary
+                                            },
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (node.sourceBadge.isNotBlank()) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = node.sourceBadge,
+                                            style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+
+                                Spacer(Modifier.width(10.dp))
+
+                                Text(
+                                    text = if (node.latencyMs > 0) "${node.latencyMs} ms" else "—",
+                                    style = VaneTypo.tabular(
+                                        size = 13.sp,
+                                        weight = FontWeight.Normal,
+                                        color = latencyTextColor(node.latencyMs),
+                                    ),
+                                    maxLines = 1,
+                                )
+
+                                if (checked) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = if (groupMode == "exclude") {
+                                            VaneIcons.MinusCircle
+                                        } else {
+                                            VaneIcons.Check
+                                        },
+                                        contentDescription = if (groupMode == "exclude") "已排除" else "已勾选",
+                                        tint = if (groupMode == "exclude") colors.danger else colors.accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                            if (index < editorNodes.lastIndex) {
+                                VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                            }
+                        }
+                    }
+                }
+
+                if (initialGroup != null) {
+                    item(key = "editor_delete_card", contentType = "delete_card") {
+                        Spacer(Modifier.height(18.dp))
+                        VaneGroupedCard(inSheet = true) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clickable(role = Role.Button) { onDelete(initialGroup.id) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "删除此策略组",
+                                    style = VaneTypo.tabular(
+                                        size = 15.sp,
+                                        weight = FontWeight.Medium,
+                                        color = colors.danger,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -127,6 +129,84 @@ func RemoveProvider(raw []byte, id string) ([]byte, error) {
 		}
 	}
 	return nil, fmt.Errorf("%w: provider %q", ErrNotFound, id)
+}
+
+// UpsertOutboundGroup updates an existing outbound group matching g.ID in-place
+// or appends a new group entry to outbounds: (inserting outbounds: before routes:
+// when top-level outbounds: does not exist yet), preserving 100% of user comments.
+// If g.ID is empty, a non-conflicting short ID (safe ASCII slug or g-<hash6>) is
+// derived automatically from g.Name.
+func UpsertOutboundGroup(raw []byte, g OutboundGroupConfig) ([]byte, error) {
+	g.ID = strings.TrimSpace(g.ID)
+	g.Name = strings.TrimSpace(g.Name)
+	g.Type = strings.ToLower(strings.TrimSpace(g.Type))
+	if g.Type == "" {
+		g.Type = OutboundTypeAuto
+	}
+	g.Mode = strings.ToLower(strings.TrimSpace(g.Mode))
+	g.Filter = strings.TrimSpace(g.Filter)
+	g.Exclude = strings.TrimSpace(g.Exclude)
+	g.Node = strings.TrimSpace(g.Node)
+	g.Via = strings.TrimSpace(g.Via)
+	g.Nodes = trimNonEmptyStrings(g.Nodes)
+	g.Providers = trimNonEmptyStrings(g.Providers)
+	g.Regions = trimNonEmptyStrings(g.Regions)
+	for i := range g.Regions {
+		g.Regions[i] = strings.ToUpper(g.Regions[i])
+	}
+
+	doc, root, err := parseYAMLRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	if g.ID == "" {
+		if g.Name == "" {
+			return nil, fmt.Errorf("config: outbound group id or name cannot be empty")
+		}
+		g.ID = deriveUniqueOutboundGroupID(root, g.Name)
+	}
+
+	seq, err := ensureSequenceFieldBefore(root, "outbounds", "routes")
+	if err != nil {
+		return nil, err
+	}
+
+	for _, item := range seq.Content {
+		if item.Kind == yaml.MappingNode && strings.EqualFold(scalarFieldValue(item, "id"), g.ID) {
+			applyOutboundGroupFields(item, g, true)
+			return encodeAndValidateAST(doc)
+		}
+	}
+
+	newItem := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	applyOutboundGroupFields(newItem, g, false)
+	appendSequenceItemPreservingFootComment(seq, newItem)
+	return encodeAndValidateAST(doc)
+}
+
+// RemoveOutboundGroup deletes the outbound group with matching id from outbounds:,
+// preserving surrounding comments and unrelated YAML sections.
+func RemoveOutboundGroup(raw []byte, id string) ([]byte, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("config: outbound group id cannot be empty")
+	}
+	doc, root, err := parseYAMLRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+	seq := findMappingValue(root, "outbounds")
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("%w: outbound group %q", ErrNotFound, id)
+	}
+	for i, item := range seq.Content {
+		if item.Kind == yaml.MappingNode && strings.EqualFold(scalarFieldValue(item, "id"), id) {
+			removeSequenceIndexPreservingFootComment(seq, i)
+			return encodeAndValidateAST(doc)
+		}
+	}
+	return nil, fmt.Errorf("%w: outbound group %q", ErrNotFound, id)
 }
 
 // SetRouteTarget updates routes[index].to in-place while preserving all comments.
@@ -381,6 +461,10 @@ func scalarFieldValue(m *yaml.Node, key string) string {
 }
 
 func ensureSequenceField(root *yaml.Node, key string) (*yaml.Node, error) {
+	return ensureSequenceFieldBefore(root, key, "")
+}
+
+func ensureSequenceFieldBefore(root *yaml.Node, key string, beforeKey string) (*yaml.Node, error) {
 	val := findMappingValue(root, key)
 	if val != nil {
 		if val.Kind == yaml.SequenceNode {
@@ -399,12 +483,212 @@ func ensureSequenceField(root *yaml.Node, key string) (*yaml.Node, error) {
 		}
 		return nil, fmt.Errorf("config: top-level %q must be a sequence", key)
 	}
+	keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
 	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-	root.Content = append(root.Content,
-		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
-		seq,
-	)
+	if beforeKey != "" {
+		for i := 0; i+1 < len(root.Content); i += 2 {
+			if root.Content[i].Value == beforeKey {
+				inserted := make([]*yaml.Node, 0, len(root.Content)+2)
+				inserted = append(inserted, root.Content[:i]...)
+				inserted = append(inserted, keyNode, seq)
+				inserted = append(inserted, root.Content[i:]...)
+				root.Content = inserted
+				return seq, nil
+			}
+		}
+	}
+	root.Content = append(root.Content, keyNode, seq)
 	return seq, nil
+}
+
+func trimNonEmptyStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func deriveUniqueOutboundGroupID(root *yaml.Node, name string) string {
+	taken := make(map[string]struct{})
+	for _, section := range []string{"nodes", "outbounds"} {
+		seq := findMappingValue(root, section)
+		if seq == nil || seq.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, item := range seq.Content {
+			if item.Kind == yaml.MappingNode {
+				if id := strings.ToLower(scalarFieldValue(item, "id")); id != "" {
+					taken[id] = struct{}{}
+				}
+			}
+		}
+	}
+
+	isFree := func(cand string) bool {
+		if cand == "" || isReservedID(cand) || validateSafeID(cand, "outbound") != nil {
+			return false
+		}
+		_, dup := taken[strings.ToLower(cand)]
+		return !dup
+	}
+
+	var slugBuf strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			slugBuf.WriteRune(r)
+			lastDash = false
+		case (r == '-' || r == '_' || r == ' ') && slugBuf.Len() > 0 && !lastDash:
+			slugBuf.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(slugBuf.String(), "-")
+	if len(slug) > 24 {
+		slug = strings.Trim(slug[:24], "-")
+	}
+	if len(slug) >= 2 && isFree(slug) {
+		return slug
+	}
+
+	sum := sha256.Sum256([]byte(strings.TrimSpace(name)))
+	base := "g-" + hex.EncodeToString(sum[:])[:6]
+	if isFree(base) {
+		return base
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if isFree(cand) {
+			return cand
+		}
+	}
+}
+
+func upsertMappingStringSeq(m *yaml.Node, key string, values []string, defaultFlow bool) {
+	style := yaml.Style(0)
+	if defaultFlow {
+		style = yaml.FlowStyle
+	}
+	buildContent := func() []*yaml.Node {
+		nodes := make([]*yaml.Node, 0, len(values))
+		for _, v := range values {
+			nodes = append(nodes, &yaml.Node{
+				Kind:  yaml.ScalarNode,
+				Tag:   "!!str",
+				Value: v,
+			})
+		}
+		return nodes
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			vNode := m.Content[i+1]
+			keepStyle := style
+			if vNode.Kind == yaml.SequenceNode && len(vNode.Content) > 0 {
+				keepStyle = vNode.Style
+			}
+			vNode.Kind = yaml.SequenceNode
+			vNode.Tag = "!!seq"
+			vNode.Value = ""
+			vNode.Style = keepStyle
+			vNode.Content = buildContent()
+			return
+		}
+	}
+	var trailingFoot string
+	if n := len(m.Content); n >= 2 {
+		trailingFoot = m.Content[n-1].FootComment
+		m.Content[n-1].FootComment = ""
+	}
+	seqNode := &yaml.Node{
+		Kind:        yaml.SequenceNode,
+		Tag:         "!!seq",
+		Style:       style,
+		Content:     buildContent(),
+		FootComment: trailingFoot,
+	}
+	m.Content = append(m.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+		seqNode,
+	)
+}
+
+func applyOutboundGroupFields(m *yaml.Node, g OutboundGroupConfig, isUpdate bool) {
+	if isUpdate {
+		if existingID := scalarFieldValue(m, "id"); existingID != "" {
+			upsertMappingScalar(m, "id", "!!str", existingID)
+		} else {
+			upsertMappingScalar(m, "id", "!!str", g.ID)
+		}
+	} else {
+		appendMappingScalar(m, "id", "!!str", g.ID)
+	}
+
+	if g.Name != "" && g.Name != g.ID {
+		upsertMappingScalar(m, "name", "!!str", g.Name)
+	} else if g.Name != "" && findMappingValue(m, "name") != nil {
+		upsertMappingScalar(m, "name", "!!str", g.Name)
+	} else if isUpdate && g.Name == "" {
+		removeMappingKey(m, "name")
+	}
+
+	upsertMappingScalar(m, "type", "!!str", g.Type)
+
+	if g.Type == OutboundTypeDetour {
+		removeMappingKey(m, "mode")
+		removeMappingKey(m, "nodes")
+		removeMappingKey(m, "providers")
+		removeMappingKey(m, "regions")
+		removeMappingKey(m, "filter")
+		removeMappingKey(m, "exclude")
+		upsertMappingScalar(m, "node", "!!str", g.Node)
+		upsertMappingScalar(m, "via", "!!str", g.Via)
+		return
+	}
+
+	removeMappingKey(m, "node")
+	removeMappingKey(m, "via")
+
+	if g.Mode != "" {
+		upsertMappingScalar(m, "mode", "!!str", g.Mode)
+	} else {
+		removeMappingKey(m, "mode")
+	}
+	if len(g.Nodes) > 0 {
+		upsertMappingStringSeq(m, "nodes", g.Nodes, false)
+	} else {
+		removeMappingKey(m, "nodes")
+	}
+	if len(g.Providers) > 0 {
+		upsertMappingStringSeq(m, "providers", g.Providers, true)
+	} else {
+		removeMappingKey(m, "providers")
+	}
+	if len(g.Regions) > 0 {
+		upsertMappingStringSeq(m, "regions", g.Regions, true)
+	} else {
+		removeMappingKey(m, "regions")
+	}
+	if g.Filter != "" {
+		upsertMappingScalar(m, "filter", "!!str", g.Filter)
+	} else {
+		removeMappingKey(m, "filter")
+	}
+	if g.Exclude != "" {
+		upsertMappingScalar(m, "exclude", "!!str", g.Exclude)
+	} else {
+		removeMappingKey(m, "exclude")
+	}
 }
 
 func upsertMappingScalar(m *yaml.Node, key, tag, val string) {

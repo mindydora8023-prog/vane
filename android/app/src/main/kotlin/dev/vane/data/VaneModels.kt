@@ -173,6 +173,8 @@ data class GroupViewDto(
     val selected: String = "",
     val node: String = "",
     val via: String = "",
+    val mode: String = "", // "" / "include" | "exclude"
+    val configuredNodes: List<String> = emptyList(),
 ) {
     val isSelector: Boolean get() = type.equals("selector", ignoreCase = true)
 
@@ -186,6 +188,8 @@ data class GroupViewDto(
             selected = o.str("selected"),
             node = o.str("node"),
             via = o.str("via"),
+            mode = o.str("mode"),
+            configuredNodes = o.stringList("configuredNodes"),
         )
     }
 }

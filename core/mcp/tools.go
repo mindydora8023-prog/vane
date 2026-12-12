@@ -202,7 +202,7 @@ func (s *Server) ListTools() []ToolDefinition {
 					"items":       map[string]any{"type": "string"},
 					"type":        "array",
 				},
-				"to": map[string]any{"type": "string", "description": "目标出站（如 auto、hk-auto、direct、block 或自定义组/节点 ID）"},
+				"to": map[string]any{"type": "string", "description": "目标出站（如 auto、direct、block 或自定义组/节点 ID）"},
 			}, []string{"to"}),
 		},
 		{

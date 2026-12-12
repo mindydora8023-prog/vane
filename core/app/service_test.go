@@ -160,8 +160,31 @@ routes:
 		t.Fatalf("expected Explain(news.ycombinator.com) -> main:US-01, got %+v", exp)
 	}
 
-	// 4. UpsertRoute & SetRouteTarget preserving 100% of user comments in vane.yaml!
-	if err := svc.UpsertRoute(ctx, config.MatchList{"domain:claude.ai"}, "hk-auto"); err != nil {
+	// 4. UpsertOutboundGroup, RemoveOutboundGroup (with MainOutbound -> "auto" fallback),
+	// UpsertRoute & SetRouteTarget preserving 100% of user comments in vane.yaml!
+	if err := svc.UpsertOutboundGroup(ctx, config.OutboundGroupConfig{
+		ID:    "ai",
+		Name:  "AI 服务",
+		Type:  config.OutboundTypeAuto,
+		Mode:  config.OutboundModeInclude,
+		Nodes: []string{"main:US-01"},
+	}); err != nil {
+		t.Fatalf("UpsertOutboundGroup failed: %v", err)
+	}
+	if err := svc.SelectOutbound(ctx, "proxy", "ai"); err != nil {
+		t.Fatalf("SelectOutbound(ai) failed: %v", err)
+	}
+	if snap := svc.Snapshot(); snap.Local.MainOutbound != "ai" {
+		t.Fatalf("expected MainOutbound=ai, got %q", snap.Local.MainOutbound)
+	}
+	if err := svc.RemoveOutboundGroup(ctx, "ai"); err != nil {
+		t.Fatalf("RemoveOutboundGroup(ai) failed: %v", err)
+	}
+	if snap := svc.Snapshot(); snap.Local.MainOutbound != "auto" {
+		t.Fatalf("expected MainOutbound fallback to auto after deleting active group, got %q", snap.Local.MainOutbound)
+	}
+
+	if err := svc.UpsertRoute(ctx, config.MatchList{"domain:claude.ai"}, "auto"); err != nil {
 		t.Fatalf("UpsertRoute failed: %v", err)
 	}
 	if err := svc.SetRouteTarget(ctx, 1, "self-jp"); err != nil {

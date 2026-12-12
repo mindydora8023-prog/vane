@@ -36,23 +36,6 @@ const (
 	FakeIPDNSTag         = "dns-fakeip"
 )
 
-type regionMeta struct {
-	Code string
-	Tag  string
-	Name string
-}
-
-var autoRegions = []regionMeta{
-	{Code: sub.RegionHK, Tag: "hk-auto", Name: "香港自动"},
-	{Code: sub.RegionJP, Tag: "jp-auto", Name: "日本自动"},
-	{Code: sub.RegionUS, Tag: "us-auto", Name: "美国自动"},
-	{Code: sub.RegionSG, Tag: "sg-auto", Name: "狮城自动"},
-	{Code: sub.RegionTW, Tag: "tw-auto", Name: "台湾自动"},
-	{Code: sub.RegionKR, Tag: "kr-auto", Name: "韩国自动"},
-	{Code: sub.RegionDE, Tag: "de-auto", Name: "德国自动"},
-	{Code: sub.RegionGB, Tag: "gb-auto", Name: "英国自动"},
-}
-
 // AndroidTailscaleInput configures the embedded tsnet endpoint on Android when
 // both local preference Enabled and a Keystore-unsealed AuthKey are present.
 type AndroidTailscaleInput struct {
@@ -92,14 +75,16 @@ type NodeView struct {
 
 // GroupView exposes a compiled outbound group or chained detour outbound.
 type GroupView struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Type     string   `json:"type"` // "selector" | "urltest" | "detour"
-	Builtin  bool     `json:"builtin,omitempty"`
-	Members  []string `json:"members,omitempty"`
-	Selected string   `json:"selected,omitempty"`
-	Node     string   `json:"node,omitempty"`
-	Via      string   `json:"via,omitempty"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Type            string   `json:"type"` // "selector" | "urltest" | "detour"
+	Builtin         bool     `json:"builtin,omitempty"`
+	Mode            string   `json:"mode,omitempty"`            // "include" | "exclude"
+	ConfiguredNodes []string `json:"configuredNodes,omitempty"` // 原样回传 g.Nodes 供 UI 编辑抽屉回显勾选态
+	Members         []string `json:"members,omitempty"`
+	Selected        string   `json:"selected,omitempty"`
+	Node            string   `json:"node,omitempty"`
+	Via             string   `json:"via,omitempty"`
 }
 
 // RouteView exposes the compiled status of a user route rule in vane.yaml.
@@ -204,17 +189,13 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	// Reserve built-in tags and user custom outbound group IDs so disambiguated
 	// pool node tags can never collide with structural outbounds or group IDs.
 	reservedTags := map[string]struct{}{
-		"direct":               {},
-		"proxy":                {},
-		"auto":                 {},
-		"block":                {},
-		"reject":               {},
-		"dns-out":              {},
-		TailscaleEndpointTag:   {},
-		"other-auto":           {},
-	}
-	for _, rm := range autoRegions {
-		reservedTags[rm.Tag] = struct{}{}
+		"direct":             {},
+		"proxy":              {},
+		"auto":               {},
+		"block":              {},
+		"reject":             {},
+		"dns-out":            {},
+		TailscaleEndpointTag: {},
 	}
 	for _, g := range cfg.Outbounds {
 		if id := strings.ToLower(strings.TrimSpace(g.ID)); id != "" {
@@ -352,8 +333,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	})
 	outboundsJSON = append(outboundsJSON, directRaw)
 
-	// 2. Global "auto" urltest & non-empty region urltest groups.
-	var regionGroupTags []string
+	// 2. Global built-in "auto" urltest group (no automatic regional groups).
 	if len(allNodeTags) > 0 {
 		autoRaw, _ := json.Marshal(map[string]any{
 			"type":      "urltest",
@@ -373,36 +353,6 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			Members:  append([]string(nil), allNodeTags...),
 			Selected: allNodeTags[0],
 		})
-
-		byRegion := make(map[string][]string, len(autoRegions))
-		for _, entry := range pool {
-			byRegion[entry.view.Region] = append(byRegion[entry.view.Region], entry.view.Tag)
-		}
-		for _, rm := range autoRegions {
-			members := byRegion[rm.Code]
-			if len(members) == 0 {
-				continue // Strictly omit 0-node region groups.
-			}
-			regRaw, _ := json.Marshal(map[string]any{
-				"type":      "urltest",
-				"tag":       rm.Tag,
-				"outbounds": members,
-				"url":       DefaultURLTestURL,
-				"interval":  DefaultURLTestInterval,
-				"tolerance": DefaultURLTestTolerance,
-			})
-			outboundsJSON = append(outboundsJSON, regRaw)
-			validOutbounds[rm.Tag] = rm.Tag
-			regionGroupTags = append(regionGroupTags, rm.Tag)
-			groupViews = append(groupViews, GroupView{
-				ID:       rm.Tag,
-				Name:     rm.Name,
-				Type:     "urltest",
-				Builtin:  true,
-				Members:  append([]string(nil), members...),
-				Selected: members[0],
-			})
-		}
 	}
 
 	// 3. Custom outbounds: auto (urltest) and select (selector) first, then detour
@@ -415,9 +365,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	for idx, g := range cfg.Outbounds {
 		typ := strings.ToLower(strings.TrimSpace(g.Type))
+		if typ == "" {
+			typ = config.OutboundTypeAuto
+		}
 		if typ != config.OutboundTypeAuto && typ != config.OutboundTypeSelect {
 			continue
 		}
+		effectiveMode := normalizeGroupSelectionMode(g)
+		configuredNodes := trimGroupNodeRefs(g.Nodes)
 		members := filterPoolNodes(pool, g, &warnings)
 		if len(members) == 0 {
 			warnings = append(warnings, fmt.Sprintf("custom outbound %q matched 0 nodes and was omitted", g.ID))
@@ -441,11 +396,13 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			compiledCustoms[idx] = customCompiled{
 				raw: raw,
 				view: GroupView{
-					ID:       g.ID,
-					Name:     displayName,
-					Type:     "urltest",
-					Members:  members,
-					Selected: members[0],
+					ID:              g.ID,
+					Name:            displayName,
+					Type:            "urltest",
+					Mode:            effectiveMode,
+					ConfiguredNodes: configuredNodes,
+					Members:         members,
+					Selected:        members[0],
 				},
 			}
 		} else {
@@ -461,11 +418,13 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			compiledCustoms[idx] = customCompiled{
 				raw: raw,
 				view: GroupView{
-					ID:       g.ID,
-					Name:     displayName,
-					Type:     "selector",
-					Members:  members,
-					Selected: selTarget,
+					ID:              g.ID,
+					Name:            displayName,
+					Type:            "selector",
+					Mode:            effectiveMode,
+					ConfiguredNodes: configuredNodes,
+					Members:         members,
+					Selected:        selTarget,
 				},
 			}
 		}
@@ -504,7 +463,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		return "", false
 	}
 
-	// Iteratively resolve detour outbounds so valid chains (A via B via hk-auto)
+	// Iteratively resolve detour outbounds so valid chains (A via B via auto)
 	// work while missing targets, self-loops, or cycles (A via B, B via A) are
 	// safely rejected into Warnings.
 	type pendingDetour struct {
@@ -625,7 +584,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	// receives an empty selector; all proxy routes degrade to "direct").
 	mainOutbound := "direct"
 	if len(allNodeTags) > 0 {
-		proxyMembers := make([]string, 0, 2+len(regionGroupTags)+len(customGroupTags)+len(allNodeTags))
+		proxyMembers := make([]string, 0, 2+len(customGroupTags)+len(allNodeTags))
 		seenMember := make(map[string]struct{})
 		addProxyMember := func(t string) {
 			if t == "" {
@@ -638,9 +597,6 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			proxyMembers = append(proxyMembers, t)
 		}
 		addProxyMember("auto")
-		for _, rt := range regionGroupTags {
-			addProxyMember(rt)
-		}
 		for _, ct := range customGroupTags {
 			addProxyMember(ct)
 		}
@@ -894,10 +850,10 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	dnsServers = append(dnsServers,
 		remoteDNS,
 		map[string]any{
-			"type":        "udp",
+			"type":        "https",
 			"tag":         DirectDNSTag,
 			"server":      "223.5.5.5",
-			"server_port": 53,
+			"server_port": 443,
 		},
 		map[string]any{
 			"type": "local",
@@ -1211,7 +1167,63 @@ type poolEntry struct {
 	outboundJSON json.RawMessage
 }
 
+func normalizeGroupSelectionMode(g config.OutboundGroupConfig) string {
+	m := strings.ToLower(strings.TrimSpace(g.Mode))
+	switch m {
+	case config.OutboundModeExclude:
+		return config.OutboundModeExclude
+	case config.OutboundModeInclude:
+		return config.OutboundModeInclude
+	default:
+		if len(trimGroupNodeRefs(g.Nodes)) > 0 {
+			return config.OutboundModeInclude
+		}
+		return ""
+	}
+}
+
+func trimGroupNodeRefs(nodes []string) []string {
+	if len(nodes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(nodes))
+	for _, raw := range nodes {
+		if t := strings.TrimSpace(raw); t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func filterPoolNodes(pool []poolEntry, g config.OutboundGroupConfig, warnings *[]string) []string {
+	mode := normalizeGroupSelectionMode(g)
+	var selectedSet map[string]struct{}
+	if cleanedNodes := trimGroupNodeRefs(g.Nodes); len(cleanedNodes) > 0 {
+		selectedSet = make(map[string]struct{}, len(cleanedNodes))
+		for _, ref := range cleanedNodes {
+			selectedSet[ref] = struct{}{}
+		}
+	}
+
+	matchesSelected := func(v NodeView) bool {
+		if len(selectedSet) == 0 {
+			return false
+		}
+		if _, ok := selectedSet[strings.TrimSpace(v.ID)]; ok {
+			return true
+		}
+		if _, ok := selectedSet[strings.TrimSpace(v.Tag)]; ok {
+			return true
+		}
+		if _, ok := selectedSet[strings.TrimSpace(v.Name)]; ok {
+			return true
+		}
+		return false
+	}
+
 	var providerSet map[string]struct{}
 	if len(g.Providers) > 0 {
 		providerSet = make(map[string]struct{}, len(g.Providers))
@@ -1237,6 +1249,16 @@ func filterPoolNodes(pool []poolEntry, g config.OutboundGroupConfig, warnings *[
 
 	var out []string
 	for _, entry := range pool {
+		switch mode {
+		case config.OutboundModeExclude:
+			if matchesSelected(entry.view) {
+				continue
+			}
+		case config.OutboundModeInclude:
+			if !matchesSelected(entry.view) {
+				continue
+			}
+		}
 		if len(providerSet) > 0 {
 			if _, ok := providerSet[strings.ToLower(entry.view.SourceID)]; !ok {
 				continue

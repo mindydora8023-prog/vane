@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,6 +150,18 @@ func TestInProcessLifecycleSelectRebuildFlushAndProbes(t *testing.T) {
 	mux.HandleFunc("/generate_204", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	var flakyHits atomic.Int32
+	mux.HandleFunc("/flaky_204", func(w http.ResponseWriter, _ *http.Request) {
+		if flakyHits.Add(1) == 1 {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, herr := hj.Hijack(); herr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/echo", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("vane-v2-ok-payload"))
 	})
@@ -239,13 +252,20 @@ func TestInProcessLifecycleSelectRebuildFlushAndProbes(t *testing.T) {
 		t.Fatalf("expected connection routed via node-b, got %+v", conns.Closed[0])
 	}
 
-	// 3. ProbeLatency, ProbeExitURL, and QueryDNS (Fake-IP).
+	// 3. ProbeLatency (including 1-shot transient retry + progress callback), ProbeExitURL, and QueryDNS (Fake-IP).
 	delays, err := mgr.ProbeLatency(ctx, "proxy", targetSrv.URL+"/generate_204")
 	if err != nil {
 		t.Fatalf("ProbeLatency failed: %v", err)
 	}
 	if delays["node-a"] == 0 || delays["node-b"] == 0 {
 		t.Fatalf("expected latency > 0ms for node-a and node-b, got %v", delays)
+	}
+	var progressCount atomic.Int32
+	flakyDelays, err := mgr.ProbeLatencyWithProgress(ctx, "node-a", targetSrv.URL+"/flaky_204", func(_ string, _ uint16, _ error) {
+		progressCount.Add(1)
+	})
+	if err != nil || flakyDelays["node-a"] == 0 || flakyHits.Load() < 2 || progressCount.Load() != 1 {
+		t.Fatalf("expected 1-shot retry on flaky_204 to succeed: err=%v delays=%v hits=%d progress=%d", err, flakyDelays, flakyHits.Load(), progressCount.Load())
 	}
 
 	exitInfo, err := mgr.ProbeExitURL(ctx, "node-b", targetSrv.URL+"/cdn-cgi/trace")

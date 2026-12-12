@@ -291,6 +291,7 @@ func (s *Service) Snapshot() SnapshotView {
 		groups = make([]compiler.GroupView, len(plan.Groups))
 		for i, g := range plan.Groups {
 			g.Members = append([]string(nil), g.Members...)
+			g.ConfiguredNodes = append([]string(nil), g.ConfiguredNodes...)
 			if live, ok := liveGroups[g.ID]; ok && live != "" {
 				g.Selected = live
 			} else if sel, ok := local.Selected[g.ID]; ok && slices.Contains(g.Members, sel) {
@@ -645,6 +646,75 @@ func (s *Service) RemoveProvider(ctx context.Context, id string) error {
 	return nil
 }
 
+// UpsertOutboundGroup inserts or updates a custom outbound group in vane.yaml
+// (preserving 100% of comments), serially rebuilds sing-box, and broadcasts Snapshot.
+func (s *Service) UpsertOutboundGroup(ctx context.Context, g config.OutboundGroupConfig) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.UpsertOutboundGroup(raw, g)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// RemoveOutboundGroup deletes outbounds[id] from vane.yaml (preserving comments),
+// falls back MainOutbound to "auto" if the removed group was the active main
+// outbound, serially rebuilds sing-box, and broadcasts Snapshot.
+func (s *Service) RemoveOutboundGroup(ctx context.Context, id string) error {
+	targetID := strings.TrimSpace(id)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.RemoveOutboundGroup(raw, targetID)
+	}); err != nil {
+		return err
+	}
+
+	curLocal := s.localStore.Get()
+	needLocalReset := strings.EqualFold(curLocal.MainOutbound, targetID) ||
+		strings.EqualFold(curLocal.Selected["proxy"], targetID)
+	if !needLocalReset {
+		for k := range curLocal.Selected {
+			if strings.EqualFold(k, targetID) {
+				needLocalReset = true
+				break
+			}
+		}
+	}
+	if needLocalReset {
+		_ = s.localStore.Update(func(c *config.LocalConfig) error {
+			if strings.EqualFold(c.MainOutbound, targetID) {
+				c.MainOutbound = config.DefaultMainOutbound
+			}
+			if c.Selected != nil {
+				if strings.EqualFold(c.Selected["proxy"], targetID) {
+					c.Selected["proxy"] = config.DefaultMainOutbound
+				}
+				for k := range c.Selected {
+					if strings.EqualFold(k, targetID) {
+						delete(c.Selected, k)
+					}
+				}
+			}
+			return nil
+		})
+	}
+
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
 // SetRouteTarget updates routes[index].to in vane.yaml (preserving comments)
 // and rebuilds sing-box.
 func (s *Service) SetRouteTarget(ctx context.Context, index int, to string) error {
@@ -820,9 +890,11 @@ func (s *Service) ConfigureTailscale(ctx context.Context, enabled bool, hostname
 }
 
 // ProbeLatency triggers a concurrent latency probe (ms) for target (group tag,
-// node tag, or "" for all proxy nodes) and emits a snapshot update.
+// node tag, or "" for all proxy nodes) and emits incremental + final snapshot updates.
 func (s *Service) ProbeLatency(ctx context.Context, target string) (map[string]uint16, error) {
-	res, err := s.engineMgr.ProbeLatency(ctx, target, "")
+	res, err := s.engineMgr.ProbeLatencyWithProgress(ctx, target, "", func(_ string, _ uint16, _ error) {
+		s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	})
 	if err == nil {
 		s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	}

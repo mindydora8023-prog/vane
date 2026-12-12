@@ -342,6 +342,26 @@ func (s *Server) dispatch(ctx context.Context, req Request) Response {
 		}
 		return okResp(s.svc.Snapshot())
 
+	case MethodOutboundUpsert:
+		var p OutboundUpsertParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.UpsertOutboundGroup(ctx, p); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
+	case MethodOutboundRemove:
+		var p OutboundRemoveParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.RemoveOutboundGroup(ctx, p.ID); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
 	case MethodProviderRefresh:
 		var p ProviderRefreshParams
 		if len(req.Params) > 0 {

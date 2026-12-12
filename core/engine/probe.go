@@ -26,8 +26,10 @@ import (
 const (
 	DefaultLatencyTestURL = "http://www.gstatic.com/generate_204"
 	DefaultExitTraceURL   = "https://www.cloudflare.com/cdn-cgi/trace"
-	DefaultProbeTimeout   = 5 * time.Second
-	MaxProbeConcurrency   = 10
+	DefaultProbeTimeout   = 6 * time.Second
+	ProbeRetryTimeout     = 4 * time.Second
+	ProbeRetryDelay       = 120 * time.Millisecond
+	MaxProbeConcurrency   = 6
 )
 
 var (
@@ -68,9 +70,21 @@ func IsFakeIPAddr(addr netip.Addr) bool {
 }
 
 // ProbeLatency measures HTTP round-trip latency (ms) concurrently (bounded to
-// 10 workers, 5s timeout per node) for either a single outbound, all leaf members
-// of a group, or all proxy outbounds when groupOrNodeTag is empty.
+// 6 workers, 6s timeout + 1 lightweight 4s retry on transient mobile jitter) for
+// either a single outbound, all leaf members of a group, or all proxy outbounds
+// when groupOrNodeTag is empty.
 func (m *Manager) ProbeLatency(ctx context.Context, groupOrNodeTag, testURL string) (map[string]uint16, error) {
+	return m.ProbeLatencyWithProgress(ctx, groupOrNodeTag, testURL, nil)
+}
+
+// ProbeLatencyWithProgress executes ProbeLatency and invokes onNodeDone (if
+// non-nil) immediately as each target node finishes probing so callers can push
+// incremental UI snapshot updates.
+func (m *Manager) ProbeLatencyWithProgress(
+	ctx context.Context,
+	groupOrNodeTag, testURL string,
+	onNodeDone func(tag string, delay uint16, err error),
+) (map[string]uint16, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -119,21 +133,37 @@ func (m *Manager) ProbeLatency(ctx context.Context, groupOrNodeTag, testURL stri
 				return
 			}
 
-			probeCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
-			// Preserve root CA pool / time func from instance context when probing HTTPS URLs.
-			if instCtx != nil {
-				if pool := adapter.RootPoolFromContext(instCtx); pool != nil {
-					_ = pool
+			probeOnce := func(timeout time.Duration) (uint16, error) {
+				probeCtx, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				// Preserve root CA pool / time func from instance context when probing HTTPS URLs.
+				if instCtx != nil {
+					if pool := adapter.RootPoolFromContext(instCtx); pool != nil {
+						_ = pool
+					}
+				}
+				return urltest.URLTest(probeCtx, testURL, target)
+			}
+
+			delay, err := probeOnce(DefaultProbeTimeout)
+			if err != nil && ctx.Err() == nil {
+				timer := time.NewTimer(ProbeRetryDelay)
+				select {
+				case <-timer.C:
+					delay, err = probeOnce(ProbeRetryTimeout)
+				case <-ctx.Done():
+					timer.Stop()
 				}
 			}
-			delay, err := urltest.URLTest(probeCtx, testURL, target)
-			cancel()
 
 			if err != nil {
 				m.history.DeleteURLTestHistory(tag)
 				m.latMu.Lock()
 				delete(m.latencies, tag)
 				m.latMu.Unlock()
+				if onNodeDone != nil {
+					onNodeDone(tag, 0, err)
+				}
 				return
 			}
 			if delay == 0 {
@@ -150,6 +180,10 @@ func (m *Manager) ProbeLatency(ctx context.Context, groupOrNodeTag, testURL stri
 			resMu.Lock()
 			result[tag] = delay
 			resMu.Unlock()
+
+			if onNodeDone != nil {
+				onNodeDone(tag, delay, nil)
+			}
 		}()
 	}
 	wg.Wait()

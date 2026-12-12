@@ -18,6 +18,8 @@ const (
 	MethodSysProxyAlign       = "sysproxy.align"
 	MethodModeSet             = "mode.set"
 	MethodOutboundSelect      = "outbound.select"
+	MethodOutboundUpsert      = "outbound.upsert"
+	MethodOutboundRemove      = "outbound.remove"
 	MethodProviderRefresh     = "provider.refresh"
 	MethodProviderSetEnabled  = "provider.set_enabled"
 	MethodProviderUpsert      = "provider.upsert"
@@ -89,6 +91,12 @@ type ModeSetParams struct {
 type OutboundSelectParams struct {
 	GroupID  string `json:"groupId,omitempty"`
 	TargetID string `json:"targetId"`
+}
+
+type OutboundUpsertParams = config.OutboundGroupConfig
+
+type OutboundRemoveParams struct {
+	ID string `json:"id"`
 }
 
 type ProviderRefreshParams struct {

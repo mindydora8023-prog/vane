@@ -134,24 +134,24 @@ func TestCLIEndToEndCommandsAndMigrateV1(t *testing.T) {
 	execCLI("switch", "rule")
 	execCLI("switch", "on")
 	execCLI("switch", "off")
-	execCLI("select", "us-auto", "--group", "proxy")
+	execCLI("select", "auto", "--group", "proxy")
 
 	// 4. route add / set / list / explain / rm
-	execCLI("route", "add", "domain:claude.ai", "suffix:anthropic.com", "--to", "us-auto")
+	execCLI("route", "add", "domain:claude.ai", "suffix:anthropic.com", "--to", "auto")
 	explainOut, _ := execCLI("explain", "api.anthropic.com", "--json")
 	var expRes compiler.ExplainResult
 	if err := json.Unmarshal([]byte(explainOut), &expRes); err != nil {
 		t.Fatalf("decode explain --json: %v", err)
 	}
-	if expRes.EffectiveTarget != "us-auto" {
-		t.Fatalf("explain effectiveTarget = %q, want us-auto", expRes.EffectiveTarget)
+	if expRes.EffectiveTarget != "auto" {
+		t.Fatalf("explain effectiveTarget = %q, want auto", expRes.EffectiveTarget)
 	}
 
-	execCLI("route", "set", "1", "hk-auto")
+	execCLI("route", "set", "1", "main:HK-01")
 	explainOut2, _ := execCLI("explain", "claude.ai", "--json")
 	_ = json.Unmarshal([]byte(explainOut2), &expRes)
-	if expRes.EffectiveTarget != "hk-auto" {
-		t.Fatalf("after route set, effectiveTarget = %q, want hk-auto", expRes.EffectiveTarget)
+	if expRes.EffectiveTarget != "main:HK-01" {
+		t.Fatalf("after route set, effectiveTarget = %q, want main:HK-01", expRes.EffectiveTarget)
 	}
 	execCLI("route", "rm", "1")
 

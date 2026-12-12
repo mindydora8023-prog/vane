@@ -323,6 +323,28 @@ func InvokeJSON(method, payloadJSON string) (string, error) {
 		}
 		return `{"ok":true}`, nil
 
+	case "outbound.upsert":
+		var req config.OutboundGroupConfig
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.UpsertOutboundGroup(ctx, req); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
+	case "outbound.remove":
+		var req struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.RemoveOutboundGroup(ctx, req.ID); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
 	case "refreshProviders":
 		var req struct {
 			IDs []string `json:"ids"`

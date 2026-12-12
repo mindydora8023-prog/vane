@@ -264,6 +264,18 @@ func (c *Client) SelectOutbound(ctx context.Context, groupID, targetID string) (
 	return snap, err
 }
 
+func (c *Client) UpsertOutboundGroup(ctx context.Context, g config.OutboundGroupConfig) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodOutboundUpsert, g, &snap)
+	return snap, err
+}
+
+func (c *Client) RemoveOutboundGroup(ctx context.Context, id string) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodOutboundRemove, OutboundRemoveParams{ID: id}, &snap)
+	return snap, err
+}
+
 func (c *Client) RefreshProviders(ctx context.Context, ids []string) ([]app.ProviderView, error) {
 	var res ProviderRefreshResult
 	if err := c.Call(ctx, MethodProviderRefresh, ProviderRefreshParams{IDs: ids}, &res); err != nil {

@@ -1,6 +1,8 @@
 package dev.vane.ui.components
 
 import dev.vane.data.ConnectionRecordDto
+import dev.vane.data.GroupViewDto
+import dev.vane.data.NodeStatusDto
 import dev.vane.data.ProviderViewDto
 import dev.vane.data.SnapshotDto
 import dev.vane.data.VaneFormatters
@@ -274,5 +276,29 @@ object UiHumanizers {
             quotaOrNodes,
             updated,
         ).joinToString(" · ")
+    }
+
+    /** Formats the secondary summary line for user-defined strategy groups (`3 个节点 · 自动优选` / `已排除 7 个节点`). */
+    fun formatCustomGroupSubtitle(group: GroupViewDto): String {
+        return if (group.mode.equals("exclude", ignoreCase = true)) {
+            "已排除 ${group.configuredNodes.size} 个节点"
+        } else {
+            val count = if (group.members.isNotEmpty()) group.members.size else group.configuredNodes.size
+            "$count 个节点 · 自动优选"
+        }
+    }
+
+    /** Maps persisted `configuredNodes` (matching node `tag`, `id`, or `name`) to current pool `node.tag`s. */
+    fun resolveMatchedNodeTags(nodes: List<NodeStatusDto>, configuredNodes: List<String>): Set<String> {
+        if (configuredNodes.isEmpty() || nodes.isEmpty()) return emptySet()
+        val tokens = configuredNodes.map { it.trim() }.filter { it.isNotEmpty() }.toHashSet()
+        if (tokens.isEmpty()) return emptySet()
+        val matched = LinkedHashSet<String>()
+        for (n in nodes) {
+            if (tokens.contains(n.tag) || tokens.contains(n.id) || tokens.contains(n.name.trim())) {
+                matched.add(n.tag)
+            }
+        }
+        return matched
     }
 }

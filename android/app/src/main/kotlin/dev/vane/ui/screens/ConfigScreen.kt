@@ -55,6 +55,7 @@ import dev.vane.data.SyncConflictDto
 import dev.vane.data.VaneFormatters
 import dev.vane.state.InstalledAppInfo
 import dev.vane.state.UiTransientState
+import dev.vane.ui.components.AppIconImage
 import dev.vane.ui.components.UiHumanizers
 import dev.vane.ui.components.VaneButton
 import dev.vane.ui.components.VaneButtonStyle
@@ -1268,7 +1269,7 @@ private fun SplitTunnelPickerSheet(
                     .fillMaxWidth(),
             ) {
                 if (installedApps.isEmpty()) {
-                    item {
+                    item(key = "apps_loading", contentType = "loading") {
                         VaneGroupedCard(inSheet = true) {
                             Box(modifier = Modifier.padding(16.dp)) {
                                 Text(
@@ -1282,6 +1283,7 @@ private fun SplitTunnelPickerSheet(
                     itemsIndexed(
                         items = filteredApps,
                         key = { _, app -> app.packageName },
+                        contentType = { _, _ -> "split_app_row" },
                     ) { index, app ->
                         val checked = selectedSet.contains(app.packageName)
                         val shape = groupedItemShape(index, filteredApps.size)
@@ -1302,6 +1304,13 @@ private fun SplitTunnelPickerSheet(
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                AppIconImage(
+                                    packageName = app.packageName,
+                                    contentDescription = app.label,
+                                    size = 36.dp,
+                                    cornerRadius = 9.dp,
+                                )
+                                Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = app.label,
@@ -1331,7 +1340,7 @@ private fun SplitTunnelPickerSheet(
                                 )
                             }
                             if (index < filteredApps.lastIndex) {
-                                VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                                VaneInsetDivider(startIndent = 64.dp, endIndent = 16.dp)
                             }
                         }
                     }

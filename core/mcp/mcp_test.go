@@ -351,7 +351,7 @@ routes:
 	})
 	writeCLReq(105, "tools/call", map[string]any{
 		"name":      mcp.ToolSelectOutbound,
-		"arguments": map[string]any{"target": "hk-auto"},
+		"arguments": map[string]any{"target": "auto"},
 	})
 	writeCLReq(106, "tools/call", map[string]any{
 		"name":      mcp.ToolToggleProvider,

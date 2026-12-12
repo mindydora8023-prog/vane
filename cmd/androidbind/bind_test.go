@@ -216,6 +216,18 @@ func TestAndroidBindServiceLifecycleAndInvokeJSON(t *testing.T) {
 	if _, err := androidbind.InvokeJSON("rebuildTunnel", `{}`); err != nil {
 		t.Fatalf("InvokeJSON(rebuildTunnel): %v", err)
 	}
+
+	// Test outbound.upsert (auto ID generation + include mode) and outbound.remove via InvokeJSON.
+	if _, err := androidbind.InvokeJSON("outbound.upsert", `{"name":"AI 服务","type":"auto","mode":"include","nodes":["US-01"]}`); err != nil {
+		t.Fatalf("InvokeJSON(outbound.upsert): %v", err)
+	}
+	rawAfterUpsert, err := androidbind.InvokeJSON("getRawYAML", `{}`)
+	if err != nil || !strings.Contains(rawAfterUpsert, "id: ai") || !strings.Contains(rawAfterUpsert, "mode: include") {
+		t.Fatalf("expected id: ai and mode: include in vane.yaml, err=%v raw=%s", err, rawAfterUpsert)
+	}
+	if _, err := androidbind.InvokeJSON("outbound.remove", `{"id":"ai"}`); err != nil {
+		t.Fatalf("InvokeJSON(outbound.remove): %v", err)
+	}
 }
 
 func TestStandbyBootResetsStaleTakeoverFlag(t *testing.T) {

@@ -81,7 +81,7 @@ func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
 				Name: "美区链式纯净落地",
 				Type: config.OutboundTypeDetour,
 				Node: "self-us-vps",
-				Via:  "hk-auto",
+				Via:  "auto",
 			},
 			{
 				ID:      "empty-kr",
@@ -109,8 +109,8 @@ func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
 			{Match: config.MatchList{"app:Weixin.exe", "app:com.tencent.mm"}, To: "direct"},
 			// Pure Android app rule on Windows MUST be completely skipped (never wildcard!).
 			{Match: config.MatchList{"app:com.spotify.music"}, To: "block"},
-			// Dangling route pointing to omitted empty group must degrade to "proxy".
-			{Match: config.MatchList{"domain:dangling.example.com"}, To: "empty-kr"},
+			// Dangling route pointing to omitted empty group or removed legacy regional group must degrade to "proxy".
+			{Match: config.MatchList{"domain:dangling.example.com"}, To: "us-auto"},
 		},
 	}
 
@@ -134,21 +134,21 @@ func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
 		t.Fatalf("expected 6 active nodes, got %d: %+v", len(plan.Nodes), plan.Nodes)
 	}
 
-	// Verify non-empty region groups exist (hk-auto, jp-auto, us-auto) and 0-node regions (kr-auto, de-auto, gb-auto) are omitted.
+	// Verify only built-in "proxy" and "auto" plus valid custom groups exist; NO automatic regional groups (hk-auto/jp-auto/us-auto/...) are ever generated.
 	groupIDs := make([]string, 0, len(plan.Groups))
 	groupByID := make(map[string]compiler.GroupView)
 	for _, g := range plan.Groups {
 		groupIDs = append(groupIDs, g.ID)
 		groupByID[g.ID] = g
 	}
-	for _, want := range []string{"proxy", "auto", "hk-auto", "jp-auto", "us-auto", "main-us", "clean-us"} {
+	for _, want := range []string{"proxy", "auto", "main-us", "clean-us"} {
 		if !slices.Contains(groupIDs, want) {
 			t.Errorf("expected group %q in compiled groups %v", want, groupIDs)
 		}
 	}
-	for _, unwanted := range []string{"kr-auto", "de-auto", "gb-auto", "sg-auto", "tw-auto", "empty-kr", "cycle-a", "cycle-b"} {
+	for _, unwanted := range []string{"hk-auto", "jp-auto", "us-auto", "kr-auto", "de-auto", "gb-auto", "sg-auto", "tw-auto", "empty-kr", "cycle-a", "cycle-b"} {
 		if slices.Contains(groupIDs, unwanted) {
-			t.Errorf("0-node or cyclic group %q must NOT be generated, got %v", unwanted, groupIDs)
+			t.Errorf("removed regional, 0-node, or cyclic group %q must NOT be generated, got %v", unwanted, groupIDs)
 		}
 	}
 
@@ -158,13 +158,17 @@ func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
 		t.Fatalf("unexpected main-us members: %v", mainUS.Members)
 	}
 
-	// Verify clean-us detour outbound has tag="clean-us" and detour="hk-auto" in raw JSON,
+	// Verify clean-us detour outbound has tag="clean-us" and detour="auto" in raw JSON,
+	// DirectDNSTag ("dns-direct") uses encrypted DoH https://223.5.5.5:443,
 	// and NO deprecated special outbounds ("type":"block" or "type":"dns") exist anywhere.
 	rawStr := string(plan.RawJSON)
 	if strings.Contains(rawStr, `"type": "block"`) || strings.Contains(rawStr, `"type": "dns"`) {
 		t.Fatalf("compiled JSON must never contain deprecated block/dns outbounds:\n%s", rawStr)
 	}
 	var doc struct {
+		DNS struct {
+			Servers []map[string]any `json:"servers"`
+		} `json:"dns"`
 		Outbounds []map[string]any `json:"outbounds"`
 		Route     struct {
 			Rules []map[string]any `json:"rules"`
@@ -177,13 +181,25 @@ func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
 	for _, ob := range doc.Outbounds {
 		if ob["tag"] == "clean-us" {
 			foundDetour = true
-			if ob["detour"] != "hk-auto" {
-				t.Fatalf("expected clean-us detour=hk-auto, got %v", ob["detour"])
+			if ob["detour"] != "auto" {
+				t.Fatalf("expected clean-us detour=auto, got %v", ob["detour"])
 			}
 		}
 	}
 	if !foundDetour {
 		t.Fatal("clean-us detour outbound missing from sing-box outbounds")
+	}
+	foundDoHDirect := false
+	for _, srv := range doc.DNS.Servers {
+		if srv["tag"] == compiler.DirectDNSTag {
+			foundDoHDirect = true
+			if srv["type"] != "https" || srv["server"] != "223.5.5.5" || srv["server_port"] != float64(443) {
+				t.Fatalf("expected dns-direct to be DoH https://223.5.5.5:443, got %+v", srv)
+			}
+		}
+	}
+	if !foundDoHDirect {
+		t.Fatal("dns-direct server missing from sing-box dns.servers")
 	}
 
 	// Verify pure-Android app rule (routes[4] -> block) was skipped on Windows and did NOT emit an empty reject rule!
@@ -423,4 +439,92 @@ func TestCompileWindowsAndAndroidTailscaleSynergy(t *testing.T) {
 	if got := compiler.Explain(andPlan, compiler.ExplainQuery{IP: "100.88.1.2"}); got.Source != "tailnet" || got.EffectiveTarget != compiler.TailscaleEndpointTag {
 		t.Fatalf("Explain(100.88.1.2 on Android) = %+v, want tailnet -> ep-tailnet", got)
 	}
+}
+
+func TestCompileCustomOutboundModeIncludeAndExclude(t *testing.T) {
+	ctx := context.Background()
+	cache := mustParseNodes(t, "gcp", "GCP", strings.Join([]string{
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#HK-01",
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.2:8388#US-01",
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.3:8388#SG-01",
+	}, "\n"))
+
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "gcp", Name: "GCP", URL: "https://sub.example.com/s"},
+		},
+		Nodes: []config.InlineNodeConfig{
+			{ID: "self-tw", Name: "台湾自建", URI: "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@2.2.2.2:8388#TW-Self"},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{
+				ID:    "ai-include",
+				Name:  "AI 服务",
+				Type:  config.OutboundTypeAuto,
+				Mode:  config.OutboundModeInclude,
+				Nodes: []string{"US-01", "self-tw"}, // match by Name and inline ID
+			},
+			{
+				ID:    "non-hk",
+				Name:  "排除香港",
+				Type:  config.OutboundTypeAuto,
+				Mode:  config.OutboundModeExclude,
+				Nodes: []string{"HK-01"},
+			},
+			{
+				ID:    "implicit-include",
+				Name:  "隐式勾选",
+				Nodes: []string{"SG-01"},
+			},
+			{
+				ID:    "missing-selection",
+				Name:  "全失效节点组",
+				Mode:  config.OutboundModeInclude,
+				Nodes: []string{"NON-EXISTENT-NODE"},
+			},
+		},
+	}
+
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               config.DefaultLocalConfig(27895),
+		Providers:           map[string]*sub.ProviderCache{"gcp": cache},
+		Platform:            compiler.PlatformAndroid,
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile custom include/exclude groups failed: %v", err)
+	}
+
+	byID := make(map[string]compiler.GroupView, len(plan.Groups))
+	for _, g := range plan.Groups {
+		byID[g.ID] = g
+	}
+
+	aiGrp, ok := byID["ai-include"]
+	if !ok || aiGrp.Mode != "include" || len(aiGrp.Members) != 2 || !slices.Equal(aiGrp.ConfiguredNodes, []string{"US-01", "self-tw"}) {
+		t.Fatalf("unexpected ai-include group view: %+v", aiGrp)
+	}
+	nonHK, ok := byID["non-hk"]
+	if !ok || nonHK.Mode != "exclude" || len(nonHK.Members) != 3 || !slices.Equal(nonHK.ConfiguredNodes, []string{"HK-01"}) {
+		t.Fatalf("unexpected non-hk group view: %+v", nonHK)
+	}
+	for _, m := range nonHK.Members {
+		if strings.Contains(m, "HK-01") {
+			t.Fatalf("non-hk exclude group failed to exclude HK-01: %v", nonHK.Members)
+		}
+	}
+	impGrp, ok := byID["implicit-include"]
+	if !ok || impGrp.Mode != "include" || len(impGrp.Members) != 1 {
+		t.Fatalf("unexpected implicit-include group view: %+v", impGrp)
+	}
+	if _, exists := byID["missing-selection"]; exists {
+		t.Fatal("0-node missing-selection group must be omitted with warning")
+	}
+
+	boxInst, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox failed: %v", err)
+	}
+	_ = boxInst.Close()
 }

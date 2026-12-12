@@ -61,6 +61,10 @@ class VaneVpnService : VpnService() {
     }
 
     private var networkCallbackRegistered = false
+    @Volatile
+    private var currentPhysicalNetwork: Network? = null
+    @Volatile
+    private var boundStandbyNetwork: Network? = null
 
     private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -69,6 +73,7 @@ class VaneVpnService : VpnService() {
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+            if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
             notifyPhysicalNetwork(network, networkCapabilities)
         }
 
@@ -76,20 +81,22 @@ class VaneVpnService : VpnService() {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return
             val caps = cm.getNetworkCapabilities(network) ?: return
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
+            currentPhysicalNetwork = network
+            syncStandbyProcessNetworkBinding(cm)
             pushInterfaceToCore(linkProperties, caps)
         }
 
         override fun onLost(network: Network) {
             val cm = getSystemService(ConnectivityManager::class.java) ?: return
-            val active = cm.activeNetwork
-            if (active != null && active != network) {
-                val caps = cm.getNetworkCapabilities(active)
-                if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    notifyPhysicalNetwork(active, caps)
-                    return
-                }
+            if (currentPhysicalNetwork == network) {
+                currentPhysicalNetwork = null
             }
-            Vane.resetNetwork()
+            seedCurrentPhysicalNetwork()
+            if (currentPhysicalNetwork == null) {
+                syncStandbyProcessNetworkBinding(cm)
+                Vane.resetNetwork()
+            }
         }
     }
 
@@ -102,9 +109,12 @@ class VaneVpnService : VpnService() {
         }
 
         override fun openTun(optionsJSON: String): Int {
+            getSystemService(ConnectivityManager::class.java)?.let { cm ->
+                unbindStandbyProcessNetwork(cm)
+            }
             val opts = TunOpenOptionsDto.parse(optionsJSON)
             val builder = Builder()
-                .setSession(if (BuildConfig.DEBUG) "Vane Dev" else "Vane")
+                .setSession(if (BuildConfig.VANE_DEV_PROFILE) "Vane Dev" else "Vane")
                 .setMtu(opts.mtu)
                 .setBlocking(false)
 
@@ -265,7 +275,9 @@ class VaneVpnService : VpnService() {
                     }
                     else -> {
                         val result = Vane.invokeJSON(m, p)
-                        if (m == "selectOutbound" || m == "setMode" || m == "setTakeover") {
+                        if (m == "selectOutbound" || m == "setMode" || m == "setTakeover" ||
+                            m == "outbound.upsert" || m == "outbound.remove"
+                        ) {
                             refreshStatusFromSnapshot()
                         }
                         RpcEnvelope.success(result).toJson()
@@ -372,7 +384,7 @@ class VaneVpnService : VpnService() {
         Vane.startStandbyService(
             dataDir.absolutePath,
             assetsRoot.absolutePath,
-            BuildConfig.DEBUG,
+            BuildConfig.VANE_DEV_PROFILE,
             0,
             platformBridge,
         )
@@ -402,7 +414,10 @@ class VaneVpnService : VpnService() {
         return try {
             ensureCoreStandbyReady()
             promoteToForeground("Vane 正在连接…", "正在建立 16KB 原生隧道")
-            seedCurrentPhysicalNetwork()
+            getSystemService(ConnectivityManager::class.java)?.let { cm ->
+                unbindStandbyProcessNetwork(cm)
+            }
+            seedCurrentPhysicalNetwork(allowStandbyBind = false)
             Vane.invokeJSON("setTakeover", "{\"enabled\":true,\"method\":\"tun\"}")
             BootPrefs.setWasVpnActive(this, true)
             refreshStatusFromSnapshot()
@@ -410,6 +425,10 @@ class VaneVpnService : VpnService() {
         } catch (e: Exception) {
             runCatching { Vane.invokeJSON("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}") }
             BootPrefs.setWasVpnActive(this, false)
+            tunnelUpFlag.set(false)
+            getSystemService(ConnectivityManager::class.java)?.let { cm ->
+                syncStandbyProcessNetworkBinding(cm)
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             RpcEnvelope.failure(e.message ?: "启动 VPN 失败")
         } finally {
@@ -430,6 +449,9 @@ class VaneVpnService : VpnService() {
             }
             BootPrefs.setWasVpnActive(this, false)
             tunnelUpFlag.set(false)
+            getSystemService(ConnectivityManager::class.java)?.let { cm ->
+                syncStandbyProcessNetworkBinding(cm)
+            }
             outboundSummaryText = ""
             stopForeground(STOP_FOREGROUND_REMOVE)
             fanOutEvent("snapshot", "{\"type\":\"snapshot\"}")
@@ -516,19 +538,27 @@ class VaneVpnService : VpnService() {
         networkCallbackRegistered = false
     }
 
-    private fun seedCurrentPhysicalNetwork() {
+    private fun seedCurrentPhysicalNetwork(allowStandbyBind: Boolean = true) {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         @Suppress("DEPRECATION")
-        val candidates = buildList {
+        val rawCandidates = buildList {
             cm.activeNetwork?.let { add(it) }
             addAll(cm.allNetworks)
         }.distinct()
+        val candidates = rawCandidates.sortedByDescending { net ->
+            cm.getNetworkCapabilities(net)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        }
         for (net in candidates) {
             val caps = cm.getNetworkCapabilities(net) ?: continue
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
             val lp = cm.getLinkProperties(net) ?: continue
             if (!lp.interfaceName.isNullOrBlank()) {
+                currentPhysicalNetwork = net
+                if (allowStandbyBind) {
+                    syncStandbyProcessNetworkBinding(cm)
+                }
                 pushInterfaceToCore(lp, caps)
                 return
             }
@@ -539,8 +569,43 @@ class VaneVpnService : VpnService() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val caps = capsOverride ?: cm.getNetworkCapabilities(network) ?: return
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
         val lp = cm.getLinkProperties(network) ?: return
+        if (lp.interfaceName.isNullOrBlank()) return
+        currentPhysicalNetwork = network
+        syncStandbyProcessNetworkBinding(cm)
         pushInterfaceToCore(lp, caps)
+    }
+
+    /**
+     * When Vane Dev is in standby mode (`!tunnelUpFlag.get()`, e.g. while daily-driver Vane v0.6.0
+     * owns the active system VPN), `VpnService.protect(fd)` is inactive for our process. Binding
+     * `:vpn` to the validated physical `NET_CAPABILITY_INTERNET + NOT_VPN` network ensures DoH DNS,
+     * latency probes, and subscription refreshes egress directly on cellular/Wi-Fi without looping
+     * through another app's active TUN.
+     */
+    private fun syncStandbyProcessNetworkBinding(cm: ConnectivityManager) {
+        if (tunnelUpFlag.get() || transitioningFlag.get()) {
+            unbindStandbyProcessNetwork(cm)
+            return
+        }
+        val target = currentPhysicalNetwork
+        if (boundStandbyNetwork != target) {
+            val ok = runCatching { cm.bindProcessToNetwork(target) }.getOrDefault(false)
+            if (ok) {
+                boundStandbyNetwork = target
+                if (Vane.isRunning()) {
+                    runCatching { Vane.resetNetwork() }
+                }
+            }
+        }
+    }
+
+    private fun unbindStandbyProcessNetwork(cm: ConnectivityManager) {
+        if (boundStandbyNetwork != null) {
+            runCatching { cm.bindProcessToNetwork(null) }
+            boundStandbyNetwork = null
+        }
     }
 
     private fun pushInterfaceToCore(lp: LinkProperties, caps: NetworkCapabilities) {

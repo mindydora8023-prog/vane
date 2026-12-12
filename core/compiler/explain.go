@@ -40,7 +40,7 @@ type ExplainResult struct {
 	EffectiveTarget  string   `json:"effectiveTarget"`            // actual sing-box outbound tag or "block"
 	Degraded         bool     `json:"degraded,omitempty"`         // true if ConfiguredTarget fell back due to empty group/pool
 	SelectedNode     string   `json:"selectedNode,omitempty"`     // resolved leaf node tag (or "direct" / "block" / "ep-tailnet")
-	Chain            []string `json:"chain,omitempty"`            // full outbound resolution chain (e.g. ["proxy", "hk-auto", "main:HK-01"])
+	Chain            []string `json:"chain,omitempty"`            // full outbound resolution chain (e.g. ["proxy", "auto", "main:HK-01"])
 }
 
 // Explain simulates Vane's compiled routing pipeline in pure Go against plan

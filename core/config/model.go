@@ -23,6 +23,9 @@ const (
 	OutboundTypeSelect = "select"
 	OutboundTypeDetour = "detour"
 
+	OutboundModeInclude = "include"
+	OutboundModeExclude = "exclude"
+
 	MatchDomain  = "domain"
 	MatchSuffix  = "suffix"
 	MatchKeyword = "keyword"
@@ -36,22 +39,13 @@ const (
 // reservedOutboundIDs lists built-in outbound / group tags that user-defined
 // providers, inline nodes, and custom outbound groups must never shadow.
 var reservedOutboundIDs = map[string]struct{}{
-	"direct":     {},
-	"block":      {},
-	"reject":     {},
-	"proxy":      {},
-	"auto":       {},
-	"inline":     {},
-	"dns-out":    {},
-	"hk-auto":    {},
-	"jp-auto":    {},
-	"us-auto":    {},
-	"sg-auto":    {},
-	"tw-auto":    {},
-	"kr-auto":    {},
-	"de-auto":    {},
-	"gb-auto":    {},
-	"other-auto": {},
+	"direct":  {},
+	"block":   {},
+	"reject":  {},
+	"proxy":   {},
+	"auto":    {},
+	"inline":  {},
+	"dns-out": {},
 }
 
 // BoolPtr returns a pointer to b for optional *bool YAML fields.
@@ -128,6 +122,8 @@ type OutboundGroupConfig struct {
 	ID        string   `yaml:"id" json:"id"`
 	Name      string   `yaml:"name,omitempty" json:"name,omitempty"`
 	Type      string   `yaml:"type" json:"type"` // "auto" | "select" | "detour"
+	Mode      string   `yaml:"mode,omitempty" json:"mode,omitempty"`   // "" / "include" (仅选定节点) | "exclude" (排除选定节点)
+	Nodes     []string `yaml:"nodes,omitempty" json:"nodes,omitempty"` // 选定的节点 ID / Tag / Name 列表
 	Providers []string `yaml:"providers,omitempty" json:"providers,omitempty"`
 	Regions   []string `yaml:"regions,omitempty" json:"regions,omitempty"`
 	Filter    string   `yaml:"filter,omitempty" json:"filter,omitempty"`
@@ -397,8 +393,21 @@ func ParseAndValidate(raw []byte) (*Config, error) {
 		g.ID = strings.TrimSpace(g.ID)
 		g.Name = strings.TrimSpace(g.Name)
 		g.Type = strings.ToLower(strings.TrimSpace(g.Type))
+		if g.Type == "" {
+			g.Type = OutboundTypeAuto
+		}
+		g.Mode = strings.ToLower(strings.TrimSpace(g.Mode))
 		g.Node = strings.TrimSpace(g.Node)
 		g.Via = strings.TrimSpace(g.Via)
+		if len(g.Nodes) > 0 {
+			cleaned := make([]string, 0, len(g.Nodes))
+			for _, nd := range g.Nodes {
+				if t := strings.TrimSpace(nd); t != "" {
+					cleaned = append(cleaned, t)
+				}
+			}
+			g.Nodes = cleaned
+		}
 
 		if g.ID == "" {
 			return nil, fmt.Errorf("config: outbounds[%d].id cannot be empty", i)
@@ -418,6 +427,11 @@ func ParseAndValidate(raw []byte) (*Config, error) {
 
 		switch g.Type {
 		case OutboundTypeAuto, OutboundTypeSelect:
+			switch g.Mode {
+			case "", OutboundModeInclude, OutboundModeExclude:
+			default:
+				return nil, fmt.Errorf("config: outbound %q has unsupported mode %q (expected include or exclude)", g.ID, g.Mode)
+			}
 			if g.Filter != "" {
 				if _, err := regexp.Compile(g.Filter); err != nil {
 					return nil, fmt.Errorf("config: outbound %q invalid filter regex %q: %w", g.ID, g.Filter, err)
@@ -514,6 +528,7 @@ func (c Config) Redacted() Config {
 		out.Nodes[i] = n
 	}
 	for i, g := range c.Outbounds {
+		g.Nodes = append([]string(nil), g.Nodes...)
 		g.Providers = append([]string(nil), g.Providers...)
 		g.Regions = append([]string(nil), g.Regions...)
 		out.Outbounds[i] = g

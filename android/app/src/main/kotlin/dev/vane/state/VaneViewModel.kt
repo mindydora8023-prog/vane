@@ -462,6 +462,64 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun upsertOutboundGroup(
+        id: String,
+        name: String,
+        mode: String,
+        nodes: List<String>,
+        onDone: (() -> Unit)? = null,
+    ) {
+        val cleanId = id.trim()
+        val cleanName = name.trim()
+        val cleanMode = if (mode.equals("exclude", ignoreCase = true)) "exclude" else "include"
+        val cleanNodes = nodes.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanName.isEmpty()) {
+            showBanner("请输入策略组名称", isError = true)
+            return
+        }
+        if (cleanNodes.isEmpty()) {
+            showBanner("请至少勾选 1 个节点", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "outbound.upsert",
+                buildJsonObj {
+                    if (cleanId.isNotEmpty()) put("id", cleanId)
+                    put("name", cleanName)
+                    put("type", "auto")
+                    put("mode", cleanMode)
+                    putStrings("nodes", cleanNodes)
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+                showBanner("已保存策略组「$cleanName」")
+                onDone?.invoke()
+            }
+        }
+    }
+
+    fun removeOutboundGroup(
+        id: String,
+        onDone: (() -> Unit)? = null,
+    ) {
+        val cleanId = id.trim()
+        if (cleanId.isEmpty()) return
+        viewModelScope.launch {
+            val env = invokeRpc("outbound.remove", buildJsonObj { put("id", cleanId) })
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+                showBanner("已删除策略组")
+                onDone?.invoke()
+            }
+        }
+    }
+
     fun refreshProviders(ids: List<String> = emptyList()) {
         viewModelScope.launch {
             showBanner("正在刷新订阅节点源…")

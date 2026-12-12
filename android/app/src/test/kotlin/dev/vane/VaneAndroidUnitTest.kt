@@ -4,6 +4,8 @@ import dev.vane.data.ConnectionRecordDto
 import dev.vane.data.ConnectionsViewDto
 import dev.vane.data.CoreEventDto
 import dev.vane.data.FoldPosture
+import dev.vane.data.GroupViewDto
+import dev.vane.data.NodeStatusDto
 import dev.vane.data.OptimisticOverrides
 import dev.vane.data.ProviderViewDto
 import dev.vane.data.RpcEnvelope
@@ -303,6 +305,38 @@ class VaneAndroidUnitTest {
 
         val env = RpcEnvelope.parse(RpcEnvelope.success("""{"closed":4}""").toJson())
         assertTrue(env.ok)
+
+        // Custom pure-checklist strategy group DTO parsing (mode + configuredNodes) & humanizer summaries
+        val customGroupSnap = SnapshotDto.parse(
+            """
+            {
+              "groups": [
+                {"id": "auto", "name": "自动优选", "type": "urltest", "builtin": true, "members": ["gcp:TW-01", "tag:US-01", "tag:JP-01"]},
+                {"id": "ai", "name": "AI 服务", "type": "urltest", "builtin": false, "mode": "include", "configuredNodes": ["gcp:TW-01", "tag:US-01"], "members": ["gcp:TW-01", "tag:US-01"]},
+                {"id": "non-hk", "name": "非港自动", "type": "urltest", "builtin": false, "mode": "exclude", "configuredNodes": ["tag:HK-01", "tag:HK-02"], "members": ["gcp:TW-01", "tag:US-01"]}
+              ],
+              "nodes": [
+                {"tag": "gcp:TW-01", "id": "TW-01", "name": "台湾 01", "sourceId": "gcp", "sourceBadge": "GCP", "protocol": "vless", "region": "TW"},
+                {"tag": "tag:US-01", "id": "US-01", "name": "美国 01", "sourceId": "tag", "sourceBadge": "TAG", "protocol": "trojan", "region": "US"}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val includeGrp = customGroupSnap.groups.first { it.id == "ai" }
+        assertFalse(includeGrp.builtin)
+        assertEquals("include", includeGrp.mode)
+        assertEquals(listOf("gcp:TW-01", "tag:US-01"), includeGrp.configuredNodes)
+        assertEquals("2 个节点 · 自动优选", UiHumanizers.formatCustomGroupSubtitle(includeGrp))
+
+        val excludeGrp = customGroupSnap.groups.first { it.id == "non-hk" }
+        assertEquals("exclude", excludeGrp.mode)
+        assertEquals("已排除 2 个节点", UiHumanizers.formatCustomGroupSubtitle(excludeGrp))
+
+        val matchedTags = UiHumanizers.resolveMatchedNodeTags(
+            nodes = customGroupSnap.nodes,
+            configuredNodes = listOf("gcp:TW-01", "美国 01"),
+        )
+        assertEquals(setOf("gcp:TW-01", "tag:US-01"), matchedTags)
     }
 
     @Test
@@ -404,5 +438,14 @@ class VaneAndroidUnitTest {
                 )
             }
         }
+
+        // 5. R8 proguard-rules.pro JNI & AIDL keep guards must be present
+        val proguardFile = File(projectAppDir, "proguard-rules.pro")
+        assertTrue("proguard-rules.pro must exist", proguardFile.isFile)
+        val proguardText = proguardFile.readText(Charsets.UTF_8)
+        assertTrue(proguardText.contains("-keep class dev.vane.core.**"))
+        assertTrue(proguardText.contains("-keep class go.**"))
+        assertTrue(proguardText.contains("-keep class dev.vane.vpn.IVane*"))
+        assertTrue(proguardText.contains("implements dev.vane.core.vane.PlatformBridge"))
     }
 }
