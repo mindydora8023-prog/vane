@@ -14,6 +14,7 @@ const RULESET_LABELS: Record<string, string> = {
   microsoft: 'Microsoft 规则集',
   netflix: 'Netflix 规则集',
   steam: 'Steam 规则集',
+  'steam-cn': 'Steam 下载节点规则集',
 };
 
 /**

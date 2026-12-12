@@ -1435,6 +1435,7 @@ func compileMatchList(
 					cond.DNSRuleSets = appendUniqueString(cond.DNSRuleSets, t)
 				}
 			}
+			applyBuiltinRulesetSupplement(&cond, val)
 		case config.MatchApp:
 			field, norm, ok := ClassifyAppForPlatform(val, platform)
 			if !ok {

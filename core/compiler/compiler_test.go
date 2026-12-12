@@ -555,6 +555,7 @@ func TestCompileTUNHardeningDNSHijackDoTRejectMTUAndExplainMatrix(t *testing.T) 
 		Routes: []config.RouteRuleConfig{
 			{Match: config.MatchList{"ruleset:ads"}, To: "block"},
 			{Match: config.MatchList{"ruleset:ai"}, To: "ai"},
+			{Match: config.MatchList{"ruleset:steam-cn"}, To: "direct"},
 		},
 	}
 
@@ -667,6 +668,13 @@ func TestCompileTUNHardeningDNSHijackDoTRejectMTUAndExplainMatrix(t *testing.T) 
 		{domain: "chatgpt.com", wantTarget: "ai", wantSource: "route#2"},
 		{domain: "claude.ai", wantTarget: "ai", wantSource: "route#2"},
 		{domain: "gemini.google.com", wantTarget: "ai", wantSource: "route#2"},
+		{domain: "ai.com", wantTarget: "ai", wantSource: "route#2"},
+		{domain: "openai-api.arkoselabs.com", wantTarget: "ai", wantSource: "route#2"},
+		{domain: "v0.dev", wantTarget: "ai", wantSource: "route#2"},
+		{domain: "alibaba.cdn.steampipe.steamcontent.com", wantTarget: "direct", wantSource: "route#3"},
+		{domain: "cdn-ali.content.steamchina.com", wantTarget: "direct", wantSource: "route#3"},
+		{domain: "st.dl.pinyuncloud.com", wantTarget: "direct", wantSource: "route#3"},
+		{domain: "store.steampowered.com", wantTarget: "proxy", wantSource: "final"},
 		{domain: "bilibili.com", wantTarget: "direct", wantSource: "cn-default"},
 	}
 	for _, tc := range cases {
@@ -674,5 +682,19 @@ func TestCompileTUNHardeningDNSHijackDoTRejectMTUAndExplainMatrix(t *testing.T) 
 		if got.Action != "route" || got.EffectiveTarget != tc.wantTarget || got.Source != tc.wantSource {
 			t.Errorf("Explain(%s) = %+v, want action=route target=%s source=%s", tc.domain, got, tc.wantTarget, tc.wantSource)
 		}
+	}
+	// Built-in ruleset:ai must also match official Anthropic & OpenAI direct IP CIDRs,
+	// and built-in ruleset:ads must block curated domestic AdX & PCDN domains without false positives.
+	if gotIP := compiler.Explain(andPlan, compiler.ExplainQuery{IP: "160.79.104.10"}); gotIP.Action != "route" || gotIP.EffectiveTarget != "ai" || gotIP.Source != "route#2" {
+		t.Errorf("Explain(Anthropic IP 160.79.104.10) = %+v, want route#2 -> ai", gotIP)
+	}
+	if gotAd := compiler.Explain(andPlan, compiler.ExplainQuery{Domain: "api-access.pangolin-sdk-toutiao2.com"}); gotAd.Action != "reject" || gotAd.Source != "route#1" {
+		t.Errorf("Explain(Pangolin Ad SDK) = %+v, want route#1 -> reject", gotAd)
+	}
+	if gotPCDN := compiler.Explain(andPlan, compiler.ExplainQuery{Domain: "apd-pcdnwxnat.teg.tencent-cloud.net"}); gotPCDN.Action != "reject" || gotPCDN.Source != "route#1" {
+		t.Errorf("Explain(PCDN domain) = %+v, want route#1 -> reject", gotPCDN)
+	}
+	if gotSafeJD := compiler.Explain(andPlan, compiler.ExplainQuery{Domain: "mapi.m.jd.com"}); gotSafeJD.Action == "reject" {
+		t.Errorf("Explain(mapi.m.jd.com) must NEVER be false-positive blocked by ruleset:ads: %+v", gotSafeJD)
 	}
 }

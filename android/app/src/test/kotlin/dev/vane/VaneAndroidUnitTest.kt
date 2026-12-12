@@ -130,30 +130,9 @@ class VaneAndroidUnitTest {
         assertEquals("claude.ai", multi.title)
         assertEquals("域名 +1", multi.kindLabel)
 
-        // Smart service bundle route humanization
-        val openaiBundle = UiHumanizers.humanizeRouteMatch(
-            listOf("suffix:chatgpt.com", "suffix:openai.com", "domain:openai-api.arkoselabs.com"),
-        )
-        assertEquals("OpenAI & ChatGPT 补充", openaiBundle.title)
-        assertEquals("3 项", openaiBundle.kindLabel)
-
-        val claudeBundle = UiHumanizers.humanizeRouteMatch(
-            listOf("suffix:claude.ai", "suffix:anthropic.com", "cidr:160.79.104.0/21", "cidr:2607:6bc0::/48"),
-        )
-        assertEquals("Claude & Anthropic 专线", claudeBundle.title)
-        assertEquals("4 项", claudeBundle.kindLabel)
-
-        val geminiBundle = UiHumanizers.humanizeRouteMatch(
-            listOf("domain:gemini.google.com", "domain:aistudio.google.com", "suffix:deepmind.google"),
-        )
-        assertEquals("Gemini & AI Studio", geminiBundle.title)
-        assertEquals("3 项", geminiBundle.kindLabel)
-
-        val emergingAiBundle = UiHumanizers.humanizeRouteMatch(
-            listOf("suffix:cursor.com", "suffix:grok.com", "suffix:perplexity.ai", "suffix:openrouter.ai"),
-        )
-        assertEquals("Cursor · Grok · Perplexity 等", emergingAiBundle.title)
-        assertEquals("4 项", emergingAiBundle.kindLabel)
+        val steamCnRuleset = UiHumanizers.humanizeRouteMatch(listOf("ruleset:steam-cn"))
+        assertEquals("Steam 下载节点", steamCnRuleset.title)
+        assertEquals("规则集", steamCnRuleset.kindLabel)
 
         val steamBundle = UiHumanizers.humanizeRouteMatch(
             listOf("suffix:steamcontent.com", "suffix:steamserver.net"),

@@ -64,6 +64,7 @@ object UiHumanizers {
         "geosite-spotify" to "Spotify",
         "steam" to "Steam",
         "geosite-steam" to "Steam",
+        "steam-cn" to "Steam 下载节点",
         "cn" to "中国大陆",
         "geosite-cn" to "中国大陆",
         "geoip-cn" to "中国大陆",
@@ -177,51 +178,8 @@ object UiHumanizers {
         }
 
         val smartGroupTitle: String? = when {
-            hasAnySub("steamcontent.com", "steamserver.net", "steamstatic.com") ->
+            hasAnySub("steamcontent.com", "steamserver.net", "steamstatic.com", "steamchina.com", "wmsjsteam.com") ->
                 "Steam 下载节点"
-            cleaned.size >= 2 && hasAnySub(
-                "chatgpt.com",
-                "arkoselabs.com",
-                "oaistatic.com",
-                "oaiusercontent.com",
-                "sora.com",
-            ) -> "OpenAI & ChatGPT 补充"
-            hasAnySub("claude.ai", "anthropic.com", "claudeusercontent.com", "clau.de") &&
-                (cleaned.size >= 3 || hasAnySub(
-                    "160.79.104.0/21",
-                    "2607:6bc0::/48",
-                    "153.61.208.0/20",
-                    "153.61.224.0/22",
-                    "claudeusercontent.com",
-                )) -> "Claude & Anthropic 专线"
-            cleaned.size >= 2 && hasAnySub(
-                "gemini.google",
-                "aistudio.google.com",
-                "notebooklm.google",
-                "makersuite.google.com",
-                "generativelanguage.googleapis.com",
-                "deepmind.com",
-                "deepmind.google",
-                "antigravity.google",
-            ) -> "Gemini & AI Studio"
-            cleaned.size >= 2 && hasAnySub(
-                "cursor.com",
-                "cursor.sh",
-                "cursorapi.com",
-                "windsurf.com",
-                "codeium.com",
-                "grok.com",
-                "x.ai",
-                "perplexity.ai",
-                "pplx.ai",
-                "openrouter.ai",
-                "poe.com",
-                "githubcopilot.com",
-                "copilot.microsoft.com",
-                "huggingface.co",
-                "midjourney.com",
-                "elevenlabs.io",
-            ) -> "Cursor · Grok · Perplexity 等"
             cleaned.size >= 2 && allRulesets -> {
                 val names = parsed.map { it.first }.distinct()
                 when {

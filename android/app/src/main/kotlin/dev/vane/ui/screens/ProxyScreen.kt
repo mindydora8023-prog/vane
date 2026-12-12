@@ -1773,7 +1773,7 @@ private fun AddRouteBottomSheet(
             val placeholder = when (selectedKind) {
                 "suffix" -> "例如 claude.ai"
                 "domain" -> "例如 api.anthropic.com"
-                "ruleset" -> "例如 ai、telegram、ads、steam"
+                "ruleset" -> "例如 ai、ads、steam-cn、telegram"
                 "app" -> "例如 org.telegram.messenger"
                 else -> "例如 160.79.104.0/21"
             }
