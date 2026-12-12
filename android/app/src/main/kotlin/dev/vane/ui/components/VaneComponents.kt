@@ -6,6 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -13,6 +14,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,20 +43,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -69,6 +78,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.ui.window.DialogWindowProvider
 import dev.vane.ui.theme.VaneIcons
@@ -293,26 +305,172 @@ fun VaneSwitch(
  * soft 1.5.dp floating slider elevation, zero border).
  */
 /**
- * Prevents `LazyColumn` / scrollable body overscroll & flings inside `ModalBottomSheet`
- * from leaking up into Material3's sheet-dismiss `AnchoredDraggable` (which otherwise
- * micro-drags/bounces the whole sheet and swallows subsequent taps). Dragging the top
- * `VaneSheetDragHandle` / title header, tapping the scrim, or swiping Back still dismisses.
+ * 120Hz HyperOS / iOS physical rubber-band overscroll + 1-swipe bottom-sheet top dismiss handoff:
+ *
+ * - Executes purely in the draw phase (`graphicsLayer { translationY }`) for zero recompositions.
+ * - Inside `ModalBottomSheet` (`inBottomSheet = true`):
+ *   - When the finger touches down while the list is ALREADY at the top (`!canScrollBackward`) and
+ *     swipes downward (`dy > 0`), it hands off immediately on that FIRST swipe to `ModalBottomSheet`
+ *     so the sheet drags and dismisses with zero dead swipes.
+ *   - When scrolling or flinging UP from deeper in the list and hitting the top boundary in the same
+ *     gesture, it cushions into an elastic top bounce without accidentally yanking the sheet closed;
+ *     as soon as the finger lifts at the top, the very next downward swipe immediately dismisses.
+ *   - Pulling up or flinging into the bottom boundary renders a responsive elastic pull-up & rebound.
+ * - On main screens (`inBottomSheet = false`): renders smooth top & bottom rubber-band overscroll even
+ *   when cards fit completely within the viewport height.
  */
-private val SheetBodyScrollIsolationConnection = object : NestedScrollConnection {
-    override fun onPostScroll(
-        consumed: Offset,
-        available: Offset,
-        source: NestedScrollSource,
-    ): Offset = Offset(0f, available.y)
+fun Modifier.vaneSpringOverscroll(
+    scrollableState: ScrollableState,
+    inBottomSheet: Boolean = false,
+): Modifier = composed {
+    val density = LocalDensity.current
+    val maxOverscrollPx = remember(density) { with(density) { 88.dp.toPx() } }
+    val overscrollPx = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
 
-    override suspend fun onPostFling(
-        consumed: Velocity,
-        available: Velocity,
-    ): Velocity = Velocity(0f, available.y)
+    val gestureState = remember {
+        object {
+            var startedAtTop: Boolean = true
+            var scrolledListDuringGesture: Boolean = false
+            var handedOffToSheetDismiss: Boolean = false
+        }
+    }
+
+    val reboundSpec = remember {
+        spring<Float>(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 520f,
+        )
+    }
+
+    val connection = remember(scrollableState, inBottomSheet, maxOverscrollPx) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                val cur = overscrollPx.value
+                if (abs(cur) < 0.5f) return Offset.Zero
+
+                if ((cur > 0f && available.y < 0f) || (cur < 0f && available.y > 0f)) {
+                    val next = if (cur > 0f) {
+                        (cur + available.y).coerceAtLeast(0f)
+                    } else {
+                        (cur + available.y).coerceAtMost(0f)
+                    }
+                    val consumedY = next - cur
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        overscrollPx.snapTo(next)
+                    }
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (abs(consumed.y) > 0.5f) {
+                    gestureState.scrolledListDuringGesture = true
+                    gestureState.handedOffToSheetDismiss = false
+                }
+                val dy = available.y
+                if (abs(dy) < 0.1f) return Offset.Zero
+
+                if (source == NestedScrollSource.UserInput) {
+                    if (inBottomSheet &&
+                        dy > 0f &&
+                        gestureState.startedAtTop &&
+                        !gestureState.scrolledListDuringGesture &&
+                        overscrollPx.value <= 0.5f
+                    ) {
+                        gestureState.handedOffToSheetDismiss = true
+                        return Offset.Zero
+                    }
+
+                    val cur = overscrollPx.value
+                    val progress = (abs(cur) / maxOverscrollPx).coerceIn(0f, 1f)
+                    val resistance = 0.52f * (1f - progress) * (1f - progress)
+                    val next = (cur + dy * resistance).coerceIn(-maxOverscrollPx, maxOverscrollPx)
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        overscrollPx.snapTo(next)
+                    }
+                    return Offset(0f, dy)
+                }
+
+                return if (inBottomSheet) Offset(0f, dy) else Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (abs(overscrollPx.value) >= 0.5f) {
+                    scope.launch {
+                        overscrollPx.animateTo(0f, reboundSpec)
+                    }
+                    return Velocity(0f, available.y)
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val vy = available.y
+                if (inBottomSheet && gestureState.handedOffToSheetDismiss && vy > 0f) {
+                    return Velocity.Zero
+                }
+                if (abs(vy) > 140f && abs(overscrollPx.value) < 2f) {
+                    val impulse = (vy * 0.28f).coerceIn(-2400f, 2400f)
+                    scope.launch {
+                        overscrollPx.animateTo(
+                            targetValue = 0f,
+                            animationSpec = reboundSpec,
+                            initialVelocity = impulse,
+                        )
+                    }
+                } else if (abs(overscrollPx.value) >= 0.5f) {
+                    scope.launch {
+                        overscrollPx.animateTo(0f, reboundSpec)
+                    }
+                }
+                return Velocity(0f, vy)
+            }
+        }
+    }
+
+    this
+        .clipToBounds()
+        .pointerInput(scrollableState, inBottomSheet) {
+            awaitPointerEventScope {
+                var wasAnyPressed = false
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val anyPressed = event.changes.any { it.pressed }
+                    if (anyPressed && !wasAnyPressed) {
+                        gestureState.startedAtTop = !scrollableState.canScrollBackward
+                        gestureState.scrolledListDuringGesture = false
+                        gestureState.handedOffToSheetDismiss = false
+                        if (inBottomSheet && gestureState.startedAtTop && abs(overscrollPx.value) > 0f) {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                overscrollPx.snapTo(0f)
+                            }
+                        }
+                    } else if (!anyPressed && wasAnyPressed) {
+                        if (abs(overscrollPx.value) >= 0.5f) {
+                            scope.launch {
+                                withFrameNanos {}
+                                if (!overscrollPx.isRunning && abs(overscrollPx.value) >= 0.5f) {
+                                    overscrollPx.animateTo(0f, reboundSpec)
+                                }
+                            }
+                        }
+                    }
+                    wasAnyPressed = anyPressed
+                }
+            }
+        }
+        .nestedScroll(connection)
+        .graphicsLayer {
+            translationY = overscrollPx.value
+        }
 }
-
-fun Modifier.isolateSheetNestedScroll(): Modifier =
-    this.nestedScroll(SheetBodyScrollIsolationConnection)
 
 @Composable
 fun <T> VaneSegmentedControl(

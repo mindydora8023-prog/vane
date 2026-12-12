@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -69,7 +70,7 @@ import dev.vane.ui.components.VaneSheetDragHandle
 import dev.vane.ui.components.VaneSwitch
 import dev.vane.ui.components.VaneTextField
 import dev.vane.ui.components.groupedItemShape
-import dev.vane.ui.components.isolateSheetNestedScroll
+import dev.vane.ui.components.vaneSpringOverscroll
 import dev.vane.ui.postureHorizontalPadding
 import dev.vane.ui.postureMaxWidth
 import dev.vane.ui.theme.VaneIcons
@@ -123,6 +124,8 @@ fun ConfigScreen(
     val maxW = postureMaxWidth(posture)
 
     if (posture == FoldPosture.INNER_LANDSCAPE) {
+        val leftCfgState = rememberLazyListState()
+        val rightCfgState = rememberLazyListState()
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -136,9 +139,11 @@ fun ConfigScreen(
                 horizontalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 LazyColumn(
+                    state = leftCfgState,
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight(),
+                        .fillMaxHeight()
+                        .vaneSpringOverscroll(leftCfgState),
                     contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
@@ -158,9 +163,11 @@ fun ConfigScreen(
                 }
 
                 LazyColumn(
+                    state = rightCfgState,
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight(),
+                        .fillMaxHeight()
+                        .vaneSpringOverscroll(rightCfgState),
                     contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
@@ -190,6 +197,7 @@ fun ConfigScreen(
             }
         }
     } else {
+        val mainCfgState = rememberLazyListState()
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -197,9 +205,11 @@ fun ConfigScreen(
             contentAlignment = Alignment.TopCenter,
         ) {
             LazyColumn(
+                state = mainCfgState,
                 modifier = Modifier
                     .widthIn(max = maxW)
-                    .fillMaxSize(),
+                    .fillMaxSize()
+                    .vaneSpringOverscroll(mainCfgState),
                 contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
@@ -1264,11 +1274,13 @@ private fun SplitTunnelPickerSheet(
                 )
             }
 
+            val appsListState = rememberLazyListState()
             LazyColumn(
+                state = appsListState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .isolateSheetNestedScroll(),
+                    .vaneSpringOverscroll(appsListState, inBottomSheet = true),
             ) {
                 if (installedApps.isEmpty()) {
                     item(key = "apps_loading", contentType = "loading") {
@@ -1463,6 +1475,7 @@ private fun RawYamlEditorSheet(
                     .background(colors.sheetSurface)
                     .padding(14.dp),
             ) {
+                val yamlScrollState = rememberScrollState()
                 BasicTextField(
                     value = yamlText,
                     onValueChange = { yamlText = it },
@@ -1470,8 +1483,8 @@ private fun RawYamlEditorSheet(
                     cursorBrush = SolidColor(colors.accent),
                     modifier = Modifier
                         .fillMaxSize()
-                        .isolateSheetNestedScroll()
-                        .verticalScroll(rememberScrollState()),
+                        .vaneSpringOverscroll(yamlScrollState, inBottomSheet = true)
+                        .verticalScroll(yamlScrollState),
                 )
             }
 

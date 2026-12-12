@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -53,6 +54,7 @@ import dev.vane.ui.components.VaneSearchBar
 import dev.vane.ui.components.VaneSegmentedControl
 import dev.vane.ui.components.VaneSheetDragHandle
 import dev.vane.ui.components.groupedItemShape
+import dev.vane.ui.components.vaneSpringOverscroll
 import dev.vane.ui.postureHorizontalPadding
 import dev.vane.ui.postureMaxWidth
 import dev.vane.ui.theme.RegionOrSemanticLead
@@ -155,10 +157,13 @@ fun ConnectionsScreen(
                 )
             }
 
+            val connListState = rememberLazyListState()
             LazyColumn(
+                state = connListState,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .vaneSpringOverscroll(connListState),
                 contentPadding = PaddingValues(bottom = 28.dp),
             ) {
                 if (filtered.isEmpty()) {

@@ -78,7 +78,7 @@ import dev.vane.ui.components.VaneSegmentedControl
 import dev.vane.ui.components.VaneSheetDragHandle
 import dev.vane.ui.components.VaneTextField
 import dev.vane.ui.components.groupedItemShape
-import dev.vane.ui.components.isolateSheetNestedScroll
+import dev.vane.ui.components.vaneSpringOverscroll
 import dev.vane.ui.postureHorizontalPadding
 import dev.vane.ui.postureMaxWidth
 import dev.vane.ui.theme.RegionOrSemanticLead
@@ -161,6 +161,8 @@ fun ProxyScreen(
 
     if (posture == FoldPosture.INNER_LANDSCAPE) {
         // Inner Landscape (~860x608dp): centered 2-column layout (0.44f Hero + Sparkline | 0.56f Routes)
+        val leftListState = rememberLazyListState()
+        val rightListState = rememberLazyListState()
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -174,9 +176,11 @@ fun ProxyScreen(
                 horizontalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 LazyColumn(
+                    state = leftListState,
                     modifier = Modifier
                         .weight(0.44f)
-                        .fillMaxHeight(),
+                        .fillMaxHeight()
+                        .vaneSpringOverscroll(leftListState),
                     contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
@@ -216,9 +220,11 @@ fun ProxyScreen(
                 }
 
                 LazyColumn(
+                    state = rightListState,
                     modifier = Modifier
                         .weight(0.56f)
-                        .fillMaxHeight(),
+                        .fillMaxHeight()
+                        .vaneSpringOverscroll(rightListState),
                     contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
                 ) {
                     item(key = "routes_section", contentType = "routes") {
@@ -240,6 +246,7 @@ fun ProxyScreen(
         }
     } else {
         // Outer Portrait (<560dp) & Inner Portrait (~608x860dp): centered flowing single column (maxWidth = 540.dp)
+        val mainListState = rememberLazyListState()
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -247,9 +254,11 @@ fun ProxyScreen(
             contentAlignment = Alignment.TopCenter,
         ) {
             LazyColumn(
+                state = mainListState,
                 modifier = Modifier
                     .widthIn(max = maxW)
-                    .fillMaxSize(),
+                    .fillMaxSize()
+                    .vaneSpringOverscroll(mainListState),
                 contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
@@ -1106,7 +1115,7 @@ private fun OutboundSelectionSheet(
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .fillMaxWidth()
-                    .isolateSheetNestedScroll(),
+                    .vaneSpringOverscroll(listState, inBottomSheet = true),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 20.dp),
             ) {
                 if (uiState.nodeSearchQuery.isBlank()) {
@@ -1552,11 +1561,13 @@ private fun OutboundGroupEditorSheet(
                 )
             }
 
+            val editorListState = rememberLazyListState()
             LazyColumn(
+                state = editorListState,
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .fillMaxWidth()
-                    .isolateSheetNestedScroll(),
+                    .vaneSpringOverscroll(editorListState, inBottomSheet = true),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 24.dp),
             ) {
                 item(key = "editor_meta_card", contentType = "meta_card") {
@@ -2321,11 +2332,13 @@ private fun RuleInspectorSheet(
                 Spacer(Modifier.height(10.dp))
             }
 
+            val inspectorListState = rememberLazyListState()
             LazyColumn(
+                state = inspectorListState,
                 modifier = Modifier
                     .weight(1f, fill = false)
                     .fillMaxWidth()
-                    .isolateSheetNestedScroll(),
+                    .vaneSpringOverscroll(inspectorListState, inBottomSheet = true),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 24.dp),
             ) {
                 val probe = inspect?.probe
