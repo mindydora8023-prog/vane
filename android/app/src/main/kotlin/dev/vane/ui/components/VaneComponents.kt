@@ -388,6 +388,10 @@ fun Modifier.vaneSpringOverscroll(
                         return Offset.Zero
                     }
 
+                    if (dy < 0f) {
+                        gestureState.handedOffToSheetDismiss = false
+                    }
+
                     val cur = overscrollPx.value
                     val progress = (abs(cur) / maxOverscrollPx).coerceIn(0f, 1f)
                     val resistance = 0.52f * (1f - progress) * (1f - progress)
@@ -398,7 +402,11 @@ fun Modifier.vaneSpringOverscroll(
                     return Offset(0f, dy)
                 }
 
-                return if (inBottomSheet) Offset(0f, dy) else Offset.Zero
+                // Never consume NestedScrollSource.SideEffect: returning Offset.Zero ensures
+                // DefaultFlingBehavior aborts immediately on the first out-of-bounds frame and
+                // forwards 100% of remaining velocity into onPostFling (preventing mid-air sheet
+                // pauses and preserving full edge-bounce fling momentum).
+                return Offset.Zero
             }
 
             override suspend fun onPreFling(available: Velocity): Velocity {
@@ -412,12 +420,12 @@ fun Modifier.vaneSpringOverscroll(
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                val vy = available.y
-                if (inBottomSheet && gestureState.handedOffToSheetDismiss && vy > 0f) {
+                if (inBottomSheet && gestureState.handedOffToSheetDismiss) {
                     return Velocity.Zero
                 }
+                val vy = available.y
                 if (abs(vy) > 140f && abs(overscrollPx.value) < 2f) {
-                    val impulse = (vy * 0.28f).coerceIn(-2400f, 2400f)
+                    val impulse = (vy * 0.30f).coerceIn(-2400f, 2400f)
                     scope.launch {
                         overscrollPx.animateTo(
                             targetValue = 0f,

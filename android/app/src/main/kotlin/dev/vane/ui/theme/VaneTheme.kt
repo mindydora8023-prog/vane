@@ -1,5 +1,7 @@
 package dev.vane.ui.theme
 
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -170,7 +172,12 @@ fun VaneAppTheme(
         )
     }
 
-    CompositionLocalProvider(LocalVaneColors provides palette) {
+    @OptIn(ExperimentalFoundationApi::class)
+    @Suppress("DEPRECATION")
+    CompositionLocalProvider(
+        LocalVaneColors provides palette,
+        LocalOverscrollConfiguration provides null,
+    ) {
         MaterialTheme(colorScheme = m3Scheme, content = content)
     }
 }
