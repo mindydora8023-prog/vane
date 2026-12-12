@@ -23,6 +23,9 @@ class BootReceiver : BroadcastReceiver() {
 
         val vpnIntent = Intent(context, VaneVpnService::class.java).apply {
             this.action = VaneVpnService.ACTION_START_VPN
+            if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                putExtra(VaneVpnService.EXTRA_FLUSH_DNS_CACHE, true)
+            }
         }
         context.startForegroundService(vpnIntent)
     }

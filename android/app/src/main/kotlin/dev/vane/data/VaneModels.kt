@@ -1,5 +1,6 @@
 package dev.vane.data
 
+import java.net.InetAddress
 import java.time.Instant
 
 /**
@@ -594,8 +595,10 @@ data class SyncConflictDto(
     }
 }
 
+const val DEFAULT_TUN_MTU = 1400
+
 data class TunOpenOptionsDto(
-    val mtu: Int = 9000,
+    val mtu: Int = DEFAULT_TUN_MTU,
     val autoRoute: Boolean = true,
     val strictRoute: Boolean = false,
     val inet4Address: List<String> = emptyList(),
@@ -610,7 +613,7 @@ data class TunOpenOptionsDto(
         fun parse(raw: String): TunOpenOptionsDto {
             val o = VaneJson.parseObj(raw)
             return TunOpenOptionsDto(
-                mtu = o.int("mtu", 9000).let { if (it <= 0) 9000 else it },
+                mtu = o.int("mtu", DEFAULT_TUN_MTU).let { if (it <= 0) DEFAULT_TUN_MTU else it },
                 autoRoute = o.bool("autoRoute", true),
                 strictRoute = o.bool("strictRoute", false),
                 inet4Address = o.stringList("inet4Address"),
@@ -623,6 +626,66 @@ data class TunOpenOptionsDto(
             )
         }
     }
+}
+
+/**
+ * Resolves effective TUN DNS servers for `VpnService.Builder.addDnsServer(...)`.
+ * When `opts.dnsServers` is empty (sing-box leaves `tunOptions.DNSServers` empty
+ * under custom `platform.Interface`), derives the in-subnet peer address (`addr + 1`,
+ * e.g. `172.19.0.1/30` -> `172.19.0.2`, `fdfe:dcba:9876::1/126` -> `fdfe:dcba:9876::2`)
+ * so Android `netd` always sends 100% of DNS queries into `tun0` (`hijack-dns` + Fake-IP).
+ */
+fun resolveEffectiveTunDnsServers(opts: TunOpenOptionsDto): List<String> {
+    val explicit = opts.dnsServers
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+    if (explicit.isNotEmpty()) return explicit
+
+    val derived = ArrayList<String>(2)
+    derivePeerDnsFromCidrs(opts.inet4Address, expectedByteLen = 4)?.let { derived.add(it) }
+    derivePeerDnsFromCidrs(opts.inet6Address, expectedByteLen = 16)?.let { derived.add(it) }
+    return derived
+}
+
+private fun derivePeerDnsFromCidrs(cidrs: List<String>, expectedByteLen: Int): String? {
+    val maxBits = expectedByteLen * 8
+    for (raw in cidrs) {
+        val clean = raw.trim()
+        val slash = clean.indexOf('/')
+        if (slash <= 0) continue
+        val addrStr = clean.substring(0, slash).trim()
+        val prefixBits = clean.substring(slash + 1).trim().toIntOrNull() ?: continue
+        if (prefixBits < 0 || prefixBits >= maxBits) continue
+        val baseBytes = runCatching { InetAddress.getByName(addrStr).address }.getOrNull() ?: continue
+        if (baseBytes.size != expectedByteLen) continue
+
+        val nextBytes = baseBytes.copyOf()
+        var carry = 1
+        for (i in nextBytes.indices.reversed()) {
+            if (carry == 0) break
+            val sum = (nextBytes[i].toInt() and 0xFF) + carry
+            nextBytes[i] = (sum and 0xFF).toByte()
+            carry = sum ushr 8
+        }
+        if (carry != 0 || !sharesPrefixBits(baseBytes, nextBytes, prefixBits)) continue
+        val peerAddr = runCatching { InetAddress.getByAddress(nextBytes).hostAddress }.getOrNull()
+        if (!peerAddr.isNullOrBlank()) return peerAddr
+    }
+    return null
+}
+
+private fun sharesPrefixBits(a: ByteArray, b: ByteArray, prefixBits: Int): Boolean {
+    val fullBytes = prefixBits / 8
+    for (i in 0 until fullBytes) {
+        if (a[i] != b[i]) return false
+    }
+    val remBits = prefixBits % 8
+    if (remBits > 0) {
+        val mask = (0xFF shl (8 - remBits)) and 0xFF
+        if ((a[fullBytes].toInt() and mask) != (b[fullBytes].toInt() and mask)) return false
+    }
+    return true
 }
 
 data class SplitTunnelPlan(

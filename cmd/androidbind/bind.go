@@ -244,10 +244,11 @@ func UpdateDefaultInterface(name string, index int32, isExpensive bool, isConstr
 	svc := activeSvc
 	svcMu.Unlock()
 
+	changed := true
 	if adp != nil {
-		adp.updateDefaultInterface(name, index, isExpensive, isConstrained)
+		changed = adp.updateDefaultInterface(name, index, isExpensive, isConstrained)
 	}
-	if svc != nil {
+	if changed && svc != nil {
 		svc.Engine().ResetNetwork()
 	}
 }

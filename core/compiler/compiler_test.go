@@ -528,3 +528,151 @@ func TestCompileCustomOutboundModeIncludeAndExclude(t *testing.T) {
 	}
 	_ = boxInst.Close()
 }
+
+func TestCompileTUNHardeningDNSHijackDoTRejectMTUAndExplainMatrix(t *testing.T) {
+	ctx := context.Background()
+	assetsDir := repoResourcesDir(t)
+
+	gcpCache := mustParseNodes(t, "gcp", "GCP", strings.Join([]string{
+		"hy2://password@203.0.113.10:443?sni=example.com#GCP-Hy2",
+		"vless://11111111-1111-1111-1111-111111111111@203.0.113.11:443?security=reality&sni=www.microsoft.com&pbk=cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM&fp=chrome#GCP-Reality",
+	}, "\n"))
+	usCache := mustParseNodes(t, "us", "US", "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@198.51.100.20:8388#US-Res-01")
+
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "gcp", Name: "GCP Taiwan", Badge: "GCP", URL: "https://sub1.example.com/s"},
+			{ID: "us", Name: "US Residential", Badge: "US", URL: "https://sub2.example.com/s"},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{
+				ID:        "ai",
+				Name:      "AI 服务",
+				Type:      config.OutboundTypeAuto,
+				Providers: []string{"us"},
+			},
+		},
+		Routes: []config.RouteRuleConfig{
+			{Match: config.MatchList{"ruleset:ads"}, To: "block"},
+			{Match: config.MatchList{"ruleset:ai"}, To: "ai"},
+		},
+	}
+
+	local := config.DefaultLocalConfig(17891)
+	local.TakeoverEnabled = true
+	local.TakeoverMethod = config.TakeoverTUN
+
+	andPlan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:     cfg,
+		Local:      local,
+		Providers:  map[string]*sub.ProviderCache{"gcp": gcpCache, "us": usCache},
+		Platform:   compiler.PlatformAndroid,
+		AssetsDir:  assetsDir,
+		AndroidTUN: true,
+	})
+	if err != nil {
+		t.Fatalf("Android TUN Compile failed: %v", err)
+	}
+
+	winPlan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:    cfg,
+		Local:     local,
+		Providers: map[string]*sub.ProviderCache{"gcp": gcpCache, "us": usCache},
+		Platform:  compiler.PlatformWindows,
+		AssetsDir: assetsDir,
+	})
+	if err != nil {
+		t.Fatalf("Windows TUN Compile failed: %v", err)
+	}
+
+	for label, p := range map[string]*compiler.CompilePlan{"android": andPlan, "windows": winPlan} {
+		var doc struct {
+			Inbounds []map[string]any `json:"inbounds"`
+			DNS      struct {
+				Strategy string           `json:"strategy"`
+				Rules    []map[string]any `json:"rules"`
+			} `json:"dns"`
+			Route struct {
+				Rules []map[string]any `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(p.RawJSON, &doc); err != nil {
+			t.Fatalf("%s unmarshal raw JSON: %v", label, err)
+		}
+
+		// 1. TUN MTU must be explicitly capped at 1400 (preventing 9000/65535 PMTU blackholes on 5G + Hysteria2 QUIC).
+		foundTUN := false
+		for _, ib := range doc.Inbounds {
+			if ib["type"] == "tun" {
+				foundTUN = true
+				if ib["mtu"] != float64(compiler.DefaultTUNMTU) {
+					t.Fatalf("%s TUN mtu = %v, want %d", label, ib["mtu"], compiler.DefaultTUNMTU)
+				}
+			}
+		}
+		if !foundTUN {
+			t.Fatalf("%s missing tun inbound", label)
+		}
+
+		// 2. DNS strategy must be prefer_ipv4 and HTTPS/SVCB queries must get instant NOERROR NODATA before Fake-IP.
+		if doc.DNS.Strategy != "prefer_ipv4" {
+			t.Fatalf("%s dns.strategy = %q, want prefer_ipv4", label, doc.DNS.Strategy)
+		}
+		nDNS := len(doc.DNS.Rules)
+		if nDNS < 2 {
+			t.Fatalf("%s expected >=2 dns.rules, got %d", label, nDNS)
+		}
+		svcbRule := doc.DNS.Rules[nDNS-2]
+		fakeRule := doc.DNS.Rules[nDNS-1]
+		if svcbRule["action"] != "predefined" || svcbRule["rcode"] != "NOERROR" {
+			t.Fatalf("%s expected HTTPS/SVCB predefined NOERROR rule before Fake-IP, got %+v", label, svcbRule)
+		}
+		if fakeRule["server"] != compiler.FakeIPDNSTag {
+			t.Fatalf("%s expected last DNS rule to target %s, got %+v", label, compiler.FakeIPDNSTag, fakeRule)
+		}
+
+		// 3. Top route.rules must hijack port 53 in 0ms, fast-reject DoT (:853) to virtual TUN DNS peers with no_drop=true, then sniff + hijack protocol=dns.
+		if len(doc.Route.Rules) < 4 {
+			t.Fatalf("%s expected >=4 route.rules, got %d", label, len(doc.Route.Rules))
+		}
+		r0, r1, r2, r3 := doc.Route.Rules[0], doc.Route.Rules[1], doc.Route.Rules[2], doc.Route.Rules[3]
+		if r0["port"] != float64(53) || r0["action"] != "hijack-dns" {
+			t.Fatalf("%s route.rules[0] = %+v, want port=53 hijack-dns", label, r0)
+		}
+		if r1["port"] != float64(853) || r1["action"] != "reject" || r1["no_drop"] != true {
+			t.Fatalf("%s route.rules[1] = %+v, want port=853 reject no_drop=true", label, r1)
+		}
+		if r2["action"] != "sniff" {
+			t.Fatalf("%s route.rules[2] = %+v, want action=sniff", label, r2)
+		}
+		if r3["protocol"] != "dns" || r3["action"] != "hijack-dns" {
+			t.Fatalf("%s route.rules[3] = %+v, want protocol=dns hijack-dns", label, r3)
+		}
+	}
+
+	// 4. Explain verification across all 12 critical platform domains against real .srs rule-sets.
+	cases := []struct {
+		domain     string
+		wantTarget string
+		wantSource string
+	}{
+		{domain: "x.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "twitter.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "api.x.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "pbs.twimg.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "www.youtube.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "googlevideo.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "www.google.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "github.com", wantTarget: "proxy", wantSource: "final"},
+		{domain: "chatgpt.com", wantTarget: "ai", wantSource: "route#2"},
+		{domain: "claude.ai", wantTarget: "ai", wantSource: "route#2"},
+		{domain: "gemini.google.com", wantTarget: "ai", wantSource: "route#2"},
+		{domain: "bilibili.com", wantTarget: "direct", wantSource: "cn-default"},
+	}
+	for _, tc := range cases {
+		got := compiler.Explain(andPlan, compiler.ExplainQuery{Domain: tc.domain})
+		if got.Action != "route" || got.EffectiveTarget != tc.wantTarget || got.Source != tc.wantSource {
+			t.Errorf("Explain(%s) = %+v, want action=route target=%s source=%s", tc.domain, got, tc.wantTarget, tc.wantSource)
+		}
+	}
+}

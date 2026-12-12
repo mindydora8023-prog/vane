@@ -64,7 +64,12 @@ func newAndroidPlatformAdapter(bridge PlatformBridge) *androidPlatformAdapter {
 }
 
 func (a *androidPlatformAdapter) Initialize(networkManager adapter.NetworkManager) error {
+	a.mu.Lock()
 	a.networkManager = networkManager
+	a.mu.Unlock()
+	if networkManager != nil {
+		return networkManager.UpdateInterfaces()
+	}
 	return nil
 }
 
@@ -98,7 +103,7 @@ func (a *androidPlatformAdapter) OpenTun(options *tun.Options, _ option.TunPlatf
 		StrictRoute:    options.StrictRoute,
 		Inet4Address:   prefixesToStrings(options.Inet4Address),
 		Inet6Address:   prefixesToStrings(options.Inet6Address),
-		DNSServers:     addrsToStrings(options.DNSServers),
+		DNSServers:     deriveTunDNSServers(options),
 		IncludePackage: append([]string(nil), options.IncludePackage...),
 		ExcludePackage: append([]string(nil), options.ExcludePackage...),
 	}
@@ -122,7 +127,9 @@ func (a *androidPlatformAdapter) OpenTun(options *tun.Options, _ option.TunPlatf
 		return nil, fmt.Errorf("androidbind: OpenTun returned invalid fd %d", tunFD)
 	}
 	options.FileDescriptor = int(tunFD)
-	if options.Name == "" {
+	if actualName, nerr := queryTunInterfaceName(int(tunFD)); nerr == nil && actualName != "" {
+		options.Name = actualName
+	} else if options.Name == "" {
 		options.Name = "tun0"
 	}
 	if options.InterfaceMonitor != nil {
@@ -228,29 +235,45 @@ func (a *androidPlatformAdapter) WriteMessage(_ boxlog.Level, message string) {
 	}
 }
 
-func (a *androidPlatformAdapter) updateDefaultInterface(name string, index int32, expensive, constrained bool) {
-	a.mu.Lock()
-	a.isExpensive = expensive
-	a.isConstrained = constrained
-	if index < 0 || strings.TrimSpace(name) == "" {
-		a.defaultInterface = nil
-	} else {
-		a.defaultInterface = &control.Interface{
+func (a *androidPlatformAdapter) updateDefaultInterface(name string, index int32, expensive, constrained bool) bool {
+	cleanName := strings.TrimSpace(name)
+	var nextDef *control.Interface
+	if index >= 0 && cleanName != "" {
+		nextDef = &control.Interface{
 			Index: int(index),
-			Name:  strings.TrimSpace(name),
+			Name:  cleanName,
 			Flags: net.FlagUp | net.FlagRunning | net.FlagMulticast,
 		}
 	}
+
+	a.mu.Lock()
+	sameIf := (a.defaultInterface == nil && nextDef == nil) ||
+		(a.defaultInterface != nil && nextDef != nil &&
+			a.defaultInterface.Name == nextDef.Name &&
+			a.defaultInterface.Index == nextDef.Index)
+	sameMeta := a.isExpensive == expensive && a.isConstrained == constrained
+	if sameIf && sameMeta {
+		a.mu.Unlock()
+		return false
+	}
+	a.isExpensive = expensive
+	a.isConstrained = constrained
+	a.defaultInterface = nextDef
 	def := a.defaultInterface
-	mons := append([]*androidInterfaceMonitor(nil), a.monitors...)
+	nm := a.networkManager
+	var mons []*androidInterfaceMonitor
+	if !sameIf {
+		mons = append([]*androidInterfaceMonitor(nil), a.monitors...)
+	}
 	a.mu.Unlock()
 
-	if a.networkManager != nil {
-		_ = a.networkManager.UpdateInterfaces()
+	if nm != nil {
+		_ = nm.UpdateInterfaces()
 	}
 	for _, mon := range mons {
 		mon.notify(def)
 	}
+	return !sameIf
 }
 
 type androidInterfaceMonitor struct {
@@ -260,8 +283,28 @@ type androidInterfaceMonitor struct {
 	callbacks   list.List[tun.DefaultInterfaceUpdateCallback]
 }
 
-func (m *androidInterfaceMonitor) Start() error { return nil }
-func (m *androidInterfaceMonitor) Close() error { return nil }
+func (m *androidInterfaceMonitor) Start() error {
+	m.parent.mu.Lock()
+	nm := m.parent.networkManager
+	m.parent.mu.Unlock()
+	if nm != nil {
+		return nm.UpdateInterfaces()
+	}
+	return nil
+}
+
+func (m *androidInterfaceMonitor) Close() error {
+	m.parent.mu.Lock()
+	filtered := m.parent.monitors[:0]
+	for _, item := range m.parent.monitors {
+		if item != m {
+			filtered = append(filtered, item)
+		}
+	}
+	m.parent.monitors = filtered
+	m.parent.mu.Unlock()
+	return nil
+}
 
 func (m *androidInterfaceMonitor) DefaultInterface() *control.Interface {
 	m.parent.mu.Lock()
@@ -325,4 +368,39 @@ func addrsToStrings(in []netip.Addr) []string {
 		out[i] = a.String()
 	}
 	return out
+}
+
+// deriveTunDNSServers populates virtual peer DNS addresses (e.g. 172.19.0.1/30 ->
+// 172.19.0.2 and fdfe:dcba:9876::1/126 -> fdfe:dcba:9876::2) when sing-box leaves
+// tun.Options.DNSServers empty under platformInterface != nil, ensuring Android
+// VpnService.Builder always registers in-tunnel DNS servers for hijack-dns + Fake-IP.
+func deriveTunDNSServers(options *tun.Options) []string {
+	if options == nil {
+		return nil
+	}
+	if len(options.DNSServers) > 0 {
+		return addrsToStrings(options.DNSServers)
+	}
+	var dns []string
+	for _, pfx := range options.Inet4Address {
+		addr := pfx.Addr().Unmap()
+		if addr.Is4() && pfx.Bits() < 32 {
+			peer := addr.Next()
+			if peer.IsValid() && pfx.Contains(peer) {
+				dns = append(dns, peer.String())
+				break
+			}
+		}
+	}
+	for _, pfx := range options.Inet6Address {
+		addr := pfx.Addr()
+		if addr.Is6() && !addr.Is4In6() && pfx.Bits() < 128 {
+			peer := addr.Next()
+			if peer.IsValid() && pfx.Contains(peer) {
+				dns = append(dns, peer.String())
+				break
+			}
+		}
+	}
+	return dns
 }

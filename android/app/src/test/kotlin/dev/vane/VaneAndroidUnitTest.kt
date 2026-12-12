@@ -14,8 +14,10 @@ import dev.vane.data.SyncConflictDto
 import dev.vane.data.TickDto
 import dev.vane.data.TunOpenOptionsDto
 import dev.vane.data.UsageInfoDto
+import dev.vane.data.DEFAULT_TUN_MTU
 import dev.vane.data.VaneFormatters
 import dev.vane.data.resolveEffectiveSplitTunnel
+import dev.vane.data.resolveEffectiveTunDnsServers
 import dev.vane.data.resolveFoldPosture
 import dev.vane.ui.components.UiHumanizers
 import dev.vane.ui.theme.resolveRegionFlagEmoji
@@ -436,6 +438,27 @@ class VaneAndroidUnitTest {
         )
         assertFalse(excludePlan.useAllowList)
         assertEquals(listOf(selfPkg, "com.android.chrome"), excludePlan.disallowedPackages)
+
+        // TUN default MTU = 1400 & fallback peer DNS server derivation when sing-box omits dnsServers
+        val defaultTunOpts = TunOpenOptionsDto.parse(
+            """{"autoRoute":true,"inet4Address":["172.19.0.1/30"],"inet6Address":["fdfe:dcba:9876::1/126"]}""",
+        )
+        assertEquals(DEFAULT_TUN_MTU, defaultTunOpts.mtu)
+        val derivedDns = resolveEffectiveTunDnsServers(defaultTunOpts)
+        assertEquals(2, derivedDns.size)
+        assertEquals("172.19.0.2", derivedDns[0])
+        assertEquals(
+            java.net.InetAddress.getByName("fdfe:dcba:9876::2"),
+            java.net.InetAddress.getByName(derivedDns[1]),
+        )
+
+        val explicitDnsOpts = defaultTunOpts.copy(dnsServers = listOf(" 1.1.1.1 ", "1.1.1.1"))
+        assertEquals(listOf("1.1.1.1"), resolveEffectiveTunDnsServers(explicitDnsOpts))
+
+        val hostOnlyOpts = TunOpenOptionsDto.parse(
+            """{"inet4Address":["172.19.0.1/32"],"inet6Address":["fdfe:dcba:9876::1/128"]}""",
+        )
+        assertTrue(resolveEffectiveTunDnsServers(hostOnlyOpts).isEmpty())
     }
 
     @Test

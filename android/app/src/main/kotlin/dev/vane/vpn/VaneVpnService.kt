@@ -34,6 +34,7 @@ import dev.vane.data.VaneFormatters
 import dev.vane.data.VaneJson
 import dev.vane.data.buildJsonObj
 import dev.vane.data.resolveEffectiveSplitTunnel
+import dev.vane.data.resolveEffectiveTunDnsServers
 import dev.vane.ui.MainActivity
 import dev.vane.ui.components.UiHumanizers
 import go.Seq
@@ -107,6 +108,16 @@ class VaneVpnService : VpnService() {
     private var currentPhysicalNetwork: Network? = null
     @Volatile
     private var boundStandbyNetwork: Network? = null
+    @Volatile
+    private var lastPushedNetHandle: Long = -1L
+    @Volatile
+    private var lastPushedIfName: String = ""
+    @Volatile
+    private var lastPushedIfIndex: Int = -1
+    @Volatile
+    private var lastPushedExpensive: Boolean = false
+    @Volatile
+    private var lastPushedConstrained: Boolean = false
 
     private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -126,7 +137,7 @@ class VaneVpnService : VpnService() {
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
             currentPhysicalNetwork = network
             syncStandbyProcessNetworkBinding(cm)
-            pushInterfaceToCore(linkProperties, caps)
+            pushInterfaceToCore(network, linkProperties, caps)
         }
 
         override fun onLost(network: Network) {
@@ -136,6 +147,9 @@ class VaneVpnService : VpnService() {
             }
             seedCurrentPhysicalNetwork()
             if (currentPhysicalNetwork == null) {
+                lastPushedNetHandle = -1L
+                lastPushedIfName = ""
+                lastPushedIfIndex = -1
                 syncStandbyProcessNetworkBinding(cm)
                 Vane.resetNetwork()
             }
@@ -183,11 +197,8 @@ class VaneVpnService : VpnService() {
                 }
             }
 
-            for (dns in opts.dnsServers) {
-                val clean = dns.trim()
-                if (clean.isNotEmpty()) {
-                    runCatching { builder.addDnsServer(InetAddress.getByName(clean)) }
-                }
+            for (dns in resolveEffectiveTunDnsServers(opts)) {
+                runCatching { builder.addDnsServer(InetAddress.getByName(dns)) }
             }
 
             val installedSet = queryInstalledPackageNames()
@@ -372,9 +383,10 @@ class VaneVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START_VPN -> {
+                val flushDns = intent.getBooleanExtra(EXTRA_FLUSH_DNS_CACHE, false)
                 promoteToForeground("Vane 正在连接…", "正在初始化内嵌隧道")
                 lifecycleExecutor.execute {
-                    val res = startVpnInternal()
+                    val res = startVpnInternal(flushDnsCache = flushDns)
                     if (!res.ok) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
@@ -456,13 +468,19 @@ class VaneVpnService : VpnService() {
         }
     }
 
-    private fun startVpnInternal(): RpcEnvelope {
+    private fun startVpnInternal(flushDnsCache: Boolean = false): RpcEnvelope {
         if (VpnService.prepare(this) != null) {
             return RpcEnvelope.failure("NEED_VPN_PERMISSION")
         }
         transitioningFlag.set(true)
         VaneTileService.requestRefresh(this)
         return try {
+            val coreWasRunning = Vane.isRunning()
+            if (flushDnsCache && !coreWasRunning) {
+                val coreDir = File(filesDir, "core")
+                runCatching { File(coreDir, "cache.db").delete() }
+                runCatching { File(coreDir, "cache.db.lock").delete() }
+            }
             ensureCoreStandbyReady()
             promoteToForeground("Vane 正在连接…", "正在建立 16KB 原生隧道")
             getSystemService(ConnectivityManager::class.java)?.let { cm ->
@@ -470,6 +488,9 @@ class VaneVpnService : VpnService() {
             }
             seedCurrentPhysicalNetwork(allowStandbyBind = false)
             Vane.invokeJSON("setTakeover", "{\"enabled\":true,\"method\":\"tun\"}")
+            if (flushDnsCache && coreWasRunning) {
+                runCatching { Vane.invokeJSON("flushDNSCache", "{}") }
+            }
             BootPrefs.setWasVpnActive(this, true)
             refreshStatusFromSnapshot()
             RpcEnvelope.success("{\"running\":true}")
@@ -664,7 +685,7 @@ class VaneVpnService : VpnService() {
                 if (allowStandbyBind) {
                     syncStandbyProcessNetworkBinding(cm)
                 }
-                pushInterfaceToCore(lp, caps)
+                pushInterfaceToCore(net, lp, caps)
                 return
             }
         }
@@ -679,7 +700,7 @@ class VaneVpnService : VpnService() {
         if (lp.interfaceName.isNullOrBlank()) return
         currentPhysicalNetwork = network
         syncStandbyProcessNetworkBinding(cm)
-        pushInterfaceToCore(lp, caps)
+        pushInterfaceToCore(network, lp, caps)
     }
 
     /**
@@ -713,13 +734,35 @@ class VaneVpnService : VpnService() {
         }
     }
 
-    private fun pushInterfaceToCore(lp: LinkProperties, caps: NetworkCapabilities) {
+    private fun pushInterfaceToCore(network: Network, lp: LinkProperties, caps: NetworkCapabilities) {
         val ifName = lp.interfaceName?.trim().orEmpty()
         if (ifName.isEmpty()) return
         val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: 1 }.getOrDefault(1)
         val isExpensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         val isConstrained = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+        val netHandle = network.networkHandle
+        if (netHandle == lastPushedNetHandle &&
+            ifName == lastPushedIfName &&
+            ifIndex == lastPushedIfIndex &&
+            isExpensive == lastPushedExpensive &&
+            isConstrained == lastPushedConstrained
+        ) {
+            return
+        }
+        val prevHandle = lastPushedNetHandle
+        val sameIfNewHandle = prevHandle != -1L &&
+            netHandle != prevHandle &&
+            ifName == lastPushedIfName &&
+            ifIndex == lastPushedIfIndex
+        lastPushedNetHandle = netHandle
+        lastPushedIfName = ifName
+        lastPushedIfIndex = ifIndex
+        lastPushedExpensive = isExpensive
+        lastPushedConstrained = isConstrained
         Vane.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
+        if (sameIfNewHandle) {
+            runCatching { Vane.resetNetwork() }
+        }
     }
 
     private fun queryInstalledPackageNames(): Set<String> {
@@ -832,6 +875,7 @@ class VaneVpnService : VpnService() {
         const val ACTION_START_VPN = "dev.vane.action.START_VPN"
         const val ACTION_STOP_VPN = "dev.vane.action.STOP_VPN"
         const val ACTION_REBUILD_VPN = "dev.vane.action.REBUILD_VPN"
+        const val EXTRA_FLUSH_DNS_CACHE = "dev.vane.extra.FLUSH_DNS_CACHE"
 
         private val transitioningFlag = AtomicBoolean(false)
         private val tunnelUpFlag = AtomicBoolean(false)

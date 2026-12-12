@@ -27,6 +27,10 @@ const (
 	DefaultURLTestURL       = "http://www.gstatic.com/generate_204"
 	DefaultURLTestInterval  = "5m"
 	DefaultURLTestTolerance = 50
+	DefaultTUNMTU           = 1400
+
+	TUNIPv4PeerDNS = "172.19.0.2"
+	TUNIPv6PeerDNS = "fdfe:dcba:9876::2"
 
 	TailscaleEndpointTag = "ep-tailnet"
 	TailscaleDNSTag      = "dns-tailscale"
@@ -806,6 +810,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			"type":         "tun",
 			"tag":          "tun-in",
 			"address":      []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+			"mtu":          DefaultTUNMTU,
 			"auto_route":   true,
 			"strict_route": true,
 			"stack":        stack,
@@ -823,6 +828,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			"type":       "tun",
 			"tag":        "tun-in",
 			"address":    []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+			"mtu":        DefaultTUNMTU,
 			"auto_route": true,
 			"stack":      stack,
 		}
@@ -925,11 +931,18 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	case config.ModeGlobal:
 		if fakeIPEnabled {
-			dnsRules = append(dnsRules, map[string]any{
-				"query_type": []string{"A", "AAAA"},
-				"action":     "route",
-				"server":     FakeIPDNSTag,
-			})
+			dnsRules = append(dnsRules,
+				map[string]any{
+					"query_type": []string{"HTTPS", "SVCB"},
+					"action":     "predefined",
+					"rcode":      "NOERROR",
+				},
+				map[string]any{
+					"query_type": []string{"A", "AAAA"},
+					"action":     "route",
+					"server":     FakeIPDNSTag,
+				},
+			)
 		}
 		if mainOutbound == "proxy" {
 			dnsFinal = RemoteDNSTag
@@ -963,11 +976,18 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			})
 		}
 		if fakeIPEnabled {
-			dnsRules = append(dnsRules, map[string]any{
-				"query_type": []string{"A", "AAAA"},
-				"action":     "route",
-				"server":     FakeIPDNSTag,
-			})
+			dnsRules = append(dnsRules,
+				map[string]any{
+					"query_type": []string{"HTTPS", "SVCB"},
+					"action":     "predefined",
+					"rcode":      "NOERROR",
+				},
+				map[string]any{
+					"query_type": []string{"A", "AAAA"},
+					"action":     "route",
+					"server":     FakeIPDNSTag,
+				},
+			)
 		}
 		if mainOutbound == "proxy" {
 			dnsFinal = RemoteDNSTag
@@ -977,10 +997,24 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	}
 
 	// 10. Assemble v1.12+ Native Route Rules & Rule Sets (zero legacy outbounds).
+	// Hijack port 53 immediately before sniff so both UDP and TCP DNS hit Fake-IP in 0ms;
+	// on TUN, fast-reject DoT (:853) probes to virtual TUN peer DNS IPs so Android
+	// opportunistic Private DNS falls back immediately to port 53 instead of timing out.
 	routeRules := []map[string]any{
-		{"action": "sniff"},
-		{"protocol": "dns", "action": "hijack-dns"},
+		{"port": 53, "action": "hijack-dns"},
 	}
+	if isTUN {
+		routeRules = append(routeRules, map[string]any{
+			"ip_cidr": []string{TUNIPv4PeerDNS + "/32", TUNIPv6PeerDNS + "/128"},
+			"port":    853,
+			"action":  "reject",
+			"no_drop": true,
+		})
+	}
+	routeRules = append(routeRules,
+		map[string]any{"action": "sniff"},
+		map[string]any{"protocol": "dns", "action": "hijack-dns"},
+	)
 
 	if andTailscale {
 		routeRules = append(routeRules,
@@ -1080,6 +1114,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			"servers":         dnsServers,
 			"rules":           dnsRules,
 			"final":           dnsFinal,
+			"strategy":        "prefer_ipv4",
 			"reverse_mapping": true,
 		},
 		"outbounds": outboundsJSON,
