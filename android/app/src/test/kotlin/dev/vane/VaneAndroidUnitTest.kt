@@ -84,8 +84,12 @@ class VaneAndroidUnitTest {
         assertEquals("已过期", VaneFormatters.formatExpireDaysCn(now - 10, now))
         assertEquals("36 个节点", VaneFormatters.formatNodeCountCn(36))
 
-        // Strip redundant trailing Chinese period
+        // Strip redundant trailing Chinese period & duplicate leading flag emoji
         assertEquals("连接超时，已沿用本地缓存", VaneFormatters.cleanBackendDetail("连接超时，已沿用本地缓存。 "))
+        assertEquals("台湾 01丨1x TW", VaneFormatters.stripLeadingFlagEmoji("🇹🇼 台湾 01丨1x TW"))
+        assertEquals("美国-家宽 01丨5x US", VaneFormatters.stripLeadingFlagEmoji("🇺🇸 美国-家宽 01丨5x US"))
+        assertEquals("GCP-Reality", VaneFormatters.stripLeadingFlagEmoji("GCP-Reality"))
+        assertEquals("🇹🇼", VaneFormatters.stripLeadingFlagEmoji("🇹🇼"))
         assertEquals("anthropic.com", VaneFormatters.extractRootDomain("api.claude.anthropic.com"))
         assertEquals("example.co.uk", VaneFormatters.extractRootDomain("a.b.example.co.uk"))
     }

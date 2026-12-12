@@ -427,7 +427,9 @@ fun ProxyScreen(
                     .forEach { add(it.id to it.name) }
                 add("direct" to "直连")
                 add("block" to "拦截")
-                snapshot.nodes.take(40).forEach { add(it.tag to "${it.name} (${it.sourceBadge})") }
+                snapshot.nodes.take(40).forEach {
+                    add(it.tag to "${VaneFormatters.stripLeadingFlagEmoji(it.name)} (${it.sourceBadge})")
+                }
             }.distinctBy { it.first }
         }
         ModalBottomSheet(
@@ -472,7 +474,8 @@ fun ProxyScreen(
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RegionOrSemanticLead(codeOrId = targetId)
+                        val leadCode = snapshot.nodes.firstOrNull { it.tag.equals(targetId, ignoreCase = true) }?.region ?: targetId
+                        RegionOrSemanticLead(codeOrId = leadCode)
                         Spacer(Modifier.width(10.dp))
                         Text(
                             text = label,
@@ -899,7 +902,7 @@ private fun NodeGridCard(
             verticalArrangement = Arrangement.Center,
         ) {
             Text(
-                text = node.name,
+                text = VaneFormatters.stripLeadingFlagEmoji(node.name),
                 style = VaneTypo.tabular(
                     size = 13.sp,
                     weight = if (selected) FontWeight.SemiBold else FontWeight.Medium,

@@ -164,8 +164,9 @@ func StartServiceWithOptions(
 		ListenAddr:      "127.0.0.1",
 	}
 	if adapter != nil {
+		// Note: sing-box v1.12.25 forces needClashAPI=true whenever box.Options.PlatformLogWriter
+		// is non-nil (failing without -tags with_clash_api). Pass PlatformInterface only.
 		opts.PlatformInterface = adapter
-		opts.PlatformLogWriter = adapter
 	}
 
 	svc, err := app.NewService(context.Background(), opts)

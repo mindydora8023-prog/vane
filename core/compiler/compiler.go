@@ -1110,6 +1110,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	}
 	if isTUN {
 		routeMap["auto_detect_interface"] = true
+		if platform == PlatformAndroid {
+			routeMap["find_process"] = true
+		}
 	}
 
 	rootDoc := map[string]any{

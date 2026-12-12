@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -57,6 +58,7 @@ func newAndroidPlatformAdapter(bridge PlatformBridge) *androidPlatformAdapter {
 		defaultInterface: &control.Interface{
 			Index: 1,
 			Name:  "wlan0",
+			Flags: net.FlagUp | net.FlagRunning | net.FlagMulticast,
 		},
 	}
 }
@@ -236,6 +238,7 @@ func (a *androidPlatformAdapter) updateDefaultInterface(name string, index int32
 		a.defaultInterface = &control.Interface{
 			Index: int(index),
 			Name:  strings.TrimSpace(name),
+			Flags: net.FlagUp | net.FlagRunning | net.FlagMulticast,
 		}
 	}
 	def := a.defaultInterface

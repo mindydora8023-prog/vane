@@ -412,7 +412,8 @@ data class SnapshotDto(
             "proxy" -> return "主出口"
         }
         groups.firstOrNull { it.id.equals(targetId, ignoreCase = true) }?.let { return it.name }
-        nodes.firstOrNull { it.tag.equals(targetId, ignoreCase = true) || it.id.equals(targetId, ignoreCase = true) }?.let { return it.name }
+        nodes.firstOrNull { it.tag.equals(targetId, ignoreCase = true) || it.id.equals(targetId, ignoreCase = true) }
+            ?.let { return VaneFormatters.stripLeadingFlagEmoji(it.name) }
         return targetId
     }
 

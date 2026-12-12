@@ -139,6 +139,29 @@ object VaneFormatters {
         return s
     }
 
+    /**
+     * Strips leading Unicode Regional Indicator flag emojis (e.g. `🇹🇼 台湾 01` -> `台湾 01`)
+     * when rendered beside `RegionOrSemanticLead` so flags are never duplicated on node cards.
+     */
+    fun stripLeadingFlagEmoji(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        var idx = 0
+        while (idx < trimmed.length) {
+            val cp = Character.codePointAt(trimmed, idx)
+            if (cp in 0x1F1E6..0x1F1FF || cp == 0xFE0F) {
+                idx += Character.charCount(cp)
+            } else if (idx > 0 && Character.isWhitespace(cp)) {
+                idx += Character.charCount(cp)
+            } else {
+                break
+            }
+        }
+        if (idx <= 0) return trimmed
+        val stripped = trimmed.substring(idx).trimStart()
+        return stripped.ifEmpty { trimmed }
+    }
+
     /** Extracts a registrable root suffix (e.g. `api.anthropic.com` -> `anthropic.com`). */
     fun extractRootDomain(domain: String): String {
         val clean = domain.trim().trim('.').lowercase(Locale.ROOT)

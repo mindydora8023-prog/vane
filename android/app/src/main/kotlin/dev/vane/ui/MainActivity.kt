@@ -285,6 +285,7 @@ private fun VaneAppShell(
                         .fillMaxHeight(),
                 ) {
                     InnerTopBar(
+                        posture = posture,
                         snapshot = snapshot,
                         vpnTransitioning = uiState.vpnTransitioning,
                         mode = effectiveMode,
@@ -474,6 +475,7 @@ private fun InnerTabRail(
 
 @Composable
 private fun InnerTopBar(
+    posture: FoldPosture,
     snapshot: SnapshotDto,
     vpnTransitioning: Boolean,
     mode: String,
@@ -482,13 +484,15 @@ private fun InnerTopBar(
     onSelectMode: (String) -> Unit,
 ) {
     val colors = VaneTheme.colors
+    val compactBar = posture == FoldPosture.INNER_PORTRAIT
+    val gap = if (compactBar) 8.dp else 10.dp
     // Background first, then statusBarsPadding — zero partial top decorative color strip!
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.surface)
             .statusBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(horizontal = if (compactBar) 12.dp else 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -501,7 +505,7 @@ private fun InnerTopBar(
                     .clip(CircleShape)
                     .background(if (snapshot.tunEnabled) colors.accent else colors.textMuted.copy(alpha = 0.45f)),
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(7.dp))
             Text(
                 text = when {
                     vpnTransitioning -> "切换中…"
@@ -517,7 +521,7 @@ private fun InnerTopBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(gap))
             VaneSwitch(
                 checked = snapshot.tunEnabled,
                 enabled = !vpnTransitioning,
@@ -525,7 +529,7 @@ private fun InnerTopBar(
             )
         }
 
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(gap))
 
         VaneSegmentedControl(
             options = listOf(
@@ -536,11 +540,11 @@ private fun InnerTopBar(
             selected = mode.lowercase(),
             onSelect = onSelectMode,
             compact = true,
-            modifier = Modifier.width(168.dp),
+            modifier = Modifier.width(if (compactBar) 148.dp else 168.dp),
         )
 
-        Spacer(Modifier.width(10.dp))
-        SpeedTickerLeaf(tickFlow = tickFlow)
+        Spacer(Modifier.width(gap))
+        SpeedTickerLeaf(tickFlow = tickFlow, compact = compactBar)
     }
 }
 

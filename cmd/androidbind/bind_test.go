@@ -237,3 +237,43 @@ func TestStandbyBootResetsStaleTakeoverFlag(t *testing.T) {
 		t.Fatal("expected IsTunnelActive() == false in standby mode")
 	}
 }
+
+type stubPlatformBridge struct{}
+
+func (stubPlatformBridge) ProtectSocket(fd int32) error                             { return nil }
+func (stubPlatformBridge) OpenTun(optionsJSON string) (int32, error)                { return -1, nil }
+func (stubPlatformBridge) FindConnectionOwner(int32, string, int32, string, int32) (int32, error) {
+	return 10418, nil
+}
+func (stubPlatformBridge) PackageNameByUID(uid int32) (string, error) { return "com.android.chrome", nil }
+func (stubPlatformBridge) SealSecret(plain []byte) ([]byte, error)    { return append([]byte(nil), plain...), nil }
+func (stubPlatformBridge) OpenSecret(sealed []byte) ([]byte, error)   { return append([]byte(nil), sealed...), nil }
+func (stubPlatformBridge) OnEvent(eventType, payloadJSON string)      {}
+func (stubPlatformBridge) WriteLog(message string)                    {}
+
+func TestStandbyServiceWithNonNilPlatformBridge(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	freePort := int32(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	dataDir := t.TempDir()
+	if err := androidbind.StartStandbyService(dataDir, "", true, freePort, stubPlatformBridge{}); err != nil {
+		t.Fatalf("StartStandbyService with PlatformBridge failed: %v", err)
+	}
+	defer func() { _ = androidbind.StopService() }()
+
+	if !androidbind.IsRunning() {
+		t.Fatal("expected IsRunning() == true with PlatformBridge")
+	}
+	if androidbind.IsTunnelActive() {
+		t.Fatal("expected IsTunnelActive() == false in standby mode")
+	}
+	androidbind.UpdateDefaultInterface("wlan0", 32, false, false)
+	snapStr, err := androidbind.SnapshotJSON(true)
+	if err != nil || !strings.Contains(snapStr, `"platform":"android"`) {
+		t.Fatalf("unexpected snapshot after bridge start: err=%v snap=%s", err, snapStr)
+	}
+}

@@ -95,7 +95,8 @@ class VaneVpnService : VpnService() {
 
     private val platformBridge = object : PlatformBridge {
         override fun protectSocket(fd: Int) {
-            if (!this@VaneVpnService.protect(fd)) {
+            val protectedOk = this@VaneVpnService.protect(fd)
+            if (!protectedOk && tunnelUpFlag.get()) {
                 throw IllegalStateException("VpnService.protect($fd) rejected by OS")
             }
         }
@@ -156,6 +157,7 @@ class VaneVpnService : VpnService() {
 
             val pfd = builder.establish()
                 ?: throw IllegalStateException("VPN 隧道创建失败（请确认已授予系统 VPN 权限）")
+            tunnelUpFlag.set(true)
             return pfd.detachFd()
         }
 
@@ -232,9 +234,12 @@ class VaneVpnService : VpnService() {
         override fun isVpnRunning(): Boolean = Vane.isTunnelActive()
 
         override fun getSnapshotJson(): String {
-            ensureCoreStandbyReadyOnLifecycle()
-            return runCatching { injectAndroidPrefsIntoSnapshot(Vane.snapshotJSON(false)) }
-                .getOrElse { "{}" }
+            return runCatching {
+                ensureCoreStandbyReadyOnLifecycle()
+                injectAndroidPrefsIntoSnapshot(Vane.snapshotJSON(false))
+            }.onFailure { e ->
+                Log.e(TAG, "getSnapshotJson failed", e)
+            }.getOrElse { "{}" }
         }
 
         override fun getTickJson(): String {
@@ -359,6 +364,11 @@ class VaneVpnService : VpnService() {
         if (Vane.isRunning()) return
         val assetsRoot = AssetSync.syncIfNeeded(applicationContext)
         val dataDir = File(filesDir, "core").apply { mkdirs() }
+        val coreYaml = File(dataDir, "vane.yaml")
+        val rootSeedYaml = File(filesDir, "vane.yaml")
+        if (!coreYaml.exists() && rootSeedYaml.isFile && rootSeedYaml.length() > 0L) {
+            runCatching { rootSeedYaml.copyTo(coreYaml, overwrite = false) }
+        }
         Vane.startStandbyService(
             dataDir.absolutePath,
             assetsRoot.absolutePath,
@@ -366,6 +376,7 @@ class VaneVpnService : VpnService() {
             0,
             platformBridge,
         )
+        seedCurrentPhysicalNetwork()
     }
 
     private fun ensureCoreStandbyReadyOnLifecycle() {
