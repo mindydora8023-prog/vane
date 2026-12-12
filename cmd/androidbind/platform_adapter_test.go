@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	stdos "os"
 	"path/filepath"
+	"strings"
 	"slices"
 	"testing"
 	"time"
@@ -190,5 +192,30 @@ func TestRebuildAndFlushCacheDBSeedNetworkManagerInterfaces(t *testing.T) {
 	adp.mu.Unlock()
 	if activeMonitors != 1 {
 		t.Fatalf("activeMonitors = %d, want 1 (no leaked monitors across rebuilds)", activeMonitors)
+	}
+}
+
+func TestMigrateLegacyV1IfNeededSeedsVaneYAMLFromParentFilesDir(t *testing.T) {
+	filesDir := t.TempDir()
+	coreDir := filepath.Join(filesDir, "core")
+	legacyShared := `{
+  "schemaVersion": 1,
+  "providers": [
+    {"id": "main", "name": "主力", "kind": "subscription", "url": "https://sub.example.com/clash", "enabled": true, "updateHours": 24}
+  ],
+  "routeGroups": []
+}`
+	if err := stdos.WriteFile(filepath.Join(filesDir, "shared.json"), []byte(legacyShared), 0o600); err != nil {
+		t.Fatalf("write legacy shared.json: %v", err)
+	}
+
+	migrateLegacyV1IfNeeded(coreDir)
+
+	yamlBytes, err := stdos.ReadFile(filepath.Join(coreDir, config.YAMLFileName))
+	if err != nil {
+		t.Fatalf("expected migrated vane.yaml in %s: %v", coreDir, err)
+	}
+	if !strings.Contains(string(yamlBytes), "https://sub.example.com/clash") {
+		t.Fatalf("migrated vane.yaml missing provider URL:\n%s", string(yamlBytes))
 	}
 }

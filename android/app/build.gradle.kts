@@ -93,25 +93,21 @@ android {
             }
         }
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
-            resValue("string", "app_name", "Vane")
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (hasFixedSigning) {
                 signingConfig = signingConfigs.getByName("vane")
             }
         }
-        // R8-optimized isolated package (dev.vane.android.dev): no debuggable Compose hooks,
-        // full inlining. Signed exactly like `debug` so `adb install -r` upgrades in place
-        // and keeps existing subscriptions/config data.
+        // R8-optimized isolated dev package (dev.vane.android.dev): no debuggable Compose hooks,
+        // full inlining. Signed like `debug` when no fixed keystore env is passed.
         create("devRelease") {
             initWith(getByName("release"))
             applicationIdSuffix = ".dev"
             resValue("string", "app_name", "Vane Dev")
             buildConfigField("boolean", "VANE_DEV_PROFILE", "true")
-            isDebuggable = false
-            isMinifyEnabled = true
-            isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = if (hasFixedSigning) signingConfigs.getByName("vane") else signingConfigs.getByName("debug")
             matchingFallbacks += listOf("release", "debug")
         }

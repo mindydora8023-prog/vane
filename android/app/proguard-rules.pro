@@ -1,4 +1,4 @@
-# Vane 2.0 R8 rules (devRelease).
+# Vane 2.0 R8 rules (release & devRelease).
 #
 # gomobile bind: libgojni.so resolves Java classes, methods and fields by name over JNI
 # (FindClass / GetMethodID) in both directions, so the generated bindings and the Seq

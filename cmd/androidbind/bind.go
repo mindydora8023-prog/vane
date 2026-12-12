@@ -153,9 +153,12 @@ func StartServiceWithOptions(
 		secretBox = sync.NewMemorySecretBox()
 	}
 
+	cleanDataDir := strings.TrimSpace(dataDir)
+	migrateLegacyV1IfNeeded(cleanDataDir)
+
 	opts := app.Options{
 		Profile:         profile,
-		DataDir:         strings.TrimSpace(dataDir),
+		DataDir:         cleanDataDir,
 		AssetsDir:       strings.TrimSpace(assetsDir),
 		Platform:        compiler.PlatformAndroid,
 		NoSystemProxy:   true,
@@ -183,6 +186,41 @@ func StartServiceWithOptions(
 		go forwardEventsToBridge(ch, bridge)
 	}
 	return nil
+}
+
+// migrateLegacyV1IfNeeded performs a one-shot migration from a legacy v0.x
+// shared.json (in <dataDir>/shared.json or <filesDir>/shared.json) into
+// <dataDir>/vane.yaml when upgrading in place and vane.yaml does not exist yet.
+func migrateLegacyV1IfNeeded(cleanDataDir string) {
+	if cleanDataDir == "" {
+		return
+	}
+	yamlPath := filepath.Join(cleanDataDir, config.YAMLFileName)
+	if info, err := stdos.Stat(yamlPath); err == nil && !info.IsDir() && info.Size() > 0 {
+		return
+	}
+	candidates := []string{
+		filepath.Join(cleanDataDir, "shared.json"),
+		filepath.Join(filepath.Dir(cleanDataDir), "shared.json"),
+	}
+	for _, legacyPath := range candidates {
+		info, err := stdos.Stat(legacyPath)
+		if err != nil || info.IsDir() || info.Size() == 0 {
+			continue
+		}
+		migratedBytes, _, merr := config.MigrateV1File(legacyPath)
+		if merr != nil || len(migratedBytes) == 0 {
+			continue
+		}
+		if err := stdos.MkdirAll(cleanDataDir, 0o700); err != nil {
+			return
+		}
+		tmpPath := yamlPath + ".v1mig.tmp"
+		if err := stdos.WriteFile(tmpPath, migratedBytes, 0o600); err == nil {
+			_ = stdos.Rename(tmpPath, yamlPath)
+		}
+		return
+	}
 }
 
 // StopService stops the running core service and releases all resources.

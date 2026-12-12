@@ -129,7 +129,7 @@ fun VaneSectionHeader(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (hasAction && actionText != null && onAction != null) {
+        if (!actionText.isNullOrBlank() && onAction != null) {
             Text(
                 text = actionText,
                 style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.accent),
