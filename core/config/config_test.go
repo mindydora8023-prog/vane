@@ -339,7 +339,39 @@ routes:
 		t.Fatalf("unexpected routes after AST mutations: %+v", parsed.Routes)
 	}
 
-	step7, err := config.RemoveRoute(step6e, 2)
+	// UpdateRouteRules: add custom supplement + exclude exemption in-place on routes[0], preserving comments.
+	step6f, err := config.UpdateRouteRules(
+		step6e,
+		0,
+		config.MatchList{"ruleset:ads", "SUFFIX:ad-extra.example.com"},
+		config.MatchList{"DOMAIN:addata.jd.com"},
+	)
+	if err != nil {
+		t.Fatalf("UpdateRouteRules add supplement+exclude: %v", err)
+	}
+	parsedWithExcl, err := config.ParseAndValidate(step6f)
+	if err != nil {
+		t.Fatalf("ParseAndValidate after UpdateRouteRules: %v", err)
+	}
+	if !slices.Equal([]string(parsedWithExcl.Routes[0].Match), []string{"ruleset:ads", "suffix:ad-extra.example.com"}) ||
+		!slices.Equal([]string(parsedWithExcl.Routes[0].Exclude), []string{"domain:addata.jd.com"}) {
+		t.Fatalf("unexpected routes[0] after UpdateRouteRules: %+v", parsedWithExcl.Routes[0])
+	}
+	// Clearing exclude removes the exclude: key completely while preserving comments.
+	step6g, err := config.UpdateRouteRules(
+		step6f,
+		0,
+		config.MatchList{"ruleset:ads"},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("UpdateRouteRules clear exclude: %v", err)
+	}
+	if strings.Contains(string(step6g), "exclude:") || !strings.Contains(string(step6g), "# 广告拦截规则注释") {
+		t.Fatalf("expected exclude: key removed and comments preserved:\n%s", string(step6g))
+	}
+
+	step7, err := config.RemoveRoute(step6g, 2)
 	if err != nil {
 		t.Fatalf("RemoveRoute: %v", err)
 	}

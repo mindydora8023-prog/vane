@@ -14,6 +14,7 @@ import dev.vane.data.ConnectionsViewDto
 import dev.vane.data.CoreEventDto
 import dev.vane.data.MainTab
 import dev.vane.data.OptimisticOverrides
+import dev.vane.data.RouteInspectDto
 import dev.vane.data.RpcEnvelope
 import dev.vane.data.SnapshotDto
 import dev.vane.data.SyncConflictDto
@@ -450,6 +451,53 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 refreshSnapshotAsync()
                 showBanner("已写入分流规则并保留注释")
+                onDone?.invoke()
+            }
+        }
+    }
+
+    suspend fun inspectRoute(index: Int, query: String, limit: Int = 80): RouteInspectDto? {
+        val env = invokeRpc(
+            "inspectRoute",
+            buildJsonObj {
+                put("index", index)
+                put("query", query.trim())
+                put("limit", limit)
+            },
+        )
+        if (!env.ok) return null
+        return runCatching { RouteInspectDto.parse(env.resultJson) }.getOrNull()
+    }
+
+    fun updateRouteRules(
+        index: Int,
+        matchTokens: List<String>,
+        excludeTokens: List<String>,
+        toastMessage: String? = null,
+        onDone: (() -> Unit)? = null,
+    ) {
+        val cleanMatch = matchTokens.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val cleanExclude = excludeTokens.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanMatch.isEmpty()) {
+            showBanner("至少需要保留 1 项匹配条件", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "updateRouteRules",
+                buildJsonObj {
+                    put("index", index)
+                    putStrings("match", cleanMatch)
+                    putStrings("exclude", cleanExclude)
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+                if (!toastMessage.isNullOrBlank()) {
+                    showBanner(toastMessage)
+                }
                 onDone?.invoke()
             }
         }

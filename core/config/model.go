@@ -135,6 +135,7 @@ type OutboundGroupConfig struct {
 // RouteRuleConfig defines an ordered routing exception rule in vane.yaml.
 type RouteRuleConfig struct {
 	Match    MatchList `yaml:"match" json:"match"`
+	Exclude  MatchList `yaml:"exclude,omitempty" json:"exclude,omitempty"`
 	To       string    `yaml:"to" json:"to"`
 	Disabled bool      `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 }
@@ -466,6 +467,13 @@ func ParseAndValidate(raw []byte) (*Config, error) {
 			return nil, fmt.Errorf("config: routes[%d]: %w", i, err)
 		}
 		r.Match = normMatch
+		if len(r.Exclude) > 0 {
+			normExclude, eerr := NormalizeMatchList(r.Exclude)
+			if eerr != nil {
+				return nil, fmt.Errorf("config: routes[%d].exclude: %w", i, eerr)
+			}
+			r.Exclude = normExclude
+		}
 		if r.To == "" {
 			return nil, fmt.Errorf("config: routes[%d].to cannot be empty", i)
 		}
@@ -535,6 +543,9 @@ func (c Config) Redacted() Config {
 	}
 	for i, r := range c.Routes {
 		r.Match = append(MatchList(nil), r.Match...)
+		if len(r.Exclude) > 0 {
+			r.Exclude = append(MatchList(nil), r.Exclude...)
+		}
 		out.Routes[i] = r
 	}
 	return out

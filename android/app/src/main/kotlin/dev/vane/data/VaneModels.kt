@@ -198,6 +198,7 @@ data class GroupViewDto(
 data class RouteViewDto(
     val index: Int,
     val match: List<String>,
+    val exclude: List<String> = emptyList(),
     val configuredTarget: String,
     val effectiveTarget: String,
     val action: String,
@@ -210,6 +211,7 @@ data class RouteViewDto(
         fun fromJson(o: JsonObj): RouteViewDto = RouteViewDto(
             index = o.int("index"),
             match = o.stringList("match"),
+            exclude = o.stringList("exclude"),
             configuredTarget = o.str("configuredTarget"),
             effectiveTarget = o.str("effectiveTarget"),
             action = o.str("action"),
@@ -218,6 +220,84 @@ data class RouteViewDto(
             skipped = o.bool("skipped"),
             skipReason = o.str("skipReason"),
         )
+    }
+}
+
+data class RulesetSourceDto(
+    val name: String,
+    val count: Int,
+) {
+    companion object {
+        fun fromJson(o: JsonObj): RulesetSourceDto = RulesetSourceDto(
+            name = o.str("name"),
+            count = o.int("count"),
+        )
+    }
+}
+
+data class BuiltinRuleItemDto(
+    val token: String,
+    val source: String = "",
+    val excluded: Boolean = false,
+) {
+    companion object {
+        fun fromJson(o: JsonObj): BuiltinRuleItemDto = BuiltinRuleItemDto(
+            token = o.str("token"),
+            source = o.str("source"),
+            excluded = o.bool("excluded"),
+        )
+    }
+}
+
+data class RouteProbeDto(
+    val status: String, // "matched" | "excluded" | "unmatched"
+    val matchedToken: String = "",
+    val suggestedToken: String = "",
+) {
+    companion object {
+        fun fromJson(o: JsonObj?): RouteProbeDto? {
+            if (o == null) return null
+            val st = o.str("status")
+            if (st.isBlank()) return null
+            return RouteProbeDto(
+                status = st,
+                matchedToken = o.str("matchedToken"),
+                suggestedToken = o.str("suggestedToken"),
+            )
+        }
+    }
+}
+
+data class RouteInspectDto(
+    val index: Int = 0,
+    val match: List<String> = emptyList(),
+    val baseRulesets: List<String> = emptyList(),
+    val addedRules: List<String> = emptyList(),
+    val excludedRules: List<String> = emptyList(),
+    val builtinTotal: Int = 0,
+    val filteredTotal: Int = 0,
+    val sources: List<RulesetSourceDto> = emptyList(),
+    val query: String = "",
+    val probe: RouteProbeDto? = null,
+    val builtinItems: List<BuiltinRuleItemDto> = emptyList(),
+) {
+    companion object {
+        fun parse(raw: String): RouteInspectDto {
+            val o = VaneJson.parseObj(raw)
+            return RouteInspectDto(
+                index = o.int("index"),
+                match = o.stringList("match"),
+                baseRulesets = o.stringList("baseRulesets"),
+                addedRules = o.stringList("addedRules"),
+                excludedRules = o.stringList("excludedRules"),
+                builtinTotal = o.int("builtinTotal"),
+                filteredTotal = o.int("filteredTotal"),
+                sources = o.arr("sources")?.objects()?.map { RulesetSourceDto.fromJson(it) } ?: emptyList(),
+                query = o.str("query"),
+                probe = RouteProbeDto.fromJson(o.obj("probe")),
+                builtinItems = o.arr("builtinItems")?.objects()?.map { BuiltinRuleItemDto.fromJson(it) } ?: emptyList(),
+            )
+        }
     }
 }
 

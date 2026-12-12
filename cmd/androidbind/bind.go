@@ -418,6 +418,35 @@ func InvokeJSON(method, payloadJSON string) (string, error) {
 		}
 		return `{"ok":true}`, nil
 
+	case "updateRouteRules":
+		var req struct {
+			Index   int      `json:"index"`
+			Match   []string `json:"match"`
+			Exclude []string `json:"exclude"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.UpdateRouteRules(ctx, req.Index, config.MatchList(req.Match), config.MatchList(req.Exclude)); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
+	case "inspectRoute":
+		var req struct {
+			Index int    `json:"index"`
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		view, err := svc.InspectRoute(req.Index, req.Query, req.Limit)
+		if err != nil {
+			return "", err
+		}
+		return marshalString(view)
+
 	case "removeRoute":
 		var req struct {
 			Index int `json:"index"`

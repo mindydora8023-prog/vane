@@ -751,6 +751,44 @@ func (s *Service) UpsertRoute(ctx context.Context, match config.MatchList, to st
 	return nil
 }
 
+// UpdateRouteRules updates routes[index].match and routes[index].exclude in
+// vane.yaml (preserving comments, removing exclude: when empty) and rebuilds sing-box.
+func (s *Service) UpdateRouteRules(ctx context.Context, index int, match, exclude config.MatchList) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.UpdateRouteRules(raw, index, match, exclude)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// InspectRoute returns the white-box unpacked rules, sources, user overrides,
+// and live search/probe verdict for routes[index].
+func (s *Service) InspectRoute(index int, query string, limit int) (compiler.RouteInspectView, error) {
+	s.planMu.RLock()
+	plan := s.lastPlan
+	s.planMu.RUnlock()
+
+	if plan == nil {
+		cfg, err := s.yamlFile.Load()
+		if err != nil {
+			return compiler.RouteInspectView{}, err
+		}
+		plan, err = compiler.Compile(context.Background(), s.buildCompileInput(cfg, s.localStore.Get(), s.hostNetFunc()))
+		if err != nil {
+			return compiler.RouteInspectView{}, err
+		}
+	}
+	return compiler.InspectRoute(plan, index, query, limit)
+}
+
 // RemoveRoute deletes routes[index] from vane.yaml (preserving comments) and
 // rebuilds sing-box.
 func (s *Service) RemoveRoute(ctx context.Context, index int) error {

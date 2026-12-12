@@ -36,6 +36,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +55,8 @@ import dev.vane.data.FoldPosture
 import dev.vane.data.GroupViewDto
 import dev.vane.data.NodeStatusDto
 import dev.vane.data.OptimisticOverrides
+import dev.vane.data.RouteInspectDto
+import dev.vane.data.RouteProbeDto
 import dev.vane.data.RouteViewDto
 import dev.vane.data.SnapshotDto
 import dev.vane.data.TickDto
@@ -79,6 +82,7 @@ import dev.vane.ui.theme.RegionOrSemanticLead
 import dev.vane.ui.theme.VaneIcons
 import dev.vane.ui.theme.VaneTheme
 import dev.vane.ui.theme.VaneTypo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 
 private sealed interface OutboundSheetContext {
@@ -110,11 +114,20 @@ fun ProxyScreen(
     onProbeExit: (String) -> Unit,
     onSetRouteTarget: (index: Int, to: String) -> Unit,
     onUpsertRoute: (matchTokens: List<String>, to: String) -> Unit,
+    onInspectRoute: suspend (index: Int, query: String, limit: Int) -> RouteInspectDto?,
+    onUpdateRouteRules: (
+        index: Int,
+        matchTokens: List<String>,
+        excludeTokens: List<String>,
+        toastMessage: String?,
+        onDone: (() -> Unit)?,
+    ) -> Unit,
     onRemoveRoute: (index: Int) -> Unit,
     onUpsertOutboundGroup: (id: String, name: String, mode: String, nodes: List<String>, onDone: (() -> Unit)?) -> Unit,
     onRemoveOutboundGroup: (id: String, onDone: (() -> Unit)?) -> Unit,
 ) {
     var sheetContext by remember { mutableStateOf<OutboundSheetContext?>(null) }
+    var inspectingRouteIndex by remember { mutableStateOf<Int?>(null) }
     var showAddRouteSheet by remember { mutableStateOf(false) }
     var showCreateGroupSheet by remember { mutableStateOf(false) }
     var editingGroup by remember { mutableStateOf<GroupViewDto?>(null) }
@@ -203,7 +216,12 @@ fun ProxyScreen(
                     item(key = "routes_section", contentType = "routes") {
                         RouteAssignmentsSection(
                             snapshot = snapshot,
-                            onPickRoute = { route ->
+                            onInspectRoute = { route ->
+                                sheetContext = null
+                                inspectingRouteIndex = route.index
+                            },
+                            onPickRouteTarget = { route ->
+                                inspectingRouteIndex = null
                                 sheetContext = OutboundSheetContext.RouteRule(route)
                             },
                             onOpenAddRoute = { showAddRouteSheet = true },
@@ -257,7 +275,12 @@ fun ProxyScreen(
                 item(key = "routes_section", contentType = "routes") {
                     RouteAssignmentsSection(
                         snapshot = snapshot,
-                        onPickRoute = { route ->
+                        onInspectRoute = { route ->
+                            sheetContext = null
+                            inspectingRouteIndex = route.index
+                        },
+                        onPickRouteTarget = { route ->
+                            inspectingRouteIndex = null
                             sheetContext = OutboundSheetContext.RouteRule(route)
                         },
                         onOpenAddRoute = { showAddRouteSheet = true },
@@ -269,6 +292,8 @@ fun ProxyScreen(
 
     val activeCtx = sheetContext
     val currentEditingGroup = editingGroup
+    val activeInspectRoute = inspectingRouteIndex?.let { idx -> snapshot.routes.getOrNull(idx) }
+
     if (showCreateGroupSheet || currentEditingGroup != null) {
         OutboundGroupEditorSheet(
             initialGroup = currentEditingGroup,
@@ -290,6 +315,23 @@ fun ProxyScreen(
                 }
             },
         )
+    } else if (activeInspectRoute != null) {
+        RuleInspectorSheet(
+            route = activeInspectRoute,
+            snapshot = snapshot,
+            onDismiss = { inspectingRouteIndex = null },
+            onSwitchToTargetPicker = {
+                val targetRoute = activeInspectRoute
+                inspectingRouteIndex = null
+                sheetContext = OutboundSheetContext.RouteRule(targetRoute)
+            },
+            onInspectRoute = onInspectRoute,
+            onUpdateRouteRules = onUpdateRouteRules,
+            onDeleteRoute = { routeIndex ->
+                onRemoveRoute(routeIndex)
+                inspectingRouteIndex = null
+            },
+        )
     } else if (activeCtx != null) {
         OutboundSelectionSheet(
             context = activeCtx,
@@ -297,6 +339,10 @@ fun ProxyScreen(
             optimistic = optimistic,
             uiState = uiState,
             onDismiss = { sheetContext = null },
+            onOpenRuleInspector = { route ->
+                sheetContext = null
+                inspectingRouteIndex = route.index
+            },
             onSelectGroupTarget = { groupId, targetId ->
                 onSelectOutbound(groupId, targetId)
                 sheetContext = null
@@ -545,7 +591,8 @@ private fun OutboundSummaryRow(
 @Composable
 private fun RouteAssignmentsSection(
     snapshot: SnapshotDto,
-    onPickRoute: (RouteViewDto) -> Unit,
+    onInspectRoute: (RouteViewDto) -> Unit,
+    onPickRouteTarget: (RouteViewDto) -> Unit,
     onOpenAddRoute: () -> Unit,
 ) {
     val colors = VaneTheme.colors
@@ -571,8 +618,8 @@ private fun RouteAssignmentsSection(
                 }
             } else {
                 snapshot.routes.forEachIndexed { index, route ->
-                    val humanized = remember(route.match) {
-                        UiHumanizers.humanizeRouteMatch(route.match)
+                    val humanized = remember(route.match, route.exclude) {
+                        UiHumanizers.humanizeRouteMatch(route.match, route.exclude)
                     }
                     val displayTargetId = remember(
                         route.action,
@@ -598,13 +645,16 @@ private fun RouteAssignmentsSection(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 50.dp)
-                            .clickable(role = Role.Button) { onPickRoute(route) }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                            .heightIn(min = 50.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        // Left touch zone: tap rule title / ruleset label to inspect & add/exempt rules
                         Row(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp)
+                                .clickable(role = Role.Button) { onInspectRoute(route) }
+                                .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -636,26 +686,33 @@ private fun RouteAssignmentsSection(
                             }
                         }
 
-                        Spacer(Modifier.width(12.dp))
-
-                        Text(
-                            text = targetLabel,
-                            style = VaneTypo.tabular(
-                                size = 14.sp,
-                                weight = FontWeight.Normal,
-                                color = targetColor,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 168.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Icon(
-                            imageVector = VaneIcons.ChevronRight,
-                            contentDescription = null,
-                            tint = colors.chevron,
-                            modifier = Modifier.size(15.dp),
-                        )
+                        // Right touch zone: tap outbound target + chevron to switch flow/group/node
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 50.dp)
+                                .clickable(role = Role.Button) { onPickRouteTarget(route) }
+                                .padding(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = targetLabel,
+                                style = VaneTypo.tabular(
+                                    size = 14.sp,
+                                    weight = FontWeight.Normal,
+                                    color = targetColor,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 168.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                imageVector = VaneIcons.ChevronRight,
+                                contentDescription = null,
+                                tint = colors.chevron,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
                     }
 
                     if (index < snapshot.routes.lastIndex) {
@@ -681,6 +738,7 @@ private fun OutboundSelectionSheet(
     optimistic: OptimisticOverrides,
     uiState: UiTransientState,
     onDismiss: () -> Unit,
+    onOpenRuleInspector: ((RouteViewDto) -> Unit)? = null,
     onSelectGroupTarget: (groupId: String, targetId: String) -> Unit,
     onSelectRouteTarget: (routeIndex: Int, targetId: String) -> Unit,
     onDeleteRoute: (routeIndex: Int) -> Unit,
@@ -717,7 +775,7 @@ private fun OutboundSelectionSheet(
 
     val routeHumanized = remember(context) {
         (context as? OutboundSheetContext.RouteRule)?.let {
-            UiHumanizers.humanizeRouteMatch(it.route.match)
+            UiHumanizers.humanizeRouteMatch(it.route.match, it.route.exclude)
         }
     }
 
@@ -887,22 +945,34 @@ private fun OutboundSelectionSheet(
                     }
                 }
 
-                if (routeHumanized != null) {
-                    val subText = if (
-                        routeHumanized.detailSubtitle.isNotEmpty() &&
-                        routeHumanized.detailSubtitle != routeHumanized.title
+                if (routeHumanized != null && context is OutboundSheetContext.RouteRule) {
+                    Row(
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(
+                                enabled = onOpenRuleInspector != null,
+                                role = Role.Button,
+                            ) { onOpenRuleInspector?.invoke(context.route) }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        "${routeHumanized.title} · ${routeHumanized.detailSubtitle}"
-                    } else {
-                        routeHumanized.title
-                    }
-                    if (subText.isNotEmpty()) {
                         Text(
-                            text = subText,
-                            style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                            text = routeHumanized.title,
+                            style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 2.dp),
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "规则明细与增减 ›",
+                            style = VaneTypo.tabular(
+                                size = 12.sp,
+                                weight = FontWeight.Medium,
+                                color = colors.accent,
+                            ),
+                            maxLines = 1,
                         )
                     }
                 }
@@ -1856,5 +1926,835 @@ private fun AddRouteBottomSheet(
                 )
             }
         }
+    }
+}
+
+/**
+ * White-Box Rule Inspector & In-Place Override Sheet (`规则明细`):
+ * - Unpacks binary `.srs` rule-sets + built-in supplements into browsable, searchable rules.
+ * - Real-time search & probe verdict card: type any domain / IP / package name to test whether
+ *   it matches this rule, see the exact matching sub-rule, and 1-tap `+ 补充` or `豁免` / `恢复`.
+ * - In-place custom overrides (`+ 补充进本组` / `- 从本组豁免`) persist into the same route entry in
+ *   `vane.yaml` without splitting new rows onto the home screen.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RuleInspectorSheet(
+    route: RouteViewDto,
+    snapshot: SnapshotDto,
+    onDismiss: () -> Unit,
+    onSwitchToTargetPicker: () -> Unit,
+    onInspectRoute: suspend (index: Int, query: String, limit: Int) -> RouteInspectDto?,
+    onUpdateRouteRules: (
+        index: Int,
+        matchTokens: List<String>,
+        excludeTokens: List<String>,
+        toastMessage: String?,
+        onDone: (() -> Unit)?,
+    ) -> Unit,
+    onDeleteRoute: (routeIndex: Int) -> Unit,
+) {
+    val colors = VaneTheme.colors
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
+    val maxSheetHeight = (screenHeightDp * 0.86f).coerceAtLeast(380.dp)
+
+    var searchQuery by remember(route.index) { mutableStateOf("") }
+    var inspectState by remember(route.index) { mutableStateOf<RouteInspectDto?>(null) }
+    var loading by remember(route.index) { mutableStateOf(true) }
+    var showManualAdd by remember(route.index) { mutableStateOf(false) }
+    var manualMode by remember(route.index) { mutableStateOf("add") }
+    var manualKind by remember(route.index) { mutableStateOf("suffix") }
+    var manualInput by remember(route.index) { mutableStateOf("") }
+
+    LaunchedEffect(route.index, route.match, route.exclude, searchQuery) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isNotEmpty() && inspectState != null) {
+            delay(110L)
+        }
+        loading = inspectState == null
+        val loaded = onInspectRoute(route.index, trimmed, 80)
+        if (loaded != null) {
+            inspectState = loaded
+        }
+        loading = false
+    }
+
+    val humanized = remember(route.match, route.exclude) {
+        UiHumanizers.humanizeRouteMatch(route.match, route.exclude)
+    }
+    val displayTargetId = remember(
+        route.action,
+        route.effectiveTarget,
+        route.configuredTarget,
+        route.degraded,
+    ) {
+        when {
+            route.action.equals("reject", ignoreCase = true) -> "block"
+            route.degraded -> route.effectiveTarget.ifBlank { route.configuredTarget }
+            else -> route.configuredTarget.ifBlank { route.effectiveTarget }
+        }
+    }
+    val targetLabel = remember(snapshot, displayTargetId) {
+        UiHumanizers.displayOutboundName(snapshot, displayTargetId)
+    }
+    val targetColor = when (displayTargetId.lowercase()) {
+        "block", "reject" -> colors.danger
+        "direct" -> colors.textSecondary
+        else -> colors.accent
+    }
+
+    val inspect = inspectState
+    val addedRules = remember(route.match) {
+        route.match.filter { raw ->
+            val k = raw.substringBefore(':', "").trim().lowercase()
+            k != "ruleset" && k != "geosite" && k != "geoip"
+        }
+    }
+    val excludedRules = route.exclude
+
+    fun addSupplementToken(rawTok: String) {
+        val tok = rawTok.trim()
+        if (tok.isEmpty()) return
+        val nextMatch = if (route.match.any { it.equals(tok, ignoreCase = true) }) {
+            route.match
+        } else {
+            route.match + tok
+        }
+        val nextExclude = route.exclude.filterNot { it.equals(tok, ignoreCase = true) }
+        val friendly = UiHumanizers.humanizeSingleToken(tok).first
+        onUpdateRouteRules(route.index, nextMatch, nextExclude, "已补充 $friendly", null)
+    }
+
+    fun removeSupplementToken(rawTok: String) {
+        if (route.match.size <= 1) return
+        val nextMatch = route.match.filterNot { it.equals(rawTok, ignoreCase = true) }
+        if (nextMatch.isEmpty()) return
+        val friendly = UiHumanizers.humanizeSingleToken(rawTok).first
+        onUpdateRouteRules(route.index, nextMatch, route.exclude, "已移除补充项 $friendly", null)
+    }
+
+    fun exemptRuleToken(rawTok: String) {
+        val tok = rawTok.trim()
+        if (tok.isEmpty()) return
+        // If this token was manually added by the user and other match tokens remain, remove it cleanly.
+        if (addedRules.any { it.equals(tok, ignoreCase = true) } && route.match.size > 1) {
+            removeSupplementToken(tok)
+            return
+        }
+        if (route.exclude.any { it.equals(tok, ignoreCase = true) }) return
+        val nextExclude = route.exclude + tok
+        val friendly = UiHumanizers.humanizeSingleToken(tok).first
+        onUpdateRouteRules(route.index, route.match, nextExclude, "已豁免 $friendly", null)
+    }
+
+    fun restoreExemptToken(rawTok: String) {
+        val tok = rawTok.trim()
+        val nextExclude = route.exclude.filterNot { ex ->
+            ex.equals(tok, ignoreCase = true) ||
+                (tok.contains(" (") && ex.equals(tok.substringBefore(" (").trim(), ignoreCase = true))
+        }
+        if (nextExclude.size == route.exclude.size) return
+        val friendly = UiHumanizers.humanizeSingleToken(tok.substringBefore(" (").trim()).first
+        onUpdateRouteRules(route.index, route.match, nextExclude, "已恢复 $friendly", null)
+    }
+
+    val headerSubtitle = remember(inspect?.builtinTotal, addedRules.size, excludedRules.size, loading) {
+        buildList {
+            val total = inspect?.builtinTotal ?: 0
+            if (total > 0) {
+                add("内置 $total 条规则")
+            } else if (!loading) {
+                add("自定义匹配规则")
+            }
+            if (addedRules.isNotEmpty()) add("补充 ${addedRules.size} 项")
+            if (excludedRules.isNotEmpty()) add("豁免 ${excludedRules.size} 项")
+        }.joinToString(" · ")
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
+    ) {
+        val minInspectorHeight = (screenHeightDp * 0.58f).coerceAtLeast(320.dp).coerceAtMost(maxSheetHeight)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = minInspectorHeight, max = maxSheetHeight)
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = humanized.title,
+                            style = VaneTypo.tabular(
+                                size = 18.sp,
+                                weight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (headerSubtitle.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = headerSubtitle,
+                                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.width(10.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.groove)
+                            .clickable(role = Role.Button, onClick = onSwitchToTargetPicker)
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = targetLabel,
+                            style = VaneTypo.tabular(
+                                size = 13.sp,
+                                weight = FontWeight.Medium,
+                                color = targetColor,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 132.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            imageVector = VaneIcons.ChevronRight,
+                            contentDescription = "切换分流目标",
+                            tint = colors.chevron,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                VaneSearchBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    placeholder = "搜索规则，或输入域名 / IP 测试与增减",
+                    height = 38.dp,
+                    asciiUriKeyboard = true,
+                )
+
+                Spacer(Modifier.height(10.dp))
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 24.dp),
+            ) {
+                val probe = inspect?.probe
+                if (searchQuery.isNotBlank() && probe != null) {
+                    item(key = "probe_verdict", contentType = "probe") {
+                        ProbeVerdictCard(
+                            probe = probe,
+                            canRemoveLastMatch = route.match.size > 1,
+                            addedRules = addedRules,
+                            onAddSupplement = { tok -> addSupplementToken(tok) },
+                            onExempt = { tok -> exemptRuleToken(tok) },
+                            onRestore = { tok -> restoreExemptToken(tok) },
+                        )
+                        Spacer(Modifier.height(14.dp))
+                    }
+                }
+
+                if (searchQuery.isBlank() || addedRules.isNotEmpty() || excludedRules.isNotEmpty() || showManualAdd) {
+                    item(key = "custom_overrides_header", contentType = "header") {
+                        val customTotal = addedRules.size + excludedRules.size
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 10.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = if (customTotal > 0) "自定义增减 ($customTotal)" else "自定义增减",
+                                style = VaneTypo.tabular(
+                                    size = 12.sp,
+                                    weight = FontWeight.Medium,
+                                    color = colors.textSecondary,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = if (showManualAdd) "收起" else "+ 手动增减",
+                                style = VaneTypo.tabular(
+                                    size = 13.sp,
+                                    weight = FontWeight.Medium,
+                                    color = colors.accent,
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(role = Role.Button) { showManualAdd = !showManualAdd }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
+                    if (showManualAdd) {
+                        item(key = "manual_override_editor", contentType = "manual_editor") {
+                            ManualOverrideEditorCard(
+                                mode = manualMode,
+                                onModeChange = { manualMode = it },
+                                kind = manualKind,
+                                onKindChange = { manualKind = it },
+                                input = manualInput,
+                                onInputChange = { manualInput = it },
+                                onConfirm = {
+                                    val rawVal = manualInput.trim()
+                                    if (rawVal.isNotEmpty()) {
+                                        val tokens = rawVal
+                                            .split(',', '，', ' ')
+                                            .map { it.trim() }
+                                            .filter { it.isNotEmpty() }
+                                            .map { item -> if (item.contains(':')) item else "$manualKind:$item" }
+                                        if (manualMode == "add") {
+                                            val mergedMatch = (route.match + tokens).distinctBy { it.lowercase() }
+                                            val tokenSet = tokens.map { it.lowercase() }.toHashSet()
+                                            val cleanedExcl = route.exclude.filterNot { tokenSet.contains(it.lowercase()) }
+                                            onUpdateRouteRules(route.index, mergedMatch, cleanedExcl, "已补充进本组", null)
+                                        } else {
+                                            val mergedExcl = (route.exclude + tokens).distinctBy { it.lowercase() }
+                                            onUpdateRouteRules(route.index, route.match, mergedExcl, "已加入本组豁免", null)
+                                        }
+                                        manualInput = ""
+                                        showManualAdd = false
+                                    }
+                                },
+                            )
+                            Spacer(Modifier.height(10.dp))
+                        }
+                    }
+
+                    if (addedRules.isNotEmpty() || excludedRules.isNotEmpty()) {
+                        item(key = "custom_overrides_list", contentType = "custom_list") {
+                            val combined = remember(addedRules, excludedRules) {
+                                addedRules.map { true to it } + excludedRules.map { false to it }
+                            }
+                            VaneGroupedCard(inSheet = true) {
+                                combined.forEachIndexed { idx, (isAdded, tok) ->
+                                    val (itemTitle, itemKind) = remember(tok) {
+                                        UiHumanizers.humanizeSingleToken(tok)
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .padding(start = 16.dp, end = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .height(22.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(
+                                                    if (isAdded) colors.accent.copy(alpha = 0.12f) else colors.warningSoft,
+                                                )
+                                                .padding(horizontal = 6.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = if (isAdded) "补充" else "豁免",
+                                                style = VaneTypo.tabular(
+                                                    size = 11.sp,
+                                                    weight = FontWeight.Medium,
+                                                    color = if (isAdded) colors.accent else colors.warning,
+                                                ),
+                                            )
+                                        }
+                                        Spacer(Modifier.width(10.dp))
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = itemTitle,
+                                                style = VaneTypo.tabular(size = 14.sp, color = colors.textPrimary),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = itemKind,
+                                                style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                                                maxLines = 1,
+                                            )
+                                        }
+
+                                        val canMutate = !isAdded || route.match.size > 1
+                                        if (canMutate) {
+                                            Spacer(Modifier.width(8.dp))
+                                            InspectorCompactActionChip(
+                                                text = if (isAdded) "移除" else "恢复",
+                                                tint = if (isAdded) colors.danger else colors.accent,
+                                                onClick = {
+                                                    if (isAdded) removeSupplementToken(tok) else restoreExemptToken(tok)
+                                                },
+                                            )
+                                        }
+                                    }
+                                    if (idx < combined.lastIndex) {
+                                        VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                        }
+                    } else if (!showManualAdd && searchQuery.isBlank()) {
+                        item(key = "custom_overrides_hint", contentType = "hint") {
+                            VaneGroupedCard(inSheet = true) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                                ) {
+                                    Text(
+                                        text = "上方搜任意域名可测试命中并一键补充，或在下方明细点「豁免」排除误杀",
+                                        style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                        }
+                    }
+                }
+
+                val builtinTotal = inspect?.builtinTotal ?: 0
+                if (builtinTotal > 0 && inspect != null) {
+                    item(key = "builtin_header", contentType = "header") {
+                        val shown = inspect.builtinItems.size
+                        val matchedCount = inspect.filteredTotal
+                        val countDesc = if (searchQuery.isBlank()) {
+                            if (builtinTotal > shown) "前 $shown / 共 $builtinTotal 条" else "$builtinTotal 条"
+                        } else {
+                            if (matchedCount > shown) "前 $shown / 匹配 $matchedCount 条" else "匹配 $matchedCount 条"
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 6.dp),
+                        ) {
+                            Text(
+                                text = if (searchQuery.isBlank()) "内置规则明细 ($countDesc)" else "匹配的内置规则 ($countDesc)",
+                                style = VaneTypo.tabular(
+                                    size = 12.sp,
+                                    weight = FontWeight.Medium,
+                                    color = colors.textSecondary,
+                                ),
+                            )
+                            if (inspect.sources.size >= 2 && searchQuery.isBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = inspect.sources.joinToString(" · ") { "${it.name} ${it.count}" },
+                                    style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    if (inspect.builtinItems.isEmpty()) {
+                        item(key = "builtin_empty_filter", contentType = "empty") {
+                            VaneGroupedCard(inSheet = true) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                ) {
+                                    Text(
+                                        text = "内置规则字面列表中无包含该词的条目",
+                                        style = VaneTypo.tabular(size = 13.sp, color = colors.textMuted),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val showSourceSub = inspect.sources.size >= 2
+                        itemsIndexed(
+                            items = inspect.builtinItems,
+                            key = { _, item -> item.token },
+                            contentType = { _, _ -> "builtin_rule" },
+                        ) { index, item ->
+                            val shape = groupedItemShape(index, inspect.builtinItems.size)
+                            val (ruleTitle, ruleKind) = remember(item.token) {
+                                UiHumanizers.humanizeSingleToken(item.token)
+                            }
+                            val directlyExcluded = remember(route.exclude, item.token) {
+                                route.exclude.any { it.equals(item.token, ignoreCase = true) }
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(colors.sheetSurface),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = if (showSourceSub) 50.dp else 46.dp)
+                                        .padding(start = 16.dp, end = 12.dp, top = 7.dp, bottom = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = ruleTitle,
+                                                style = VaneTypo.tabular(
+                                                    size = 14.sp,
+                                                    color = if (item.excluded) colors.textMuted else colors.textPrimary,
+                                                ),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = ruleKind,
+                                                style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        if (showSourceSub && item.source.isNotBlank()) {
+                                            Text(
+                                                text = item.source,
+                                                style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(Modifier.width(8.dp))
+
+                                    if (item.excluded) {
+                                        InspectorCompactActionChip(
+                                            text = if (directlyExcluded) "恢复" else "已豁免",
+                                            tint = if (directlyExcluded) colors.accent else colors.textMuted,
+                                            enabled = directlyExcluded,
+                                            onClick = { restoreExemptToken(item.token) },
+                                        )
+                                    } else {
+                                        InspectorCompactActionChip(
+                                            text = "豁免",
+                                            tint = colors.textSecondary,
+                                            onClick = { exemptRuleToken(item.token) },
+                                        )
+                                    }
+                                }
+                                if (index < inspect.builtinItems.lastIndex) {
+                                    VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (searchQuery.isBlank()) {
+                    item(key = "delete_route_footer", contentType = "delete_card") {
+                        Spacer(Modifier.height(18.dp))
+                        VaneGroupedCard(inSheet = true) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clickable(role = Role.Button) { onDeleteRoute(route.index) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "删除此分流规则",
+                                    style = VaneTypo.tabular(
+                                        size = 15.sp,
+                                        weight = FontWeight.Medium,
+                                        color = colors.danger,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProbeVerdictCard(
+    probe: RouteProbeDto,
+    canRemoveLastMatch: Boolean,
+    addedRules: List<String>,
+    onAddSupplement: (String) -> Unit,
+    onExempt: (String) -> Unit,
+    onRestore: (String) -> Unit,
+) {
+    val colors = VaneTheme.colors
+    val rawMatched = probe.matchedToken.substringBefore(" (").trim()
+    val sourceTag = probe.matchedToken.substringAfter(" (", "").removeSuffix(")").trim()
+    val matchedLabel = remember(rawMatched, sourceTag) {
+        if (rawMatched.contains(':')) {
+            val (t, k) = UiHumanizers.humanizeSingleToken(rawMatched)
+            if (sourceTag.isNotEmpty()) "$t ($k · $sourceTag)" else "$t ($k)"
+        } else {
+            probe.matchedToken
+        }
+    }
+    val suggestedLabel = remember(probe.suggestedToken) {
+        if (probe.suggestedToken.contains(':')) {
+            val (t, k) = UiHumanizers.humanizeSingleToken(probe.suggestedToken)
+            "$t ($k)"
+        } else {
+            probe.suggestedToken
+        }
+    }
+
+    VaneGroupedCard(inSheet = true) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 54.dp)
+                .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                when (probe.status) {
+                    "matched" -> {
+                        Text(
+                            text = "已包含在本规则内",
+                            style = VaneTypo.tabular(
+                                size = 14.sp,
+                                weight = FontWeight.Medium,
+                                color = colors.connectedGreen,
+                            ),
+                        )
+                        if (matchedLabel.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "命中 $matchedLabel",
+                                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    "excluded" -> {
+                        Text(
+                            text = "已从本规则豁免",
+                            style = VaneTypo.tabular(
+                                size = 14.sp,
+                                weight = FontWeight.Medium,
+                                color = colors.warning,
+                            ),
+                        )
+                        if (matchedLabel.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "豁免项 $matchedLabel",
+                                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    else -> {
+                        Text(
+                            text = "未包含在本规则内",
+                            style = VaneTypo.tabular(
+                                size = 14.sp,
+                                weight = FontWeight.Medium,
+                                color = colors.textPrimary,
+                            ),
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = if (suggestedLabel.isNotEmpty()) {
+                                "可按 $suggestedLabel 补充进本组"
+                            } else {
+                                "输入完整域名、网段或包名即可补充"
+                            },
+                            style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(10.dp))
+
+            when (probe.status) {
+                "matched" -> {
+                    val targetTok = probe.suggestedToken.ifBlank { rawMatched }
+                    val isOnlyCustomMatch = !canRemoveLastMatch &&
+                        addedRules.any { it.equals(targetTok, ignoreCase = true) }
+                    if (targetTok.isNotEmpty() && !isOnlyCustomMatch) {
+                        InspectorCompactActionChip(
+                            text = "豁免",
+                            tint = colors.warning,
+                            onClick = { onExempt(targetTok) },
+                        )
+                    }
+                }
+                "excluded" -> {
+                    val targetTok = rawMatched.ifBlank { probe.suggestedToken }
+                    if (targetTok.isNotEmpty()) {
+                        InspectorCompactActionChip(
+                            text = "恢复",
+                            tint = colors.accent,
+                            onClick = { onRestore(targetTok) },
+                        )
+                    }
+                }
+                else -> {
+                    if (probe.suggestedToken.isNotEmpty()) {
+                        InspectorCompactActionChip(
+                            text = "+ 补充",
+                            tint = colors.accent,
+                            filledAccent = true,
+                            onClick = { onAddSupplement(probe.suggestedToken) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManualOverrideEditorCard(
+    mode: String,
+    onModeChange: (String) -> Unit,
+    kind: String,
+    onKindChange: (String) -> Unit,
+    input: String,
+    onInputChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val colors = VaneTheme.colors
+    val placeholder = when (kind) {
+        "suffix" -> "例如 new-ai.com"
+        "domain" -> "例如 api.example.com"
+        "app" -> "例如 com.openai.chatgpt"
+        else -> "例如 160.79.104.0/21"
+    }
+    val canSubmit = input.trim().isNotEmpty()
+
+    VaneGroupedCard(inSheet = true) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            VaneSegmentedControl(
+                options = listOf(
+                    "add" to "+ 补充进本组",
+                    "exclude" to "- 从本组豁免",
+                ),
+                selected = mode,
+                onSelect = onModeChange,
+                height = 32.dp,
+                onCard = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            VaneSegmentedControl(
+                options = listOf(
+                    "suffix" to "后缀",
+                    "domain" to "域名",
+                    "app" to "应用",
+                    "cidr" to "网段",
+                ),
+                selected = kind,
+                onSelect = onKindChange,
+                height = 32.dp,
+                onCard = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        VaneInsetDivider(startIndent = 14.dp, endIndent = 14.dp)
+        VaneTextField(
+            value = input,
+            onValueChange = onInputChange,
+            placeholder = placeholder,
+            height = 44.dp,
+            horizontalPadding = 16.dp,
+            asciiMono = true,
+        )
+        VaneInsetDivider(startIndent = 14.dp, endIndent = 14.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clickable(enabled = canSubmit, role = Role.Button, onClick = onConfirm),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = if (mode == "add") "确认补充" else "确认豁免",
+                style = VaneTypo.tabular(
+                    size = 14.sp,
+                    weight = FontWeight.SemiBold,
+                    color = if (canSubmit) colors.accent else colors.textMuted,
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InspectorCompactActionChip(
+    text: String,
+    tint: Color,
+    enabled: Boolean = true,
+    filledAccent: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val colors = VaneTheme.colors
+    val bg = if (filledAccent) colors.accent else colors.cardGroove
+    val fg = if (filledAccent) Color.White else tint
+    Box(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            style = VaneTypo.tabular(
+                size = 12.sp,
+                weight = FontWeight.Medium,
+                color = fg,
+            ),
+            maxLines = 1,
+        )
     }
 }

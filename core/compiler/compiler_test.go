@@ -698,3 +698,107 @@ func TestCompileTUNHardeningDNSHijackDoTRejectMTUAndExplainMatrix(t *testing.T) 
 		t.Errorf("Explain(mapi.m.jd.com) must NEVER be false-positive blocked by ruleset:ads: %+v", gotSafeJD)
 	}
 }
+
+func TestRouteExcludeExemptionAndWhiteBoxInspectRoute(t *testing.T) {
+	ctx := context.Background()
+	assetsDir := repoResourcesDir(t)
+
+	gcpCache := mustParseNodes(t, "gcp", "GCP", "hy2://password@203.0.113.10:443?sni=example.com#GCP-Hy2")
+	usCache := mustParseNodes(t, "us", "US", "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@198.51.100.20:8388#US-Res-01")
+
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "gcp", Name: "GCP", URL: "https://sub1.example.com/s"},
+			{ID: "us", Name: "US", URL: "https://sub2.example.com/s"},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{ID: "ai", Name: "AI 服务", Type: config.OutboundTypeAuto, Providers: []string{"us"}},
+		},
+		Routes: []config.RouteRuleConfig{
+			{
+				Match:   config.MatchList{"ruleset:ads"},
+				Exclude: config.MatchList{"domain:addata.jd.com"},
+				To:      "block",
+			},
+			{
+				Match:   config.MatchList{"ruleset:ai", "suffix:my-private-llm.io"},
+				Exclude: config.MatchList{"domain:client-api.arkoselabs.com"},
+				To:      "ai",
+			},
+			{
+				Match: config.MatchList{"ruleset:steam-cn"},
+				To:    "direct",
+			},
+		},
+	}
+
+	local := config.DefaultLocalConfig(27898)
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               local,
+		Providers:           map[string]*sub.ProviderCache{"gcp": gcpCache, "us": usCache},
+		Platform:            compiler.PlatformAndroid,
+		AssetsDir:           assetsDir,
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile with route Exclude failed: %v", err)
+	}
+
+	// 1. sing-box engine must parse & initialize logical AND + invert rules in both route.rules and dns.rules!
+	boxInst, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox failed with route Exclude: %v\nJSON:\n%s", err, string(plan.RawJSON))
+	}
+	_ = boxInst.Close()
+
+	// 2. Exempted domains must skip the route, while non-exempted siblings still match!
+	if gotExAd := compiler.Explain(plan, compiler.ExplainQuery{Domain: "addata.jd.com"}); gotExAd.Action == "reject" {
+		t.Fatalf("exempted addata.jd.com should NOT be rejected by route#1: %+v", gotExAd)
+	}
+	if gotOtherAd := compiler.Explain(plan, compiler.ExplainQuery{Domain: "dsp-x.jd.com"}); gotOtherAd.Action != "reject" || gotOtherAd.Source != "route#1" {
+		t.Fatalf("non-exempted dsp-x.jd.com must still be rejected by route#1: %+v", gotOtherAd)
+	}
+	if gotExAI := compiler.Explain(plan, compiler.ExplainQuery{Domain: "client-api.arkoselabs.com"}); gotExAI.EffectiveTarget == "ai" {
+		t.Fatalf("exempted client-api.arkoselabs.com should fall through to proxy instead of ai: %+v", gotExAI)
+	}
+	if gotSiblingAI := compiler.Explain(plan, compiler.ExplainQuery{Domain: "openai-api.arkoselabs.com"}); gotSiblingAI.EffectiveTarget != "ai" {
+		t.Fatalf("sibling openai-api.arkoselabs.com must still hit ai: %+v", gotSiblingAI)
+	}
+	if gotAddedAI := compiler.Explain(plan, compiler.ExplainQuery{Domain: "chat.my-private-llm.io"}); gotAddedAI.EffectiveTarget != "ai" {
+		t.Fatalf("added suffix:my-private-llm.io must hit ai: %+v", gotAddedAI)
+	}
+
+	// 3. White-box InspectRoute unpacks .srs + inline supplements + user added/excluded + live probe verdicts!
+	aiView, err := compiler.InspectRoute(plan, 1, "", 50)
+	if err != nil {
+		t.Fatalf("InspectRoute(ai) error: %v", err)
+	}
+	if aiView.BuiltinTotal < 200 || len(aiView.Sources) < 4 {
+		t.Fatalf("expected unpacked AI .srs + supplements (>=200 rules, >=4 sources), got total=%d sources=%+v", aiView.BuiltinTotal, aiView.Sources)
+	}
+	if len(aiView.AddedRules) != 1 || aiView.AddedRules[0] != "suffix:my-private-llm.io" {
+		t.Fatalf("unexpected AddedRules: %+v", aiView.AddedRules)
+	}
+	if len(aiView.ExcludedRules) != 1 || aiView.ExcludedRules[0] != "domain:client-api.arkoselabs.com" {
+		t.Fatalf("unexpected ExcludedRules: %+v", aiView.ExcludedRules)
+	}
+
+	// Probe matched inside binary .srs -> reports exact unpacked token!
+	matchedProbe, err := compiler.InspectRoute(plan, 1, "api.openai.com", 30)
+	if err != nil || matchedProbe.Probe == nil || matchedProbe.Probe.Status != "matched" || !strings.Contains(matchedProbe.Probe.MatchedToken, "openai") {
+		t.Fatalf("expected matched probe for api.openai.com, got %+v (err=%v)", matchedProbe.Probe, err)
+	}
+
+	// Probe exempted domain -> reports excluded!
+	excludedProbe, err := compiler.InspectRoute(plan, 1, "client-api.arkoselabs.com", 30)
+	if err != nil || excludedProbe.Probe == nil || excludedProbe.Probe.Status != "excluded" {
+		t.Fatalf("expected excluded probe for client-api.arkoselabs.com, got %+v (err=%v)", excludedProbe.Probe, err)
+	}
+
+	// Probe unmatched new domain -> suggests canonical suffix:new-ai.org!
+	unmatchedProbe, err := compiler.InspectRoute(plan, 1, "new-ai.org", 30)
+	if err != nil || unmatchedProbe.Probe == nil || unmatchedProbe.Probe.Status != "unmatched" || unmatchedProbe.Probe.SuggestedToken != "suffix:new-ai.org" {
+		t.Fatalf("expected unmatched probe suggesting suffix:new-ai.org, got %+v (err=%v)", unmatchedProbe.Probe, err)
+	}
+}

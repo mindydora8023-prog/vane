@@ -322,6 +322,8 @@ private fun VaneAppShell(
                             onProbeExit = viewModel::probeExit,
                             onSetRouteTarget = viewModel::setRouteTarget,
                             onUpsertRoute = { tokens, to -> viewModel.upsertRoute(tokens, to) },
+                            onInspectRoute = viewModel::inspectRoute,
+                            onUpdateRouteRules = viewModel::updateRouteRules,
                             onRemoveRoute = viewModel::removeRoute,
                             onUpsertOutboundGroup = viewModel::upsertOutboundGroup,
                             onRemoveOutboundGroup = viewModel::removeOutboundGroup,

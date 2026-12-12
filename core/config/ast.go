@@ -278,6 +278,97 @@ func UpsertRoute(raw []byte, match MatchList, to string) ([]byte, error) {
 	return encodeAndValidateAST(doc)
 }
 
+// UpdateRouteRules updates routes[index].match and routes[index].exclude in-place
+// (omitting exclude: from YAML when empty) while preserving 100% of user comments.
+func UpdateRouteRules(raw []byte, index int, match MatchList, exclude MatchList) ([]byte, error) {
+	normMatch, err := dedupeNormalizedMatchList(match, false)
+	if err != nil {
+		return nil, err
+	}
+	normExclude, err := dedupeNormalizedMatchList(exclude, true)
+	if err != nil {
+		return nil, fmt.Errorf("config: route exclude: %w", err)
+	}
+
+	doc, root, err := parseYAMLRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+	seq := findMappingValue(root, "routes")
+	if seq == nil || seq.Kind != yaml.SequenceNode || index < 0 || index >= len(seq.Content) {
+		return nil, fmt.Errorf("%w: route index %d", ErrNotFound, index)
+	}
+	item := seq.Content[index]
+	if item.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("config: routes[%d] is not a YAML mapping", index)
+	}
+
+	upsertRouteMatchYAMLNode(item, "match", normMatch, "")
+	if len(normExclude) > 0 {
+		upsertRouteMatchYAMLNode(item, "exclude", normExclude, "to")
+	} else {
+		removeMappingKey(item, "exclude")
+	}
+	return encodeAndValidateAST(doc)
+}
+
+func dedupeNormalizedMatchList(list MatchList, allowEmpty bool) (MatchList, error) {
+	if len(list) == 0 {
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("config: route match list cannot be empty")
+	}
+	norm, err := NormalizeMatchList(list)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(norm))
+	out := make(MatchList, 0, len(norm))
+	for _, tok := range norm {
+		lower := strings.ToLower(tok)
+		if _, dup := seen[lower]; !dup {
+			seen[lower] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	return out, nil
+}
+
+func upsertRouteMatchYAMLNode(m *yaml.Node, key string, list MatchList, insertBeforeKey string) {
+	nextVal := buildMatchYAMLNode(list)
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			old := m.Content[i+1]
+			nextVal.HeadComment = old.HeadComment
+			nextVal.LineComment = old.LineComment
+			nextVal.FootComment = old.FootComment
+			m.Content[i+1] = nextVal
+			return
+		}
+	}
+	kNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
+	if insertBeforeKey != "" {
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value == insertBeforeKey {
+				inserted := make([]*yaml.Node, 0, len(m.Content)+2)
+				inserted = append(inserted, m.Content[:i]...)
+				inserted = append(inserted, kNode, nextVal)
+				inserted = append(inserted, m.Content[i:]...)
+				m.Content = inserted
+				return
+			}
+		}
+	}
+	var trailingFoot string
+	if n := len(m.Content); n >= 2 {
+		trailingFoot = m.Content[n-1].FootComment
+		m.Content[n-1].FootComment = ""
+	}
+	nextVal.FootComment = trailingFoot
+	m.Content = append(m.Content, kNode, nextVal)
+}
+
 // RemoveRoute deletes routes[index] while preserving comments on remaining items.
 func RemoveRoute(raw []byte, index int) ([]byte, error) {
 	doc, root, err := parseYAMLRoot(raw)

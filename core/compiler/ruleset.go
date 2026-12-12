@@ -17,7 +17,7 @@ import (
 // builtinRulesetSupplements (such as "steam-cn").
 var builtinRulesetCatalog = map[string][]string{
 	"ads":       {"geosite-category-ads-all.srs"},
-	"ai":        {"geosite-category-ai-!cn.srs", "geosite-openai.srs", "geosite-anthropic.srs", "geosite-google-gemini.srs"},
+	"ai":        {"geosite-openai.srs", "geosite-anthropic.srs", "geosite-google-gemini.srs", "geosite-category-ai-!cn.srs"},
 	"openai":    {"geosite-openai.srs"},
 	"anthropic": {"geosite-anthropic.srs"},
 	"gemini":    {"geosite-google-gemini.srs"},

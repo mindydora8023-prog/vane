@@ -95,6 +95,7 @@ type GroupView struct {
 type RouteView struct {
 	Index            int              `json:"index"`
 	Match            config.MatchList `json:"match"`
+	Exclude          config.MatchList `json:"exclude,omitempty"`
 	ConfiguredTarget string           `json:"configuredTarget"`
 	EffectiveTarget  string           `json:"effectiveTarget"`
 	Action           string           `json:"action"` // "route" | "reject" | "skipped"
@@ -134,8 +135,9 @@ func (c compiledCondition) hasDNSDomain() bool {
 }
 
 type compiledUserRoute struct {
-	view RouteView
-	cond compiledCondition
+	view        RouteView
+	cond        compiledCondition
+	excludeCond compiledCondition
 }
 
 // CompilePlan holds the engine-verified sing-box Options, raw JSON, structured
@@ -718,10 +720,12 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	}
 
 	for idx, r := range cfg.Routes {
+		exclCopy := append(config.MatchList(nil), r.Exclude...)
 		if r.Disabled {
 			routeViews = append(routeViews, RouteView{
 				Index:            idx,
 				Match:            append(config.MatchList(nil), r.Match...),
+				Exclude:          exclCopy,
 				ConfiguredTarget: r.To,
 				EffectiveTarget:  r.To,
 				Action:           "skipped",
@@ -741,6 +745,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			routeViews = append(routeViews, RouteView{
 				Index:            idx,
 				Match:            append(config.MatchList(nil), r.Match...),
+				Exclude:          exclCopy,
 				ConfiguredTarget: r.To,
 				EffectiveTarget:  r.To,
 				Action:           "skipped",
@@ -750,10 +755,16 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			continue
 		}
 
+		var excludeCond compiledCondition
+		if len(r.Exclude) > 0 {
+			excludeCond, _ = compileMatchList(r.Exclude, platform, rsReg, &warnings, idx)
+		}
+
 		act, eff, deg := resolveRouteTarget(r.To, idx)
 		rv := RouteView{
 			Index:            idx,
 			Match:            append(config.MatchList(nil), r.Match...),
+			Exclude:          exclCopy,
 			ConfiguredTarget: r.To,
 			EffectiveTarget:  eff,
 			Action:           act,
@@ -761,8 +772,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		}
 		routeViews = append(routeViews, rv)
 		compiledUserRoutes = append(compiledUserRoutes, compiledUserRoute{
-			view: rv,
-			cond: cond,
+			view:        rv,
+			cond:        cond,
+			excludeCond: excludeCond,
 		})
 	}
 
@@ -953,17 +965,17 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	default: // ModeRule
 		for _, cr := range compiledUserRoutes {
 			if cr.view.Action == "reject" {
-				if dnsRule, ok := buildDNSRuleMap(cr.cond, "reject", ""); ok {
+				if dnsRule, ok := buildDNSRuleMap(cr.cond, cr.excludeCond, "reject", ""); ok {
 					dnsRules = append(dnsRules, dnsRule)
 				}
 				continue
 			}
 			if strings.EqualFold(cr.view.EffectiveTarget, "direct") {
-				if dnsRule, ok := buildDNSRuleMap(cr.cond, "route", DirectDNSTag); ok {
+				if dnsRule, ok := buildDNSRuleMap(cr.cond, cr.excludeCond, "route", DirectDNSTag); ok {
 					dnsRules = append(dnsRules, dnsRule)
 				}
 			} else if cr.view.EffectiveTarget == TailscaleEndpointTag && (winTailscale || andTailscale) {
-				if dnsRule, ok := buildDNSRuleMap(cr.cond, "route", TailscaleDNSTag); ok {
+				if dnsRule, ok := buildDNSRuleMap(cr.cond, cr.excludeCond, "route", TailscaleDNSTag); ok {
 					dnsRules = append(dnsRules, dnsRule)
 				}
 			}
@@ -1068,7 +1080,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	default: // ModeRule
 		for _, cr := range compiledUserRoutes {
-			routeRules = append(routeRules, buildRouteRuleMap(cr.cond, cr.view.Action, cr.view.EffectiveTarget))
+			routeRules = append(routeRules, buildRouteRuleMap(cr.cond, cr.excludeCond, cr.view.Action, cr.view.EffectiveTarget))
 		}
 		if len(cnRuleSets) > 0 {
 			routeRules = append(routeRules, map[string]any{
@@ -1452,10 +1464,7 @@ func compileMatchList(
 	return cond, hadOtherPlatformApp
 }
 
-// buildRouteRuleMap builds either a single flat DefaultRule or, when a route
-// mixes disjoint sing-box categories (e.g. destination + rule_set + process_name),
-// an OR LogicalRule so multi-token MatchLists consistently retain OR semantics.
-func buildRouteRuleMap(cond compiledCondition, action, outbound string) map[string]any {
+func buildRouteConditionNode(cond compiledCondition) map[string]any {
 	var branches []map[string]any
 
 	if cond.hasDestination() {
@@ -1489,15 +1498,28 @@ func buildRouteRuleMap(cond compiledCondition, action, outbound string) map[stri
 			"package_name": cond.PackageNames,
 		})
 	}
-
-	var rule map[string]any
 	if len(branches) == 1 {
-		rule = branches[0]
-	} else {
+		return branches[0]
+	}
+	return map[string]any{
+		"type":  "logical",
+		"mode":  "or",
+		"rules": branches,
+	}
+}
+
+// buildRouteRuleMap builds either a single flat DefaultRule, an OR LogicalRule
+// across disjoint categories, or an AND LogicalRule pairing match with an
+// inverted exclude condition when exemptions are configured.
+func buildRouteRuleMap(cond, excludeCond compiledCondition, action, outbound string) map[string]any {
+	rule := buildRouteConditionNode(cond)
+	if !excludeCond.isEmpty() {
+		exclNode := buildRouteConditionNode(excludeCond)
+		exclNode["invert"] = true
 		rule = map[string]any{
 			"type":  "logical",
-			"mode":  "or",
-			"rules": branches,
+			"mode":  "and",
+			"rules": []map[string]any{rule, exclNode},
 		}
 	}
 	if action == "reject" {
@@ -1509,7 +1531,7 @@ func buildRouteRuleMap(cond compiledCondition, action, outbound string) map[stri
 	return rule
 }
 
-func buildDNSRuleMap(cond compiledCondition, action, server string) (map[string]any, bool) {
+func buildDNSConditionNode(cond compiledCondition) (map[string]any, bool) {
 	var branches []map[string]any
 	if cond.hasDNSDomain() {
 		b := map[string]any{}
@@ -1542,15 +1564,27 @@ func buildDNSRuleMap(cond compiledCondition, action, server string) (map[string]
 	if len(branches) == 0 {
 		return nil, false
 	}
-
-	var rule map[string]any
 	if len(branches) == 1 {
-		rule = branches[0]
-	} else {
+		return branches[0], true
+	}
+	return map[string]any{
+		"type":  "logical",
+		"mode":  "or",
+		"rules": branches,
+	}, true
+}
+
+func buildDNSRuleMap(cond, excludeCond compiledCondition, action, server string) (map[string]any, bool) {
+	rule, ok := buildDNSConditionNode(cond)
+	if !ok {
+		return nil, false
+	}
+	if exclNode, exOk := buildDNSConditionNode(excludeCond); exOk {
+		exclNode["invert"] = true
 		rule = map[string]any{
 			"type":  "logical",
-			"mode":  "or",
-			"rules": branches,
+			"mode":  "and",
+			"rules": []map[string]any{rule, exclNode},
 		}
 	}
 	if action == "reject" {

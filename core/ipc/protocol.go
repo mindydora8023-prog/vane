@@ -26,6 +26,8 @@ const (
 	MethodProviderRemove      = "provider.remove"
 	MethodRouteSetTarget      = "route.set_target"
 	MethodRouteUpsert         = "route.upsert"
+	MethodRouteUpdateRules    = "route.update_rules"
+	MethodRouteInspect        = "route.inspect"
 	MethodRouteRemove         = "route.remove"
 	MethodRouteExplain        = "route.explain"
 	MethodYAMLGetRaw          = "yaml.get_raw"
@@ -115,6 +117,18 @@ type ProviderSetEnabledParams struct {
 
 type ProviderUpsertParams struct {
 	Provider config.ProviderConfig `json:"provider"`
+}
+
+type RouteUpdateRulesParams struct {
+	Index   int      `json:"index"`
+	Match   []string `json:"match"`
+	Exclude []string `json:"exclude,omitempty"`
+}
+
+type RouteInspectParams struct {
+	Index int    `json:"index"`
+	Query string `json:"query,omitempty"`
+	Limit int    `json:"limit,omitempty"`
 }
 
 type ProviderRemoveParams struct {

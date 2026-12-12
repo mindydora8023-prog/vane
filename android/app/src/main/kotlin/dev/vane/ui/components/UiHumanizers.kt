@@ -160,56 +160,73 @@ object UiHumanizers {
      * into clean human-friendly titles with subtle secondary kind labels, stripping raw code prefixes
      * and recognizing multi-domain/CIDR service bundles (OpenAI, Claude, Gemini, emerging AI tools, Steam CDN).
      */
-    fun humanizeRouteMatch(matchList: List<String>): HumanizedRoute {
+    private fun isRulesetToken(rawToken: String): Boolean {
+        val k = rawToken.substringBefore(':', "").trim().lowercase(Locale.ROOT)
+        return k == "ruleset" || k == "geosite" || k == "geoip"
+    }
+
+    fun humanizeRouteMatch(
+        matchList: List<String>,
+        excludeList: List<String> = emptyList(),
+    ): HumanizedRoute {
         val cleaned = matchList.map { it.trim() }.filter { it.isNotEmpty() }
+        val cleanedExcludes = excludeList.map { it.trim() }.filter { it.isNotEmpty() }
         if (cleaned.isEmpty()) {
             return HumanizedRoute(title = "未命名规则", kindLabel = "", detailSubtitle = "")
         }
         val parsed = cleaned.map { humanizeSingleToken(it) }
         val detail = parsed.joinToString(" · ") { "${it.first} (${it.second})" }
+        val exclCount = cleanedExcludes.size
+
+        // When a route is anchored on >=1 built-in ruleset (e.g. ruleset:ai + optional custom additions/exemptions),
+        // keep the primary ruleset title stable on the home screen and summarize overrides cleanly in kindLabel.
+        val rulesetIndices = cleaned.indices.filter { isRulesetToken(cleaned[it]) }
+        if (rulesetIndices.isNotEmpty()) {
+            val rsNames = rulesetIndices.map { parsed[it].first }.distinct()
+            val rsTitle = when {
+                rsNames.size == 1 -> rsNames.first()
+                rsNames.size == 2 -> "${rsNames[0]} & ${rsNames[1]}"
+                else -> "${rsNames[0]} · ${rsNames[1]} 等"
+            }
+            val baseKind = if (rulesetIndices.size > 1) "${rulesetIndices.size} 个规则集" else "规则集"
+            val addedCount = cleaned.size - rulesetIndices.size
+            val suffixParts = buildList {
+                if (addedCount > 0) add("+$addedCount")
+                if (exclCount > 0) add("豁免 $exclCount")
+            }
+            val kindLabel = if (suffixParts.isEmpty()) {
+                baseKind
+            } else {
+                "$baseKind · ${suffixParts.joinToString(" / ")}"
+            }
+            return HumanizedRoute(
+                title = rsTitle,
+                kindLabel = kindLabel,
+                detailSubtitle = detail,
+            )
+        }
 
         val lowerValues = parsed.map { it.first.lowercase(Locale.ROOT) }
         fun hasAnySub(vararg needles: String): Boolean =
             lowerValues.any { v -> needles.any { n -> v.contains(n) } }
 
-        val allRulesets = cleaned.all {
-            val k = it.substringBefore(':').trim().lowercase(Locale.ROOT)
-            k == "ruleset" || k == "geosite" || k == "geoip"
-        }
-
-        val smartGroupTitle: String? = when {
-            hasAnySub("steamcontent.com", "steamserver.net", "steamstatic.com", "steamchina.com", "wmsjsteam.com") ->
-                "Steam 下载节点"
-            cleaned.size >= 2 && allRulesets -> {
-                val names = parsed.map { it.first }.distinct()
-                when {
-                    names.size == 1 -> names.first()
-                    names.size == 2 -> "${names[0]} & ${names[1]}"
-                    else -> "${names[0]} · ${names[1]} 等"
-                }
-            }
-            else -> null
-        }
-
-        if (smartGroupTitle != null) {
-            val smartKind = when {
-                allRulesets -> if (parsed.size > 1) "${parsed.size} 个规则集" else "规则集"
-                parsed.size > 1 -> "${parsed.size} 项"
-                else -> parsed.first().second
-            }
+        if (hasAnySub("steamcontent.com", "steamserver.net", "steamstatic.com", "steamchina.com", "wmsjsteam.com")) {
+            val baseKind = if (parsed.size > 1) "${parsed.size} 项" else parsed.first().second
+            val kindLabel = if (exclCount > 0) "$baseKind · 豁免 $exclCount" else baseKind
             return HumanizedRoute(
-                title = smartGroupTitle,
-                kindLabel = smartKind,
+                title = "Steam 下载节点",
+                kindLabel = kindLabel,
                 detailSubtitle = detail,
             )
         }
 
         val (firstTitle, firstKind) = parsed.first()
         val extraCount = parsed.size - 1
-        val kindWithCount = if (extraCount > 0) "$firstKind +$extraCount" else firstKind
+        val baseWithCount = if (extraCount > 0) "$firstKind +$extraCount" else firstKind
+        val kindWithExcl = if (exclCount > 0) "$baseWithCount · 豁免 $exclCount" else baseWithCount
         return HumanizedRoute(
             title = firstTitle,
-            kindLabel = kindWithCount,
+            kindLabel = kindWithExcl,
             detailSubtitle = detail,
         )
     }

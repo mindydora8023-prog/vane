@@ -8,6 +8,7 @@ import dev.vane.data.GroupViewDto
 import dev.vane.data.NodeStatusDto
 import dev.vane.data.OptimisticOverrides
 import dev.vane.data.ProviderViewDto
+import dev.vane.data.RouteInspectDto
 import dev.vane.data.RpcEnvelope
 import dev.vane.data.SnapshotDto
 import dev.vane.data.SyncConflictDto
@@ -133,6 +134,42 @@ class VaneAndroidUnitTest {
         val steamCnRuleset = UiHumanizers.humanizeRouteMatch(listOf("ruleset:steam-cn"))
         assertEquals("Steam 下载节点", steamCnRuleset.title)
         assertEquals("规则集", steamCnRuleset.kindLabel)
+
+        val aiWithOverrides = UiHumanizers.humanizeRouteMatch(
+            matchList = listOf("ruleset:ai", "suffix:my-llm.io"),
+            excludeList = listOf("domain:client-api.arkoselabs.com"),
+        )
+        assertEquals("AI 服务", aiWithOverrides.title)
+        assertEquals("规则集 · +1 / 豁免 1", aiWithOverrides.kindLabel)
+
+        val adsWithExcl = UiHumanizers.humanizeRouteMatch(
+            matchList = listOf("ruleset:ads"),
+            excludeList = listOf("domain:addata.jd.com"),
+        )
+        assertEquals("广告拦截", adsWithExcl.title)
+        assertEquals("规则集 · 豁免 1", adsWithExcl.kindLabel)
+
+        val inspectDto = RouteInspectDto.parse(
+            """
+            {
+              "index": 1,
+              "match": ["ruleset:ai", "suffix:my-llm.io"],
+              "baseRulesets": ["ruleset:ai"],
+              "addedRules": ["suffix:my-llm.io"],
+              "excludedRules": ["domain:client-api.arkoselabs.com"],
+              "builtinTotal": 241,
+              "filteredTotal": 2,
+              "sources": [{"name": "OpenAI", "count": 48}, {"name": "Anthropic", "count": 21}],
+              "query": "openai",
+              "probe": {"status": "matched", "matchedToken": "suffix:openai.com (OpenAI)", "suggestedToken": "domain:api.openai.com"},
+              "builtinItems": [{"token": "suffix:openai.com", "source": "OpenAI", "excluded": false}]
+            }
+            """.trimIndent(),
+        )
+        assertEquals(241, inspectDto.builtinTotal)
+        assertEquals(2, inspectDto.sources.size)
+        assertEquals("matched", inspectDto.probe?.status)
+        assertEquals("suffix:openai.com", inspectDto.builtinItems.first().token)
 
         val steamBundle = UiHumanizers.humanizeRouteMatch(
             listOf("suffix:steamcontent.com", "suffix:steamserver.net"),

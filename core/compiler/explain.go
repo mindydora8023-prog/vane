@@ -146,8 +146,13 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 		return resolveResult("mode:global", -1, "mode=global", "route", "proxy", plan.MainOutbound, degraded)
 	}
 
-	// 4. Rule mode: evaluate compiled user routes in order.
+	// 4. Rule mode: evaluate compiled user routes in order (respecting per-route exclude exemptions).
 	for _, cr := range plan.compiledRoutes {
+		if !cr.excludeCond.isEmpty() {
+			if exMatched, _ := matchCompiledCondition(cr.excludeCond, plan.Platform, domain, ip, hasIP, appRaw, srsMap, &inboundCtx); exMatched {
+				continue
+			}
+		}
 		if matched, desc := matchCompiledCondition(cr.cond, plan.Platform, domain, ip, hasIP, appRaw, srsMap, &inboundCtx); matched {
 			return resolveResult(
 				fmt.Sprintf("route#%d", cr.view.Index+1),

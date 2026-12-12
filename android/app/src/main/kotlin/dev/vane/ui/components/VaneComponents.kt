@@ -376,6 +376,7 @@ fun VaneSearchBar(
     placeholder: String,
     modifier: Modifier = Modifier,
     height: Dp = 38.dp,
+    asciiUriKeyboard: Boolean = false,
 ) {
     val colors = VaneTheme.colors
 
@@ -383,6 +384,11 @@ fun VaneSearchBar(
         value = query,
         onValueChange = onQueryChange,
         singleLine = true,
+        keyboardOptions = if (asciiUriKeyboard) {
+            KeyboardOptions(keyboardType = KeyboardType.Uri)
+        } else {
+            KeyboardOptions.Default
+        },
         textStyle = VaneTypo.tabular(size = 14.sp, color = colors.textPrimary),
         cursorBrush = SolidColor(colors.accent),
         modifier = modifier,

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/vane-proxy/vane/core/app"
+	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/sync"
 )
 
@@ -431,6 +432,27 @@ func (s *Server) dispatch(ctx context.Context, req Request) Response {
 			return errResp(err)
 		}
 		return okResp(s.svc.Snapshot())
+
+	case MethodRouteUpdateRules:
+		var p RouteUpdateRulesParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.UpdateRouteRules(ctx, p.Index, config.MatchList(p.Match), config.MatchList(p.Exclude)); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
+	case MethodRouteInspect:
+		var p RouteInspectParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		view, err := s.svc.InspectRoute(p.Index, p.Query, p.Limit)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(view)
 
 	case MethodRouteRemove:
 		var p RouteRemoveParams
