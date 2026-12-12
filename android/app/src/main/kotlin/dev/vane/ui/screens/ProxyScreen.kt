@@ -1566,7 +1566,7 @@ private fun OutboundGroupEditorSheet(
                             ) {
                                 RegionOrSemanticLead(
                                     codeOrId = node.region,
-                                    fallbackName = "$cleanNodeName $providerName",
+                                    fallbackName = "${node.name} $providerName",
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Row(
@@ -1690,7 +1690,7 @@ private fun PureNodeSheetRow(
     ) {
         RegionOrSemanticLead(
             codeOrId = node.region,
-            fallbackName = "$cleanName $providerHint",
+            fallbackName = "${node.name} $providerHint",
         )
         Spacer(Modifier.width(12.dp))
 

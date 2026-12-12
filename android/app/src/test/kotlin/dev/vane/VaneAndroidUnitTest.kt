@@ -234,6 +234,26 @@ class VaneAndroidUnitTest {
 
         assertEquals("🇹🇼", resolveRegionFlagEmoji("OTHER", "GCP Taiwan"))
         assertEquals("🇺🇸", resolveRegionFlagEmoji("us-auto", "美国自动"))
+        assertEquals("🇲🇴", resolveRegionFlagEmoji("MO", "澳门 01"))
+        assertEquals("🇲🇴", resolveRegionFlagEmoji("OTHER", "🇲🇴 澳门 01"))
+        assertEquals("🇨🇦", resolveRegionFlagEmoji("CA", "加拿大 01"))
+        assertEquals("🇦🇺", resolveRegionFlagEmoji("AU", "澳大利亚 01"))
+        assertEquals("🇹🇭", resolveRegionFlagEmoji("TH", "泰国 01"))
+        assertEquals("🇲🇾", resolveRegionFlagEmoji("MY", "马来西亚 01"))
+        assertEquals("🇻🇳", resolveRegionFlagEmoji("VN", "越南 01"))
+        assertEquals("🇮🇩", resolveRegionFlagEmoji("OTHER", "印度尼西亚 01"))
+        assertEquals("🇮🇳", resolveRegionFlagEmoji("OTHER", "印度 01"))
+        assertEquals("🇵🇭", resolveRegionFlagEmoji("PH", "菲律宾 01"))
+        assertEquals("🇮🇹", resolveRegionFlagEmoji("IT", "意大利 01"))
+        assertEquals("🇲🇽", resolveRegionFlagEmoji("MX", "墨西哥 01"))
+        assertEquals("🇦🇷", resolveRegionFlagEmoji("AR", "阿根廷 01"))
+        assertEquals("🇳🇿", resolveRegionFlagEmoji("OTHER", "新西兰 01"))
+        assertEquals("🇵🇰", resolveRegionFlagEmoji("PK", "巴基斯坦 01"))
+        assertEquals("🇧🇷", resolveRegionFlagEmoji("BR", "巴西 01"))
+        assertEquals("🇲🇻", resolveRegionFlagEmoji("MV", "马尔代夫 01"))
+        assertEquals("🇬🇺", resolveRegionFlagEmoji("GU", "关岛 01"))
+        // Custom strategy group with id="ai" ("AI 服务") must render semantic icon (null flag), not Anguilla 🇦🇮!
+        assertNull(resolveRegionFlagEmoji("ai", "AI 服务"))
 
         val now = 1_800_000_000L
         val prov = ProviderViewDto(

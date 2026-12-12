@@ -304,7 +304,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				continue
 			}
 			region := strings.ToUpper(strings.TrimSpace(spec.Region))
-			if region == "" {
+			if region == "" || region == sub.RegionOther {
 				region = sub.DetectRegion(spec.Name)
 			}
 			pool = append(pool, poolEntry{

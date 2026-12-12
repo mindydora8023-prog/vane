@@ -256,36 +256,150 @@ object VaneIcons {
     }
 }
 
+private val VALID_ISO_REGION_CODES: Set<String> = setOf(
+    "AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR",
+    "AS", "AT", "AU", "AW", "AX", "AZ", "BA", "BB", "BD", "BE",
+    "BF", "BG", "BH", "BI", "BJ", "BL", "BM", "BN", "BO", "BQ",
+    "BR", "BS", "BT", "BV", "BW", "BY", "BZ", "CA", "CC", "CD",
+    "CF", "CG", "CH", "CI", "CK", "CL", "CM", "CN", "CO", "CR",
+    "CU", "CV", "CW", "CX", "CY", "CZ", "DE", "DJ", "DK", "DM",
+    "DO", "DZ", "EC", "EE", "EG", "EH", "ER", "ES", "ET", "EU",
+    "FI", "FJ", "FK", "FM", "FO", "FR", "GA", "GB", "GD", "GE",
+    "GF", "GG", "GH", "GI", "GL", "GM", "GN", "GP", "GQ", "GR",
+    "GS", "GT", "GU", "GW", "GY", "HK", "HM", "HN", "HR", "HT",
+    "HU", "ID", "IE", "IL", "IM", "IN", "IO", "IQ", "IR", "IS",
+    "IT", "JE", "JM", "JO", "JP", "KE", "KG", "KH", "KI", "KM",
+    "KN", "KP", "KR", "KW", "KY", "KZ", "LA", "LB", "LC", "LI",
+    "LK", "LR", "LS", "LT", "LU", "LV", "LY", "MA", "MC", "MD",
+    "ME", "MF", "MG", "MH", "MK", "ML", "MM", "MN", "MO", "MP",
+    "MQ", "MR", "MS", "MT", "MU", "MV", "MW", "MX", "MY", "MZ",
+    "NA", "NC", "NE", "NF", "NG", "NI", "NL", "NO", "NP", "NR",
+    "NU", "NZ", "OM", "PA", "PE", "PF", "PG", "PH", "PK", "PL",
+    "PM", "PN", "PR", "PS", "PT", "PW", "PY", "QA", "RE", "RO",
+    "RS", "RU", "RW", "SA", "SB", "SC", "SD", "SE", "SG", "SH",
+    "SI", "SJ", "SK", "SL", "SM", "SN", "SO", "SR", "SS", "ST",
+    "SV", "SX", "SY", "SZ", "TC", "TD", "TF", "TG", "TH", "TJ",
+    "TK", "TL", "TM", "TN", "TO", "TR", "TT", "TV", "TW", "TZ",
+    "UA", "UG", "UM", "UN", "US", "UY", "UZ", "VA", "VC", "VE",
+    "VG", "VI", "VN", "VU", "WF", "WS", "XK", "YE", "YT", "ZA",
+    "ZM", "ZW",
+)
+
+private val FALLBACK_NAME_REGIONS: List<Pair<String, String>> = listOf(
+    "印度尼西亚" to "ID", "印尼" to "ID", "雅加达" to "ID", "INDONESIA" to "ID",
+    "马来西亚" to "MY", "吉隆坡" to "MY", "MALAYSIA" to "MY",
+    "澳大利亚" to "AU", "澳洲" to "AU", "悉尼" to "AU", "墨尔本" to "AU", "AUSTRALIA" to "AU", "SYDNEY" to "AU",
+    "马尔代夫" to "MV", "MALDIVES" to "MV",
+    "巴基斯坦" to "PK", "PAKISTAN" to "PK",
+    "新加坡" to "SG", "狮城" to "SG", "SINGAPORE" to "SG",
+    "新西兰" to "NZ", "奥克兰" to "NZ", "NEW ZEALAND" to "NZ",
+    "菲律宾" to "PH", "马尼拉" to "PH", "PHILIPPINES" to "PH",
+    "加拿大" to "CA", "多伦多" to "CA", "温哥华" to "CA", "CANADA" to "CA",
+    "墨西哥" to "MX", "MEXICO" to "MX",
+    "阿根廷" to "AR", "ARGENTINA" to "AR",
+    "意大利" to "IT", "米兰" to "IT", "罗马" to "IT", "ITALY" to "IT",
+    "西班牙" to "ES", "马德里" to "ES", "SPAIN" to "ES",
+    "葡萄牙" to "PT", "PORTUGAL" to "PT",
+    "土耳其" to "TR", "伊斯坦布尔" to "TR", "TURKEY" to "TR", "TURKIYE" to "TR",
+    "俄罗斯" to "RU", "莫斯科" to "RU", "RUSSIA" to "RU",
+    "乌克兰" to "UA", "UKRAINE" to "UA",
+    "阿联酋" to "AE", "迪拜" to "AE", "DUBAI" to "AE",
+    "柬埔寨" to "KH", "哈萨克" to "KZ", "孟加拉" to "BD", "尼泊尔" to "NP",
+    "台湾" to "TW", "台灣" to "TW", "台北" to "TW", "高雄" to "TW", "TAIWAN" to "TW", "TAIPEI" to "TW",
+    "香港" to "HK", "HONG KONG" to "HK",
+    "澳门" to "MO", "澳門" to "MO", "MACAU" to "MO", "MACAO" to "MO",
+    "日本" to "JP", "东京" to "JP", "大阪" to "JP", "JAPAN" to "JP", "TOKYO" to "JP", "OSAKA" to "JP",
+    "美国" to "US", "美國" to "US", "洛杉矶" to "US", "圣何塞" to "US", "西雅图" to "US", "纽约" to "US", "硅谷" to "US", "UNITED STATES" to "US",
+    "关岛" to "GU", "GUAM" to "GU",
+    "韩国" to "KR", "韓國" to "KR", "首尔" to "KR", "KOREA" to "KR", "SEOUL" to "KR",
+    "德国" to "DE", "法兰克福" to "DE", "GERMANY" to "DE", "FRANKFURT" to "DE",
+    "英国" to "GB", "伦敦" to "GB", "UNITED KINGDOM" to "GB", "LONDON" to "GB",
+    "法国" to "FR", "巴黎" to "FR", "FRANCE" to "FR", "PARIS" to "FR",
+    "荷兰" to "NL", "阿姆斯特丹" to "NL", "NETHERLANDS" to "NL", "AMSTERDAM" to "NL",
+    "泰国" to "TH", "曼谷" to "TH", "THAILAND" to "TH", "BANGKOK" to "TH",
+    "越南" to "VN", "胡志明" to "VN", "河内" to "VN", "VIETNAM" to "VN",
+    "印度" to "IN", "孟买" to "IN", "INDIA" to "IN", "MUMBAI" to "IN",
+    "巴西" to "BR", "圣保罗" to "BR", "BRAZIL" to "BR",
+    "智利" to "CL", "CHILE" to "CL",
+    "瑞士" to "CH", "苏黎世" to "CH", "SWITZERLAND" to "CH",
+    "瑞典" to "SE", "SWEDEN" to "SE",
+    "挪威" to "NO", "NORWAY" to "NO",
+    "芬兰" to "FI", "FINLAND" to "FI",
+    "丹麦" to "DK", "DENMARK" to "DK",
+    "波兰" to "PL", "POLAND" to "PL",
+    "奥地利" to "AT", "AUSTRIA" to "AT",
+    "比利时" to "BE", "BELGIUM" to "BE",
+    "爱尔兰" to "IE", "IRELAND" to "IE",
+    "冰岛" to "IS", "ICELAND" to "IS",
+    "捷克" to "CZ", "匈牙利" to "HU", "罗马尼亚" to "RO", "希腊" to "GR",
+    "以色列" to "IL", "沙特" to "SA", "卡塔尔" to "QA", "南非" to "ZA", "埃及" to "EG", "尼日利亚" to "NG",
+)
+
+private fun isoCodeToFlagEmoji(iso2: String): String {
+    val first = 0x1F1E6 + (iso2[0] - 'A')
+    val second = 0x1F1E6 + (iso2[1] - 'A')
+    return String(intArrayOf(first, second), 0, 2)
+}
+
+private fun extractFirstUnicodeFlagEmoji(text: String): String? {
+    var idx = 0
+    var prevRi = -1
+    while (idx < text.length) {
+        val cp = Character.codePointAt(text, idx)
+        idx += Character.charCount(cp)
+        if (cp in 0x1F1E6..0x1F1FF) {
+            if (prevRi in 0x1F1E6..0x1F1FF) {
+                var code = String(
+                    charArrayOf(
+                        ('A'.code + (prevRi - 0x1F1E6)).toChar(),
+                        ('A'.code + (cp - 0x1F1E6)).toChar(),
+                    ),
+                )
+                if (code == "UK") code = "GB"
+                if (VALID_ISO_REGION_CODES.contains(code)) {
+                    return isoCodeToFlagEmoji(code)
+                }
+                prevRi = -1
+                continue
+            }
+            prevRi = cp
+            continue
+        }
+        if (cp == 0xFE0F) continue
+        prevRi = -1
+    }
+    return null
+}
+
 fun resolveRegionFlagEmoji(codeOrId: String, fallbackName: String = ""): String? {
-    val norm = codeOrId.trim().uppercase()
-    when (norm) {
-        "HK", "HK-AUTO" -> return "🇭🇰"
-        "JP", "JP-AUTO" -> return "🇯🇵"
-        "US", "US-AUTO" -> return "🇺🇸"
-        "SG", "SG-AUTO" -> return "🇸🇬"
-        "TW", "TW-AUTO" -> return "🇹🇼"
-        "KR", "KR-AUTO" -> return "🇰🇷"
-        "DE", "DE-AUTO" -> return "🇩🇪"
-        "GB", "UK", "GB-AUTO", "UK-AUTO" -> return "🇬🇧"
-        "CA", "CA-AUTO" -> return "🇨🇦"
-        "AU", "AU-AUTO" -> return "🇦🇺"
-        "FR", "FR-AUTO" -> return "🇫🇷"
-        "NL", "NL-AUTO" -> return "🇳🇱"
-        "IN", "IN-AUTO" -> return "🇮🇳"
-        "TR", "TR-AUTO" -> return "🇹🇷"
-        "RU", "RU-AUTO" -> return "🇷🇺"
+    var norm = codeOrId.trim().uppercase().removeSuffix("-AUTO")
+    if (norm == "UK") norm = "GB"
+    if (norm.length == 2 && VALID_ISO_REGION_CODES.contains(norm)) {
+        // Guard against user strategy group ID "ai" ("AI 服务") matching Anguilla (AI).
+        val isAiStrategyGroup = norm == "AI" &&
+            !fallbackName.contains("安圭拉") &&
+            !fallbackName.contains("ANGUILLA", ignoreCase = true)
+        if (!isAiStrategyGroup) {
+            return isoCodeToFlagEmoji(norm)
+        }
     }
     if (fallbackName.isNotBlank()) {
-        val hint = fallbackName.uppercase()
-        when {
-            fallbackName.contains("台湾") || hint.contains("TAIWAN") -> return "🇹🇼"
-            fallbackName.contains("香港") || hint.contains("HONG KONG") -> return "🇭🇰"
-            fallbackName.contains("日本") || hint.contains("JAPAN") || hint.contains("TOKYO") -> return "🇯🇵"
-            fallbackName.contains("美国") || hint.contains("UNITED STATES") -> return "🇺🇸"
-            fallbackName.contains("新加坡") || hint.contains("SINGAPORE") -> return "🇸🇬"
-            fallbackName.contains("韩国") || hint.contains("KOREA") -> return "🇰🇷"
-            fallbackName.contains("德国") || hint.contains("GERMANY") -> return "🇩🇪"
-            fallbackName.contains("英国") || hint.contains("LONDON") -> return "🇬🇧"
+        extractFirstUnicodeFlagEmoji(fallbackName)?.let { return it }
+
+        val upper = fallbackName.uppercase()
+        var bestIdx = Int.MAX_VALUE
+        var bestLen = 0
+        var bestCode: String? = null
+        for ((kw, iso) in FALLBACK_NAME_REGIONS) {
+            val pos = upper.indexOf(kw)
+            if (pos >= 0 && (pos < bestIdx || (pos == bestIdx && kw.length > bestLen))) {
+                bestIdx = pos
+                bestLen = kw.length
+                bestCode = iso
+            }
+        }
+        if (bestCode != null) {
+            return isoCodeToFlagEmoji(bestCode)
         }
     }
     return null
