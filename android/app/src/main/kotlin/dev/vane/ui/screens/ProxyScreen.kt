@@ -1565,8 +1565,8 @@ private fun OutboundGroupEditorSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 RegionOrSemanticLead(
-                                    codeOrId = node.region,
-                                    fallbackName = "${node.name} $providerName",
+                                    codeOrId = UiHumanizers.effectiveNodeRegion(node),
+                                    fallbackName = "${node.name} ${node.sourceBadge} $providerName",
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Row(
@@ -1689,8 +1689,8 @@ private fun PureNodeSheetRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RegionOrSemanticLead(
-            codeOrId = node.region,
-            fallbackName = "${node.name} $providerHint",
+            codeOrId = UiHumanizers.effectiveNodeRegion(node),
+            fallbackName = "${node.name} ${node.sourceBadge} $providerHint",
         )
         Spacer(Modifier.width(12.dp))
 

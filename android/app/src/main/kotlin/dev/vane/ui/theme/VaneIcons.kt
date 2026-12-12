@@ -401,8 +401,80 @@ fun resolveRegionFlagEmoji(codeOrId: String, fallbackName: String = ""): String?
         if (bestCode != null) {
             return isoCodeToFlagEmoji(bestCode)
         }
+
+        // Tokenize contiguous ASCII letter runs [A-Za-z]+ so labels like "GCP TW",
+        // "GCP-TPE", or "US-West" match cleanly without false positives on "network"/"plus".
+        for (word in extractAsciiTokensUpper(upper)) {
+            val iso = FALLBACK_ASCII_WORD_REGIONS[word]
+            if (iso != null) {
+                return isoCodeToFlagEmoji(iso)
+            }
+        }
     }
     return null
+}
+
+private val FALLBACK_ASCII_WORD_REGIONS: Map<String, String> = mapOf(
+    "HK" to "HK", "HKG" to "HK", "HONGKONG" to "HK",
+    "MO" to "MO", "MAC" to "MO",
+    "TW" to "TW", "TWN" to "TW", "TPE" to "TW",
+    "JP" to "JP", "JPN" to "JP", "TYO" to "JP", "NRT" to "JP", "KIX" to "JP", "OSA" to "JP",
+    "KR" to "KR", "KOR" to "KR", "ICN" to "KR", "SEL" to "KR",
+    "SG" to "SG", "SGP" to "SG", "SIN" to "SG",
+    "US" to "US", "USA" to "US", "LAX" to "US", "SJC" to "US", "SEA" to "US", "NYC" to "US", "ORD" to "US", "DFW" to "US",
+    "GU" to "GU", "GUM" to "GU",
+    "CA" to "CA", "CAN" to "CA", "YYZ" to "CA", "YVR" to "CA",
+    "MX" to "MX", "MEX" to "MX",
+    "DE" to "DE", "DEU" to "DE", "FRA" to "DE",
+    "GB" to "GB", "GBR" to "GB", "UK" to "GB", "LON" to "GB", "LHR" to "GB",
+    "FR" to "FR", "CDG" to "FR",
+    "NL" to "NL", "NLD" to "NL", "AMS" to "NL",
+    "AU" to "AU", "AUS" to "AU", "SYD" to "AU", "MEL" to "AU",
+    "NZ" to "NZ", "NZL" to "NZ", "AKL" to "NZ",
+    "TH" to "TH", "THA" to "TH", "BKK" to "TH",
+    "MYS" to "MY", "KUL" to "MY",
+    "VN" to "VN", "VNM" to "VN", "SGN" to "VN", "HAN" to "VN",
+    "IDN" to "ID", "CGK" to "ID",
+    "PH" to "PH", "PHL" to "PH", "MNL" to "PH",
+    "IND" to "IN", "BOM" to "IN",
+    "PK" to "PK", "PAK" to "PK",
+    "MV" to "MV", "MDV" to "MV",
+    "ITA" to "IT",
+    "ES" to "ES", "ESP" to "ES",
+    "PT" to "PT", "PRT" to "PT",
+    "CH" to "CH", "CHE" to "CH", "ZRH" to "CH",
+    "SE" to "SE", "SWE" to "SE",
+    "FI" to "FI", "FIN" to "FI",
+    "DK" to "DK", "DNK" to "DK",
+    "PL" to "PL", "POL" to "PL",
+    "UA" to "UA", "UKR" to "UA",
+    "RU" to "RU", "RUS" to "RU",
+    "TR" to "TR", "TUR" to "TR", "IST" to "TR",
+    "AE" to "AE", "UAE" to "AE", "DXB" to "AE",
+    "IL" to "IL", "ISR" to "IL",
+    "ZA" to "ZA", "ZAF" to "ZA",
+    "BR" to "BR", "BRA" to "BR", "GRU" to "BR",
+    "AR" to "AR", "ARG" to "AR", "EZE" to "AR",
+    "CL" to "CL", "CHL" to "CL",
+    "CO" to "CO", "COL" to "CO",
+)
+
+private fun extractAsciiTokensUpper(upperText: String): List<String> {
+    val out = ArrayList<String>(6)
+    var start = -1
+    for (i in upperText.indices) {
+        val c = upperText[i]
+        if (c in 'A'..'Z') {
+            if (start < 0) start = i
+        } else if (start >= 0) {
+            out.add(upperText.substring(start, i))
+            start = -1
+        }
+    }
+    if (start >= 0) {
+        out.add(upperText.substring(start))
+    }
+    return out
 }
 
 /**

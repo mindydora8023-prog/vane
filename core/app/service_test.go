@@ -358,3 +358,83 @@ proxies:
 	}
 	t.Fatalf("expected legacy SchemaVersion=0 cache to auto-upgrade to 2 nodes on boot, got %d", len(svc.Snapshot().Nodes))
 }
+
+func TestServicePersistedExitCachePromotesUnknownNodeRegion(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	cacheDir := filepath.Join(dataDir, "cache", "providers")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	provCache := `{
+  "schemaVersion": 2,
+  "providerId": "gcp",
+  "nodes": [
+    {
+      "id": "gcp:GCP-Reality",
+      "name": "GCP-Reality",
+      "sourceId": "gcp",
+      "sourceBadge": "GCP",
+      "protocol": "vless",
+      "region": "OTHER",
+      "outbound": {"type":"socks","tag":"gcp:GCP-Reality","server":"198.51.100.10","server_port":1080,"version":"5"}
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(cacheDir, "gcp.json"), []byte(provCache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exitsJSON := `{
+  "gcp:GCP-Reality": {
+    "nodeTag": "gcp:GCP-Reality",
+    "ip": "35.201.100.8",
+    "country": "tw",
+    "colo": "TPE",
+    "checkedAt": 1790000000
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dataDir, "cache", "exits.json"), []byte(exitsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	yamlContent := "providers:\n  - id: gcp\n    name: GCP\n    url: https://sub.example.com/gcp\n    enabled: true\n"
+	if err := os.WriteFile(filepath.Join(dataDir, config.YAMLFileName), []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	profile := buildinfo.ResolveProfile(true, dataDir)
+	profile.DataDir = dataDir
+	profile.MixedPort = freeLoopbackPort(t)
+	profile.NoSystemProxy = true
+
+	svc, err := app.NewService(ctx, app.Options{
+		Profile:            profile,
+		DataDir:            dataDir,
+		Platform:           compiler.PlatformWindows,
+		NoSystemProxy:      true,
+		SecretBox:          sync.NewMemorySecretBox(),
+		ListenAddr:         "127.0.0.1",
+		DisableEngineStart: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	snap := svc.Snapshot()
+	if len(snap.Nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(snap.Nodes))
+	}
+	if snap.Nodes[0].Region != "TW" || snap.Nodes[0].Exit == nil || snap.Nodes[0].Exit.Country != "TW" {
+		t.Fatalf("expected persisted exit cache to promote GCP-Reality region to TW, got %+v (exit=%+v)", snap.Nodes[0], snap.Nodes[0].Exit)
+	}
+
+	// Removing the provider prunes its exit cache entries on disk too.
+	if err := svc.RemoveProvider(ctx, "gcp"); err != nil {
+		t.Fatalf("RemoveProvider(gcp): %v", err)
+	}
+	afterExitsRaw, _ := os.ReadFile(filepath.Join(dataDir, "cache", "exits.json"))
+	if strings.Contains(string(afterExitsRaw), "gcp:GCP-Reality") {
+		t.Fatalf("expected RemoveProvider to prune gcp exit cache entries, got: %s", string(afterExitsRaw))
+	}
+}

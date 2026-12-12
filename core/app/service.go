@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 
 const (
 	cacheDBFileName          = "cache.db"
+	exitCacheFileName        = "exits.json"
 	defaultAutoCheckInterval = time.Minute
 )
 
@@ -181,7 +183,7 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 		tsStore:       tsStore,
 		engineMgr:     engineMgr,
 		hostNetFunc:   opts.HostNetworkFunc,
-		exitCache:     make(map[string]engine.ExitInfo),
+		exitCache:     loadPersistedExitCache(dataDir),
 		subscribers:   make(map[uint64]chan Event),
 		stopCh:        make(chan struct{}),
 	}
@@ -315,6 +317,9 @@ func (s *Service) Snapshot() SnapshotView {
 			if ex, ok := exits[n.Tag]; ok {
 				exCopy := ex
 				nv.Exit = &exCopy
+				if (nv.Region == "" || strings.EqualFold(nv.Region, sub.RegionOther)) && strings.TrimSpace(ex.Country) != "" {
+					nv.Region = strings.ToUpper(strings.TrimSpace(ex.Country))
+				}
 			}
 			nodes[i] = nv
 		}
@@ -639,6 +644,7 @@ func (s *Service) RemoveProvider(ctx context.Context, id string) error {
 		return err
 	}
 	_ = s.cacheStore.Remove(id)
+	s.pruneProviderExitCache(id)
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
@@ -948,9 +954,104 @@ func (s *Service) ProbeExit(ctx context.Context, nodeID string) (engine.ExitInfo
 	}
 	s.exitMu.Lock()
 	s.exitCache[info.NodeTag] = info
+	snapshot := cloneExitCacheMap(s.exitCache)
 	s.exitMu.Unlock()
+
+	_ = savePersistedExitCache(s.dataDir, snapshot)
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return info, nil
+}
+
+func (s *Service) pruneProviderExitCache(providerID string) {
+	prefix := strings.ToLower(strings.TrimSpace(providerID)) + ":"
+	if prefix == ":" {
+		return
+	}
+	s.exitMu.Lock()
+	changed := false
+	for tag := range s.exitCache {
+		if strings.HasPrefix(strings.ToLower(tag), prefix) {
+			delete(s.exitCache, tag)
+			changed = true
+		}
+	}
+	var snapshot map[string]engine.ExitInfo
+	if changed {
+		snapshot = cloneExitCacheMap(s.exitCache)
+	}
+	s.exitMu.Unlock()
+	if changed {
+		_ = savePersistedExitCache(s.dataDir, snapshot)
+	}
+}
+
+func cloneExitCacheMap(src map[string]engine.ExitInfo) map[string]engine.ExitInfo {
+	out := make(map[string]engine.ExitInfo, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func exitCacheFilePath(dataDir string) string {
+	return filepath.Join(dataDir, "cache", exitCacheFileName)
+}
+
+func loadPersistedExitCache(dataDir string) map[string]engine.ExitInfo {
+	out := make(map[string]engine.ExitInfo)
+	if strings.TrimSpace(dataDir) == "" {
+		return out
+	}
+	raw, err := os.ReadFile(exitCacheFilePath(dataDir))
+	if err != nil || len(raw) == 0 {
+		return out
+	}
+	var decoded map[string]engine.ExitInfo
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return out
+	}
+	for k, v := range decoded {
+		if strings.TrimSpace(k) == "" || strings.TrimSpace(v.IP) == "" {
+			continue
+		}
+		v.Country = strings.ToUpper(strings.TrimSpace(v.Country))
+		out[k] = v
+	}
+	return out
+}
+
+func savePersistedExitCache(dataDir string, entries map[string]engine.ExitInfo) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil
+	}
+	targetPath := exitCacheFilePath(dataDir)
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	body, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	tmp, err := os.CreateTemp(dir, ".exits.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, targetPath)
 }
 
 // QueryDNS executes a live A/AAAA lookup through the active sing-box DNSRouter.

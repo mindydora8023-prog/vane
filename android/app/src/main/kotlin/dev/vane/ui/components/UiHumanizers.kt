@@ -253,6 +253,29 @@ object UiHumanizers {
     }
 
     /**
+     * Returns the effective ISO region code for [node], upgrading `OTHER`/blank to the
+     * live-probed `exit.country` (e.g. `TW` on `GCP-Hy2` / `GCP-Reality` after `ProbeExit`).
+     */
+    fun effectiveNodeRegion(node: NodeStatusDto): String {
+        val exitCountry = node.exit?.country?.trim().orEmpty()
+        if ((node.region.isBlank() || node.region.equals("OTHER", ignoreCase = true)) && exitCountry.isNotEmpty()) {
+            return exitCountry
+        }
+        return node.region
+    }
+
+    /** Resolves the leading flag emoji for [node] using region, name/provider hints, and probed `exit.country`. */
+    fun resolveNodeFlagEmoji(node: NodeStatusDto, providerName: String = ""): String? {
+        val effRegion = effectiveNodeRegion(node)
+        resolveRegionFlagEmoji(effRegion, "${node.name} ${node.sourceBadge} $providerName")?.let { return it }
+        val exitCountry = node.exit?.country?.trim().orEmpty()
+        if (exitCountry.isNotEmpty()) {
+            return resolveRegionFlagEmoji(exitCountry)
+        }
+        return null
+    }
+
+    /**
      * Resolves the currently active main outbound into `[Flag] Clean Name · 120 ms` for the Hero card.
      */
     fun resolveActiveOutboundSummary(snapshot: SnapshotDto, targetId: String): ActiveOutboundSummary {
@@ -263,7 +286,7 @@ object UiHumanizers {
         }
         if (directNode != null) {
             val providerName = snapshot.providers.firstOrNull { it.id == directNode.sourceId }?.name.orEmpty()
-            val flag = resolveRegionFlagEmoji(directNode.region, "${directNode.name} $providerName")
+            val flag = resolveNodeFlagEmoji(directNode, providerName)
             return ActiveOutboundSummary(
                 label = label,
                 flagEmoji = flag,
@@ -280,8 +303,11 @@ object UiHumanizers {
         } else {
             null
         }
+        val winningProviderName = winningNode?.let { wn ->
+            snapshot.providers.firstOrNull { it.id == wn.sourceId }?.name.orEmpty()
+        }.orEmpty()
         val flag = resolveRegionFlagEmoji(targetId, group?.name.orEmpty())
-            ?: winningNode?.let { resolveRegionFlagEmoji(it.region, it.name) }
+            ?: winningNode?.let { resolveNodeFlagEmoji(it, winningProviderName) }
 
         return ActiveOutboundSummary(
             label = label,

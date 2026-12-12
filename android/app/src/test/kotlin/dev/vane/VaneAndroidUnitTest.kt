@@ -254,6 +254,41 @@ class VaneAndroidUnitTest {
         assertEquals("🇬🇺", resolveRegionFlagEmoji("GU", "关岛 01"))
         // Custom strategy group with id="ai" ("AI 服务") must render semantic icon (null flag), not Anguilla 🇦🇮!
         assertNull(resolveRegionFlagEmoji("ai", "AI 服务"))
+        // ASCII word-boundary fallback for "GCP TW" / "GCP-TPE" without false positives on "Plus Network"
+        assertEquals("🇹🇼", resolveRegionFlagEmoji("OTHER", "GCP-Hy2 GCP TW"))
+        assertEquals("🇹🇼", resolveRegionFlagEmoji("OTHER", "GCP-TPE"))
+        assertNull(resolveRegionFlagEmoji("OTHER", "Plus Network Fast"))
+
+        // Probed exit.country ("TW") immediately promotes flag on region="OTHER" nodes (e.g. GCP-Reality)
+        val gcpProbedSnap = SnapshotDto.parse(
+            """
+            {
+              "providers": [{"id": "gcp", "name": "GCP", "badge": "GCP", "url": "https://example.com/s", "enabled": true}],
+              "groups": [
+                {"id": "proxy", "name": "主出口", "type": "selector", "builtin": true, "members": ["auto", "gcp:GCP-Reality"], "selected": "auto"},
+                {"id": "auto", "name": "自动优选", "type": "urltest", "builtin": true, "members": ["gcp:GCP-Reality"], "selected": "gcp:GCP-Reality"}
+              ],
+              "nodes": [
+                {
+                  "tag": "gcp:GCP-Reality",
+                  "id": "gcp:GCP-Reality",
+                  "name": "GCP-Reality",
+                  "sourceId": "gcp",
+                  "sourceBadge": "GCP",
+                  "protocol": "vless",
+                  "region": "OTHER",
+                  "latencyMs": 42,
+                  "exit": {"nodeTag": "gcp:GCP-Reality", "ip": "35.201.1.1", "country": "TW", "colo": "TPE"}
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val gcpNode = gcpProbedSnap.nodes.first()
+        assertEquals("TW", UiHumanizers.effectiveNodeRegion(gcpNode))
+        assertEquals("🇹🇼", UiHumanizers.resolveNodeFlagEmoji(gcpNode, "GCP"))
+        assertEquals("🇹🇼", UiHumanizers.resolveActiveOutboundSummary(gcpProbedSnap, "gcp:GCP-Reality").flagEmoji)
+        assertEquals("🇹🇼", UiHumanizers.resolveActiveOutboundSummary(gcpProbedSnap, "auto").flagEmoji)
 
         val now = 1_800_000_000L
         val prov = ProviderViewDto(

@@ -306,6 +306,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			region := strings.ToUpper(strings.TrimSpace(spec.Region))
 			if region == "" || region == sub.RegionOther {
 				region = sub.DetectRegion(spec.Name)
+				if region == sub.RegionOther {
+					region = sub.DetectRegion(p.Name + " " + badge)
+				}
 			}
 			pool = append(pool, poolEntry{
 				view: NodeView{
@@ -337,6 +340,10 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			warnings = append(warnings, fmt.Sprintf("inline node %q skipped: %v", n.ID, err))
 			continue
 		}
+		inlineRegion := strings.ToUpper(strings.TrimSpace(spec.Region))
+		if inlineRegion == "" || inlineRegion == sub.RegionOther {
+			inlineRegion = sub.DetectRegion(spec.Name + " " + spec.SourceBadge)
+		}
 		pool = append(pool, poolEntry{
 			view: NodeView{
 				Tag:         tag,
@@ -345,7 +352,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				SourceID:    "inline",
 				SourceBadge: spec.SourceBadge,
 				Protocol:    spec.Protocol,
-				Region:      spec.Region,
+				Region:      inlineRegion,
 			},
 			outboundJSON: outBytes,
 		})
