@@ -109,7 +109,7 @@ function Invoke-TargetSync([string]$Version, [int]$AndroidCode, [bool]$Apply) {
             Label           = 'desktop/wails.json (productVersion)'
             Pattern         = '(?m)^(\s*"productVersion"\s*:\s*")([^"]+)(")'
             Replacement     = "`${1}$Version`${3}"
-            OptionalPattern = $true
+            OptionalPattern = $false
         },
         @{
             RelPath         = 'desktop\frontend\package.json'
@@ -117,6 +117,20 @@ function Invoke-TargetSync([string]$Version, [int]$AndroidCode, [bool]$Apply) {
             Pattern         = '(?m)^(\s*"version"\s*:\s*")([^"]+)(")'
             Replacement     = "`${1}$Version`${3}"
             OptionalPattern = $false
+        },
+        @{
+            RelPath         = 'desktop\frontend\package-lock.json'
+            Label           = 'desktop/frontend/package-lock.json (root version)'
+            Pattern         = '(?s)(\{\s*"name"\s*:\s*"vane-desktop-frontend"\s*,\s*"version"\s*:\s*")([^"]+)(")'
+            Replacement     = "`${1}$Version`${3}"
+            OptionalPattern = $true
+        },
+        @{
+            RelPath         = 'desktop\frontend\package-lock.json'
+            Label           = 'desktop/frontend/package-lock.json (packages[""] version)'
+            Pattern         = '(?s)(""[\s]*:[\s]*\{\s*"name"\s*:\s*"vane-desktop-frontend"\s*,\s*"version"\s*:\s*")([^"]+)(")'
+            Replacement     = "`${1}$Version`${3}"
+            OptionalPattern = $true
         },
         @{
             RelPath         = 'desktop\package.json'

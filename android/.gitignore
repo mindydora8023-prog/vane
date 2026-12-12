@@ -1,0 +1,15 @@
+# Gradle & Android Studio local outputs
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Generated gomobile AAR & synced offline .srs rule assets (rebuilt by scripts/build-android.ps1)
+app/libs/*.aar
+app/libs/*.jar
+app/src/main/assets/vane/

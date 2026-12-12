@@ -16,7 +16,8 @@ coverage.*
 # Desktop frontend / Wails artifacts
 desktop/frontend/node_modules/
 desktop/frontend/dist/
-desktop/build/bin/
+desktop/build/
+desktop/*.syso
 
 # Android / gomobile artifacts
 android/.gradle/

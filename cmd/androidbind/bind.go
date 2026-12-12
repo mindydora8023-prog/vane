@@ -13,8 +13,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdos "os"
+	"path/filepath"
 	"strings"
 	gosync "sync"
+	"sync/atomic"
 
 	"github.com/vane-proxy/vane/core/app"
 	"github.com/vane-proxy/vane/core/buildinfo"
@@ -41,6 +44,7 @@ var (
 	activeSvc      *app.Service
 	activeAdapter  *androidPlatformAdapter
 	activeEventSub func()
+	forwardTicks   atomic.Bool
 )
 
 // Version returns the embedded Vane 2.0 core version string.
@@ -57,6 +61,55 @@ func HasEmbeddedTailscale() bool {
 // process using production defaults and Android Keystore callbacks from bridge.
 func StartService(dataDir, assetsDir string, bridge PlatformBridge) error {
 	return StartServiceWithOptions(dataDir, assetsDir, false, 0, bridge != nil, bridge)
+}
+
+// StartStandbyService boots the singleton core service in standby configuration
+// mode (ForceAndroidTUN armed, takeoverEnabled reset to false on disk before boot)
+// so MainActivity can inspect and edit subscriptions, YAML, sync, and nodes
+// via AIDL before VpnService.prepare / tunnel establishment.
+func StartStandbyService(
+	dataDir string,
+	assetsDir string,
+	dev bool,
+	mixedPort int32,
+	bridge PlatformBridge,
+) error {
+	cleanDir := strings.TrimSpace(dataDir)
+	if cleanDir != "" {
+		defPort := buildinfo.ProdMixedPort
+		if dev {
+			defPort = buildinfo.DevMixedPort
+		}
+		if mixedPort > 0 && mixedPort <= 65535 {
+			defPort = uint16(mixedPort)
+		}
+		if store, err := config.NewLocalStore(cleanDir, defPort); err == nil {
+			_ = store.Update(func(c *config.LocalConfig) error {
+				c.TakeoverEnabled = false
+				c.TakeoverMethod = config.TakeoverTUN
+				return nil
+			})
+		}
+	}
+	return StartServiceWithOptions(cleanDir, assetsDir, dev, mixedPort, bridge != nil, bridge)
+}
+
+// SetTickForwarding controls whether 1Hz "tick" events cross the JNI/Binder
+// bridge. Non-tick state events ("snapshot", "warnings", "error") always cross.
+// Enabling this only while >=1 UI listener is registered prevents idle wakeups.
+func SetTickForwarding(enabled bool) {
+	forwardTicks.Store(enabled)
+}
+
+// IsTunnelActive reports whether the core service is running with Android TUN active.
+func IsTunnelActive() bool {
+	svcMu.Lock()
+	svc := activeSvc
+	svcMu.Unlock()
+	if svc == nil || !svc.Engine().Running() {
+		return false
+	}
+	return svc.Snapshot().TUNEnabled
 }
 
 // StartServiceWithOptions starts the singleton Vane 2.0 core service with
@@ -412,6 +465,43 @@ func InvokeJSON(method, payloadJSON string) (string, error) {
 		}
 		return `{"ok":true}`, nil
 
+	case "resetTailscale":
+		snap := svc.Snapshot()
+		if err := svc.ConfigureTailscale(ctx, false, snap.Local.Tailscale.Hostname, snap.Local.Tailscale.MagicDNSSuffix, ""); err != nil {
+			return "", err
+		}
+		if dir := strings.TrimSpace(svc.DataDir()); dir != "" {
+			_ = stdos.Remove(filepath.Join(dir, "tailscale-authkey.bin"))
+			_ = stdos.RemoveAll(filepath.Join(dir, "tailscale"))
+		}
+		if err := svc.ConfigureTailscale(ctx, false, snap.Local.Tailscale.Hostname, snap.Local.Tailscale.MagicDNSSuffix, ""); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
+	case "rebuildTunnel":
+		mode := svc.Snapshot().Local.Mode
+		if strings.TrimSpace(mode) == "" {
+			mode = config.ModeRule
+		}
+		if err := svc.SetMode(ctx, mode); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
+	case "setLocalPortAndLan":
+		var req struct {
+			MixedPort uint16 `json:"mixedPort"`
+			AllowLan  bool   `json:"allowLan"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.SetLocalPortAndLan(ctx, req.MixedPort, req.AllowLan); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
 	case "probeLatency":
 		var req struct {
 			Target string `json:"target"`
@@ -489,6 +579,12 @@ func InvokeJSON(method, payloadJSON string) (string, error) {
 		}
 		return `{"ok":true}`, nil
 
+	case "testSyncConnection":
+		if err := svc.TestSyncConnection(ctx); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
 	case "runSync":
 		var req struct {
 			Action string `json:"action"`
@@ -497,6 +593,11 @@ func InvokeJSON(method, payloadJSON string) (string, error) {
 		_ = json.Unmarshal(raw, &req)
 		res, err := svc.RunSync(ctx, req.Action, req.Force)
 		if err != nil {
+			var conflictErr *sync.ConflictError
+			if errors.As(err, &conflictErr) {
+				detail, _ := json.Marshal(conflictErr)
+				return "", fmt.Errorf("CONFLICT:%s", string(detail))
+			}
 			return "", err
 		}
 		return marshalString(res)
@@ -538,6 +639,9 @@ func marshalString(v any) (string, error) {
 
 func forwardEventsToBridge(ch <-chan app.Event, bridge PlatformBridge) {
 	for ev := range ch {
+		if ev.Type == app.EventTick && !forwardTicks.Load() {
+			continue
+		}
 		payload, err := json.Marshal(ev)
 		if err != nil {
 			continue

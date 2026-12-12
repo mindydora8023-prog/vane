@@ -4,7 +4,7 @@ Single-core, dual-device (`Windows 11 2560×1600 @ 150%` + `Xiaomi 18 Fold arm64
 
 > Legacy `v0.6.0` (Tauri + external `mihomo` + JNI `c-shared`) is archived intact under tag `v0.6.0` and branch `v1-archive`.
 
-## Architecture Overview (Stages 0–2)
+## Architecture Overview (Stages 0–4)
 
 ```text
 vane.yaml (synced, comment-preserving AST) + local.json (device-local state) + cache/providers/*.json + SecretBox
@@ -19,11 +19,12 @@ core/compiler      core/engine     core/sub        core/sync        core/sysprox
                     probes/DNS)
                                         │
             ┌───────────────────────────┴───────────────────────────┐
-   Windows Named Pipe IPC (`core/ipc`, DACL + Peer PID)     Android `:vpn` (`cmd/androidbind`)
-            │                                               (`gomobile bind` primitive JSON ABI)
-   ┌────────┴────────────────────────┐
-`cmd/vaned`                     `cmd/vane`
-(SCM service / `--dev` daemon)  (CLI controller + `core/mcp` zero-leak stdio MCP server)
+   Windows Named Pipe IPC (`core/ipc`, DACL + Peer PID)     Android `:vpn` (`cmd/androidbind` + `android/gobind`)
+            │                                               (`gomobile bind` 16 KB AAR + AIDL `RemoteCallbackList`)
+   ┌────────┼────────────────┐                                      │
+`cmd/vaned` `cmd/vane`  `desktop`                              `android`
+(SCM / dev) (CLI + MCP) (880×620 Win11 Mica WebView2 +         (Xiaomi 18 Fold 3-posture Edge-to-Edge Compose +
+                         native Win32 tray, zero sing-box)      `VaneVpnService` + `VaneTileService` + Keystore)
 ```
 
 ## Module Responsibilities
@@ -45,6 +46,9 @@ core/compiler      core/engine     core/sub        core/sync        core/sysprox
 | `cmd/vaned` | Windows daemon & SCM service entrypoint (`--dev`, `run`, `install`, `uninstall`) |
 | `cmd/vane` | Fast CLI controller and `vane mcp` stdio entrypoint with interactive user-session WinINet proxy alignment |
 | `cmd/androidbind` | `gomobile bind` primitive-only (`string`/`int32`/`int64`/`bool`/`[]byte`/`error`) bridge for Android `:vpn` |
+| `desktop` | Standalone Go + WebView2 (Wails v2) Windows 11 Mica `880×620` GUI, native Win32 `TrackPopupMenu` system tray, interactive WinINet alignment, and 150% DPI 3-page React/TS frontend (`desktop/frontend`) |
+| `android/gobind` | Isolated `gomobile bind` submodule pinning `golang.org/x/net v0.43.0` to emit the 16 KB ELF page-aligned `arm64-v8a` `vane-core.aar` |
+| `android` | Kotlin + Jetpack Compose Android client (`VaneVpnService` `:vpn` process, pure AIDL Binder RPC + `RemoteCallbackList`, Android Keystore `SecretBox`, and Xiaomi 18 Fold 3-posture adaptive UI) |
 
 ## Hard Constraints & Isolation Baseline
 
@@ -83,11 +87,12 @@ go test -race -tags "with_gvisor,with_quic,with_utls,with_wireguard" -count=1 ./
 go build -tags "with_gvisor,with_quic,with_utls,with_wireguard" -o bin/vaned.exe ./cmd/vaned
 go build -tags "with_gvisor,with_quic,with_utls,with_wireguard" -o bin/vane.exe ./cmd/vane
 
-# 4. Android arm64 cross-compile gate (includes with_tailscale)
-$env:CGO_ENABLED = '0'
-$env:GOOS = 'android'; $env:GOARCH = 'arm64'
-go build -tags "with_gvisor,with_quic,with_utls,with_wireguard,with_tailscale" ./core/... ./cmd/androidbind/...
-Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
+# 4. Build Windows 11 Desktop GUI (typecheck + Vitest + Vite bundle + Go -race tests + vane-desktop.exe)
+pwsh -NoProfile -File scripts/build-desktop.ps1
+
+# 5. Build Android arm64 16 KB page-aligned AAR & Debug APK (dev.vane.android.dev) + Kotlin unit tests
+pwsh -NoProfile -File scripts/build-android.ps1 -DebugApk
+gradle -p android :app:testDebugUnitTest --no-daemon
 ```
 
 ## Quick Command Reference (`vaned` / `vane` / `vane mcp`)

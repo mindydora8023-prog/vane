@@ -1,0 +1,281 @@
+package dev.vane
+
+import dev.vane.data.ConnectionsViewDto
+import dev.vane.data.CoreEventDto
+import dev.vane.data.FoldPosture
+import dev.vane.data.OptimisticOverrides
+import dev.vane.data.RpcEnvelope
+import dev.vane.data.SnapshotDto
+import dev.vane.data.SyncConflictDto
+import dev.vane.data.TickDto
+import dev.vane.data.TunOpenOptionsDto
+import dev.vane.data.VaneFormatters
+import dev.vane.data.resolveEffectiveSplitTunnel
+import dev.vane.data.resolveFoldPosture
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class VaneAndroidUnitTest {
+
+    @Test
+    fun xiaomi18FoldThreePostureBreakpoints() {
+        // 1. Outer folded portrait (~425 x 623dp, plus display-size DPR variations)
+        assertEquals(FoldPosture.OUTER_PORTRAIT, resolveFoldPosture(425, 623))
+        assertEquals(FoldPosture.OUTER_PORTRAIT, resolveFoldPosture(392, 610))
+        assertEquals(FoldPosture.OUTER_PORTRAIT, resolveFoldPosture(559, 640))
+
+        // 2. Inner rotated portrait (~608 x 860dp, plus margin variations)
+        assertEquals(FoldPosture.INNER_PORTRAIT, resolveFoldPosture(608, 860))
+        assertEquals(FoldPosture.INNER_PORTRAIT, resolveFoldPosture(560, 820))
+        assertEquals(FoldPosture.INNER_PORTRAIT, resolveFoldPosture(679, 620))
+        assertEquals(FoldPosture.INNER_PORTRAIT, resolveFoldPosture(720, 880))
+
+        // 3. Inner unfolded landscape (~860 x 608dp, isomorphic to Desktop 880x620)
+        assertEquals(FoldPosture.INNER_LANDSCAPE, resolveFoldPosture(860, 608))
+        assertEquals(FoldPosture.INNER_LANDSCAPE, resolveFoldPosture(680, 580))
+        assertEquals(FoldPosture.INNER_LANDSCAPE, resolveFoldPosture(920, 640))
+    }
+
+    @Test
+    fun urlRedactionScrubsTokensPathsAndDefaultPorts() {
+        assertEquals(
+            "https://sub1.example.com",
+            VaneFormatters.redactUrlToOrigin("https://sub1.example.com/api/v1/client/subscribe?token=secret123&flag=meta#main"),
+        )
+        assertEquals(
+            "https://sub2.example.com:8443",
+            VaneFormatters.redactUrlToOrigin("https://user:pass@sub2.example.com:8443/clash.yaml?key=abc"),
+        )
+        assertEquals(
+            "https://dav.example.com",
+            VaneFormatters.redactUrlToOrigin("https://dav.example.com:443/remote.php/dav/files/me/"),
+        )
+        assertEquals(
+            "http://[::1]:18080",
+            VaneFormatters.redactUrlToOrigin("http://[::1]:18080/sub?token=1"),
+        )
+        assertEquals("", VaneFormatters.redactUrlToOrigin("   "))
+        assertEquals("<redacted>", VaneFormatters.redactUrlToOrigin("not-a-valid-url-with-secret"))
+    }
+
+    @Test
+    fun formattingEnforcesTabularChineseSpacesAndCleanFloatPrecision() {
+        assertEquals("0 B", VaneFormatters.formatBytes(0))
+        assertEquals("900 B", VaneFormatters.formatBytes(900))
+        assertEquals("1.5 KB", VaneFormatters.formatBytes(1536))
+        assertEquals("12.5 MB", VaneFormatters.formatBytes((12.5 * 1024 * 1024).toLong()))
+        assertEquals("128 GB", VaneFormatters.formatBytes(128L * 1024 * 1024 * 1024))
+        assertFalse(VaneFormatters.formatBytes(123456789L).contains("0000"))
+        assertEquals("1.5 KB/s", VaneFormatters.formatRate(1536))
+
+        // Mandatory space between digits and Chinese units (Craft Playbook §4)
+        val now = 1_800_000_000L
+        assertEquals("刚刚", VaneFormatters.formatRelativeTimeCn(now - 3, now))
+        assertEquals("25 秒前", VaneFormatters.formatRelativeTimeCn(now - 25, now))
+        assertEquals("12 分钟前", VaneFormatters.formatRelativeTimeCn(now - 12 * 60, now))
+        assertEquals("6 小时前", VaneFormatters.formatRelativeTimeCn(now - 6 * 3600, now))
+        assertEquals("3 天前", VaneFormatters.formatRelativeTimeCn(now - 3 * 86400, now))
+        assertEquals("13 天后到期", VaneFormatters.formatExpireDaysCn(now + 13 * 86400 + 3600, now))
+        assertEquals("已过期", VaneFormatters.formatExpireDaysCn(now - 10, now))
+        assertEquals("36 个节点", VaneFormatters.formatNodeCountCn(36))
+
+        // Strip redundant trailing Chinese period
+        assertEquals("连接超时，已沿用本地缓存", VaneFormatters.cleanBackendDetail("连接超时，已沿用本地缓存。 "))
+        assertEquals("anthropic.com", VaneFormatters.extractRootDomain("api.claude.anthropic.com"))
+        assertEquals("example.co.uk", VaneFormatters.extractRootDomain("a.b.example.co.uk"))
+    }
+
+    @Test
+    fun aidlJsonModelsAndOptimisticStateReconciliation() {
+        val sampleSnapshotJson = """
+            {
+              "version": "2.0.0-alpha.1",
+              "platform": "android",
+              "dev": true,
+              "running": true,
+              "tunEnabled": true,
+              "fakeIpEnabled": true,
+              "tailscaleMode": "android-endpoint",
+              "mainOutbound": "proxy",
+              "local": {
+                "mixedPort": 17891,
+                "takeoverEnabled": true,
+                "takeoverMethod": "tun",
+                "mode": "rule",
+                "mainOutbound": "hk-auto",
+                "selected": {"proxy": "hk-auto"},
+                "splitTunnelMode": "exclude",
+                "splitTunnelApps": ["com.tencent.mm"],
+                "tailscale": {
+                  "enabled": true,
+                  "hostname": "xiaomi-18-fold",
+                  "magicDnsSuffix": "tailnet.ts.net",
+                  "credentialStored": true
+                },
+                "theme": "system"
+              },
+              "config": {
+                "nodes": [{"id": "self-us", "name": "美西自建"}]
+              },
+              "providers": [
+                {"id": "main", "name": "主力专线", "badge": "主力", "url": "https://sub1.example.com/a?token=1", "enabled": true, "nodeCount": 20, "usage": {"upload": 1024, "download": 2048, "total": 107374182400, "expire": 1900000000}},
+                {"id": "backup", "name": "备用机场", "badge": "备用", "url": "https://sub2.example.com/b?token=2", "enabled": true, "nodeCount": 12}
+              ],
+              "groups": [
+                {"id": "proxy", "name": "主出口", "type": "selector", "builtin": true, "members": ["auto", "hk-auto", "main:HK-01", "self-us"], "selected": "hk-auto"},
+                {"id": "hk-auto", "name": "香港自动", "type": "urltest", "builtin": true, "members": ["main:HK-01"], "selected": "main:HK-01"}
+              ],
+              "nodes": [
+                {"tag": "main:HK-01", "id": "main:HK-01", "name": "香港 IEPL 01", "sourceId": "main", "sourceBadge": "主力", "protocol": "vless", "region": "HK", "latencyMs": 34, "exit": {"nodeTag": "main:HK-01", "ip": "203.0.113.8", "country": "HK", "colo": "HKG"}},
+                {"tag": "self-us", "id": "self-us", "name": "美西自建", "sourceId": "inline", "sourceBadge": "自建", "protocol": "hysteria2", "region": "US", "latencyMs": 142}
+              ],
+              "routes": [
+                {"index": 0, "match": ["domain:claude.ai", "suffix:anthropic.com"], "configuredTarget": "self-us", "effectiveTarget": "self-us", "action": "route"}
+              ],
+              "traffic": {
+                "upBps": 4096,
+                "downBps": 1048576,
+                "todayUp": 10000,
+                "todayDown": 50000,
+                "activeConns": 5,
+                "history": [{"timestamp": 1700000001, "upBps": 4096, "downBps": 1048576}]
+              },
+              "sync": {
+                "configured": true,
+                "hasSecrets": true,
+                "baseUrl": "https://dav.example.com/vane",
+                "username": "alice",
+                "lastSyncAt": 1700000000
+              }
+            }
+        """.trimIndent()
+
+        val snap = SnapshotDto.parse(sampleSnapshotJson)
+        assertTrue(snap.running)
+        assertTrue(snap.tunEnabled)
+        assertEquals(17891, snap.local.mixedPort)
+        assertEquals(listOf("主力", "备用", "自建"), snap.activeSourceBadges)
+        assertEquals(1, snap.inlineNodeCount)
+        assertEquals("香港自动", snap.displayTargetLabel(snap.activeProxyTarget()))
+        assertEquals("HK", snap.nodes.first().exit?.country)
+
+        // Optimistic 0ms override & reconciliation
+        val proxyGroup = snap.groups.first { it.id == "proxy" }
+        var opt = OptimisticOverrides(mode = "global", selections = mapOf("proxy" to "self-us"))
+        assertEquals("global", opt.effectiveMode(snap))
+        assertEquals("self-us", opt.effectiveSelection(proxyGroup, snap))
+
+        // Once backend snapshot catches up, optimistic overrides clear automatically
+        val caughtUpSnap = snap.copy(
+            local = snap.local.copy(mode = "global"),
+            groups = listOf(proxyGroup.copy(selected = "self-us")),
+        )
+        opt = opt.reconcileWith(caughtUpSnap)
+        assertNull(opt.mode)
+        assertTrue(opt.selections.isEmpty())
+
+        // Tick & Event & Connections & Conflict parsing
+        val ev = CoreEventDto.parse("""{"type":"tick","timestamp":1700000002,"tick":{"running":true,"timestamp":1700000002,"upBps":512,"downBps":2048,"activeConns":3}}""")
+        assertEquals("tick", ev.type)
+        assertEquals(2048L, ev.tick?.downBps)
+        assertEquals(3, TickDto.parse("""{"activeConns":3}""").activeConns)
+
+        val conns = ConnectionsViewDto.parse("""{"active":[{"id":"c-1","network":"tcp","protocol":"tls","inbound":"tun-in","source":"172.19.0.1:54321","destination":"claude.ai:443","domain":"claude.ai","port":443,"app":"com.android.chrome","chains":["proxy","self-us"],"outbound":"self-us","upload":120,"download":4500,"active":true}],"closed":[]}""")
+        assertEquals(1, conns.active.size)
+        assertEquals("com.android.chrome", conns.active.first().app)
+
+        val conflict = SyncConflictDto.tryParseError("""CONFLICT:{"remoteDevice":"Windows-Desktop","remoteUpdatedAt":1700000099,"localSha256":"aaa","remoteSha256":"bbb"}""")
+        assertNotNull(conflict)
+        assertEquals("Windows-Desktop", conflict?.remoteDevice)
+
+        val env = RpcEnvelope.parse(RpcEnvelope.success("""{"closed":4}""").toJson())
+        assertTrue(env.ok)
+    }
+
+    @Test
+    fun splitTunnelIncludeAlwaysExcludesSelfAndSafelyFallsBackWhenUninstalled() {
+        val selfPkg = "dev.vane.android.dev"
+        val installed = setOf(selfPkg, "com.android.chrome", "org.telegram.messenger")
+
+        val tunOpts = TunOpenOptionsDto.parse(
+            """{"mtu":9000,"autoRoute":true,"inet4Address":["172.19.0.1/30"],"includePackage":["dev.vane.android.dev","org.telegram.messenger","com.missing.app"]}""",
+        )
+        val includePlan = resolveEffectiveSplitTunnel(
+            includePackages = tunOpts.includePackage,
+            excludePackages = tunOpts.excludePackage,
+            installedPackages = installed,
+            selfPackage = selfPkg,
+        )
+        assertTrue(includePlan.useAllowList)
+        assertEquals(listOf("org.telegram.messenger"), includePlan.allowedPackages)
+        assertFalse(includePlan.allowedPackages.contains(selfPkg))
+        assertFalse(includePlan.fellBackFromEmptyInclude)
+
+        // All include packages missing (or only self selected) -> safe fallback disallowing selfPkg
+        val fallbackPlan = resolveEffectiveSplitTunnel(
+            includePackages = listOf("com.not.installed", selfPkg),
+            excludePackages = emptyList(),
+            installedPackages = installed,
+            selfPackage = selfPkg,
+        )
+        assertFalse(fallbackPlan.useAllowList)
+        assertTrue(fallbackPlan.fellBackFromEmptyInclude)
+        assertEquals(listOf(selfPkg), fallbackPlan.disallowedPackages)
+
+        // Exclude mode always disallows selfPkg + installed excluded packages
+        val excludePlan = resolveEffectiveSplitTunnel(
+            includePackages = emptyList(),
+            excludePackages = listOf("com.android.chrome", "com.ghost.app"),
+            installedPackages = installed,
+            selfPackage = selfPkg,
+        )
+        assertFalse(excludePlan.useAllowList)
+        assertEquals(listOf(selfPkg, "com.android.chrome"), excludePlan.disallowedPackages)
+    }
+
+    @Test
+    fun architectureAndComposeCraftRedlinesHoldAcrossSourceTree() {
+        val projectAppDir = sequenceOf(
+            File("."),
+            File("app"),
+            File("android/app"),
+        ).firstOrNull { File(it, "src/main/kotlin/dev/vane").isDirectory }
+            ?: error("Could not locate app/src/main/kotlin/dev/vane")
+
+        val ktFiles = File(projectAppDir, "src/main/kotlin")
+            .walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .toList()
+        assertTrue("Expected Kotlin source files", ktFiles.size >= 10)
+
+        for (file in ktFiles) {
+            val text = file.readText(Charsets.UTF_8)
+
+            // 1. Zero local HTTP/WebSocket clients, OkHttp, Bearer tokens, or /proc/net reads
+            assertFalse("${file.name} must not use okhttp", text.contains("okhttp", ignoreCase = true))
+            assertFalse("${file.name} must not use HttpURLConnection", text.contains("HttpURLConnection"))
+            assertFalse("${file.name} must not use WebSocket", text.contains("WebSocket"))
+            assertFalse("${file.name} must not use Bearer token", text.contains("Bearer "))
+            assertFalse("${file.name} must not read /proc/net", text.contains("/proc/net"))
+
+            // 2. Compose craft redlines: zero OutlinedTextField, zero M3 Switch, zero IntrinsicSize.Min, zero safeDrawing
+            assertFalse("${file.name} must not use 56dp OutlinedTextField", text.contains("OutlinedTextField"))
+            assertFalse("${file.name} must not use M3 Switch", text.contains("androidx.compose.material3.Switch"))
+            assertFalse("${file.name} must not use IntrinsicSize.Min", text.contains("IntrinsicSize.Min"))
+            assertFalse("${file.name} must not use WindowInsets.safeDrawing", text.contains("safeDrawing"))
+
+            // 3. 1Hz tickFlow leaf isolation: only TelemetryLeaves.kt may collect tickFlow!
+            if (file.name != "TelemetryLeaves.kt") {
+                assertFalse(
+                    "${file.name} must not collect tickFlow outside TelemetryLeaves.kt",
+                    text.contains("tickFlow.collectAsState"),
+                )
+            }
+        }
+    }
+}

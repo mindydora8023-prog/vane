@@ -190,4 +190,50 @@ func TestAndroidBindServiceLifecycleAndInvokeJSON(t *testing.T) {
 	if !strings.Contains(expStr, `"mode:global"`) {
 		t.Fatalf("expected mode:global in explain output: %s", expStr)
 	}
+
+	// Test Tailscale configure + resetTailscale wiping sealed key & credentialStored flag.
+	if _, err := androidbind.InvokeJSON("configureTailscale", `{"enabled":false,"hostname":"fold-18","magicDnsSuffix":"tail.ts.net","authKey":"tskey-auth-test12345"}`); err != nil {
+		t.Fatalf("InvokeJSON(configureTailscale): %v", err)
+	}
+	snapAfterTS, err := androidbind.SnapshotJSON(true)
+	if err != nil {
+		t.Fatalf("SnapshotJSON after configureTailscale: %v", err)
+	}
+	if !strings.Contains(snapAfterTS, `"credentialStored":true`) {
+		t.Fatalf("expected credentialStored:true, got: %s", snapAfterTS)
+	}
+	if _, err := androidbind.InvokeJSON("resetTailscale", `{}`); err != nil {
+		t.Fatalf("InvokeJSON(resetTailscale): %v", err)
+	}
+	snapAfterReset, err := androidbind.SnapshotJSON(true)
+	if err != nil {
+		t.Fatalf("SnapshotJSON after resetTailscale: %v", err)
+	}
+	if !strings.Contains(snapAfterReset, `"credentialStored":false`) {
+		t.Fatalf("expected credentialStored:false after reset, got: %s", snapAfterReset)
+	}
+
+	if _, err := androidbind.InvokeJSON("rebuildTunnel", `{}`); err != nil {
+		t.Fatalf("InvokeJSON(rebuildTunnel): %v", err)
+	}
+}
+
+func TestStandbyBootResetsStaleTakeoverFlag(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	freePort := int32(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	dataDir := t.TempDir()
+	androidbind.SetTickForwarding(false)
+	if err := androidbind.StartStandbyService(dataDir, "", true, freePort, nil); err != nil {
+		t.Fatalf("StartStandbyService failed: %v", err)
+	}
+	defer func() { _ = androidbind.StopService() }()
+
+	if androidbind.IsTunnelActive() {
+		t.Fatal("expected IsTunnelActive() == false in standby mode")
+	}
 }

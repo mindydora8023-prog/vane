@@ -1,0 +1,655 @@
+package dev.vane.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.os.Build
+import android.os.IBinder
+import android.os.RemoteCallbackList
+import android.util.Log
+import dev.vane.BuildConfig
+import dev.vane.R
+import dev.vane.core.vane.PlatformBridge
+import dev.vane.core.vane.Vane
+import dev.vane.data.RpcEnvelope
+import dev.vane.data.SnapshotDto
+import dev.vane.data.TunOpenOptionsDto
+import dev.vane.data.VaneJson
+import dev.vane.data.buildJsonObj
+import dev.vane.data.resolveEffectiveSplitTunnel
+import dev.vane.ui.MainActivity
+import go.Seq
+import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Isolated `:vpn` process hosting the embedded `sing-box v1.12.25` Go core via
+ * `gomobile bind` (16 KB ELF page-aligned AAR) and communicating with `MainActivity`
+ * strictly over AIDL Binder + `RemoteCallbackList` (zero local TCP HTTP/WS servers).
+ */
+class VaneVpnService : VpnService() {
+
+    private val secretBox = KeystoreSecretBox()
+    private val uidPackageCache = ConcurrentHashMap<Int, String>()
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "vane-vpn-lifecycle").apply { isDaemon = true }
+    }
+
+    private val activeListenerCount = AtomicInteger(0)
+    private val callbacks = object : RemoteCallbackList<IVaneEventListener>() {
+        override fun onCallbackDied(callback: IVaneEventListener?) {
+            super.onCallbackDied(callback)
+            syncListenerCount()
+        }
+    }
+
+    private var networkCallbackRegistered = false
+
+    private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            notifyPhysicalNetwork(network)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+            notifyPhysicalNetwork(network, networkCapabilities)
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val caps = cm.getNetworkCapabilities(network) ?: return
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+            pushInterfaceToCore(linkProperties, caps)
+        }
+
+        override fun onLost(network: Network) {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val active = cm.activeNetwork
+            if (active != null && active != network) {
+                val caps = cm.getNetworkCapabilities(active)
+                if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    notifyPhysicalNetwork(active, caps)
+                    return
+                }
+            }
+            Vane.resetNetwork()
+        }
+    }
+
+    private val platformBridge = object : PlatformBridge {
+        override fun protectSocket(fd: Int) {
+            if (!this@VaneVpnService.protect(fd)) {
+                throw IllegalStateException("VpnService.protect($fd) rejected by OS")
+            }
+        }
+
+        override fun openTun(optionsJSON: String): Int {
+            val opts = TunOpenOptionsDto.parse(optionsJSON)
+            val builder = Builder()
+                .setSession(if (BuildConfig.DEBUG) "Vane Dev" else "Vane")
+                .setMtu(opts.mtu)
+                .setBlocking(false)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
+
+            for (cidr in opts.inet4Address) {
+                addCidrAddress(builder, cidr)
+            }
+            for (cidr in opts.inet6Address) {
+                addCidrAddress(builder, cidr)
+            }
+
+            if (opts.inet4Routes.isEmpty() && opts.inet6Routes.isEmpty()) {
+                builder.addRoute("0.0.0.0", 0)
+                builder.addRoute("::", 0)
+            } else {
+                for (route in opts.inet4Routes) {
+                    addCidrRoute(builder, route)
+                }
+                for (route in opts.inet6Routes) {
+                    addCidrRoute(builder, route)
+                }
+            }
+
+            for (dns in opts.dnsServers) {
+                val clean = dns.trim()
+                if (clean.isNotEmpty()) {
+                    runCatching { builder.addDnsServer(InetAddress.getByName(clean)) }
+                }
+            }
+
+            val installedSet = queryInstalledPackageNames()
+            val plan = resolveEffectiveSplitTunnel(
+                includePackages = opts.includePackage,
+                excludePackages = opts.excludePackage,
+                installedPackages = installedSet,
+                selfPackage = packageName,
+            )
+            if (plan.useAllowList) {
+                for (pkg in plan.allowedPackages) {
+                    runCatching { builder.addAllowedApplication(pkg) }
+                }
+            } else {
+                for (pkg in plan.disallowedPackages) {
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                }
+            }
+
+            val pfd = builder.establish()
+                ?: throw IllegalStateException("VPN 隧道创建失败（请确认已授予系统 VPN 权限）")
+            return pfd.detachFd()
+        }
+
+        override fun findConnectionOwner(
+            ipProtocol: Int,
+            sourceAddress: String,
+            sourcePort: Int,
+            destAddress: String,
+            destPort: Int,
+        ): Int {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return -1
+            return try {
+                val src = InetSocketAddress(InetAddress.getByName(sourceAddress), sourcePort)
+                val dst = InetSocketAddress(InetAddress.getByName(destAddress), destPort)
+                cm.getConnectionOwnerUid(ipProtocol, src, dst)
+            } catch (_: Exception) {
+                -1
+            }
+        }
+
+        override fun packageNameByUID(uid: Int): String {
+            if (uid < 0) return ""
+            uidPackageCache[uid]?.let { return it }
+            val resolved = runCatching {
+                packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty()
+            }.getOrDefault("")
+            if (resolved.isNotEmpty()) {
+                uidPackageCache[uid] = resolved
+            }
+            return resolved
+        }
+
+        override fun sealSecret(plain: ByteArray?): ByteArray =
+            secretBox.seal(plain ?: ByteArray(0))
+
+        override fun openSecret(sealed: ByteArray?): ByteArray =
+            secretBox.open(sealed ?: ByteArray(0))
+
+        override fun onEvent(eventType: String?, payloadJSON: String?) {
+            val type = eventType.orEmpty()
+            val payload = payloadJSON.orEmpty()
+            if (type == "snapshot") {
+                refreshStatusFromSnapshot()
+            }
+            if (type == "tick" && activeListenerCount.get() <= 0) {
+                return
+            }
+            fanOutEvent(type, payload)
+        }
+
+        override fun writeLog(message: String?) {
+            if (BuildConfig.DEBUG && !message.isNullOrBlank()) {
+                Log.d(TAG, message.trim())
+            }
+        }
+    }
+
+    private val binder = object : IVaneService.Stub() {
+        override fun startVpn(): String = runOnLifecycle {
+            startVpnInternal()
+        }
+
+        override fun stopVpn(): String = runOnLifecycle {
+            stopVpnInternal()
+        }
+
+        override fun rebuildTunnel(): String = runOnLifecycle {
+            ensureCoreStandbyReady()
+            val out = Vane.invokeJSON("rebuildTunnel", "{}")
+            refreshStatusFromSnapshot()
+            RpcEnvelope.success(out)
+        }
+
+        override fun isVpnRunning(): Boolean = Vane.isTunnelActive()
+
+        override fun getSnapshotJson(): String {
+            ensureCoreStandbyReadyOnLifecycle()
+            return runCatching { injectAndroidPrefsIntoSnapshot(Vane.snapshotJSON(false)) }
+                .getOrElse { "{}" }
+        }
+
+        override fun getTickJson(): String {
+            if (!Vane.isRunning()) return "{}"
+            return runCatching { Vane.tickJSON() }.getOrElse { "{}" }
+        }
+
+        override fun invokeJson(method: String?, payloadJson: String?): String {
+            val m = method?.trim().orEmpty()
+            val p = payloadJson?.trim().orEmpty().ifEmpty { "{}" }
+            return try {
+                ensureCoreStandbyReadyOnLifecycle()
+                when (m) {
+                    "setAutoStart" -> {
+                        val enabled = VaneJson.parseObj(p).bool("enabled", false)
+                        BootPrefs.setAutoStartEnabled(this@VaneVpnService, enabled)
+                        fanOutEvent("snapshot", "{\"type\":\"snapshot\"}")
+                        RpcEnvelope.success("{\"ok\":true}").toJson()
+                    }
+                    "getAutoStart" -> {
+                        val enabled = BootPrefs.isAutoStartEnabled(this@VaneVpnService)
+                        RpcEnvelope.success(buildJsonObj { put("enabled", enabled) }).toJson()
+                    }
+                    else -> {
+                        val result = Vane.invokeJSON(m, p)
+                        if (m == "selectOutbound" || m == "setMode" || m == "setTakeover") {
+                            refreshStatusFromSnapshot()
+                        }
+                        RpcEnvelope.success(result).toJson()
+                    }
+                }
+            } catch (e: Exception) {
+                RpcEnvelope.failure(e.message ?: "调用 $m 失败").toJson()
+            }
+        }
+
+        override fun registerListener(listener: IVaneEventListener?) {
+            if (listener != null) {
+                callbacks.register(listener)
+                syncListenerCount()
+            }
+        }
+
+        override fun unregisterListener(listener: IVaneEventListener?) {
+            if (listener != null) {
+                callbacks.unregister(listener)
+                syncListenerCount()
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        Seq.setContext(applicationContext)
+        ensureNotificationChannel()
+        registerPhysicalNetworkMonitor()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? {
+        if (intent?.action == SERVICE_INTERFACE) {
+            return super.onBind(intent)
+        }
+        lifecycleExecutor.execute {
+            runCatching { ensureCoreStandbyReady() }
+        }
+        return binder
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START_VPN -> {
+                promoteToForeground("Vane 正在连接…", "正在初始化内嵌隧道")
+                lifecycleExecutor.execute {
+                    val res = startVpnInternal()
+                    if (!res.ok) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_STOP_VPN -> {
+                lifecycleExecutor.execute {
+                    stopVpnInternal()
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_REBUILD_VPN -> {
+                lifecycleExecutor.execute {
+                    runCatching {
+                        ensureCoreStandbyReady()
+                        Vane.invokeJSON("rebuildTunnel", "{}")
+                        refreshStatusFromSnapshot()
+                    }
+                }
+                return START_STICKY
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onRevoke() {
+        lifecycleExecutor.execute {
+            stopVpnInternal()
+            stopSelf()
+        }
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        unregisterPhysicalNetworkMonitor()
+        callbacks.kill()
+        activeListenerCount.set(0)
+        Vane.setTickForwarding(false)
+        runCatching { Vane.stopService() }
+        lifecycleExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun ensureCoreStandbyReady() {
+        if (Vane.isRunning()) return
+        val assetsRoot = AssetSync.syncIfNeeded(applicationContext)
+        val dataDir = File(filesDir, "core").apply { mkdirs() }
+        Vane.startStandbyService(
+            dataDir.absolutePath,
+            assetsRoot.absolutePath,
+            BuildConfig.DEBUG,
+            0,
+            platformBridge,
+        )
+    }
+
+    private fun ensureCoreStandbyReadyOnLifecycle() {
+        if (Vane.isRunning()) return
+        lifecycleExecutor.submit(Callable { ensureCoreStandbyReady() }).get()
+    }
+
+    private fun runOnLifecycle(block: () -> RpcEnvelope): String {
+        return try {
+            lifecycleExecutor.submit(Callable { block() }).get().toJson()
+        } catch (e: Exception) {
+            val cause = e.cause ?: e
+            RpcEnvelope.failure(cause.message ?: "VPN 操作失败").toJson()
+        }
+    }
+
+    private fun startVpnInternal(): RpcEnvelope {
+        if (VpnService.prepare(this) != null) {
+            return RpcEnvelope.failure("NEED_VPN_PERMISSION")
+        }
+        transitioningFlag.set(true)
+        VaneTileService.requestRefresh(this)
+        return try {
+            ensureCoreStandbyReady()
+            promoteToForeground("Vane 正在连接…", "正在建立 16KB 原生隧道")
+            seedCurrentPhysicalNetwork()
+            Vane.invokeJSON("setTakeover", "{\"enabled\":true,\"method\":\"tun\"}")
+            BootPrefs.setWasVpnActive(this, true)
+            refreshStatusFromSnapshot()
+            RpcEnvelope.success("{\"running\":true}")
+        } catch (e: Exception) {
+            runCatching { Vane.invokeJSON("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}") }
+            BootPrefs.setWasVpnActive(this, false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            RpcEnvelope.failure(e.message ?: "启动 VPN 失败")
+        } finally {
+            transitioningFlag.set(false)
+            tunnelUpFlag.set(Vane.isTunnelActive())
+            VaneTileService.requestRefresh(this)
+        }
+    }
+
+    private fun stopVpnInternal(): RpcEnvelope {
+        transitioningFlag.set(true)
+        VaneTileService.requestRefresh(this)
+        return try {
+            if (Vane.isRunning()) {
+                runCatching {
+                    Vane.invokeJSON("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}")
+                }
+            }
+            BootPrefs.setWasVpnActive(this, false)
+            tunnelUpFlag.set(false)
+            outboundSummaryText = ""
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            fanOutEvent("snapshot", "{\"type\":\"snapshot\"}")
+            RpcEnvelope.success("{\"running\":false}")
+        } finally {
+            transitioningFlag.set(false)
+            VaneTileService.requestRefresh(this)
+        }
+    }
+
+    private fun refreshStatusFromSnapshot() {
+        val active = Vane.isTunnelActive()
+        tunnelUpFlag.set(active)
+        if (active) {
+            val snapRaw = runCatching { Vane.snapshotJSON(false) }.getOrNull()
+            if (!snapRaw.isNullOrBlank()) {
+                val snap = runCatching { SnapshotDto.parse(snapRaw) }.getOrNull()
+                if (snap != null) {
+                    val targetLabel = snap.displayTargetLabel(snap.activeProxyTarget())
+                    val modeLabel = when (snap.local.mode.lowercase()) {
+                        "global" -> "全局"
+                        "direct" -> "直连"
+                        else -> "规则"
+                    }
+                    outboundSummaryText = targetLabel
+                    val subtitle = buildString {
+                        append("主出口：").append(targetLabel)
+                        append(" · ").append(modeLabel)
+                        if (snap.tailscaleMode.isNotEmpty()) {
+                            append(" · Tailnet")
+                        }
+                    }
+                    promoteToForeground("Vane 已连接", subtitle)
+                }
+            }
+        }
+        VaneTileService.requestRefresh(this)
+    }
+
+    private fun injectAndroidPrefsIntoSnapshot(rawSnapshot: String): String {
+        if (rawSnapshot.isBlank()) return "{}"
+        return rawSnapshot
+    }
+
+    private fun syncListenerCount() {
+        val count = callbacks.registeredCallbackCount
+        activeListenerCount.set(count)
+        Vane.setTickForwarding(count > 0)
+    }
+
+    private fun fanOutEvent(eventType: String, payloadJson: String) {
+        synchronized(callbacks) {
+            val n = callbacks.beginBroadcast()
+            try {
+                for (i in 0 until n) {
+                    runCatching {
+                        callbacks.getBroadcastItem(i).onVaneEvent(eventType, payloadJson)
+                    }
+                }
+            } finally {
+                callbacks.finishBroadcast()
+            }
+        }
+    }
+
+    private fun registerPhysicalNetworkMonitor() {
+        if (networkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val req = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .removeTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(req, physicalNetworkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterPhysicalNetworkMonitor() {
+        if (!networkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java)
+        runCatching { cm?.unregisterNetworkCallback(physicalNetworkCallback) }
+        networkCallbackRegistered = false
+    }
+
+    private fun seedCurrentPhysicalNetwork() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        @Suppress("DEPRECATION")
+        val candidates = buildList {
+            cm.activeNetwork?.let { add(it) }
+            addAll(cm.allNetworks)
+        }.distinct()
+        for (net in candidates) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            val lp = cm.getLinkProperties(net) ?: continue
+            if (!lp.interfaceName.isNullOrBlank()) {
+                pushInterfaceToCore(lp, caps)
+                return
+            }
+        }
+    }
+
+    private fun notifyPhysicalNetwork(network: Network, capsOverride: NetworkCapabilities? = null) {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val caps = capsOverride ?: cm.getNetworkCapabilities(network) ?: return
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+        val lp = cm.getLinkProperties(network) ?: return
+        pushInterfaceToCore(lp, caps)
+    }
+
+    private fun pushInterfaceToCore(lp: LinkProperties, caps: NetworkCapabilities) {
+        val ifName = lp.interfaceName?.trim().orEmpty()
+        if (ifName.isEmpty()) return
+        val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: 1 }.getOrDefault(1)
+        val isExpensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val isConstrained = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+        Vane.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
+    }
+
+    private fun queryInstalledPackageNames(): Set<String> {
+        return runCatching {
+            packageManager.getInstalledPackages(0)
+                .mapNotNull { it.packageName?.trim() }
+                .filter { it.isNotEmpty() }
+                .toHashSet()
+        }.getOrDefault(setOf(packageName))
+    }
+
+    private fun addCidrAddress(builder: Builder, cidr: String) {
+        val (addr, prefix) = splitCidr(cidr) ?: return
+        runCatching { builder.addAddress(InetAddress.getByName(addr), prefix) }
+    }
+
+    private fun addCidrRoute(builder: Builder, cidr: String) {
+        val (addr, prefix) = splitCidr(cidr) ?: return
+        runCatching { builder.addRoute(InetAddress.getByName(addr), prefix) }
+    }
+
+    private fun splitCidr(cidr: String): Pair<String, Int>? {
+        val clean = cidr.trim()
+        val slash = clean.indexOf('/')
+        if (slash <= 0) return null
+        val addr = clean.substring(0, slash).trim()
+        val prefix = clean.substring(slash + 1).trim().toIntOrNull() ?: return null
+        return addr to prefix
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            getString(R.string.vpn_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            setShowBadge(false)
+            description = "Vane 2.0 常驻隧道运行状态与快速断开控制"
+        }
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun promoteToForeground(title: String, contentText: String) {
+        val notification = buildVpnNotification(title, contentText)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun buildVpnNotification(title: String, contentText: String): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            1001,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val stopIntent = Intent(this, VaneVpnService::class.java).apply {
+            action = ACTION_STOP_VPN
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1002,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val disconnectAction = Notification.Action.Builder(
+            null,
+            getString(R.string.vpn_action_disconnect),
+            stopPi,
+        ).build()
+
+        return Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_vpn_notification)
+            .setContentTitle(title)
+            .setContentText(contentText)
+            .setContentIntent(contentPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(disconnectAction)
+            .build()
+    }
+
+    companion object {
+        private const val TAG = "VaneVpnService"
+        private const val NOTIFICATION_CHANNEL_ID = "vane_vpn_status"
+        private const val NOTIFICATION_ID = 20010
+
+        const val ACTION_BIND_CONTROL = "dev.vane.action.BIND_CONTROL"
+        const val ACTION_START_VPN = "dev.vane.action.START_VPN"
+        const val ACTION_STOP_VPN = "dev.vane.action.STOP_VPN"
+        const val ACTION_REBUILD_VPN = "dev.vane.action.REBUILD_VPN"
+
+        private val transitioningFlag = AtomicBoolean(false)
+        private val tunnelUpFlag = AtomicBoolean(false)
+        @Volatile
+        private var outboundSummaryText: String = ""
+
+        fun isTransitioning(): Boolean = transitioningFlag.get()
+        fun isTunnelUp(): Boolean = tunnelUpFlag.get()
+        fun currentOutboundSummary(): String = outboundSummaryText
+    }
+}

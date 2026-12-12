@@ -1,0 +1,776 @@
+package dev.vane.state
+
+import android.app.Application
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.ApplicationInfo
+import android.net.VpnService
+import android.os.IBinder
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import dev.vane.data.ConnectionsViewDto
+import dev.vane.data.CoreEventDto
+import dev.vane.data.MainTab
+import dev.vane.data.OptimisticOverrides
+import dev.vane.data.RpcEnvelope
+import dev.vane.data.SnapshotDto
+import dev.vane.data.SyncConflictDto
+import dev.vane.data.TickDto
+import dev.vane.data.VaneFormatters
+import dev.vane.data.VaneJson
+import dev.vane.data.buildJsonObj
+import dev.vane.data.buildJsonObjVal
+import dev.vane.vpn.IVaneEventListener
+import dev.vane.vpn.IVaneService
+import dev.vane.vpn.VaneVpnService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+    val isSystemApp: Boolean,
+)
+
+data class UiTransientState(
+    val binderConnected: Boolean = false,
+    val vpnTransitioning: Boolean = false,
+    val autoStartOnBoot: Boolean = false,
+    val selectedTab: MainTab = MainTab.PROXY,
+    val activeGroupId: String = "proxy",
+    val sourceFilterBadge: String? = null,
+    val nodeSearchQuery: String = "",
+    val probingLatency: Boolean = false,
+    val probingExitTag: String? = null,
+    val syncing: Boolean = false,
+    val conflictDialog: SyncConflictDto? = null,
+    val bannerMessage: String? = null,
+    val bannerIsError: Boolean = false,
+)
+
+/**
+ * Pure AIDL Binder state coordinator for `MainActivity`.
+ *
+ * - Pure AIDL Binder IPC between UI and `:vpn` process.
+ * - Registers [IVaneEventListener] strictly while UI is visible (`onUiStarted` .. `onUiStopped`),
+ *   so `:vpn` performs zero 1Hz Binder/JNI wakeups when the screen is off or backgrounded.
+ * - Keeps 1Hz [tickFlow] isolated from [snapshotFlow] so page trees never recompose every second.
+ */
+class VaneViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val _snapshotFlow = MutableStateFlow(SnapshotDto())
+    val snapshotFlow: StateFlow<SnapshotDto> = _snapshotFlow.asStateFlow()
+
+    private val _tickFlow = MutableStateFlow(TickDto())
+    val tickFlow: StateFlow<TickDto> = _tickFlow.asStateFlow()
+
+    private val _optimisticFlow = MutableStateFlow(OptimisticOverrides())
+    val optimisticFlow: StateFlow<OptimisticOverrides> = _optimisticFlow.asStateFlow()
+
+    private val _uiStateFlow = MutableStateFlow(UiTransientState())
+    val uiStateFlow: StateFlow<UiTransientState> = _uiStateFlow.asStateFlow()
+
+    private val _connectionsFlow = MutableStateFlow(ConnectionsViewDto())
+    val connectionsFlow: StateFlow<ConnectionsViewDto> = _connectionsFlow.asStateFlow()
+
+    private val _installedAppsFlow = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
+    val installedAppsFlow: StateFlow<List<InstalledAppInfo>> = _installedAppsFlow.asStateFlow()
+
+    @Volatile
+    private var serviceBinder: IVaneService? = null
+    @Volatile
+    private var uiVisible = false
+    @Volatile
+    private var listenerRegistered = false
+    private var bound = false
+    private var connectionsPollJob: Job? = null
+
+    private val eventListener = object : IVaneEventListener.Stub() {
+        override fun onVaneEvent(eventType: String?, payloadJson: String?) {
+            val type = eventType.orEmpty()
+            val payload = payloadJson.orEmpty()
+            when (type) {
+                "tick" -> {
+                    val ev = runCatching { CoreEventDto.parse(payload) }.getOrNull()
+                    val tick = ev?.tick ?: runCatching { TickDto.parse(payload) }.getOrNull()
+                    if (tick != null) {
+                        _tickFlow.value = tick
+                    }
+                }
+                "snapshot" -> {
+                    refreshSnapshotAsync()
+                }
+                "warnings", "error" -> {
+                    val ev = runCatching { CoreEventDto.parse(payload) }.getOrNull()
+                    val msg = VaneFormatters.cleanBackendDetail(ev?.message.orEmpty())
+                    if (msg.isNotEmpty()) {
+                        showBanner(msg, isError = type == "error")
+                    }
+                    refreshSnapshotAsync()
+                }
+            }
+        }
+    }
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val stub = IVaneService.Stub.asInterface(service)
+            serviceBinder = stub
+            _uiStateFlow.update { it.copy(binderConnected = true) }
+            syncListenerRegistration()
+            refreshSnapshotAsync()
+            refreshAutoStartAsync()
+            syncConnectionsPolling()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            serviceBinder = null
+            listenerRegistered = false
+            _uiStateFlow.update { it.copy(binderConnected = false) }
+            // Re-bind automatically if :vpn was restarted.
+            ensureBound()
+        }
+    }
+
+    init {
+        ensureBound()
+    }
+
+    fun ensureBound() {
+        val app = getApplication<Application>()
+        val intent = Intent(app, VaneVpnService::class.java).apply {
+            action = VaneVpnService.ACTION_BIND_CONTROL
+        }
+        runCatching {
+            bound = app.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        }
+    }
+
+    fun onUiStarted() {
+        uiVisible = true
+        if (serviceBinder == null) {
+            ensureBound()
+        }
+        syncListenerRegistration()
+        refreshSnapshotAsync()
+        syncConnectionsPolling()
+    }
+
+    fun onUiStopped() {
+        uiVisible = false
+        syncListenerRegistration()
+        syncConnectionsPolling()
+    }
+
+    override fun onCleared() {
+        uiVisible = false
+        syncListenerRegistration()
+        connectionsPollJob?.cancel()
+        if (bound) {
+            runCatching { getApplication<Application>().unbindService(connection) }
+            bound = false
+        }
+        super.onCleared()
+    }
+
+    private fun syncListenerRegistration() {
+        val svc = serviceBinder ?: return
+        if (uiVisible && !listenerRegistered) {
+            runCatching {
+                svc.registerListener(eventListener)
+                listenerRegistered = true
+            }
+        } else if (!uiVisible && listenerRegistered) {
+            runCatching {
+                svc.unregisterListener(eventListener)
+                listenerRegistered = false
+            }
+        }
+    }
+
+    fun selectTab(tab: MainTab) {
+        _uiStateFlow.update { it.copy(selectedTab = tab) }
+        syncConnectionsPolling()
+    }
+
+    fun setActiveGroup(groupId: String) {
+        _uiStateFlow.update { it.copy(activeGroupId = groupId) }
+    }
+
+    fun setSourceFilter(badge: String?) {
+        _uiStateFlow.update { it.copy(sourceFilterBadge = badge) }
+    }
+
+    fun setNodeSearchQuery(query: String) {
+        _uiStateFlow.update { it.copy(nodeSearchQuery = query) }
+    }
+
+    fun dismissBanner() {
+        _uiStateFlow.update { it.copy(bannerMessage = null) }
+    }
+
+    fun dismissConflict() {
+        _uiStateFlow.update { it.copy(conflictDialog = null) }
+    }
+
+    private fun showBanner(message: String, isError: Boolean = false) {
+        val cleaned = VaneFormatters.cleanBackendDetail(message)
+        if (cleaned.isEmpty()) return
+        _uiStateFlow.update { it.copy(bannerMessage = cleaned, bannerIsError = isError) }
+    }
+
+    fun refreshSnapshotAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val svc = serviceBinder ?: return@launch
+            val raw = runCatching { svc.snapshotJson }.getOrNull() ?: return@launch
+            if (raw.isBlank() || raw == "{}") return@launch
+            val parsed = runCatching { SnapshotDto.parse(raw) }.getOrNull() ?: return@launch
+            _snapshotFlow.value = parsed
+            _optimisticFlow.update { it.reconcileWith(parsed) }
+            _tickFlow.update { prev ->
+                prev.copy(
+                    running = parsed.running,
+                    upBps = parsed.traffic.upBps,
+                    downBps = parsed.traffic.downBps,
+                    sessionUp = parsed.traffic.sessionUp,
+                    sessionDown = parsed.traffic.sessionDown,
+                    todayUp = parsed.traffic.todayUp,
+                    todayDown = parsed.traffic.todayDown,
+                    activeConns = parsed.traffic.activeConns,
+                )
+            }
+        }
+    }
+
+    private fun refreshAutoStartAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val env = invokeRpc("getAutoStart", "{}")
+            if (env.ok) {
+                val enabled = VaneJson.parseObj(env.resultJson).bool("enabled", false)
+                _uiStateFlow.update { it.copy(autoStartOnBoot = enabled) }
+            }
+        }
+    }
+
+    private fun syncConnectionsPolling() {
+        val shouldPoll = uiVisible && _uiStateFlow.value.selectedTab == MainTab.CONNECTIONS && serviceBinder != null
+        if (!shouldPoll) {
+            connectionsPollJob?.cancel()
+            connectionsPollJob = null
+            return
+        }
+        if (connectionsPollJob?.isActive == true) return
+        connectionsPollJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val env = invokeRpc("connections", "{}")
+                if (env.ok) {
+                    runCatching { ConnectionsViewDto.parse(env.resultJson) }.getOrNull()?.let {
+                        _connectionsFlow.value = it
+                    }
+                }
+                delay(1500L)
+            }
+        }
+    }
+
+    fun refreshConnectionsNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val env = invokeRpc("connections", "{}")
+            if (env.ok) {
+                runCatching { ConnectionsViewDto.parse(env.resultJson) }.getOrNull()?.let {
+                    _connectionsFlow.value = it
+                }
+            }
+        }
+    }
+
+    private suspend fun invokeRpc(method: String, payloadJson: String = "{}"): RpcEnvelope =
+        withContext(Dispatchers.IO) {
+            val svc = serviceBinder ?: return@withContext RpcEnvelope.failure("正在连接后台服务")
+            val raw = runCatching { svc.invokeJson(method, payloadJson) }
+                .getOrElse { return@withContext RpcEnvelope.failure(it.message ?: "跨进程通信异常") }
+            RpcEnvelope.parse(raw)
+        }
+
+    fun toggleVpn(enable: Boolean, onNeedPermission: (Intent) -> Unit) {
+        val app = getApplication<Application>()
+        if (enable) {
+            val prepareIntent = VpnService.prepare(app)
+            if (prepareIntent != null) {
+                onNeedPermission(prepareIntent)
+                return
+            }
+        }
+        viewModelScope.launch {
+            _uiStateFlow.update { it.copy(vpnTransitioning = true) }
+            try {
+                if (enable) {
+                    val fgIntent = Intent(app, VaneVpnService::class.java).apply {
+                        action = VaneVpnService.ACTION_START_VPN
+                    }
+                    app.startForegroundService(fgIntent)
+                    val env = withContext(Dispatchers.IO) {
+                        RpcEnvelope.parse(serviceBinder?.startVpn())
+                    }
+                    if (!env.ok) {
+                        if (env.error == "NEED_VPN_PERMISSION") {
+                            VpnService.prepare(app)?.let(onNeedPermission)
+                        } else {
+                            showBanner(env.error, isError = true)
+                        }
+                    }
+                } else {
+                    val env = withContext(Dispatchers.IO) {
+                        RpcEnvelope.parse(serviceBinder?.stopVpn())
+                    }
+                    if (!env.ok) {
+                        showBanner(env.error, isError = true)
+                    }
+                }
+                refreshSnapshotAsync()
+            } finally {
+                _uiStateFlow.update { it.copy(vpnTransitioning = false) }
+            }
+        }
+    }
+
+    /** 0ms optimistic routing mode switch with rollback on error. */
+    fun setMode(mode: String) {
+        val prev = _optimisticFlow.value
+        _optimisticFlow.update { it.copy(mode = mode) }
+        viewModelScope.launch {
+            val env = invokeRpc("setMode", buildJsonObj { put("mode", mode) })
+            if (!env.ok) {
+                _optimisticFlow.value = prev
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+            }
+        }
+    }
+
+    /** 0ms optimistic Selector node/group selection with rollback on error. */
+    fun selectOutbound(groupId: String, targetId: String) {
+        val prev = _optimisticFlow.value
+        _optimisticFlow.update { it.copy(selections = it.selections + (groupId to targetId)) }
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "selectOutbound",
+                buildJsonObj {
+                    put("groupId", groupId)
+                    put("targetId", targetId)
+                },
+            )
+            if (!env.ok) {
+                _optimisticFlow.value = prev
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+            }
+        }
+    }
+
+    fun probeLatency(target: String = "") {
+        if (_uiStateFlow.value.probingLatency) return
+        viewModelScope.launch {
+            _uiStateFlow.update { it.copy(probingLatency = true) }
+            try {
+                val env = invokeRpc("probeLatency", buildJsonObj { put("target", target) })
+                if (!env.ok) {
+                    showBanner(env.error, isError = true)
+                } else {
+                    refreshSnapshotAsync()
+                }
+            } finally {
+                _uiStateFlow.update { it.copy(probingLatency = false) }
+            }
+        }
+    }
+
+    fun probeExit(nodeTag: String) {
+        viewModelScope.launch {
+            _uiStateFlow.update { it.copy(probingExitTag = nodeTag) }
+            try {
+                val env = invokeRpc("probeExit", buildJsonObj { put("nodeId", nodeTag) })
+                if (!env.ok) {
+                    showBanner(env.error, isError = true)
+                } else {
+                    val info = runCatching { VaneJson.parseObj(env.resultJson) }.getOrNull()
+                    if (info != null && info.str("ip").isNotEmpty()) {
+                        val loc = listOf(info.str("country"), info.str("colo")).filter { it.isNotEmpty() }.joinToString(" · ")
+                        showBanner("出口 ${info.str("ip")}" + if (loc.isNotEmpty()) " ($loc)" else "")
+                    }
+                    refreshSnapshotAsync()
+                }
+            } finally {
+                _uiStateFlow.update { it.copy(probingExitTag = null) }
+            }
+        }
+    }
+
+    fun setRouteTarget(index: Int, to: String) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "setRouteTarget",
+                buildJsonObj {
+                    put("index", index)
+                    put("to", to)
+                },
+            )
+            if (!env.ok) showBanner(env.error, isError = true) else refreshSnapshotAsync()
+        }
+    }
+
+    fun upsertRoute(matchTokens: List<String>, to: String, onDone: (() -> Unit)? = null) {
+        val cleaned = matchTokens.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleaned.isEmpty()) {
+            showBanner("请填写匹配规则（如 domain:claude.ai）", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "upsertRoute",
+                buildJsonObj {
+                    putStrings("match", cleaned)
+                    put("to", to)
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+                showBanner("已写入分流规则并保留注释")
+                onDone?.invoke()
+            }
+        }
+    }
+
+    fun removeRoute(index: Int) {
+        viewModelScope.launch {
+            val env = invokeRpc("removeRoute", buildJsonObj { put("index", index) })
+            if (!env.ok) showBanner(env.error, isError = true) else refreshSnapshotAsync()
+        }
+    }
+
+    fun refreshProviders(ids: List<String> = emptyList()) {
+        viewModelScope.launch {
+            showBanner("正在刷新订阅节点源…")
+            val env = invokeRpc("refreshProviders", buildJsonObj { putStrings("ids", ids) })
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                showBanner("订阅节点池已更新")
+            }
+            refreshSnapshotAsync()
+        }
+    }
+
+    fun setProviderEnabled(id: String, enabled: Boolean) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "setProviderEnabled",
+                buildJsonObj {
+                    put("id", id)
+                    put("enabled", enabled)
+                },
+            )
+            if (!env.ok) showBanner(env.error, isError = true) else refreshSnapshotAsync()
+        }
+    }
+
+    fun upsertProvider(
+        id: String,
+        name: String,
+        badge: String,
+        url: String,
+        updateInterval: String,
+        enabled: Boolean = true,
+        onSuccess: (() -> Unit)? = null,
+    ) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "upsertProvider",
+                buildJsonObj {
+                    put("id", id.trim())
+                    put("name", name.trim())
+                    put("badge", badge.trim())
+                    put("url", url.trim())
+                    put("update", updateInterval.trim())
+                    put("enabled", enabled)
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                onSuccess?.invoke()
+                refreshProviders(listOf(id.trim()))
+            }
+        }
+    }
+
+    fun removeProvider(id: String) {
+        viewModelScope.launch {
+            val env = invokeRpc("removeProvider", buildJsonObj { put("id", id) })
+            if (!env.ok) showBanner(env.error, isError = true) else refreshSnapshotAsync()
+        }
+    }
+
+    fun closeConnection(id: String) {
+        viewModelScope.launch {
+            invokeRpc("closeConnection", buildJsonObj { put("id", id) })
+            refreshConnectionsNow()
+        }
+    }
+
+    fun closeAllConnections() {
+        viewModelScope.launch {
+            val env = invokeRpc("closeAllConnections", "{}")
+            if (env.ok) {
+                val count = VaneJson.parseObj(env.resultJson).int("closed", 0)
+                showBanner("已断开 $count 条活动连接")
+            }
+            refreshConnectionsNow()
+        }
+    }
+
+    fun configureSync(
+        baseUrl: String,
+        remotePath: String,
+        username: String,
+        deviceName: String,
+        password: String,
+        passphrase: String,
+        autoSync: Boolean,
+        onSaved: (() -> Unit)? = null,
+    ) {
+        viewModelScope.launch {
+            val payload = buildJsonObj {
+                put(
+                    "config",
+                    buildJsonObjVal {
+                        put("baseUrl", baseUrl.trim())
+                        put("remotePath", remotePath.trim())
+                        put("username", username.trim())
+                        put("deviceName", deviceName.trim().ifEmpty { "Xiaomi-18-Fold" })
+                    },
+                )
+                put(
+                    "secrets",
+                    buildJsonObjVal {
+                        put("password", password)
+                        put("passphrase", passphrase)
+                    },
+                )
+                put("autoSync", autoSync)
+            }
+            val env = invokeRpc("configureSync", payload)
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                showBanner("WebDAV 凭据已由 Keystore 加密保存")
+                refreshSnapshotAsync()
+                onSaved?.invoke()
+            }
+        }
+    }
+
+    fun runSync(action: String = "sync", force: Boolean = false) {
+        if (_uiStateFlow.value.syncing) return
+        viewModelScope.launch {
+            _uiStateFlow.update { it.copy(syncing = true, conflictDialog = null) }
+            try {
+                val env = invokeRpc(
+                    "runSync",
+                    buildJsonObj {
+                        put("action", action)
+                        put("force", force)
+                    },
+                )
+                if (!env.ok) {
+                    val conflict = SyncConflictDto.tryParseError(env.error)
+                    if (conflict != null) {
+                        _uiStateFlow.update { it.copy(conflictDialog = conflict) }
+                    } else {
+                        showBanner(env.error, isError = true)
+                    }
+                } else {
+                    val res = VaneJson.parseObj(env.resultJson)
+                    val act = res.str("action")
+                    val bak = res.bool("backupWritten", false)
+                    val msg = when (act) {
+                        "pushed" -> "已加密推送 vane.yaml 至 WebDAV"
+                        "pulled" -> if (bak) "已备份本地 vane.yaml.bak 并应用远端配置" else "已拉取并应用远端 vane.yaml"
+                        else -> "本地与远端配置已一致"
+                    }
+                    showBanner(msg)
+                    refreshSnapshotAsync()
+                }
+            } finally {
+                _uiStateFlow.update { it.copy(syncing = false) }
+            }
+        }
+    }
+
+    fun loadInstalledAppsIfNeeded() {
+        if (_installedAppsFlow.value.isNotEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val pm = app.packageManager
+            val selfPkg = app.packageName
+            val apps = runCatching {
+                pm.getInstalledApplications(0)
+                    .asSequence()
+                    .filter { it.packageName != selfPkg }
+                    .map { info ->
+                        val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                            (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                        val label = runCatching { pm.getApplicationLabel(info).toString().trim() }
+                            .getOrDefault(info.packageName)
+                            .ifEmpty { info.packageName }
+                        InstalledAppInfo(
+                            packageName = info.packageName,
+                            label = label,
+                            isSystemApp = isSys,
+                        )
+                    }
+                    .sortedWith(compareBy<InstalledAppInfo> { it.isSystemApp }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+                    .toList()
+            }.getOrDefault(emptyList())
+            _installedAppsFlow.value = apps
+        }
+    }
+
+    fun setSplitTunnel(mode: String, apps: List<String>, onSaved: (() -> Unit)? = null) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "setSplitTunnel",
+                buildJsonObj {
+                    put("mode", mode)
+                    putStrings("apps", apps)
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                showBanner(if (_snapshotFlow.value.tunEnabled) "分应用代理已保存并无缝重建隧道" else "分应用代理列表已保存")
+                refreshSnapshotAsync()
+                onSaved?.invoke()
+            }
+        }
+    }
+
+    fun configureTailscale(
+        enabled: Boolean,
+        hostname: String,
+        magicDnsSuffix: String,
+        authKey: String,
+        onSaved: (() -> Unit)? = null,
+    ) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "configureTailscale",
+                buildJsonObj {
+                    put("enabled", enabled)
+                    put("hostname", hostname.trim())
+                    put("magicDnsSuffix", magicDnsSuffix.trim())
+                    put("authKey", authKey.trim())
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                showBanner("内置 Tailscale 配置已更新")
+                refreshSnapshotAsync()
+                onSaved?.invoke()
+            }
+        }
+    }
+
+    fun resetTailscale() {
+        viewModelScope.launch {
+            val env = invokeRpc("resetTailscale", "{}")
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                showBanner("已清除 Keystore 密钥与本地节点身份")
+                refreshSnapshotAsync()
+            }
+        }
+    }
+
+    fun setAutoStart(enabled: Boolean) {
+        _uiStateFlow.update { it.copy(autoStartOnBoot = enabled) }
+        viewModelScope.launch {
+            val env = invokeRpc("setAutoStart", buildJsonObj { put("enabled", enabled) })
+            if (!env.ok) {
+                _uiStateFlow.update { it.copy(autoStartOnBoot = !enabled) }
+                showBanner(env.error, isError = true)
+            }
+        }
+    }
+
+    fun setTheme(theme: String) {
+        viewModelScope.launch {
+            val env = invokeRpc("setTheme", buildJsonObj { put("theme", theme) })
+            if (!env.ok) showBanner(env.error, isError = true) else refreshSnapshotAsync()
+        }
+    }
+
+    fun flushDnsCache() {
+        viewModelScope.launch {
+            val env = invokeRpc("flushDNSCache", "{}")
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                showBanner("已清空 DNS 与 Fake-IP 缓存并重建核心")
+                refreshSnapshotAsync()
+            }
+        }
+    }
+
+    fun loadRawYaml(onLoaded: (String) -> Unit) {
+        viewModelScope.launch {
+            val env = invokeRpc("getRawYAML", "{}")
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                val yaml = VaneJson.parseObj(env.resultJson).str("yaml")
+                onLoaded(yaml)
+            }
+        }
+    }
+
+    fun validateYaml(yaml: String, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            val env = invokeRpc("validateYAML", buildJsonObj { put("yaml", yaml) })
+            if (env.ok) {
+                onResult(true, "语法与 sing-box 编译校验通过")
+            } else {
+                onResult(false, VaneFormatters.cleanBackendDetail(env.error))
+            }
+        }
+    }
+
+    fun saveRawYaml(yaml: String, onSaved: () -> Unit) {
+        viewModelScope.launch {
+            val env = invokeRpc("saveRawYAML", buildJsonObj { put("yaml", yaml) })
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                showBanner("已保存 vane.yaml 并重新编译路由")
+                refreshSnapshotAsync()
+                onSaved()
+            }
+        }
+    }
+}
