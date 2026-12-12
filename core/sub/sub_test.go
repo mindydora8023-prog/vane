@@ -487,3 +487,208 @@ func urlQueryEscape(s string) string {
 	r := strings.NewReplacer("+", "%2B", "/", "%2F", "=", "%3D")
 	return r.Replace(s)
 }
+
+// buildTestECHConfigList constructs a valid RFC draft-ietf-tls-esni (0xfe0d)
+// ECHConfigList wire payload accepted by Go 1.24 crypto/tls, uTLS, and sing-box.
+func buildTestECHConfigList(publicName string) []byte {
+	pubKey := make([]byte, 32)
+	for i := range pubKey {
+		pubKey[i] = byte(i + 1)
+	}
+	nameBytes := []byte(publicName)
+	// ECHConfigContents:
+	// config_id(1) + kem_id(2: 0x0020) + pubkey_len(2: 32) + pubkey(32) +
+	// cipher_suites_len(2: 4) + kdf_id(2: 0x0001) + aead_id(2: 0x0001) +
+	// maximum_name_length(1: 0) + public_name_len(1) + public_name + extensions_len(2: 0)
+	var contents []byte
+	contents = append(contents, 0x01)                   // config_id
+	contents = append(contents, 0x00, 0x20)             // DHKEM_X25519_HKDF_SHA256
+	contents = append(contents, 0x00, 0x20)             // pubkey len = 32
+	contents = append(contents, pubKey...)              // 32-byte X25519 key
+	contents = append(contents, 0x00, 0x04)             // cipher_suites len = 4
+	contents = append(contents, 0x00, 0x01, 0x00, 0x01) // HKDF-SHA256 + AES-128-GCM
+	contents = append(contents, 0x00)                   // max_name_len
+	contents = append(contents, byte(len(nameBytes)))   // public_name len
+	contents = append(contents, nameBytes...)
+	contents = append(contents, 0x00, 0x00) // extensions len = 0
+
+	var echConfig []byte
+	echConfig = append(echConfig, 0xfe, 0x0d) // version 0xfe0d
+	echConfig = append(echConfig, byte(len(contents)>>8), byte(len(contents)))
+	echConfig = append(echConfig, contents...)
+
+	var list []byte
+	list = append(list, byte(len(echConfig)>>8), byte(len(echConfig)))
+	list = append(list, echConfig...)
+	return list
+}
+
+func TestClashAnyTLSUDPFalseECHProxyServerNameserverAndHosts(t *testing.T) {
+	echWire := buildTestECHConfigList("public.ech.example.com")
+	echB64 := base64.StdEncoding.EncodeToString(echWire)
+
+	var lookupCalls atomic.Int32
+	restore := sub.SetECHLookupFuncForTest(func(_ context.Context, domain string) ([]byte, error) {
+		lookupCalls.Add(1)
+		if domain == "cloudflare-ech.com" {
+			return buildTestECHConfigList("cloudflare-ech.com"), nil
+		}
+		return nil, http.ErrMissingFile
+	})
+	defer restore()
+
+	clashYAML := `
+hosts:
+  mapped.internal.sub: 198.51.100.77
+dns:
+  enable: true
+  default-nameserver: [223.5.5.5, https://223.5.5.5/dns-query]
+  proxy-server-nameserver:
+    - udp://127.0.0.1:7874
+    - 192.168.1.1
+    - 223.5.5.5
+    - https://223.5.5.5/dns-query
+    - https://198.51.100.88:8446/dns-query/secret-sub-uuid
+    - quic://dns.auth.example.com:8446/dns-query/secret-sub-uuid
+proxies:
+  - name: "🇹🇼 台湾 AnyTLS UDP-Disabled"
+    type: anytls
+    server: tw01.edge.example.com
+    port: 27005
+    password: anytls-secret-pw
+    udp: false
+    tfo: true
+    sni: inner.sni.example.com
+    alpn: [h2, http/1.1]
+    client-fingerprint: chrome
+    ech-opts:
+      enable: true
+      config: "` + echB64 + `"
+
+  - name: "🇭🇰 香港 Hysteria2 PortHop ECH"
+    type: hysteria2
+    server: hk02.edge.example.com
+    ports: "12001-13000"
+    hop-interval: 30
+    password: hy2-secret-pw
+    up: "30 Mbps"
+    down: "300 Mbps"
+    sni: inner.hy2.example.com
+    alpn: [h3]
+    client-fingerprint: chrome
+    ech-opts:
+      enable: true
+      config: "` + echB64 + `"
+
+  - name: "🇩🇪 Cloudflare 德国 ECH QSN 01"
+    type: vmess
+    server: cf-de.edge.example.com
+    port: 8443
+    uuid: 11111111-2222-3333-4444-555555555555
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: true
+    servername: nonexistent-inner-1.invalid.example
+    network: ws
+    ws-opts:
+      path: /ws
+      headers:
+        Host: nonexistent-inner-1.invalid.example
+    ech-opts:
+      enable: true
+      query-server-name: cloudflare-ech.com
+
+  - name: "🇺🇸 Cloudflare 美国 ECH QSN 02"
+    type: vmess
+    server: cf-us.edge.example.com
+    port: 8443
+    uuid: 11111111-2222-3333-4444-555555555555
+    alterId: 0
+    cipher: auto
+    udp: true
+    tls: true
+    servername: nonexistent-inner-2.invalid.example
+    network: ws
+    ech-opts:
+      enable: true
+      query-server-name: cloudflare-ech.com
+
+  - name: "🇯🇵 静态Hosts映射 HTTPS Proxy"
+    type: http
+    server: mapped.internal.sub
+    port: 8443
+    udp: false
+    tfo: true
+    tls: true
+`
+
+	ctx := context.Background()
+	res, err := sub.ParseSubscription(ctx, []byte(clashYAML), "yaoyao", "瑶瑶")
+	if err != nil {
+		t.Fatalf("ParseSubscription failed: %v", err)
+	}
+	if len(res.Skipped) != 0 || len(res.Nodes) != 5 {
+		t.Fatalf("expected 5 valid nodes and 0 skipped, got %d valid / %d skipped: %+v", len(res.Nodes), len(res.Skipped), res.Skipped)
+	}
+
+	// Verify memoized ECH DNS lookup ran strictly once across both cloudflare-ech.com VMess nodes.
+	if gotCalls := lookupCalls.Load(); gotCalls != 1 {
+		t.Fatalf("expected memoized ECH lookup count = 1, got %d", gotCalls)
+	}
+
+	// Verify loopback (127.0.0.1:7874), private LAN (192.168.1.1), and redundant 223.5.5.5
+	// were filtered out, retaining only the two external custom proxy-server-nameservers.
+	if len(res.ProxyServerNameservers) != 2 ||
+		!strings.HasPrefix(res.ProxyServerNameservers[0], "https://198.51.100.88:8446/dns-query/") ||
+		!strings.HasPrefix(res.ProxyServerNameservers[1], "quic://dns.auth.example.com:8446/dns-query/") {
+		t.Fatalf("unexpected ProxyServerNameservers: %+v", res.ProxyServerNameservers)
+	}
+
+	// Verify AnyTLS has tls.ech.config PEM and neither "network" nor "tcp_fast_open",
+	// Hysteria2 has tls.ech.config PEM and NO "utls" (which would break QUIC),
+	// and static hosts entry mapped server -> 198.51.100.77 while preserving server_name = mapped.internal.sub.
+	var anyMap, hy2Map, httpMap map[string]any
+	_ = json.Unmarshal(res.Nodes[0].OutboundJSON, &anyMap)
+	_ = json.Unmarshal(res.Nodes[1].OutboundJSON, &hy2Map)
+	_ = json.Unmarshal(res.Nodes[4].OutboundJSON, &httpMap)
+
+	if _, hasNet := anyMap["network"]; hasNet {
+		t.Fatalf("anytls outbound must not emit unknown network field: %s", string(res.Nodes[0].OutboundJSON))
+	}
+	if _, hasTFO := anyMap["tcp_fast_open"]; hasTFO {
+		t.Fatalf("anytls outbound must not emit incompatible tcp_fast_open: %s", string(res.Nodes[0].OutboundJSON))
+	}
+	if !strings.Contains(string(res.Nodes[0].OutboundJSON), "-----BEGIN ECH CONFIGS-----") {
+		t.Fatalf("anytls outbound missing ECH PEM config: %s", string(res.Nodes[0].OutboundJSON))
+	}
+	if strings.Contains(string(res.Nodes[1].OutboundJSON), `"utls"`) ||
+		!strings.Contains(string(res.Nodes[1].OutboundJSON), "-----BEGIN ECH CONFIGS-----") {
+		t.Fatalf("hysteria2 outbound must include ECH PEM without QUIC-incompatible utls: %s", string(res.Nodes[1].OutboundJSON))
+	}
+	if !strings.Contains(string(res.Nodes[2].OutboundJSON), "-----BEGIN ECH CONFIGS-----") {
+		t.Fatalf("vmess query-server-name outbound missing resolved ECH PEM: %s", string(res.Nodes[2].OutboundJSON))
+	}
+	if httpMap["server"] != "198.51.100.77" || httpMap["tcp_fast_open"] != true {
+		t.Fatalf("unexpected hosts-mapped http outbound: %s", string(res.Nodes[4].OutboundJSON))
+	}
+	if _, hasNet := httpMap["network"]; hasNet {
+		t.Fatalf("http outbound must not emit unknown network field: %s", string(res.Nodes[4].OutboundJSON))
+	}
+	httpTLS, _ := httpMap["tls"].(map[string]any)
+	if httpTLS["server_name"] != "mapped.internal.sub" {
+		t.Fatalf("expected hosts-mapped node to preserve original hostname as TLS server_name, got %+v", httpTLS)
+	}
+
+	// Verify URI `?ech=` support across share links too!
+	uriPayload := strings.Join([]string{
+		"anytls://pw@any.example.com:443?sni=inner.example.com&fp=chrome&ech=" + urlQueryEscape(echB64) + "#HK-AnyTLS-URI",
+		"vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?security=tls&sni=inner.vl.example.com&ech=cloudflare-ech.com%2Bhttps%3A%2F%2F223.5.5.5%2Fdns-query#US-VLESS-ECH",
+	}, "\n")
+	uriRes, uerr := sub.ParseSubscription(ctx, []byte(uriPayload), "urisub", "URI")
+	if uerr != nil || len(uriRes.Nodes) != 2 {
+		t.Fatalf("URI ECH parse failed: err=%v nodes=%d skipped=%+v", uerr, len(uriRes.Nodes), uriRes.Skipped)
+	}
+
+	assertAllOutboundsInstantiateInSingBox(t, ctx, append(res.Nodes, uriRes.Nodes...))
+}

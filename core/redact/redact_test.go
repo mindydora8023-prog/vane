@@ -98,6 +98,7 @@ func TestRedactText(t *testing.T) {
 
 	rawLog := strings.Join([]string{
 		`fetch failed: Get "https://sub.example.com:8443/api/v1/client/subscribe?token=my_sub_token_999": context deadline exceeded`,
+		`psns failed: quic://dns.example.com:8446/dns-query/psns_secret_token_777 and h3://198.51.100.9:8446/dns-query/psns_h3_token_888`,
 		`bad node vless://8f9d1234-abcd-4321-9999-abcdef012345@hk1.edge.example.com:443?security=reality&pbk=SecretPubKey123&sid=01ab#HK-01,`,
 		`hy2://hy2pass_secret@hy2.example.com:8443/?obfs=salamander&obfs-password=obfspw#HY2;`,
 		`hysteria2://hy2pass2@hy2b.example.com:443?sni=example.com#HY2B`,
@@ -115,6 +116,8 @@ func TestRedactText(t *testing.T) {
 
 	forbidden := []string{
 		"my_sub_token_999",
+		"psns_secret_token_777",
+		"psns_h3_token_888",
 		"/api/v1/client/subscribe",
 		"8f9d1234-abcd-4321-9999-abcdef012345",
 		"SecretPubKey123",

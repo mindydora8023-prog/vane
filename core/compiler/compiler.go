@@ -32,12 +32,13 @@ const (
 	TUNIPv4PeerDNS = "172.19.0.2"
 	TUNIPv6PeerDNS = "fdfe:dcba:9876::2"
 
-	TailscaleEndpointTag = "ep-tailnet"
-	TailscaleDNSTag      = "dns-tailscale"
-	RemoteDNSTag         = "dns-remote"
-	DirectDNSTag         = "dns-direct"
-	LocalDNSTag          = "dns-local"
-	FakeIPDNSTag         = "dns-fakeip"
+	TailscaleEndpointTag  = "ep-tailnet"
+	TailscaleDNSTag       = "dns-tailscale"
+	RemoteDNSTag          = "dns-remote"
+	DirectDNSTag          = "dns-direct"
+	LocalDNSTag           = "dns-local"
+	FakeIPDNSTag          = "dns-fakeip"
+	ProviderPSNSDNSPrefix = "dns-psns-"
 )
 
 // AndroidTailscaleInput configures the embedded tsnet endpoint on Android when
@@ -143,30 +144,30 @@ type compiledUserRoute struct {
 // CompilePlan holds the engine-verified sing-box Options, raw JSON, structured
 // pool/group/route metadata, degradation warnings, and Explain simulator state.
 type CompilePlan struct {
-	Platform          string         `json:"platform"`
-	Mode              string         `json:"mode"`
-	TUNEnabled        bool           `json:"tunEnabled"`
-	FakeIPEnabled     bool           `json:"fakeIpEnabled"`
-	TailscaleMode     string         `json:"tailscaleMode,omitempty"` // "" | "windows-host" | "android-endpoint"
-	MainOutbound      string         `json:"mainOutbound"`            // "proxy" or "direct" when pool is empty
-	RawJSON           []byte         `json:"-"`
-	Options           option.Options `json:"-"`
-	Nodes             []NodeView     `json:"nodes"`
-	Groups            []GroupView    `json:"groups"`
-	Routes            []RouteView    `json:"routes"`
-	RuleSets          []RuleSetView  `json:"ruleSets,omitempty"`
-	Selections        map[string]string `json:"selections,omitempty"`
-	Warnings          []string       `json:"warnings,omitempty"`
+	Platform      string            `json:"platform"`
+	Mode          string            `json:"mode"`
+	TUNEnabled    bool              `json:"tunEnabled"`
+	FakeIPEnabled bool              `json:"fakeIpEnabled"`
+	TailscaleMode string            `json:"tailscaleMode,omitempty"` // "" | "windows-host" | "android-endpoint"
+	MainOutbound  string            `json:"mainOutbound"`            // "proxy" or "direct" when pool is empty
+	RawJSON       []byte            `json:"-"`
+	Options       option.Options    `json:"-"`
+	Nodes         []NodeView        `json:"nodes"`
+	Groups        []GroupView       `json:"groups"`
+	Routes        []RouteView       `json:"routes"`
+	RuleSets      []RuleSetView     `json:"ruleSets,omitempty"`
+	Selections    map[string]string `json:"selections,omitempty"`
+	Warnings      []string          `json:"warnings,omitempty"`
 
 	// Internal simulator metadata for Explain().
-	compiledRoutes     []compiledUserRoute
-	privateRuleSets    []string
-	cnRuleSets         []string
-	magicDNSSuffix     string
-	groupMap           map[string]GroupView
-	nodeTags           map[string]NodeView
-	srsCacheOnce       sync.Once
-	srsLoadedRuleSets  map[string][]adapter.HeadlessRule
+	compiledRoutes    []compiledUserRoute
+	privateRuleSets   []string
+	cnRuleSets        []string
+	magicDNSSuffix    string
+	groupMap          map[string]GroupView
+	nodeTags          map[string]NodeView
+	srsCacheOnce      sync.Once
+	srsLoadedRuleSets map[string][]adapter.HeadlessRule
 }
 
 // Compile builds and validates a fault-tolerant sing-box v1.12.25 configuration
@@ -209,11 +210,34 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		}
 	}
 
-	// 1. Build Unified Node Pool (enabled subscription caches + enabled inline nodes).
+	// 1. Build Unified Node Pool (enabled subscription caches + enabled inline nodes)
+	// and per-provider proxy-server-nameserver DNS transports when specified by Clash Meta YAML.
 	var (
-		pool         []poolEntry
-		usedNodeTags = make(map[string]struct{})
+		pool                []poolEntry
+		usedNodeTags        = make(map[string]struct{})
+		providerPSNSServers []map[string]any
+		usedDNSTags         = map[string]struct{}{
+			strings.ToLower(RemoteDNSTag):    {},
+			strings.ToLower(DirectDNSTag):    {},
+			strings.ToLower(LocalDNSTag):     {},
+			strings.ToLower(TailscaleDNSTag): {},
+			strings.ToLower(FakeIPDNSTag):    {},
+		}
 	)
+
+	allocPSNSTag := func(providerID string) string {
+		clean := sanitizeDNSTagToken(providerID)
+		base := ProviderPSNSDNSPrefix + clean
+		candidate := base
+		for seq := 1; ; seq++ {
+			lower := strings.ToLower(candidate)
+			if _, taken := usedDNSTags[lower]; !taken {
+				usedDNSTags[lower] = struct{}{}
+				return candidate
+			}
+			candidate = fmt.Sprintf("%s-%d", base, seq)
+		}
+	}
 
 	allocNodeTag := func(preferred string, sourceID string) string {
 		base := strings.TrimSpace(preferred)
@@ -246,13 +270,35 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			warnings = append(warnings, fmt.Sprintf("provider %q has no cached nodes", p.ID))
 			continue
 		}
+		var psnsTag string
+		if len(cache.ProxyServerNameservers) > 0 {
+			candidateTag := allocPSNSTag(p.ID)
+			for _, rawNS := range cache.ProxyServerNameservers {
+				parsedNS, ok := sub.ParseProxyServerNameserver(rawNS)
+				if !ok {
+					continue
+				}
+				srvMap := sub.BuildSingBoxDNSServerMap(parsedNS, candidateTag, DirectDNSTag)
+				if err := validateProviderDNSServer(ctx, srvMap); err != nil {
+					warnings = append(warnings, fmt.Sprintf(
+						"provider %q proxy-server-nameserver (%s) ignored: %s",
+						p.ID, redact.RedactURL(rawNS), redact.RedactText(err.Error()),
+					))
+					continue
+				}
+				psnsTag = candidateTag
+				providerPSNSServers = append(providerPSNSServers, srvMap)
+				break
+			}
+		}
+
 		badge := p.EffectiveBadge()
 		for _, spec := range cache.Nodes {
 			if len(spec.OutboundJSON) == 0 {
 				continue
 			}
 			tag := allocNodeTag(spec.ID, p.ID)
-			outBytes, err := rewriteOutboundTagAndDetour(spec.OutboundJSON, tag, "")
+			outBytes, err := rewriteOutboundTagDetourAndResolver(spec.OutboundJSON, tag, "", psnsTag)
 			if err != nil {
 				warnings = append(warnings, fmt.Sprintf("provider %q node %q skipped: %v", p.ID, spec.Name, err))
 				continue
@@ -286,7 +332,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			continue
 		}
 		tag := allocNodeTag(spec.ID, "inline")
-		outBytes, err := rewriteOutboundTagAndDetour(spec.OutboundJSON, tag, "")
+		outBytes, err := rewriteOutboundTagDetourAndResolver(spec.OutboundJSON, tag, "", "")
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("inline node %q skipped: %v", n.ID, err))
 			continue
@@ -540,7 +586,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			if strings.EqualFold(viaCanonical, "direct") {
 				injectDetour = ""
 			}
-			clonedJSON, err := rewriteOutboundTagAndDetour(targetNode.outboundJSON, g.ID, injectDetour)
+			clonedJSON, err := rewriteOutboundTagDetourAndResolver(targetNode.outboundJSON, g.ID, injectDetour, "")
 			if err != nil {
 				warnings = append(warnings, fmt.Sprintf("detour outbound %q skipped: %v", g.ID, err))
 				progressed = true
@@ -878,6 +924,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			"tag":  LocalDNSTag,
 		},
 	)
+	if len(providerPSNSServers) > 0 {
+		dnsServers = append(dnsServers, providerPSNSServers...)
+	}
 
 	if winTailscale {
 		if iface := strings.TrimSpace(in.HostNet.TailscaleInterface); iface != "" {
@@ -1191,7 +1240,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	}, nil
 }
 
-func rewriteOutboundTagAndDetour(raw json.RawMessage, tag string, detour string) (json.RawMessage, error) {
+func rewriteOutboundTagDetourAndResolver(raw json.RawMessage, tag string, detour string, domainResolver string) (json.RawMessage, error) {
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("decode outbound json: %w", err)
@@ -1199,14 +1248,64 @@ func rewriteOutboundTagAndDetour(raw json.RawMessage, tag string, detour string)
 	m["tag"] = tag
 	if detour != "" {
 		m["detour"] = detour
+		if drStr, ok := m["domain_resolver"].(string); ok && strings.HasPrefix(drStr, ProviderPSNSDNSPrefix) {
+			delete(m, "domain_resolver")
+		}
 	} else {
 		delete(m, "detour")
+		if domainResolver != "" && m["domain_resolver"] == nil {
+			if srvStr, _ := m["server"].(string); srvStr != "" {
+				cleanSrv := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(srvStr), "]"), "[")
+				if _, ipErr := netip.ParseAddr(cleanSrv); ipErr != nil {
+					m["domain_resolver"] = domainResolver
+				}
+			}
+		}
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
 		return nil, fmt.Errorf("encode outbound json: %w", err)
 	}
 	return json.RawMessage(out), nil
+}
+
+func sanitizeDNSTagToken(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "provider"
+	}
+	return out
+}
+
+func validateProviderDNSServer(ctx context.Context, srvMap map[string]any) error {
+	doc := map[string]any{
+		"dns": map[string]any{
+			"servers": []map[string]any{
+				{
+					"type":        "https",
+					"tag":         DirectDNSTag,
+					"server":      "223.5.5.5",
+					"server_port": 443,
+				},
+				srvMap,
+			},
+			"final": DirectDNSTag,
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	_, err = engine.UnmarshalOptions(ctx, raw)
+	return err
 }
 
 type poolEntry struct {

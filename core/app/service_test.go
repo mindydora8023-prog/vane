@@ -269,3 +269,92 @@ routes:
 		}
 	}
 }
+
+func TestServiceBootAutoUpgradesLegacySchemaProviderCache(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	// Subscription endpoint serves a Clash YAML with AnyTLS udp:false + proxy-server-nameserver.
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`
+dns:
+  proxy-server-nameserver:
+    - https://198.51.100.88:8446/dns-query/secret-boot-token
+proxies:
+  - name: "🇭🇰 香港 01"
+    type: anytls
+    server: hk01.edge.example.com
+    port: 27002
+    password: pw1
+    udp: true
+    sni: hk01.edge.example.com
+  - name: "🇹🇼 台湾 01"
+    type: anytls
+    server: tw01.edge.example.com
+    port: 27005
+    password: pw2
+    udp: false
+    sni: tw01.edge.example.com
+`))
+	}))
+	defer subSrv.Close()
+
+	// Pre-populate a legacy SchemaVersion=0 cache on disk with only 1 node (simulating pre-fix cache).
+	cacheDir := filepath.Join(dataDir, "cache", "providers")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyCache := `{
+  "providerId": "yaoyao",
+  "nodes": [
+    {
+      "id": "yaoyao:🇭🇰 香港 01",
+      "name": "🇭🇰 香港 01",
+      "sourceId": "yaoyao",
+      "sourceBadge": "瑶瑶",
+      "protocol": "anytls",
+      "region": "HK",
+      "outbound": {"type":"anytls","tag":"yaoyao:🇭🇰 香港 01","server":"hk01.edge.example.com","server_port":27002,"password":"pw1","tls":{"enabled":true,"server_name":"hk01.edge.example.com"}}
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(cacheDir, "yaoyao.json"), []byte(legacyCache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	yamlContent := "providers:\n  - id: yaoyao\n    name: 瑶瑶领先\n    url: " + subSrv.URL + "/sub\n    enabled: true\n"
+	if err := os.WriteFile(filepath.Join(dataDir, config.YAMLFileName), []byte(yamlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mixedPort := freeLoopbackPort(t)
+	profile := buildinfo.ResolveProfile(true, dataDir)
+	profile.DataDir = dataDir
+	profile.MixedPort = mixedPort
+	profile.NoSystemProxy = true
+
+	svc, err := app.NewService(ctx, app.Options{
+		Profile:            profile,
+		DataDir:            dataDir,
+		Platform:           compiler.PlatformWindows,
+		NoSystemProxy:      true,
+		SecretBox:          sync.NewMemorySecretBox(),
+		ListenAddr:         "127.0.0.1",
+		DisableEngineStart: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	// Wait briefly for autoRefreshLoop's one-shot boot schema upgrade to complete.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := svc.Snapshot()
+		if len(snap.Nodes) == 2 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("expected legacy SchemaVersion=0 cache to auto-upgrade to 2 nodes on boot, got %d", len(svc.Snapshot().Nodes))
+}

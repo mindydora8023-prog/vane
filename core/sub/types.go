@@ -58,10 +58,12 @@ type UsageInfo struct {
 	Expire   int64 `json:"expire"`
 }
 
-// ParseResult contains the converted valid nodes and any gracefully skipped entries.
+// ParseResult contains the converted valid nodes, optional Clash Meta
+// proxy-server-nameserver resolvers, and any gracefully skipped entries.
 type ParseResult struct {
-	Nodes   []NodeSpec    `json:"nodes"`
-	Skipped []SkippedItem `json:"skipped,omitempty"`
+	Nodes                  []NodeSpec    `json:"nodes"`
+	Skipped                []SkippedItem `json:"skipped,omitempty"`
+	ProxyServerNameservers []string      `json:"proxyServerNameservers,omitempty"`
 }
 
 // ValidateOutboundJSON verifies that rawOutbound is a syntactically and
@@ -165,7 +167,7 @@ func ConvertInlineNode(ctx context.Context, id, name, badge, uri string, rawOutb
 	)
 
 	if strings.TrimSpace(uri) != "" {
-		parsedName, parsedProto, m, err := convertSingleURI(strings.TrimSpace(uri))
+		parsedName, parsedProto, m, err := convertSingleURI(ctx, strings.TrimSpace(uri), newECHResolver())
 		if err != nil {
 			return NodeSpec{}, err
 		}

@@ -54,6 +54,7 @@ func looksLikeURIList(text string) bool {
 func parseURIList(ctx context.Context, text, sourceID, sourceBadge string) ParseResult {
 	namer := newNodeDisambiguator(sourceID)
 	badge := effectiveBadge(sourceBadge, sourceID)
+	echRes := newECHResolver()
 	var res ParseResult
 
 	lineNum := 0
@@ -63,7 +64,7 @@ func parseURIList(ctx context.Context, text, sourceID, sourceBadge string) Parse
 			continue
 		}
 		lineNum++
-		name, proto, outMap, err := convertSingleURI(line)
+		name, proto, outMap, err := convertSingleURI(ctx, line, echRes)
 		if err != nil {
 			if name == "" {
 				name = fmt.Sprintf("uri-%d", lineNum)
@@ -115,7 +116,7 @@ func parseURIList(ctx context.Context, text, sourceID, sourceBadge string) Parse
 	return res
 }
 
-func convertSingleURI(rawURI string) (name string, protocol string, outbound map[string]any, err error) {
+func convertSingleURI(ctx context.Context, rawURI string, echRes *echResolver) (name string, protocol string, outbound map[string]any, err error) {
 	scheme := extractScheme(rawURI)
 	if scheme == "" {
 		return "", "unknown", nil, fmt.Errorf("missing URI scheme")
@@ -125,7 +126,7 @@ func convertSingleURI(rawURI string) (name string, protocol string, outbound map
 	case "ssr", "snell", "hysteria":
 		return extractFragmentName(rawURI), scheme, nil, fmt.Errorf("unsupported protocol %q", scheme)
 	case "vmess":
-		return parseVMessURI(rawURI)
+		return parseVMessURI(ctx, rawURI, echRes)
 	case "ss":
 		return parseShadowsocksURI(rawURI)
 	}
@@ -175,15 +176,19 @@ func convertSingleURI(rawURI string) (name string, protocol string, outbound map
 			out["packet_encoding"] = pe
 		}
 		sec := strings.ToLower(strings.TrimSpace(q.Get("security")))
-		tlsObj, terr := buildTLSOptions(tlsParams{
-			enabled:        sec == "tls" || sec == "xtls" || sec == "reality",
-			sni:            firstQuery(q, "sni", "peer"),
-			insecure:       queryBool(q, "allowInsecure", "insecure"),
-			alpn:           splitCSV(q.Get("alpn")),
-			fingerprint:    firstQuery(q, "fp", "fingerprint"),
-			realityEnabled: sec == "reality",
-			realityPubKey:  firstQuery(q, "pbk", "publicKey", "public_key"),
-			realityShortID: firstQuery(q, "sid", "shortId", "short_id"),
+		echOn, echCfg, echQSN := parseURIQueryECH(q.Get("ech"))
+		tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+			enabled:            sec == "tls" || sec == "xtls" || sec == "reality" || echOn,
+			sni:                firstQuery(q, "sni", "peer"),
+			insecure:           queryBool(q, "allowInsecure", "insecure"),
+			alpn:               splitCSV(q.Get("alpn")),
+			fingerprint:        firstQuery(q, "fp", "fingerprint"),
+			realityEnabled:     sec == "reality",
+			realityPubKey:      firstQuery(q, "pbk", "publicKey", "public_key"),
+			realityShortID:     firstQuery(q, "sid", "shortId", "short_id"),
+			echEnabled:         echOn,
+			echConfig:          echCfg,
+			echQueryServerName: echQSN,
 		})
 		if terr != nil {
 			return name, "vless", nil, terr
@@ -253,11 +258,15 @@ func convertSingleURI(rawURI string) (name string, protocol string, outbound map
 				"password": obfsPw,
 			}
 		}
-		tlsObj, terr := buildTLSOptions(tlsParams{
-			enabled:  true,
-			sni:      firstQuery(q, "sni", "peer"),
-			insecure: queryBool(q, "insecure", "allowInsecure"),
-			alpn:     splitCSV(q.Get("alpn")),
+		echOn, echCfg, echQSN := parseURIQueryECH(q.Get("ech"))
+		tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+			enabled:            true,
+			sni:                firstQuery(q, "sni", "peer"),
+			insecure:           queryBool(q, "insecure", "allowInsecure"),
+			alpn:               splitCSV(q.Get("alpn")),
+			echEnabled:         echOn,
+			echConfig:          echCfg,
+			echQueryServerName: echQSN,
 		})
 		if terr != nil {
 			return name, "hysteria2", nil, terr
@@ -301,12 +310,16 @@ func convertSingleURI(rawURI string) (name string, protocol string, outbound map
 		if queryBool(q, "zero_rtt", "allow_rtt", "reduce_rtt") {
 			out["zero_rtt_handshake"] = true
 		}
-		tlsObj, terr := buildTLSOptions(tlsParams{
-			enabled:    true,
-			sni:        firstQuery(q, "sni", "peer"),
-			insecure:   queryBool(q, "allow_insecure", "insecure", "allowInsecure"),
-			alpn:       splitCSV(q.Get("alpn")),
-			disableSNI: queryBool(q, "disable_sni"),
+		echOn, echCfg, echQSN := parseURIQueryECH(q.Get("ech"))
+		tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+			enabled:            true,
+			sni:                firstQuery(q, "sni", "peer"),
+			insecure:           queryBool(q, "allow_insecure", "insecure", "allowInsecure"),
+			alpn:               splitCSV(q.Get("alpn")),
+			disableSNI:         queryBool(q, "disable_sni"),
+			echEnabled:         echOn,
+			echConfig:          echCfg,
+			echQueryServerName: echQSN,
 		})
 		if terr != nil {
 			return name, "tuic", nil, terr
@@ -329,16 +342,20 @@ func convertSingleURI(rawURI string) (name string, protocol string, outbound map
 			"password":    pw,
 		}
 		sec := strings.ToLower(strings.TrimSpace(q.Get("security")))
-		tlsEnabled := sec != "none"
-		tlsObj, terr := buildTLSOptions(tlsParams{
-			enabled:        tlsEnabled,
-			sni:            firstQuery(q, "sni", "peer"),
-			insecure:       queryBool(q, "allowInsecure", "insecure"),
-			alpn:           splitCSV(q.Get("alpn")),
-			fingerprint:    firstQuery(q, "fp", "fingerprint"),
-			realityEnabled: sec == "reality",
-			realityPubKey:  firstQuery(q, "pbk", "publicKey"),
-			realityShortID: firstQuery(q, "sid", "shortId"),
+		echOn, echCfg, echQSN := parseURIQueryECH(q.Get("ech"))
+		tlsEnabled := sec != "none" || echOn
+		tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+			enabled:            tlsEnabled,
+			sni:                firstQuery(q, "sni", "peer"),
+			insecure:           queryBool(q, "allowInsecure", "insecure"),
+			alpn:               splitCSV(q.Get("alpn")),
+			fingerprint:        firstQuery(q, "fp", "fingerprint"),
+			realityEnabled:     sec == "reality",
+			realityPubKey:      firstQuery(q, "pbk", "publicKey"),
+			realityShortID:     firstQuery(q, "sid", "shortId"),
+			echEnabled:         echOn,
+			echConfig:          echCfg,
+			echQueryServerName: echQSN,
 		})
 		if terr != nil {
 			return name, "trojan", nil, terr
@@ -387,12 +404,16 @@ func convertSingleURI(rawURI string) (name string, protocol string, outbound map
 		if minIdle, err := strconv.Atoi(firstQuery(q, "min_idle_session", "min-idle-session")); err == nil && minIdle > 0 {
 			out["min_idle_session"] = minIdle
 		}
-		tlsObj, terr := buildTLSOptions(tlsParams{
-			enabled:     true,
-			sni:         firstQuery(q, "sni", "peer"),
-			insecure:    queryBool(q, "insecure", "allowInsecure"),
-			alpn:        splitCSV(q.Get("alpn")),
-			fingerprint: firstQuery(q, "fp", "fingerprint"),
+		echOn, echCfg, echQSN := parseURIQueryECH(q.Get("ech"))
+		tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+			enabled:            true,
+			sni:                firstQuery(q, "sni", "peer"),
+			insecure:           queryBool(q, "insecure", "allowInsecure"),
+			alpn:               splitCSV(q.Get("alpn")),
+			fingerprint:        firstQuery(q, "fp", "fingerprint"),
+			echEnabled:         echOn,
+			echConfig:          echCfg,
+			echQueryServerName: echQSN,
 		})
 		if terr != nil {
 			return name, "anytls", nil, terr
@@ -504,10 +525,14 @@ func convertSingleURI(rawURI string) (name string, protocol string, outbound map
 			out["password"] = pass
 		}
 		if scheme == "https" {
-			tlsObj, terr := buildTLSOptions(tlsParams{
-				enabled:  true,
-				sni:      firstQuery(q, "sni", "peer"),
-				insecure: queryBool(q, "insecure", "allowInsecure"),
+			echOn, echCfg, echQSN := parseURIQueryECH(q.Get("ech"))
+			tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+				enabled:            true,
+				sni:                firstQuery(q, "sni", "peer"),
+				insecure:           queryBool(q, "insecure", "allowInsecure"),
+				echEnabled:         echOn,
+				echConfig:          echCfg,
+				echQueryServerName: echQSN,
 			})
 			if terr != nil {
 				return name, "http", nil, terr
@@ -662,9 +687,10 @@ type v2rayNVMessJSON struct {
 	SNI  string `json:"sni"`
 	ALPN string `json:"alpn"`
 	Fp   string `json:"fp"`
+	Ech  string `json:"ech"`
 }
 
-func parseVMessURI(rawURI string) (name string, protocol string, outbound map[string]any, err error) {
+func parseVMessURI(ctx context.Context, rawURI string, echRes *echResolver) (name string, protocol string, outbound map[string]any, err error) {
 	protocol = "vmess"
 	payload := strings.TrimSpace(rawURI[len("vmess://"):])
 
@@ -703,12 +729,16 @@ func parseVMessURI(rawURI string) (name string, protocol string, outbound map[st
 			out["alter_id"] = aid
 		}
 		tlsSec := strings.ToLower(q.Get("security"))
-		tlsObj, terr := buildTLSOptions(tlsParams{
-			enabled:     tlsSec == "tls" || queryBool(q, "tls"),
-			sni:         firstQuery(q, "sni", "peer"),
-			insecure:    queryBool(q, "allowInsecure", "insecure"),
-			alpn:        splitCSV(q.Get("alpn")),
-			fingerprint: firstQuery(q, "fp", "fingerprint"),
+		echOn, echCfg, echQSN := parseURIQueryECH(q.Get("ech"))
+		tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+			enabled:            tlsSec == "tls" || queryBool(q, "tls") || echOn,
+			sni:                firstQuery(q, "sni", "peer"),
+			insecure:           queryBool(q, "allowInsecure", "insecure"),
+			alpn:               splitCSV(q.Get("alpn")),
+			fingerprint:        firstQuery(q, "fp", "fingerprint"),
+			echEnabled:         echOn,
+			echConfig:          echCfg,
+			echQueryServerName: echQSN,
 		})
 		if terr != nil {
 			return name, protocol, nil, terr
@@ -783,11 +813,15 @@ func parseVMessURI(rawURI string) (name string, protocol string, outbound map[st
 	if sni == "" && strings.TrimSpace(vm.Host) != "" && !strings.Contains(vm.Host, ",") {
 		sni = strings.TrimSpace(vm.Host)
 	}
-	tlsObj, terr := buildTLSOptions(tlsParams{
-		enabled:     tlsEnabled,
-		sni:         sni,
-		alpn:        splitCSV(vm.ALPN),
-		fingerprint: strings.TrimSpace(vm.Fp),
+	echOn, echCfg, echQSN := parseURIQueryECH(vm.Ech)
+	tlsObj, terr := buildTLSOptions(ctx, echRes, tlsParams{
+		enabled:            tlsEnabled || echOn,
+		sni:                sni,
+		alpn:               splitCSV(vm.ALPN),
+		fingerprint:        strings.TrimSpace(vm.Fp),
+		echEnabled:         echOn,
+		echConfig:          echCfg,
+		echQueryServerName: echQSN,
 	})
 	if terr != nil {
 		return name, protocol, nil, terr

@@ -15,7 +15,7 @@ import (
 const RedactedPlaceholder = "<redacted>"
 
 var (
-	reEmbeddedURL = regexp.MustCompile(`(?i)\b(https?|webdavs?|wss?|vless|vmess|trojan|hy2|hysteria2|tuic|ss|ssr|anytls|wireguard|wg|socks5h?|socks)://[^\s"'<>()\[\]{}]+`)
+	reEmbeddedURL = regexp.MustCompile(`(?i)\b(https?|h3|http3|quic|tls|tcp|udp|doh|webdavs?|wss?|vless|vmess|trojan|hy2|hysteria2|tuic|ss|ssr|anytls|wireguard|wg|socks5h?|socks)://[^\s"'<>()\[\]{}]+`)
 	reTailscale   = regexp.MustCompile(`\btskey-[A-Za-z0-9-]+`)
 	reKeyValue    = regexp.MustCompile(`(?i)\b(token|password|passwd|auth_key|authkey|secret|private_key|pre_shared_key|preshared_key|pbk)(\s*=\s*)("[^"]*"|'[^']*'|[^\s&;,"')\]}]+)`)
 	reJSONField   = regexp.MustCompile(`(?i)"(token|password|auth_key|secret|private_key|pre_shared_key|uuid)"(\s*:\s*)"([^"]*)"`)

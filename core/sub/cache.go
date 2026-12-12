@@ -19,21 +19,24 @@ import (
 )
 
 const (
-	MaxSubscriptionBytes = 32 << 20 // 32 MiB cap per subscription HTTP body
-	DefaultFetchTimeout  = 20 * time.Second
-	DefaultUserAgent     = "Vane/2.0 (sing-box; clash.meta)"
+	CurrentCacheSchemaVersion = 2
+	MaxSubscriptionBytes      = 32 << 20 // 32 MiB cap per subscription HTTP body
+	DefaultFetchTimeout       = 20 * time.Second
+	DefaultUserAgent          = "Vane/2.0 (sing-box; clash.meta)"
 )
 
 // ProviderCache is the persisted on-disk snapshot at <dataDir>/cache/providers/<providerID>.json.
 type ProviderCache struct {
-	ProviderID    string        `json:"providerId"`
-	UpdatedAt     time.Time     `json:"updatedAt,omitempty"`
-	LastAttemptAt time.Time     `json:"lastAttemptAt,omitempty"`
-	LastError     string        `json:"lastError,omitempty"`
-	ETag          string        `json:"etag,omitempty"`
-	Usage         UsageInfo     `json:"usage"`
-	Nodes         []NodeSpec    `json:"nodes"`
-	Skipped       []SkippedItem `json:"skipped,omitempty"`
+	SchemaVersion          int           `json:"schemaVersion,omitempty"`
+	ProviderID             string        `json:"providerId"`
+	UpdatedAt              time.Time     `json:"updatedAt,omitempty"`
+	LastAttemptAt          time.Time     `json:"lastAttemptAt,omitempty"`
+	LastError              string        `json:"lastError,omitempty"`
+	ETag                   string        `json:"etag,omitempty"`
+	Usage                  UsageInfo     `json:"usage"`
+	ProxyServerNameservers []string      `json:"proxyServerNameservers,omitempty"`
+	Nodes                  []NodeSpec    `json:"nodes"`
+	Skipped                []SkippedItem `json:"skipped,omitempty"`
 }
 
 // ProviderRuntimeStatus tracks the latest refresh attempt metadata in memory,
@@ -131,6 +134,9 @@ func (s *CacheStore) Save(cache ProviderCache) error {
 	path, err := s.CachePath(cache.ProviderID)
 	if err != nil {
 		return err
+	}
+	if cache.SchemaVersion == 0 {
+		cache.SchemaVersion = CurrentCacheSchemaVersion
 	}
 	cache.ProviderID = strings.TrimSpace(cache.ProviderID)
 	cache.LastError = redact.RedactText(cache.LastError)
@@ -247,14 +253,16 @@ func (f *Fetcher) RefreshProvider(ctx context.Context, p config.ProviderConfig, 
 	}
 
 	next := ProviderCache{
-		ProviderID:    strings.TrimSpace(p.ID),
-		UpdatedAt:     now,
-		LastAttemptAt: now,
-		LastError:     "",
-		ETag:          strings.TrimSpace(headers.Get("ETag")),
-		Usage:         ParseUserinfo(headers.Get("Subscription-Userinfo")),
-		Nodes:         parsed.Nodes,
-		Skipped:       parsed.Skipped,
+		SchemaVersion:          CurrentCacheSchemaVersion,
+		ProviderID:             strings.TrimSpace(p.ID),
+		UpdatedAt:              now,
+		LastAttemptAt:          now,
+		LastError:              "",
+		ETag:                   strings.TrimSpace(headers.Get("ETag")),
+		Usage:                  ParseUserinfo(headers.Get("Subscription-Userinfo")),
+		ProxyServerNameservers: parsed.ProxyServerNameservers,
+		Nodes:                  parsed.Nodes,
+		Skipped:                parsed.Skipped,
 	}
 	if err := f.store.Save(next); err != nil {
 		cleanErr := errors.New(redact.RedactText(err.Error()))

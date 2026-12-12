@@ -1420,6 +1420,12 @@ func (s *Service) tickBroadcastLoop() {
 
 func (s *Service) autoRefreshLoop(interval time.Duration) {
 	defer s.wg.Done()
+
+	// Automatically re-fetch any enabled providers whose on-disk cache predates
+	// sub.CurrentCacheSchemaVersion (e.g., upgrading in place to pick up newly
+	// supported AnyTLS flags, ECH configs, and proxy-server-nameserver resolvers).
+	s.refreshLegacySchemaProvidersOnBoot()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -1431,6 +1437,46 @@ func (s *Service) autoRefreshLoop(interval time.Duration) {
 			s.checkScheduledProviderRefreshes()
 		}
 	}
+}
+
+func (s *Service) newStopAwareTimeoutContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-done:
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		close(done)
+		cancel()
+	}
+}
+
+func (s *Service) refreshLegacySchemaProvidersOnBoot() {
+	cfg, err := s.yamlFile.Load()
+	if err != nil || cfg == nil {
+		return
+	}
+	var upgradeIDs []string
+	for _, p := range cfg.Providers {
+		if !p.IsEnabled() || strings.TrimSpace(p.URL) == "" {
+			continue
+		}
+		cache, cerr := s.cacheStore.Load(p.ID)
+		if cerr == nil && cache != nil && cache.SchemaVersion < sub.CurrentCacheSchemaVersion {
+			upgradeIDs = append(upgradeIDs, p.ID)
+		}
+	}
+	if len(upgradeIDs) == 0 {
+		return
+	}
+	ctx, cancel := s.newStopAwareTimeoutContext(45 * time.Second)
+	defer cancel()
+	_, _ = s.RefreshProviders(ctx, upgradeIDs)
 }
 
 func (s *Service) checkScheduledProviderRefreshes() {
@@ -1465,7 +1511,7 @@ func (s *Service) checkScheduledProviderRefreshes() {
 	if len(dueIDs) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := s.newStopAwareTimeoutContext(45 * time.Second)
 	defer cancel()
 	_, _ = s.RefreshProviders(ctx, dueIDs)
 }

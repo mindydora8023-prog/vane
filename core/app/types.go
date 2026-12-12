@@ -57,27 +57,27 @@ type NodeStatusView struct {
 
 // SnapshotView is the complete UI / CLI / MCP state projection of Vane 2.0.
 type SnapshotView struct {
-	Version       string               `json:"version"`
-	Platform      string               `json:"platform"`
-	Dev           bool                 `json:"dev"`
-	NoSystemProxy bool                 `json:"noSystemProxy"`
-	Running       bool                 `json:"running"`
-	StartedAt     *time.Time           `json:"startedAt,omitempty"`
-	MainOutbound  string               `json:"mainOutbound"`
-	TUNEnabled    bool                 `json:"tunEnabled"`
-	FakeIPEnabled bool                 `json:"fakeIpEnabled"`
-	TailscaleMode string               `json:"tailscaleMode,omitempty"`
-	Local         config.LocalConfig   `json:"local"`
-	Config        config.Config        `json:"config"`
-	Providers     []ProviderView       `json:"providers"`
-	Groups        []compiler.GroupView `json:"groups"`
-	Nodes         []NodeStatusView     `json:"nodes"`
-	Routes        []compiler.RouteView `json:"routes"`
-	Warnings      []string             `json:"warnings,omitempty"`
+	Version       string                 `json:"version"`
+	Platform      string                 `json:"platform"`
+	Dev           bool                   `json:"dev"`
+	NoSystemProxy bool                   `json:"noSystemProxy"`
+	Running       bool                   `json:"running"`
+	StartedAt     *time.Time             `json:"startedAt,omitempty"`
+	MainOutbound  string                 `json:"mainOutbound"`
+	TUNEnabled    bool                   `json:"tunEnabled"`
+	FakeIPEnabled bool                   `json:"fakeIpEnabled"`
+	TailscaleMode string                 `json:"tailscaleMode,omitempty"`
+	Local         config.LocalConfig     `json:"local"`
+	Config        config.Config          `json:"config"`
+	Providers     []ProviderView         `json:"providers"`
+	Groups        []compiler.GroupView   `json:"groups"`
+	Nodes         []NodeStatusView       `json:"nodes"`
+	Routes        []compiler.RouteView   `json:"routes"`
+	Warnings      []string               `json:"warnings,omitempty"`
 	Traffic       engine.TrafficSnapshot `json:"traffic"`
-	SysProxy      sysproxy.Status      `json:"sysProxy"`
-	HostNet       sysproxy.HostNetwork `json:"hostNet"`
-	Sync          sync.StateSnapshot   `json:"sync"`
+	SysProxy      sysproxy.Status        `json:"sysProxy"`
+	HostNet       sysproxy.HostNetwork   `json:"hostNet"`
+	Sync          sync.StateSnapshot     `json:"sync"`
 }
 
 // Redacted returns a deep-scrubbed copy of SnapshotView safe for MCP tools and

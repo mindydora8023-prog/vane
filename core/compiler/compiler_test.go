@@ -802,3 +802,103 @@ func TestRouteExcludeExemptionAndWhiteBoxInspectRoute(t *testing.T) {
 		t.Fatalf("expected unmatched probe suggesting suffix:new-ai.org, got %+v (err=%v)", unmatchedProbe.Probe, err)
 	}
 }
+
+func TestCompileProviderProxyServerNameserverAndDetourResolverStrip(t *testing.T) {
+	ctx := context.Background()
+
+	psnsCache := mustParseNodes(t, "yaoyao", "瑶瑶", strings.Join([]string{
+		"anytls://pw@hk01.edge.example.com:27002?sni=inner.example.com#🇭🇰 香港 01",
+		"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@198.51.100.55:8388#🇺🇸 美国直连IP",
+	}, "\n"))
+	psnsCache.ProxyServerNameservers = []string{
+		"https://dns-auth.example.com:8446/dns-query/secret-sub-token",
+	}
+
+	otherCache := mustParseNodes(t, "tag", "TAG", "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@jp.tag.example.com:8388#🇯🇵 东京 01")
+
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "yaoyao", Name: "瑶瑶领先", Badge: "瑶瑶", URL: "https://sub1.example.com/s"},
+			{ID: "tag", Name: "TAG", Badge: "TAG", URL: "https://sub2.example.com/s"},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{
+				ID:   "chain-hk",
+				Name: "链式香港落地",
+				Type: config.OutboundTypeDetour,
+				Node: "yaoyao:🇭🇰 香港 01",
+				Via:  "auto",
+			},
+		},
+	}
+
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               config.DefaultLocalConfig(27895),
+		Providers:           map[string]*sub.ProviderCache{"yaoyao": psnsCache, "tag": otherCache},
+		Platform:            compiler.PlatformWindows,
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile with ProxyServerNameservers failed: %v", err)
+	}
+
+	var doc struct {
+		DNS struct {
+			Servers []map[string]any `json:"servers"`
+		} `json:"dns"`
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(plan.RawJSON, &doc); err != nil {
+		t.Fatalf("unmarshal RawJSON: %v", err)
+	}
+
+	const wantPSNSTag = "dns-psns-yaoyao"
+	var psnsSrv map[string]any
+	for _, srv := range doc.DNS.Servers {
+		if srv["tag"] == wantPSNSTag {
+			psnsSrv = srv
+			break
+		}
+	}
+	if psnsSrv == nil {
+		t.Fatalf("missing %s in dns.servers: %+v", wantPSNSTag, doc.DNS.Servers)
+	}
+	if psnsSrv["type"] != "https" ||
+		psnsSrv["server"] != "dns-auth.example.com" ||
+		psnsSrv["server_port"] != float64(8446) ||
+		psnsSrv["path"] != "/dns-query/secret-sub-token" ||
+		psnsSrv["domain_resolver"] != compiler.DirectDNSTag {
+		t.Fatalf("unexpected %s server config: %+v", wantPSNSTag, psnsSrv)
+	}
+
+	byTag := make(map[string]map[string]any, len(doc.Outbounds))
+	for _, ob := range doc.Outbounds {
+		if tag, _ := ob["tag"].(string); tag != "" {
+			byTag[tag] = ob
+		}
+	}
+
+	// Domain-addressed node from yaoyao gets domain_resolver = dns-psns-yaoyao.
+	if got := byTag["yaoyao:🇭🇰 香港 01"]["domain_resolver"]; got != wantPSNSTag {
+		t.Fatalf("yaoyao domain node domain_resolver = %v, want %s", got, wantPSNSTag)
+	}
+	// IP-literal node from yaoyao does NOT get domain_resolver.
+	if got := byTag["yaoyao:🇺🇸 美国直连IP"]["domain_resolver"]; got != nil {
+		t.Fatalf("yaoyao IP-literal node should omit domain_resolver, got %v", got)
+	}
+	// Node from another provider does NOT get yaoyao's domain_resolver.
+	if got := byTag["tag:🇯🇵 东京 01"]["domain_resolver"]; got != nil {
+		t.Fatalf("other provider node unexpectedly got domain_resolver = %v", got)
+	}
+	// Detour clone ("chain-hk" via "auto") MUST strip local dns-psns-* so landing hostname resolves over tunnel!
+	if got := byTag["chain-hk"]["domain_resolver"]; got != nil {
+		t.Fatalf("detour outbound must strip local dns-psns resolver, got %v", got)
+	}
+
+	instance, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox failed on PSNS compiled plan: %v", err)
+	}
+	_ = instance.Close()
+}

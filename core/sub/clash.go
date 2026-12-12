@@ -15,8 +15,14 @@ import (
 
 var reLeadingInt = regexp.MustCompile(`^\s*(\d+)`)
 
+type clashDNSSpec struct {
+	ProxyServerNameserver []any `yaml:"proxy-server-nameserver"`
+}
+
 type clashDocument struct {
-	Proxies []yaml.Node `yaml:"proxies"`
+	Hosts   map[string]any `yaml:"hosts"`
+	DNS     clashDNSSpec   `yaml:"dns"`
+	Proxies []yaml.Node    `yaml:"proxies"`
 }
 
 func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge string) (ParseResult, error) {
@@ -30,7 +36,11 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 
 	namer := newNodeDisambiguator(sourceID)
 	badge := effectiveBadge(sourceBadge, sourceID)
-	var res ParseResult
+	staticHosts := extractClashHosts(doc.Hosts)
+	echRes := newECHResolver()
+	res := ParseResult{
+		ProxyServerNameservers: extractProxyServerNameservers(doc.DNS.ProxyServerNameserver),
+	}
 
 	for i := range doc.Proxies {
 		var m map[string]any
@@ -57,7 +67,17 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 			continue
 		}
 
-		proto, outMap, err := convertClashProxy(m, rawType)
+		if len(staticHosts) > 0 {
+			origSrv := strings.Trim(strings.TrimSpace(strVal(m, "server")), ".")
+			if mappedIP, ok := staticHosts[strings.ToLower(origSrv)]; ok {
+				if strVal(m, "sni") == "" && strVal(m, "servername") == "" {
+					m["servername"] = origSrv
+				}
+				m["server"] = mappedIP
+			}
+		}
+
+		proto, outMap, err := convertClashProxy(ctx, echRes, m, rawType)
 		if err != nil {
 			res.Skipped = append(res.Skipped, SkippedItem{
 				Name:     name,
@@ -100,7 +120,7 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 	return res, nil
 }
 
-func convertClashProxy(m map[string]any, rawType string) (string, map[string]any, error) {
+func convertClashProxy(ctx context.Context, echRes *echResolver, m map[string]any, rawType string) (string, map[string]any, error) {
 	switch rawType {
 	case "snell", "ssr", "hysteria":
 		return rawType, nil, fmt.Errorf("unsupported protocol %q", rawType)
@@ -134,7 +154,7 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 		if pe := clashPacketEncoding(m); pe != "" {
 			out["packet_encoding"] = pe
 		}
-		tlsObj, err := clashTLSOptions(m, false)
+		tlsObj, err := clashTLSOptionsWithUTLS(ctx, echRes, m, false, true)
 		if err != nil {
 			return "vless", nil, err
 		}
@@ -201,13 +221,7 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 				"password": obfsPw,
 			}
 		}
-		tlsObj, err := buildTLSOptions(tlsParams{
-			enabled:    true,
-			sni:        firstNonEmpty(strVal(m, "sni"), strVal(m, "servername")),
-			insecure:   boolVal(m, "skip-cert-verify"),
-			alpn:       strSliceVal(m, "alpn"),
-			disableSNI: boolVal(m, "disable-sni"),
-		})
+		tlsObj, err := clashTLSOptionsWithUTLS(ctx, echRes, m, true, false)
 		if err != nil {
 			return "hysteria2", nil, err
 		}
@@ -249,14 +263,7 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 		if hbMs := intVal(m, "heartbeat-interval"); hbMs > 0 {
 			out["heartbeat"] = fmt.Sprintf("%dms", hbMs)
 		}
-		sni := firstNonEmpty(strVal(m, "sni"), strVal(m, "servername"))
-		tlsObj, err := buildTLSOptions(tlsParams{
-			enabled:    true,
-			sni:        sni,
-			insecure:   boolVal(m, "skip-cert-verify"),
-			alpn:       strSliceVal(m, "alpn"),
-			disableSNI: boolVal(m, "disable-sni"),
-		})
+		tlsObj, err := clashTLSOptionsWithUTLS(ctx, echRes, m, true, false)
 		if err != nil {
 			return "tuic", nil, err
 		}
@@ -277,7 +284,7 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 			"server_port": port,
 			"password":    pw,
 		}
-		tlsObj, err := clashTLSOptions(m, true)
+		tlsObj, err := clashTLSOptionsWithUTLS(ctx, echRes, m, true, true)
 		if err != nil {
 			return "trojan", nil, err
 		}
@@ -364,7 +371,7 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 		if pe := clashPacketEncoding(m); pe != "" {
 			out["packet_encoding"] = pe
 		}
-		tlsObj, err := clashTLSOptions(m, false)
+		tlsObj, err := clashTLSOptionsWithUTLS(ctx, echRes, m, false, true)
 		if err != nil {
 			return "vmess", nil, err
 		}
@@ -404,14 +411,15 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 		if minIdle := intVal(m, "min-idle-session"); minIdle > 0 {
 			out["min_idle_session"] = minIdle
 		}
-		tlsObj, err := clashTLSOptions(m, true)
+		tlsObj, err := clashTLSOptionsWithUTLS(ctx, echRes, m, true, true)
 		if err != nil {
 			return "anytls", nil, err
 		}
 		if tlsObj != nil {
 			out["tls"] = tlsObj
 		}
-		applyClashDialerFlags(m, out)
+		// Note: sing-box v1.12.25 AnyTLSOutboundOptions has no "network" field, and
+		// anytls.NewOutbound explicitly forbids tcp_fast_open.
 		return "anytls", out, nil
 
 	case "wireguard", "wg":
@@ -535,7 +543,7 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 			out["headers"] = hdrs
 		}
 		if boolVal(m, "tls") {
-			tlsObj, err := clashTLSOptions(m, true)
+			tlsObj, err := clashTLSOptionsWithUTLS(ctx, echRes, m, true, true)
 			if err != nil {
 				return "http", nil, err
 			}
@@ -543,7 +551,8 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 				out["tls"] = tlsObj
 			}
 		}
-		applyClashDialerFlags(m, out)
+		// HTTPOutboundOptions has no "network" field (TCP-only); apply TFO only.
+		applyClashTFOFlag(m, out)
 		return "http", out, nil
 
 	default:
@@ -554,25 +563,29 @@ func convertClashProxy(m map[string]any, rawType string) (string, map[string]any
 // --- Shared protocol builders (used by both Clash YAML and URI converters) ---
 
 type tlsParams struct {
-	enabled        bool
-	sni            string
-	insecure       bool
-	disableSNI     bool
-	alpn           []string
-	fingerprint    string
-	realityEnabled bool
-	realityPubKey  string
-	realityShortID string
+	enabled            bool
+	sni                string
+	insecure           bool
+	disableSNI         bool
+	alpn               []string
+	fingerprint        string
+	realityEnabled     bool
+	realityPubKey      string
+	realityShortID     string
+	echEnabled         bool
+	echConfig          string
+	echQueryServerName string
 }
 
-func buildTLSOptions(p tlsParams) (map[string]any, error) {
-	if !p.enabled && !p.realityEnabled && p.realityPubKey == "" {
+func buildTLSOptions(ctx context.Context, echRes *echResolver, p tlsParams) (map[string]any, error) {
+	if !p.enabled && !p.realityEnabled && p.realityPubKey == "" && !p.echEnabled {
 		return nil, nil
 	}
 	tlsMap := map[string]any{
 		"enabled": true,
 	}
-	if sni := strings.TrimSpace(p.sni); sni != "" {
+	sni := strings.TrimSpace(p.sni)
+	if sni != "" {
 		tlsMap["server_name"] = sni
 	}
 	if p.insecure {
@@ -586,7 +599,8 @@ func buildTLSOptions(p tlsParams) (map[string]any, error) {
 	}
 
 	fp := strings.TrimSpace(p.fingerprint)
-	if p.realityEnabled || strings.TrimSpace(p.realityPubKey) != "" {
+	hasReality := p.realityEnabled || strings.TrimSpace(p.realityPubKey) != ""
+	if hasReality {
 		pbk := normalizeRealityPublicKey(p.realityPubKey)
 		if pbk == "" {
 			return nil, fmt.Errorf("reality enabled without public_key")
@@ -602,6 +616,35 @@ func buildTLSOptions(p tlsParams) (map[string]any, error) {
 		if fp == "" {
 			fp = "chrome"
 		}
+	} else if p.echEnabled {
+		rawCfg := strings.TrimSpace(p.echConfig)
+		if rawCfg != "" {
+			pemStr, err := normalizeECHConfigPEM(rawCfg)
+			if err != nil {
+				return nil, err
+			}
+			tlsMap["ech"] = map[string]any{
+				"enabled": true,
+				"config":  []string{pemStr},
+			}
+		} else {
+			qsn := strings.TrimSpace(p.echQueryServerName)
+			lookupDomain := firstNonEmpty(qsn, sni)
+			var resolvedPEM string
+			if lookupDomain != "" && echRes != nil {
+				resolvedPEM, _ = echRes.lookupPEM(ctx, lookupDomain)
+			}
+			if resolvedPEM != "" {
+				tlsMap["ech"] = map[string]any{
+					"enabled": true,
+					"config":  []string{resolvedPEM},
+				}
+			} else if qsn == "" || strings.EqualFold(qsn, sni) {
+				tlsMap["ech"] = map[string]any{
+					"enabled": true,
+				}
+			}
+		}
 	}
 	if fp != "" {
 		tlsMap["utls"] = map[string]any{
@@ -612,12 +655,15 @@ func buildTLSOptions(p tlsParams) (map[string]any, error) {
 	return tlsMap, nil
 }
 
-func clashTLSOptions(m map[string]any, defaultEnabled bool) (map[string]any, error) {
+func clashTLSOptionsWithUTLS(ctx context.Context, echRes *echResolver, m map[string]any, defaultEnabled bool, allowUTLS bool) (map[string]any, error) {
 	enabled := defaultEnabled || boolVal(m, "tls")
 	var (
 		realityEnabled bool
 		pbk            string
 		sid            string
+		echEnabled     bool
+		echCfg         string
+		echQSN         string
 	)
 	if rMap, ok := m["reality-opts"].(map[string]any); ok && len(rMap) > 0 {
 		realityEnabled = true
@@ -625,16 +671,41 @@ func clashTLSOptions(m map[string]any, defaultEnabled bool) (map[string]any, err
 		pbk = firstNonEmpty(strVal(rMap, "public-key"), strVal(rMap, "public_key"))
 		sid = firstNonEmpty(strVal(rMap, "short-id"), strVal(rMap, "short_id"))
 	}
-	return buildTLSOptions(tlsParams{
-		enabled:        enabled,
-		sni:            firstNonEmpty(strVal(m, "servername"), strVal(m, "sni")),
-		insecure:       boolVal(m, "skip-cert-verify"),
-		disableSNI:     boolVal(m, "disable-sni"),
-		alpn:           strSliceVal(m, "alpn"),
-		fingerprint:    firstNonEmpty(strVal(m, "client-fingerprint"), strVal(m, "fingerprint")),
-		realityEnabled: realityEnabled,
-		realityPubKey:  pbk,
-		realityShortID: sid,
+	if eMap, ok := m["ech-opts"].(map[string]any); ok && len(eMap) > 0 {
+		if boolVal(eMap, "enable") || boolVal(eMap, "enabled") {
+			echEnabled = true
+			enabled = true
+			if lines, isSlice := eMap["config"].([]any); isSlice {
+				var parts []string
+				for _, it := range lines {
+					if s := strings.TrimSpace(fmt.Sprint(it)); s != "" {
+						parts = append(parts, s)
+					}
+				}
+				echCfg = strings.Join(parts, "\n")
+			} else {
+				echCfg = strVal(eMap, "config")
+			}
+			echQSN = firstNonEmpty(strVal(eMap, "query-server-name"), strVal(eMap, "query_server_name"))
+		}
+	}
+	var fp string
+	if allowUTLS {
+		fp = firstNonEmpty(strVal(m, "client-fingerprint"), strVal(m, "fingerprint"))
+	}
+	return buildTLSOptions(ctx, echRes, tlsParams{
+		enabled:            enabled,
+		sni:                firstNonEmpty(strVal(m, "servername"), strVal(m, "sni")),
+		insecure:           boolVal(m, "skip-cert-verify"),
+		disableSNI:         boolVal(m, "disable-sni"),
+		alpn:               strSliceVal(m, "alpn"),
+		fingerprint:        fp,
+		realityEnabled:     realityEnabled,
+		realityPubKey:      pbk,
+		realityShortID:     sid,
+		echEnabled:         echEnabled,
+		echConfig:          echCfg,
+		echQueryServerName: echQSN,
 	})
 }
 
@@ -992,6 +1063,10 @@ func applyClashDialerFlags(m map[string]any, out map[string]any) {
 	if rawUDP, exists := m["udp"]; exists && !toBool(rawUDP) {
 		out["network"] = "tcp"
 	}
+	applyClashTFOFlag(m, out)
+}
+
+func applyClashTFOFlag(m map[string]any, out map[string]any) {
 	if boolVal(m, "tfo") || boolVal(m, "fast-open") {
 		out["tcp_fast_open"] = true
 	}
