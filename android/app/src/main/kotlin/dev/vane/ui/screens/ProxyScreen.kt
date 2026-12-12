@@ -574,10 +574,22 @@ private fun RouteAssignmentsSection(
                     val humanized = remember(route.match) {
                         UiHumanizers.humanizeRouteMatch(route.match)
                     }
-                    val targetLabel = remember(snapshot, route.effectiveTarget) {
-                        UiHumanizers.displayOutboundName(snapshot, route.effectiveTarget)
+                    val displayTargetId = remember(
+                        route.action,
+                        route.effectiveTarget,
+                        route.configuredTarget,
+                        route.degraded,
+                    ) {
+                        when {
+                            route.action.equals("reject", ignoreCase = true) -> "block"
+                            route.degraded -> route.effectiveTarget.ifBlank { route.configuredTarget }
+                            else -> route.configuredTarget.ifBlank { route.effectiveTarget }
+                        }
                     }
-                    val targetColor = when (route.effectiveTarget.lowercase()) {
+                    val targetLabel = remember(snapshot, displayTargetId) {
+                        UiHumanizers.displayOutboundName(snapshot, displayTargetId)
+                    }
+                    val targetColor = when (displayTargetId.lowercase()) {
                         "block", "reject" -> colors.danger
                         "direct" -> colors.textSecondary
                         else -> colors.textPrimary
@@ -703,74 +715,65 @@ private fun OutboundSelectionSheet(
         }
     }
 
+    val routeHumanized = remember(context) {
+        (context as? OutboundSheetContext.RouteRule)?.let {
+            UiHumanizers.humanizeRouteMatch(it.route.match)
+        }
+    }
+
     val sheetTitle = remember(context, selectorGroup) {
         when (context) {
             is OutboundSheetContext.Selector -> {
                 val gName = selectorGroup?.name ?: "主出口"
                 if (gName.startsWith("选择")) gName else "选择$gName"
             }
-            is OutboundSheetContext.RouteRule -> {
-                UiHumanizers.humanizeRouteMatch(context.route.match).title
-            }
+            is OutboundSheetContext.RouteRule -> "选择分流目标"
         }
     }
 
-    val strategyOptions = remember(context, snapshot.groups, selectorGroup) {
+    val primaryFlowHeader = if (context is OutboundSheetContext.RouteRule) "基础流向" else "选点方式"
+
+    val primaryFlowOptions = remember(context, selectorGroup) {
         when (context) {
             is OutboundSheetContext.Selector -> {
                 val members = selectorGroup?.members?.toHashSet().orEmpty()
                 val restrict = members.isNotEmpty()
-                buildList {
-                    if (!restrict || members.contains("auto")) {
-                        add(StrategyRowItem(id = "auto", label = "自动优选"))
-                    }
-                    snapshot.groups
-                        .filter { g ->
-                            !g.id.equals(selectorGroup?.id.orEmpty(), ignoreCase = true) &&
-                                !g.id.equals("proxy", ignoreCase = true) &&
-                                !g.id.equals("auto", ignoreCase = true) &&
-                                (!g.builtin || (g.members.isNotEmpty() && (!restrict || members.contains(g.id))))
-                        }
-                        .forEach { g ->
-                            add(
-                                StrategyRowItem(
-                                    id = g.id,
-                                    label = g.name,
-                                    subtitle = if (!g.builtin) UiHumanizers.formatCustomGroupSubtitle(g) else null,
-                                    editableGroup = g.takeIf { !it.builtin },
-                                ),
-                            )
-                        }
-                    if (members.contains("direct")) {
-                        add(StrategyRowItem(id = "direct", label = "直连"))
-                    }
-                }.distinctBy { it.id }
+                if (!restrict || members.contains("auto")) {
+                    listOf(StrategyRowItem(id = "auto", label = "自动优选"))
+                } else {
+                    emptyList()
+                }
             }
-            is OutboundSheetContext.RouteRule -> {
-                buildList {
-                    add(StrategyRowItem(id = "proxy", label = "主出口"))
-                    add(StrategyRowItem(id = "auto", label = "自动优选"))
-                    snapshot.groups
-                        .filter { g ->
-                            !g.id.equals("proxy", ignoreCase = true) &&
-                                !g.id.equals("auto", ignoreCase = true) &&
-                                (!g.builtin || g.members.isNotEmpty())
-                        }
-                        .forEach { g ->
-                            add(
-                                StrategyRowItem(
-                                    id = g.id,
-                                    label = g.name,
-                                    subtitle = if (!g.builtin) UiHumanizers.formatCustomGroupSubtitle(g) else null,
-                                    editableGroup = g.takeIf { !it.builtin },
-                                ),
-                            )
-                        }
-                    add(StrategyRowItem(id = "direct", label = "直连"))
-                    add(StrategyRowItem(id = "block", label = "拦截"))
-                }.distinctBy { it.id }
-            }
+            is OutboundSheetContext.RouteRule -> listOf(
+                StrategyRowItem(id = "proxy", label = "主出口"),
+                StrategyRowItem(id = "direct", label = "直连"),
+                StrategyRowItem(id = "block", label = "拦截"),
+            )
         }
+    }
+
+    val customGroupOptions = remember(context, snapshot.groups, selectorGroup) {
+        val members = (context as? OutboundSheetContext.Selector)
+            ?.let { selectorGroup?.members?.toHashSet() }
+            .orEmpty()
+        val restrict = context is OutboundSheetContext.Selector && members.isNotEmpty()
+        snapshot.groups
+            .filter { g ->
+                !g.builtin &&
+                    !g.id.equals(selectorGroup?.id.orEmpty(), ignoreCase = true) &&
+                    !g.id.equals("proxy", ignoreCase = true) &&
+                    !g.id.equals("auto", ignoreCase = true) &&
+                    (!restrict || members.contains(g.id) || selectorGroup?.id.equals("proxy", ignoreCase = true))
+            }
+            .map { g ->
+                StrategyRowItem(
+                    id = g.id,
+                    label = g.name,
+                    subtitle = UiHumanizers.formatCustomGroupSubtitle(g),
+                    editableGroup = g,
+                )
+            }
+            .distinctBy { it.id }
     }
 
     val filteredNodes = remember(
@@ -884,13 +887,18 @@ private fun OutboundSelectionSheet(
                     }
                 }
 
-                if (context is OutboundSheetContext.RouteRule) {
-                    val detail = remember(context.route.match) {
-                        UiHumanizers.humanizeRouteMatch(context.route.match).detailSubtitle
+                if (routeHumanized != null) {
+                    val subText = if (
+                        routeHumanized.detailSubtitle.isNotEmpty() &&
+                        routeHumanized.detailSubtitle != routeHumanized.title
+                    ) {
+                        "${routeHumanized.title} · ${routeHumanized.detailSubtitle}"
+                    } else {
+                        routeHumanized.title
                     }
-                    if (detail.isNotEmpty()) {
+                    if (subText.isNotEmpty()) {
                         Text(
-                            text = detail,
+                            text = subText,
                             style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -939,7 +947,51 @@ private fun OutboundSelectionSheet(
                     .fillMaxWidth(),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 20.dp),
             ) {
-                if (strategyOptions.isNotEmpty() && uiState.nodeSearchQuery.isBlank()) {
+                if (uiState.nodeSearchQuery.isBlank()) {
+                    if (primaryFlowOptions.isNotEmpty()) {
+                        item(key = "primary_flow_header", contentType = "header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
+                                    .padding(bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = primaryFlowHeader,
+                                    style = VaneTypo.tabular(
+                                        size = 12.sp,
+                                        weight = FontWeight.Medium,
+                                        color = colors.textSecondary,
+                                    ),
+                                )
+                            }
+                        }
+                        item(key = "primary_flow_card", contentType = "primary_flow_card") {
+                            VaneGroupedCard(inSheet = true) {
+                                primaryFlowOptions.forEachIndexed { idx, item ->
+                                    val selected = if (item.id.equals("block", ignoreCase = true)) {
+                                        currentSelectedId.equals("block", ignoreCase = true) ||
+                                            currentSelectedId.equals("reject", ignoreCase = true)
+                                    } else {
+                                        currentSelectedId.equals(item.id, ignoreCase = true)
+                                    }
+                                    StrategySheetRow(
+                                        targetId = item.id,
+                                        label = item.label,
+                                        subtitle = item.subtitle,
+                                        selected = selected,
+                                        onClick = { onPickTarget(item.id) },
+                                    )
+                                    if (idx < primaryFlowOptions.lastIndex) {
+                                        VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                        }
+                    }
+
                     item(key = "strategy_header", contentType = "header") {
                         Row(
                             modifier = Modifier
@@ -949,12 +1001,20 @@ private fun OutboundSelectionSheet(
                         ) {
                             Text(
                                 text = "策略组",
-                                style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                                style = VaneTypo.tabular(
+                                    size = 12.sp,
+                                    weight = FontWeight.Medium,
+                                    color = colors.textSecondary,
+                                ),
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
                                 text = "+ 新建策略组",
-                                style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.accent),
+                                style = VaneTypo.tabular(
+                                    size = 13.sp,
+                                    weight = FontWeight.Medium,
+                                    color = colors.accent,
+                                ),
                                 maxLines = 1,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
@@ -965,33 +1025,51 @@ private fun OutboundSelectionSheet(
                     }
                     item(key = "strategy_card", contentType = "strategy_card") {
                         VaneGroupedCard(inSheet = true) {
-                            strategyOptions.forEachIndexed { idx, item ->
-                                val selected = currentSelectedId.equals(item.id, ignoreCase = true)
-                                val editable = item.editableGroup
-                                StrategySheetRow(
-                                    targetId = item.id,
-                                    label = item.label,
-                                    subtitle = item.subtitle,
-                                    selected = selected,
-                                    onClick = {
-                                        if (editable != null && editable.members.isEmpty()) {
-                                            onEditGroup(editable)
-                                        } else {
-                                            onPickTarget(item.id)
-                                        }
-                                    },
-                                    onEdit = editable?.let { grp -> { onEditGroup(grp) } },
-                                )
-                                if (idx < strategyOptions.lastIndex) {
-                                    VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                            if (customGroupOptions.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                ) {
+                                    Text(
+                                        text = "暂未创建自定义策略组，点右上角新建",
+                                        style = VaneTypo.tabular(size = 13.sp, color = colors.textMuted),
+                                    )
+                                }
+                            } else {
+                                customGroupOptions.forEachIndexed { idx, item ->
+                                    val selected = currentSelectedId.equals(item.id, ignoreCase = true)
+                                    val editable = item.editableGroup
+                                    StrategySheetRow(
+                                        targetId = item.id,
+                                        label = item.label,
+                                        subtitle = item.subtitle,
+                                        selected = selected,
+                                        onClick = {
+                                            if (editable != null && editable.members.isEmpty()) {
+                                                onEditGroup(editable)
+                                            } else {
+                                                onPickTarget(item.id)
+                                            }
+                                        },
+                                        onEdit = editable?.let { grp -> { onEditGroup(grp) } },
+                                    )
+                                    if (idx < customGroupOptions.lastIndex) {
+                                        VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                                    }
                                 }
                             }
                         }
-                        Spacer(Modifier.height(16.dp))
+                        Spacer(Modifier.height(14.dp))
                     }
                 }
 
                 item(key = "nodes_header", contentType = "header") {
+                    val nodesHeaderTitle = if (context is OutboundSheetContext.RouteRule) {
+                        "指定单节点 (${filteredNodes.size})"
+                    } else {
+                        "全部节点 (${filteredNodes.size})"
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1000,7 +1078,7 @@ private fun OutboundSelectionSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "全部节点 (${filteredNodes.size})",
+                            text = nodesHeaderTitle,
                             style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
                             modifier = Modifier.weight(1f),
                         )
@@ -1642,16 +1720,23 @@ private fun AddRouteBottomSheet(
         "cidr" to "网段",
     )
 
-    val targetChoices = remember(snapshot.groups) {
-        buildList {
-            add("proxy" to "主出口")
-            add("auto" to "自动优选")
-            snapshot.groups
-                .filter { !it.id.equals("proxy", ignoreCase = true) && !it.id.equals("auto", ignoreCase = true) && it.members.isNotEmpty() }
-                .forEach { add(it.id to it.name) }
-            add("direct" to "直连")
-            add("block" to "拦截")
-        }.distinctBy { it.first }
+    val basicFlowChoices = remember {
+        listOf(
+            "proxy" to "主出口",
+            "direct" to "直连",
+            "block" to "拦截",
+        )
+    }
+
+    val customGroupChoices = remember(snapshot.groups) {
+        snapshot.groups
+            .filter {
+                !it.builtin &&
+                    !it.id.equals("proxy", ignoreCase = true) &&
+                    !it.id.equals("auto", ignoreCase = true) &&
+                    it.members.isNotEmpty()
+            }
+            .distinctBy { it.id }
     }
 
     ModalBottomSheet(
@@ -1703,20 +1788,44 @@ private fun AddRouteBottomSheet(
 
             Column {
                 Text(
-                    text = "指派出口",
+                    text = "基础流向",
                     style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
                     modifier = Modifier.padding(start = 16.dp, bottom = 6.dp),
                 )
                 VaneGroupedCard(inSheet = true) {
-                    targetChoices.forEachIndexed { idx, (id, label) ->
+                    basicFlowChoices.forEachIndexed { idx, (id, label) ->
                         StrategySheetRow(
                             targetId = id,
                             label = label,
                             selected = targetId.equals(id, ignoreCase = true),
                             onClick = { targetId = id },
                         )
-                        if (idx < targetChoices.lastIndex) {
+                        if (idx < basicFlowChoices.lastIndex) {
                             VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                        }
+                    }
+                }
+            }
+
+            if (customGroupChoices.isNotEmpty()) {
+                Column {
+                    Text(
+                        text = "策略组",
+                        style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
+                        modifier = Modifier.padding(start = 16.dp, bottom = 6.dp),
+                    )
+                    VaneGroupedCard(inSheet = true) {
+                        customGroupChoices.forEachIndexed { idx, grp ->
+                            StrategySheetRow(
+                                targetId = grp.id,
+                                label = grp.name,
+                                subtitle = UiHumanizers.formatCustomGroupSubtitle(grp),
+                                selected = targetId.equals(grp.id, ignoreCase = true),
+                                onClick = { targetId = grp.id },
+                            )
+                            if (idx < customGroupChoices.lastIndex) {
+                                VaneInsetDivider(startIndent = 46.dp, endIndent = 16.dp)
+                            }
                         }
                     }
                 }

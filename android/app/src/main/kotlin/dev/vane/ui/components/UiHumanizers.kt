@@ -156,7 +156,8 @@ object UiHumanizers {
 
     /**
      * Converts raw route match tokens (e.g. `ruleset:ads`, `suffix:claude.ai`, `cidr:160.79.104.0/21`)
-     * into clean human-friendly titles with subtle secondary kind labels, stripping raw code prefixes.
+     * into clean human-friendly titles with subtle secondary kind labels, stripping raw code prefixes
+     * and recognizing multi-domain/CIDR service bundles (OpenAI, Claude, Gemini, emerging AI tools, Steam CDN).
      */
     fun humanizeRouteMatch(matchList: List<String>): HumanizedRoute {
         val cleaned = matchList.map { it.trim() }.filter { it.isNotEmpty() }
@@ -164,10 +165,90 @@ object UiHumanizers {
             return HumanizedRoute(title = "未命名规则", kindLabel = "", detailSubtitle = "")
         }
         val parsed = cleaned.map { humanizeSingleToken(it) }
+        val detail = parsed.joinToString(" · ") { "${it.first} (${it.second})" }
+
+        val lowerValues = parsed.map { it.first.lowercase(Locale.ROOT) }
+        fun hasAnySub(vararg needles: String): Boolean =
+            lowerValues.any { v -> needles.any { n -> v.contains(n) } }
+
+        val allRulesets = cleaned.all {
+            val k = it.substringBefore(':').trim().lowercase(Locale.ROOT)
+            k == "ruleset" || k == "geosite" || k == "geoip"
+        }
+
+        val smartGroupTitle: String? = when {
+            hasAnySub("steamcontent.com", "steamserver.net", "steamstatic.com") ->
+                "Steam 下载节点"
+            cleaned.size >= 2 && hasAnySub(
+                "chatgpt.com",
+                "arkoselabs.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
+                "sora.com",
+            ) -> "OpenAI & ChatGPT 补充"
+            hasAnySub("claude.ai", "anthropic.com", "claudeusercontent.com", "clau.de") &&
+                (cleaned.size >= 3 || hasAnySub(
+                    "160.79.104.0/21",
+                    "2607:6bc0::/48",
+                    "153.61.208.0/20",
+                    "153.61.224.0/22",
+                    "claudeusercontent.com",
+                )) -> "Claude & Anthropic 专线"
+            cleaned.size >= 2 && hasAnySub(
+                "gemini.google",
+                "aistudio.google.com",
+                "notebooklm.google",
+                "makersuite.google.com",
+                "generativelanguage.googleapis.com",
+                "deepmind.com",
+                "deepmind.google",
+                "antigravity.google",
+            ) -> "Gemini & AI Studio"
+            cleaned.size >= 2 && hasAnySub(
+                "cursor.com",
+                "cursor.sh",
+                "cursorapi.com",
+                "windsurf.com",
+                "codeium.com",
+                "grok.com",
+                "x.ai",
+                "perplexity.ai",
+                "pplx.ai",
+                "openrouter.ai",
+                "poe.com",
+                "githubcopilot.com",
+                "copilot.microsoft.com",
+                "huggingface.co",
+                "midjourney.com",
+                "elevenlabs.io",
+            ) -> "Cursor · Grok · Perplexity 等"
+            cleaned.size >= 2 && allRulesets -> {
+                val names = parsed.map { it.first }.distinct()
+                when {
+                    names.size == 1 -> names.first()
+                    names.size == 2 -> "${names[0]} & ${names[1]}"
+                    else -> "${names[0]} · ${names[1]} 等"
+                }
+            }
+            else -> null
+        }
+
+        if (smartGroupTitle != null) {
+            val smartKind = when {
+                allRulesets -> if (parsed.size > 1) "${parsed.size} 个规则集" else "规则集"
+                parsed.size > 1 -> "${parsed.size} 项"
+                else -> parsed.first().second
+            }
+            return HumanizedRoute(
+                title = smartGroupTitle,
+                kindLabel = smartKind,
+                detailSubtitle = detail,
+            )
+        }
+
         val (firstTitle, firstKind) = parsed.first()
         val extraCount = parsed.size - 1
         val kindWithCount = if (extraCount > 0) "$firstKind +$extraCount" else firstKind
-        val detail = parsed.joinToString(" · ") { "${it.first} (${it.second})" }
         return HumanizedRoute(
             title = firstTitle,
             kindLabel = kindWithCount,

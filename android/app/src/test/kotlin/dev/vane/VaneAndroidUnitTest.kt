@@ -19,6 +19,7 @@ import dev.vane.data.resolveEffectiveSplitTunnel
 import dev.vane.data.resolveFoldPosture
 import dev.vane.ui.components.UiHumanizers
 import dev.vane.ui.theme.resolveRegionFlagEmoji
+import dev.vane.vpn.VaneVpnService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -126,6 +127,63 @@ class VaneAndroidUnitTest {
         val multi = UiHumanizers.humanizeRouteMatch(listOf("domain:claude.ai", "suffix:anthropic.com"))
         assertEquals("claude.ai", multi.title)
         assertEquals("域名 +1", multi.kindLabel)
+
+        // Smart service bundle route humanization
+        val openaiBundle = UiHumanizers.humanizeRouteMatch(
+            listOf("suffix:chatgpt.com", "suffix:openai.com", "domain:openai-api.arkoselabs.com"),
+        )
+        assertEquals("OpenAI & ChatGPT 补充", openaiBundle.title)
+        assertEquals("3 项", openaiBundle.kindLabel)
+
+        val claudeBundle = UiHumanizers.humanizeRouteMatch(
+            listOf("suffix:claude.ai", "suffix:anthropic.com", "cidr:160.79.104.0/21", "cidr:2607:6bc0::/48"),
+        )
+        assertEquals("Claude & Anthropic 专线", claudeBundle.title)
+        assertEquals("4 项", claudeBundle.kindLabel)
+
+        val geminiBundle = UiHumanizers.humanizeRouteMatch(
+            listOf("domain:gemini.google.com", "domain:aistudio.google.com", "suffix:deepmind.google"),
+        )
+        assertEquals("Gemini & AI Studio", geminiBundle.title)
+        assertEquals("3 项", geminiBundle.kindLabel)
+
+        val emergingAiBundle = UiHumanizers.humanizeRouteMatch(
+            listOf("suffix:cursor.com", "suffix:grok.com", "suffix:perplexity.ai", "suffix:openrouter.ai"),
+        )
+        assertEquals("Cursor · Grok · Perplexity 等", emergingAiBundle.title)
+        assertEquals("4 项", emergingAiBundle.kindLabel)
+
+        val steamBundle = UiHumanizers.humanizeRouteMatch(
+            listOf("suffix:steamcontent.com", "suffix:steamserver.net"),
+        )
+        assertEquals("Steam 下载节点", steamBundle.title)
+        assertEquals("2 项", steamBundle.kindLabel)
+
+        // Live VPN foreground notification formatting & upgraded anti-fold channel ID
+        assertEquals("vane_vpn_live_v2", VaneVpnService.NOTIFICATION_CHANNEL_ID)
+        assertEquals(
+            "Vane 已连接 · ↓ 1.5 MB/s  ↑ 64 KB/s",
+            VaneVpnService.formatLiveNotificationTitle(
+                downBps = (1.5 * 1024 * 1024).toLong(),
+                upBps = 64L * 1024,
+            ),
+        )
+        assertEquals(
+            "主出口：自动优选 · 今日 1.25 GB",
+            VaneVpnService.formatLiveNotificationContent(
+                outboundName = "自动优选",
+                todayTotalBytes = (1.25 * 1024 * 1024 * 1024).toLong(),
+                tailnetActive = false,
+            ),
+        )
+        assertEquals(
+            "主出口：台湾 01 · 今日 512 MB · Tailnet",
+            VaneVpnService.formatLiveNotificationContent(
+                outboundName = "台湾 01",
+                todayTotalBytes = 512L * 1024 * 1024,
+                tailnetActive = true,
+            ),
+        )
 
         // Pure ASCII guard for FontFamily.Monospace placeholders and inputs
         assertTrue(UiHumanizers.isPureAscii("https://dav.example.com/dav"))

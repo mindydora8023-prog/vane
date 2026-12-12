@@ -4,8 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import androidx.core.app.NotificationCompat
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -15,19 +18,24 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.RemoteCallbackList
 import android.util.Log
 import dev.vane.BuildConfig
 import dev.vane.R
 import dev.vane.core.vane.PlatformBridge
 import dev.vane.core.vane.Vane
+import dev.vane.data.CoreEventDto
 import dev.vane.data.RpcEnvelope
 import dev.vane.data.SnapshotDto
+import dev.vane.data.TickDto
 import dev.vane.data.TunOpenOptionsDto
+import dev.vane.data.VaneFormatters
 import dev.vane.data.VaneJson
 import dev.vane.data.buildJsonObj
 import dev.vane.data.resolveEffectiveSplitTunnel
 import dev.vane.ui.MainActivity
+import dev.vane.ui.components.UiHumanizers
 import go.Seq
 import java.io.File
 import java.net.InetAddress
@@ -53,6 +61,40 @@ class VaneVpnService : VpnService() {
     }
 
     private val activeListenerCount = AtomicInteger(0)
+    private val screenInteractive = AtomicBoolean(true)
+    private var screenReceiverRegistered = false
+    @Volatile
+    private var tailnetActiveFlag: Boolean = false
+    @Volatile
+    private var lastNotifTitle: String = ""
+    @Volatile
+    private var lastNotifContent: String = ""
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    screenInteractive.set(true)
+                    syncTickForwarding()
+                    if (tunnelUpFlag.get()) {
+                        lifecycleExecutor.execute {
+                            runCatching {
+                                val tickRaw = if (Vane.isRunning()) Vane.tickJSON() else ""
+                                if (tickRaw.isNotBlank()) {
+                                    updateNotificationFromTick(tickRaw)
+                                }
+                            }
+                        }
+                    }
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive.set(false)
+                    syncTickForwarding()
+                }
+            }
+        }
+    }
+
     private val callbacks = object : RemoteCallbackList<IVaneEventListener>() {
         override fun onCallbackDied(callback: IVaneEventListener?) {
             super.onCallbackDied(callback)
@@ -168,6 +210,7 @@ class VaneVpnService : VpnService() {
             val pfd = builder.establish()
                 ?: throw IllegalStateException("VPN 隧道创建失败（请确认已授予系统 VPN 权限）")
             tunnelUpFlag.set(true)
+            syncTickForwarding()
             return pfd.detachFd()
         }
 
@@ -212,8 +255,13 @@ class VaneVpnService : VpnService() {
             if (type == "snapshot") {
                 refreshStatusFromSnapshot()
             }
-            if (type == "tick" && activeListenerCount.get() <= 0) {
-                return
+            if (type == "tick") {
+                if (tunnelUpFlag.get() && screenInteractive.get()) {
+                    updateNotificationFromTick(payload)
+                }
+                if (activeListenerCount.get() <= 0) {
+                    return
+                }
             }
             fanOutEvent(type, payload)
         }
@@ -307,6 +355,7 @@ class VaneVpnService : VpnService() {
         super.onCreate()
         Seq.setContext(applicationContext)
         ensureNotificationChannel()
+        registerScreenMonitor()
         registerPhysicalNetworkMonitor()
     }
 
@@ -363,9 +412,11 @@ class VaneVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        unregisterScreenMonitor()
         unregisterPhysicalNetworkMonitor()
         callbacks.kill()
         activeListenerCount.set(0)
+        tunnelUpFlag.set(false)
         Vane.setTickForwarding(false)
         runCatching { Vane.stopService() }
         lifecycleExecutor.shutdownNow()
@@ -434,6 +485,7 @@ class VaneVpnService : VpnService() {
         } finally {
             transitioningFlag.set(false)
             tunnelUpFlag.set(Vane.isTunnelActive())
+            syncTickForwarding()
             VaneTileService.requestRefresh(this)
         }
     }
@@ -449,10 +501,14 @@ class VaneVpnService : VpnService() {
             }
             BootPrefs.setWasVpnActive(this, false)
             tunnelUpFlag.set(false)
+            syncTickForwarding()
             getSystemService(ConnectivityManager::class.java)?.let { cm ->
                 syncStandbyProcessNetworkBinding(cm)
             }
             outboundSummaryText = ""
+            tailnetActiveFlag = false
+            lastNotifTitle = ""
+            lastNotifContent = ""
             stopForeground(STOP_FOREGROUND_REMOVE)
             fanOutEvent("snapshot", "{\"type\":\"snapshot\"}")
             RpcEnvelope.success("{\"running\":false}")
@@ -465,30 +521,50 @@ class VaneVpnService : VpnService() {
     private fun refreshStatusFromSnapshot() {
         val active = Vane.isTunnelActive()
         tunnelUpFlag.set(active)
+        syncTickForwarding()
         if (active) {
             val snapRaw = runCatching { Vane.snapshotJSON(false) }.getOrNull()
             if (!snapRaw.isNullOrBlank()) {
                 val snap = runCatching { SnapshotDto.parse(snapRaw) }.getOrNull()
                 if (snap != null) {
-                    val targetLabel = snap.displayTargetLabel(snap.activeProxyTarget())
-                    val modeLabel = when (snap.local.mode.lowercase()) {
-                        "global" -> "全局"
-                        "direct" -> "直连"
-                        else -> "规则"
-                    }
+                    val targetLabel = UiHumanizers.displayOutboundName(snap, snap.activeProxyTarget())
                     outboundSummaryText = targetLabel
-                    val subtitle = buildString {
-                        append("主出口：").append(targetLabel)
-                        append(" · ").append(modeLabel)
-                        if (snap.tailscaleMode.isNotEmpty()) {
-                            append(" · Tailnet")
-                        }
-                    }
-                    promoteToForeground("Vane 已连接", subtitle)
+                    tailnetActiveFlag = snap.tailscaleMode.isNotEmpty()
+                    val todayTotal = (snap.traffic.todayDown + snap.traffic.todayUp).let { today ->
+                        if (today > 0L) today else (snap.traffic.sessionDown + snap.traffic.sessionUp)
+                    }.coerceAtLeast(0L)
+                    val title = formatLiveNotificationTitle(snap.traffic.downBps, snap.traffic.upBps)
+                    val subtitle = formatLiveNotificationContent(
+                        outboundName = targetLabel,
+                        todayTotalBytes = todayTotal,
+                        tailnetActive = tailnetActiveFlag,
+                    )
+                    promoteToForeground(title, subtitle)
                 }
             }
         }
         VaneTileService.requestRefresh(this)
+    }
+
+    private fun updateNotificationFromTick(payload: String) {
+        if (!tunnelUpFlag.get() || !screenInteractive.get()) return
+        val tick = runCatching { CoreEventDto.parse(payload).tick }.getOrNull()
+            ?: runCatching { TickDto.parse(payload) }.getOrNull()
+            ?: return
+        val todayTotal = (tick.todayDown + tick.todayUp).let { today ->
+            if (today > 0L) today else (tick.sessionDown + tick.sessionUp)
+        }.coerceAtLeast(0L)
+        val title = formatLiveNotificationTitle(tick.downBps, tick.upBps)
+        val content = formatLiveNotificationContent(
+            outboundName = outboundSummaryText,
+            todayTotalBytes = todayTotal,
+            tailnetActive = tailnetActiveFlag,
+        )
+        if (title == lastNotifTitle && content == lastNotifContent) return
+        lastNotifTitle = title
+        lastNotifContent = content
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        runCatching { nm.notify(NOTIFICATION_ID, buildVpnNotification(title, content)) }
     }
 
     private fun injectAndroidPrefsIntoSnapshot(rawSnapshot: String): String {
@@ -499,7 +575,36 @@ class VaneVpnService : VpnService() {
     private fun syncListenerCount() {
         val count = callbacks.registeredCallbackCount
         activeListenerCount.set(count)
-        Vane.setTickForwarding(count > 0)
+        syncTickForwarding()
+    }
+
+    private fun syncTickForwarding() {
+        val shouldForward = activeListenerCount.get() > 0 || (tunnelUpFlag.get() && screenInteractive.get())
+        runCatching { Vane.setTickForwarding(shouldForward) }
+    }
+
+    private fun registerScreenMonitor() {
+        val pm = getSystemService(PowerManager::class.java)
+        screenInteractive.set(pm?.isInteractive != false)
+        if (screenReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, filter)
+            }
+            screenReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenMonitor() {
+        if (!screenReceiverRegistered) return
+        runCatching { unregisterReceiver(screenStateReceiver) }
+        screenReceiverRegistered = false
     }
 
     private fun fanOutEvent(eventType: String, payloadJson: String) {
@@ -647,18 +752,24 @@ class VaneVpnService : VpnService() {
 
     private fun ensureNotificationChannel() {
         val nm = getSystemService(NotificationManager::class.java) ?: return
+        runCatching { nm.deleteNotificationChannel(LEGACY_NOTIFICATION_CHANNEL_ID) }
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
             getString(R.string.vpn_channel_name),
-            NotificationManager.IMPORTANCE_LOW,
+            NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
+            setSound(null, null)
+            enableVibration(false)
+            enableLights(false)
             setShowBadge(false)
-            description = "Vane 2.0 常驻隧道运行状态与快速断开控制"
+            description = "Vane 2.0 常驻隧道实时速率、累计流量与快速断开控制"
         }
         nm.createNotificationChannel(channel)
     }
 
     private fun promoteToForeground(title: String, contentText: String) {
+        lastNotifTitle = title
+        lastNotifContent = contentText
         val notification = buildVpnNotification(title, contentText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
@@ -691,27 +802,30 @@ class VaneVpnService : VpnService() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val disconnectAction = Notification.Action.Builder(
-            null,
+        val disconnectAction = NotificationCompat.Action.Builder(
+            0,
             getString(R.string.vpn_action_disconnect),
             stopPi,
         ).build()
 
-        return Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentTitle(title)
             .setContentText(contentText)
             .setContentIntent(contentPi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setCategory(Notification.CATEGORY_SERVICE)
+            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(disconnectAction)
             .build()
     }
 
     companion object {
         private const val TAG = "VaneVpnService"
-        private const val NOTIFICATION_CHANNEL_ID = "vane_vpn_status"
+        private const val LEGACY_NOTIFICATION_CHANNEL_ID = "vane_vpn_status"
+        internal const val NOTIFICATION_CHANNEL_ID = "vane_vpn_live_v2"
         private const val NOTIFICATION_ID = 20010
 
         const val ACTION_BIND_CONTROL = "dev.vane.action.BIND_CONTROL"
@@ -727,5 +841,20 @@ class VaneVpnService : VpnService() {
         fun isTransitioning(): Boolean = transitioningFlag.get()
         fun isTunnelUp(): Boolean = tunnelUpFlag.get()
         fun currentOutboundSummary(): String = outboundSummaryText
+
+        internal fun formatLiveNotificationTitle(downBps: Long, upBps: Long): String =
+            "Vane 已连接 · ↓ ${VaneFormatters.formatRate(downBps)}  ↑ ${VaneFormatters.formatRate(upBps)}"
+
+        internal fun formatLiveNotificationContent(
+            outboundName: String,
+            todayTotalBytes: Long,
+            tailnetActive: Boolean,
+        ): String = buildString {
+            append("主出口：").append(outboundName.ifBlank { "自动优选" })
+            append(" · 今日 ").append(VaneFormatters.formatBytes(todayTotalBytes))
+            if (tailnetActive) {
+                append(" · Tailnet")
+            }
+        }
     }
 }
