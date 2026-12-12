@@ -30,8 +30,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -252,16 +252,18 @@ private fun VaneAppShell(
 ) {
     val colors = VaneTheme.colors
 
+    val configuration = LocalConfiguration.current
+    val posture = resolveFoldPosture(
+        widthDp = configuration.screenWidthDp,
+        heightDp = configuration.screenHeightDp,
+    )
+
     // Full-bleed root canvas (#F2F3F7 / #0B0C0F) extends seamlessly behind status & gesture bars.
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.bg),
     ) {
-        val posture = resolveFoldPosture(
-            widthDp = maxWidth.value.toInt(),
-            heightDp = maxHeight.value.toInt(),
-        )
 
         Column(modifier = Modifier.fillMaxSize()) {
             VaneUnifiedTopBar(
@@ -419,7 +421,8 @@ private fun VaneUnifiedTopBar(
             val selectedIdx = tabs.indexOf(selectedTab).coerceAtLeast(0)
             val innerShape = RoundedCornerShape(7.dp)
 
-            BoxWithConstraints(
+            val segmentWidth = (navWidth - 6.dp) / tabs.size
+            Box(
                 modifier = Modifier
                     .width(navWidth)
                     .height(34.dp)
@@ -427,7 +430,6 @@ private fun VaneUnifiedTopBar(
                     .background(colors.groove)
                     .padding(3.dp),
             ) {
-                val segmentWidth = maxWidth / tabs.size
                 val thumbOffset by animateDpAsState(
                     targetValue = segmentWidth * selectedIdx,
                     animationSpec = spring(

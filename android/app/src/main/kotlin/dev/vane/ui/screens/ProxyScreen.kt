@@ -76,6 +76,7 @@ import dev.vane.ui.components.VaneSegmentedControl
 import dev.vane.ui.components.VaneSheetDragHandle
 import dev.vane.ui.components.VaneTextField
 import dev.vane.ui.components.groupedItemShape
+import dev.vane.ui.components.isolateSheetNestedScroll
 import dev.vane.ui.postureHorizontalPadding
 import dev.vane.ui.postureMaxWidth
 import dev.vane.ui.theme.RegionOrSemanticLead
@@ -919,12 +920,13 @@ private fun OutboundSelectionSheet(
 
                     Row(
                         modifier = Modifier
+                            .heightIn(min = 38.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(
                                 enabled = !uiState.probingLatency,
                                 role = Role.Button,
                             ) { onProbeLatency(selectorGroup?.id.orEmpty()) }
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
@@ -1014,7 +1016,8 @@ private fun OutboundSelectionSheet(
             LazyColumn(
                 modifier = Modifier
                     .weight(1f, fill = false)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .isolateSheetNestedScroll(),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 20.dp),
             ) {
                 if (uiState.nodeSearchQuery.isBlank()) {
@@ -1078,19 +1081,24 @@ private fun OutboundSelectionSheet(
                                 ),
                                 modifier = Modifier.weight(1f),
                             )
-                            Text(
-                                text = "+ 新建策略组",
-                                style = VaneTypo.tabular(
-                                    size = 13.sp,
-                                    weight = FontWeight.Medium,
-                                    color = colors.accent,
-                                ),
-                                maxLines = 1,
+                            Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(8.dp))
                                     .clickable(role = Role.Button, onClick = onCreateGroup)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "+ 新建策略组",
+                                    style = VaneTypo.tabular(
+                                        size = 13.sp,
+                                        weight = FontWeight.Medium,
+                                        color = colors.accent,
+                                    ),
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                     item(key = "strategy_card", contentType = "strategy_card") {
@@ -1273,7 +1281,7 @@ private fun StrategySheetRow(
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .clickable(role = Role.Button, onClick = onEdit),
                 contentAlignment = Alignment.Center,
@@ -1415,7 +1423,8 @@ private fun OutboundGroupEditorSheet(
             LazyColumn(
                 modifier = Modifier
                     .weight(1f, fill = false)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .isolateSheetNestedScroll(),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 24.dp),
             ) {
                 item(key = "editor_meta_card", contentType = "meta_card") {
@@ -2166,7 +2175,8 @@ private fun RuleInspectorSheet(
             LazyColumn(
                 modifier = Modifier
                     .weight(1f, fill = false)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .isolateSheetNestedScroll(),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 2.dp, bottom = 24.dp),
             ) {
                 val probe = inspect?.probe

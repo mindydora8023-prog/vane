@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class InstalledAppInfo(
     val packageName: String,
@@ -95,6 +96,8 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
     private var listenerRegistered = false
     private var bound = false
     private var connectionsPollJob: Job? = null
+    private val snapshotRefreshRunning = AtomicBoolean(false)
+    private val snapshotRefreshPending = AtomicBoolean(false)
 
     private val eventListener = object : IVaneEventListener.Stub() {
         override fun onVaneEvent(eventType: String?, payloadJson: String?) {
@@ -105,7 +108,17 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
                     val ev = runCatching { CoreEventDto.parse(payload) }.getOrNull()
                     val tick = ev?.tick ?: runCatching { TickDto.parse(payload) }.getOrNull()
                     if (tick != null) {
-                        _tickFlow.value = tick
+                        val prev = _tickFlow.value
+                        val metricsChanged = prev.running != tick.running ||
+                            prev.upBps != tick.upBps ||
+                            prev.downBps != tick.downBps ||
+                            prev.activeConns != tick.activeConns ||
+                            prev.todayUp != tick.todayUp ||
+                            prev.todayDown != tick.todayDown ||
+                            (tick.upBps > 0L || tick.downBps > 0L)
+                        if (metricsChanged) {
+                            _tickFlow.value = tick
+                        }
                     }
                 }
                 "snapshot" -> {
@@ -230,25 +243,59 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
         _uiStateFlow.update { it.copy(bannerMessage = cleaned, bannerIsError = isError) }
     }
 
+    /**
+     * Single-flight coalesced snapshot refresh: guarantees at most 1 background Binder
+     * `getSnapshotJson()` fetch executes at a time so burst events never queue parallel
+     * Binder calls or out-of-order full-tree recompositions.
+     */
     fun refreshSnapshotAsync() {
+        snapshotRefreshPending.set(true)
+        if (!snapshotRefreshRunning.compareAndSet(false, true)) return
+
         viewModelScope.launch(Dispatchers.IO) {
-            val svc = serviceBinder ?: return@launch
-            val raw = runCatching { svc.snapshotJson }.getOrNull() ?: return@launch
-            if (raw.isBlank() || raw == "{}") return@launch
-            val parsed = runCatching { SnapshotDto.parse(raw) }.getOrNull() ?: return@launch
-            _snapshotFlow.value = parsed
-            _optimisticFlow.update { it.reconcileWith(parsed) }
-            _tickFlow.update { prev ->
-                prev.copy(
-                    running = parsed.running,
-                    upBps = parsed.traffic.upBps,
-                    downBps = parsed.traffic.downBps,
-                    sessionUp = parsed.traffic.sessionUp,
-                    sessionDown = parsed.traffic.sessionDown,
-                    todayUp = parsed.traffic.todayUp,
-                    todayDown = parsed.traffic.todayDown,
-                    activeConns = parsed.traffic.activeConns,
-                )
+            try {
+                while (snapshotRefreshPending.getAndSet(false)) {
+                    val svc = serviceBinder ?: break
+                    val raw = runCatching { svc.snapshotJson }.getOrNull() ?: continue
+                    if (raw.isBlank() || raw == "{}") continue
+                    val parsed = runCatching { SnapshotDto.parse(raw) }.getOrNull() ?: continue
+                    _snapshotFlow.value = parsed
+                    _optimisticFlow.update { it.reconcileWith(parsed) }
+                    _tickFlow.update { prev ->
+                        prev.copy(
+                            running = parsed.running,
+                            upBps = parsed.traffic.upBps,
+                            downBps = parsed.traffic.downBps,
+                            sessionUp = parsed.traffic.sessionUp,
+                            sessionDown = parsed.traffic.sessionDown,
+                            todayUp = parsed.traffic.todayUp,
+                            todayDown = parsed.traffic.todayDown,
+                            activeConns = parsed.traffic.activeConns,
+                        )
+                    }
+                }
+            } finally {
+                snapshotRefreshRunning.set(false)
+                if (snapshotRefreshPending.get() && snapshotRefreshRunning.compareAndSet(false, true)) {
+                    refreshSnapshotTrailing()
+                }
+            }
+        }
+    }
+
+    private fun refreshSnapshotTrailing() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                while (snapshotRefreshPending.getAndSet(false)) {
+                    val svc = serviceBinder ?: break
+                    val raw = runCatching { svc.snapshotJson }.getOrNull() ?: continue
+                    if (raw.isBlank() || raw == "{}") continue
+                    val parsed = runCatching { SnapshotDto.parse(raw) }.getOrNull() ?: continue
+                    _snapshotFlow.value = parsed
+                    _optimisticFlow.update { it.reconcileWith(parsed) }
+                }
+            } finally {
+                snapshotRefreshRunning.set(false)
             }
         }
     }

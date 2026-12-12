@@ -8,6 +8,7 @@ import android.view.Window
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -15,7 +16,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,8 +36,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -44,11 +46,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -57,8 +65,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.compose.ui.window.DialogWindowProvider
 import dev.vane.ui.theme.VaneIcons
 import dev.vane.ui.theme.VaneTheme
@@ -130,15 +141,20 @@ fun VaneSectionHeader(
             modifier = Modifier.weight(1f),
         )
         if (!actionText.isNullOrBlank() && onAction != null) {
-            Text(
-                text = actionText,
-                style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.accent),
-                maxLines = 1,
+            Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .heightIn(min = 34.dp)
+                    .clip(RoundedCornerShape(8.dp))
                     .clickable(role = Role.Button, onClick = onAction)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            )
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = actionText,
+                    style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.accent),
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -276,6 +292,28 @@ fun VaneSwitch(
  * Borderless recessed groove segmented control (34.dp default, concentric 10.dp -> 7.dp radii,
  * soft 1.5.dp floating slider elevation, zero border).
  */
+/**
+ * Prevents `LazyColumn` / scrollable body overscroll & flings inside `ModalBottomSheet`
+ * from leaking up into Material3's sheet-dismiss `AnchoredDraggable` (which otherwise
+ * micro-drags/bounces the whole sheet and swallows subsequent taps). Dragging the top
+ * `VaneSheetDragHandle` / title header, tapping the scrim, or swiping Back still dismisses.
+ */
+private val SheetBodyScrollIsolationConnection = object : NestedScrollConnection {
+    override fun onPostScroll(
+        consumed: Offset,
+        available: Offset,
+        source: NestedScrollSource,
+    ): Offset = Offset(0f, available.y)
+
+    override suspend fun onPostFling(
+        consumed: Velocity,
+        available: Velocity,
+    ): Velocity = Velocity(0f, available.y)
+}
+
+fun Modifier.isolateSheetNestedScroll(): Modifier =
+    this.nestedScroll(SheetBodyScrollIsolationConnection)
+
 @Composable
 fun <T> VaneSegmentedControl(
     options: List<Pair<T, String>>,
@@ -286,34 +324,38 @@ fun <T> VaneSegmentedControl(
     onCard: Boolean = false,
 ) {
     val colors = VaneTheme.colors
+    val density = LocalDensity.current
     val outerShape = RoundedCornerShape(10.dp)
     val innerShape = RoundedCornerShape(7.dp)
     val trackBg = if (onCard) colors.cardGroove else colors.groove
     val count = options.size.coerceAtLeast(1)
     val selectedIndex = options.indexOfFirst { it.first == selected }.let { if (it >= 0) it else 0 }
 
-    BoxWithConstraints(
+    var innerWidthPx by remember { mutableIntStateOf(0) }
+    val segmentWidthPx = innerWidthPx.toFloat() / count.toFloat()
+    val segmentWidthDp = with(density) { (segmentWidthPx.coerceAtLeast(0f)).toDp() }
+    val thumbOffsetPx by animateFloatAsState(
+        targetValue = segmentWidthPx * selectedIndex,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "segmentedThumbOffsetPx",
+    )
+
+    Box(
         modifier = modifier
             .height(height)
             .clip(outerShape)
             .background(trackBg)
-            .padding(3.dp),
+            .padding(3.dp)
+            .onSizeChanged { innerWidthPx = it.width },
     ) {
-        val segmentWidth = maxWidth / count
-        val thumbOffset by animateDpAsState(
-            targetValue = segmentWidth * selectedIndex,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow,
-            ),
-            label = "segmentedThumbOffset",
-        )
-
-        if (options.isNotEmpty()) {
+        if (options.isNotEmpty() && innerWidthPx > 0) {
             Box(
                 modifier = Modifier
-                    .offset(x = thumbOffset)
-                    .width(segmentWidth)
+                    .offset { IntOffset(thumbOffsetPx.roundToInt(), 0) }
+                    .width(segmentWidthDp)
                     .fillMaxHeight()
                     .shadow(
                         elevation = 1.5.dp,
@@ -423,9 +465,9 @@ fun VaneSearchBar(
                 if (query.isNotEmpty()) {
                     Box(
                         modifier = Modifier
-                            .size(24.dp)
+                            .size(34.dp)
                             .clip(CircleShape)
-                            .clickable { onQueryChange("") },
+                            .clickable(role = Role.Button) { onQueryChange("") },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -630,9 +672,9 @@ fun VaneSecretField(
                     }
                     Box(
                         modifier = Modifier
-                            .size(30.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
-                            .clickable { visible = !visible },
+                            .clickable(role = Role.Button) { visible = !visible },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -651,7 +693,7 @@ fun VaneSecretField(
 @Composable
 fun VaneSheetDragHandle() {
     val view = LocalView.current
-    SideEffect {
+    LaunchedEffect(view) {
         val dialogWindow = (view.parent as? DialogWindowProvider)?.window
         if (dialogWindow != null) {
             applyWindowHighRefreshRate(window = dialogWindow, rootView = view)

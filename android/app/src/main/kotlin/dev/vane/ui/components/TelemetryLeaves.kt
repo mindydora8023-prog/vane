@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -35,8 +36,12 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Strict 1Hz `tickFlow` leaf isolation:
- * ONLY leaf composables in this file collect `tickFlow`, so page trees (`MainActivity`,
- * `ProxyScreen`, `ConnectionsScreen`, `ConfigScreen`) never recompose every second.
+ * - ONLY leaf composables in this file collect `tickFlow`, so page trees (`MainActivity`,
+ *   `ProxyScreen`, `ConnectionsScreen`, `ConfigScreen`) never recompose every second.
+ * - `clearAndSetSemantics {}` suppresses 1Hz `TYPE_WINDOW_CONTENT_CHANGED` accessibility
+ *   invalidation bursts so third-party accessibility services (e.g. GKD / remote gesture tools
+ *   with `notificationTimeout=0`) never stall the UI main thread dumping 27 KB semantics trees
+ *   during touch and scroll gestures.
  */
 @Composable
 fun HeroSpeedSubtitleLeaf(
@@ -53,6 +58,7 @@ fun HeroSpeedSubtitleLeaf(
         ),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.clearAndSetSemantics {},
     )
 }
 
@@ -72,6 +78,7 @@ fun ActiveConnCountLeaf(
             color = if (selected) colors.accent else colors.textMuted,
         ),
         maxLines = 1,
+        modifier = Modifier.clearAndSetSemantics {},
     )
 }
 
@@ -106,7 +113,7 @@ fun TrafficSparklineCard(
         }
     }
 
-    VaneGroupedCard {
+    VaneGroupedCard(modifier = Modifier.clearAndSetSemantics {}) {
         Column(modifier = Modifier.padding(20.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

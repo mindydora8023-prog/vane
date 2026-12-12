@@ -69,6 +69,7 @@ import dev.vane.ui.components.VaneSheetDragHandle
 import dev.vane.ui.components.VaneSwitch
 import dev.vane.ui.components.VaneTextField
 import dev.vane.ui.components.groupedItemShape
+import dev.vane.ui.components.isolateSheetNestedScroll
 import dev.vane.ui.postureHorizontalPadding
 import dev.vane.ui.postureMaxWidth
 import dev.vane.ui.theme.VaneIcons
@@ -1266,7 +1267,8 @@ private fun SplitTunnelPickerSheet(
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .isolateSheetNestedScroll(),
             ) {
                 if (installedApps.isEmpty()) {
                     item(key = "apps_loading", contentType = "loading") {
@@ -1468,6 +1470,7 @@ private fun RawYamlEditorSheet(
                     cursorBrush = SolidColor(colors.accent),
                     modifier = Modifier
                         .fillMaxSize()
+                        .isolateSheetNestedScroll()
                         .verticalScroll(rememberScrollState()),
                 )
             }

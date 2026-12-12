@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	gosync "sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/experimental/libbox/platform"
@@ -934,10 +935,19 @@ func (s *Service) ConfigureTailscale(ctx context.Context, enabled bool, hostname
 }
 
 // ProbeLatency triggers a concurrent latency probe (ms) for target (group tag,
-// node tag, or "" for all proxy nodes) and emits incremental + final snapshot updates.
+// node tag, or "" for all proxy nodes) and emits coalesced incremental (~5Hz) +
+// guaranteed final snapshot updates so UI threads are never flooded by 50+ rapid
+// full-snapshot recomposition bursts during scroll.
 func (s *Service) ProbeLatency(ctx context.Context, target string) (map[string]uint16, error) {
+	const progressMinInterval = int64(180 * time.Millisecond)
+	var lastEmitUnixNano atomic.Int64
+
 	res, err := s.engineMgr.ProbeLatencyWithProgress(ctx, target, "", func(_ string, _ uint16, _ error) {
-		s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+		nowNano := time.Now().UnixNano()
+		prev := lastEmitUnixNano.Load()
+		if nowNano-prev >= progressMinInterval && lastEmitUnixNano.CompareAndSwap(prev, nowNano) {
+			s.emitEvent(Event{Type: EventSnapshot, Timestamp: nowNano / int64(time.Second)})
+		}
 	})
 	if err == nil {
 		s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
