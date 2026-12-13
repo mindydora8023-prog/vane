@@ -82,7 +82,7 @@ import kotlinx.coroutines.delay
  * Pure Apple Settings / Tailscale Inset-Grouped Config Screen:
  * - Zero exposed input forms or multi-button footers on the main page.
  * - Group 1 (`节点源`): single borderless white card with clean subscription rows + `+ 添加订阅源` bottom row.
- * - Group 2 (`网络与隧道`): `分应用代理`, `Tailscale 内网节点`, `开机自动连接`, `清空 DNS 与 Fake-IP 缓存`.
+ * - Group 2 (`网络与系统`): `分应用代理`, `Tailscale 内网节点`, `开机自动启动`, `清空 DNS 与 Fake-IP 缓存`.
  * - Group 3 (`同步与配置`): `WebDAV 加密同步`, `vane.yaml 配置文件`, `外观主题` + minimal footer version.
  */
 @Composable
@@ -359,7 +359,15 @@ private fun ProvidersGroupedSection(
 
         VaneGroupedCard {
             providers.forEach { p ->
-                val subtitle = remember(p) { UiHumanizers.formatProviderSubtitle(p) }
+                val nowSec = System.currentTimeMillis() / 1000L
+                val subtitle = remember(p, nowSec / 30L) {
+                    UiHumanizers.formatProviderSubtitle(p, nowSec)
+                }
+                val expireText = remember(p.usage.expire, nowSec / 60L) {
+                    VaneFormatters.formatExpireRemainingCn(p.usage.expire, nowSec)
+                }
+                val expireUrgent = p.usage.expire > 0L && (p.usage.expire - nowSec) <= 7L * 86400L
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -396,6 +404,69 @@ private fun ProvidersGroupedSection(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+
+                        if (p.usage.hasTrafficQuota) {
+                            val fraction = (p.usage.used.toFloat() / p.usage.total.toFloat()).coerceIn(0f, 1f)
+                            val baseBarColor = when {
+                                fraction >= 0.95f -> colors.danger
+                                fraction >= 0.85f -> colors.warning
+                                else -> colors.accent
+                            }
+                            val barColor = if (p.enabled) baseBarColor else baseBarColor.copy(alpha = 0.45f)
+
+                            Spacer(Modifier.height(7.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(1.5.dp))
+                                    .background(colors.cardGroove),
+                            ) {
+                                if (fraction > 0f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(fraction)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(1.5.dp))
+                                            .background(barColor),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${VaneFormatters.formatBytes(p.usage.used)} / ${VaneFormatters.formatBytes(p.usage.total)}",
+                                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (expireText != null) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = expireText,
+                                        style = VaneTypo.tabular(
+                                            size = 12.sp,
+                                            color = if (expireUrgent) colors.warning else colors.textMuted,
+                                        ),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        } else if (expireText != null) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = expireText,
+                                style = VaneTypo.tabular(
+                                    size = 12.sp,
+                                    color = if (expireUrgent) colors.warning else colors.textMuted,
+                                ),
+                                maxLines = 1,
+                            )
+                        }
                     }
 
                     Spacer(Modifier.width(10.dp))
@@ -467,7 +538,7 @@ private fun NetworkAndTunnelGroupedSection(
     val tsValue = if (ts.enabled) ts.hostname.ifBlank { "已开启" } else "已关闭"
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        VaneSectionHeader(title = "网络与隧道")
+        VaneSectionHeader(title = "网络与系统")
 
         VaneGroupedCard {
             SettingsNavRow(
@@ -492,7 +563,7 @@ private fun NetworkAndTunnelGroupedSection(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "开机自动连接",
+                    text = "开机自动启动",
                     style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

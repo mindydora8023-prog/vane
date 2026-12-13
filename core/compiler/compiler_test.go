@@ -394,10 +394,57 @@ func TestCompileWindowsAndAndroidTailscaleSynergy(t *testing.T) {
 	if !foundTSDNS {
 		t.Fatal("missing dns-tailscale server on Windows with active Tailscale")
 	}
-	// First DNS rule MUST route .ts.net to dns-tailscale (before any fakeip rule).
+	// First DNS rule MUST route .ts.net to dns-tailscale (before any fakeip rule),
+	// AND single-label hostnames (^[^.]+$, e.g. bare "node-a") MUST route to dns-tailscale
+	// BEFORE Fake-IP in both Rule and Global modes on Windows desktop!
 	if len(winDoc.DNS.Rules) == 0 || winDoc.DNS.Rules[0]["server"] != compiler.TailscaleDNSTag {
 		t.Fatalf("topmost DNS rule must target dns-tailscale, got: %+v", winDoc.DNS.Rules)
 	}
+	singleLabelIdx := -1
+	fakeIPIdx := -1
+	for idx, dr := range winDoc.DNS.Rules {
+		if dr["server"] == compiler.TailscaleDNSTag {
+			if regexes, ok := dr["domain_regex"].([]any); ok && len(regexes) == 1 && regexes[0] == "^[^.]+$" {
+				singleLabelIdx = idx
+			}
+		}
+		if dr["server"] == compiler.FakeIPDNSTag && fakeIPIdx < 0 {
+			fakeIPIdx = idx
+		}
+	}
+	if singleLabelIdx < 0 {
+		t.Fatalf("expected single-label domain_regex '^[^.]+$' -> dns-tailscale rule on Windows Tailscale, got: %+v", winDoc.DNS.Rules)
+	}
+	if fakeIPIdx < 0 || singleLabelIdx >= fakeIPIdx {
+		t.Fatalf("single-label DNS rule (idx=%d) must precede dns-fakeip (idx=%d): %+v", singleLabelIdx, fakeIPIdx, winDoc.DNS.Rules)
+	}
+
+	// Also verify Global mode + non-TUN NewBox regex compilation with active Windows Tailscale.
+	winGlobalNoTUN := winLocal
+	winGlobalNoTUN.Mode = config.ModeGlobal
+	winGlobalNoTUN.TakeoverMethod = config.TakeoverSystemProxy
+	winGlobalPlan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               winGlobalNoTUN,
+		Providers:           map[string]*sub.ProviderCache{"main": cache},
+		Platform:            compiler.PlatformWindows,
+		DisableMixedInbound: true,
+		HostNet: sysproxy.HostNetwork{
+			TailscaleActive:    true,
+			TailscaleInterface: "Tailscale",
+			TailscaleIPv4:      "100.101.102.103",
+			MagicDNSSuffix:     "tail1234.ts.net",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Windows Global + Tailscale Compile failed: %v", err)
+	}
+	winBox, err := engine.NewBox(ctx, winGlobalPlan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox failed on Windows Tailscale single-label domain_regex plan: %v", err)
+	}
+	_ = winBox.Close()
+
 	if got := compiler.Explain(winPlan, compiler.ExplainQuery{Domain: "node-a.tail1234.ts.net"}); got.Source != "tailnet" || got.EffectiveTarget != "direct" {
 		t.Fatalf("Explain(node-a.tail1234.ts.net on Windows) = %+v, want tailnet -> direct", got)
 	}

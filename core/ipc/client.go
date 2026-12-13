@@ -317,6 +317,26 @@ func (c *Client) UpsertRoute(ctx context.Context, match config.MatchList, to str
 	return snap, err
 }
 
+func (c *Client) UpdateRouteRules(ctx context.Context, index int, match, exclude []string) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodRouteUpdateRules, RouteUpdateRulesParams{
+		Index:   index,
+		Match:   match,
+		Exclude: exclude,
+	}, &snap)
+	return snap, err
+}
+
+func (c *Client) InspectRoute(ctx context.Context, index int, query string, limit int) (compiler.RouteInspectView, error) {
+	var view compiler.RouteInspectView
+	err := c.Call(ctx, MethodRouteInspect, RouteInspectParams{
+		Index: index,
+		Query: query,
+		Limit: limit,
+	}, &view)
+	return view, err
+}
+
 func (c *Client) RemoveRoute(ctx context.Context, index int) (app.SnapshotView, error) {
 	var snap app.SnapshotView
 	err := c.Call(ctx, MethodRouteRemove, RouteRemoveParams{Index: index}, &snap)

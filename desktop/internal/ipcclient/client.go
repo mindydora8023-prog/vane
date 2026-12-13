@@ -266,6 +266,24 @@ func (c *Client) SelectOutbound(ctx context.Context, groupID, targetID string) (
 	return snap, err
 }
 
+func (c *Client) UpsertOutboundGroup(ctx context.Context, g config.OutboundGroupConfig) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodOutboundUpsert, g, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
+func (c *Client) RemoveOutboundGroup(ctx context.Context, id string) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodOutboundRemove, map[string]any{"id": id}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
 func (c *Client) RefreshProviders(ctx context.Context, ids []string) ([]ProviderView, error) {
 	var res struct {
 		Providers    []ProviderView `json:"providers"`
@@ -337,6 +355,29 @@ func (c *Client) UpsertRoute(ctx context.Context, match config.MatchList, to str
 		snap.DecorateRedacted()
 	}
 	return snap, err
+}
+
+func (c *Client) UpdateRouteRules(ctx context.Context, index int, match, exclude []string) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodRouteUpdateRules, map[string]any{
+		"index":   index,
+		"match":   match,
+		"exclude": exclude,
+	}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
+func (c *Client) InspectRoute(ctx context.Context, index int, query string, limit int) (RouteInspectView, error) {
+	var view RouteInspectView
+	err := c.Call(ctx, MethodRouteInspect, map[string]any{
+		"index": index,
+		"query": query,
+		"limit": limit,
+	}, &view)
+	return view, err
 }
 
 func (c *Client) RemoveRoute(ctx context.Context, index int) (SnapshotView, error) {

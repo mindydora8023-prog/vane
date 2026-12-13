@@ -1,12 +1,16 @@
 import type {
   BootstrapState,
+  BuiltinRuleItem,
   ConnectionsView,
   DaemonStatePayload,
   EffectiveTheme,
   ExitInfo,
   MigrateV1Result,
+  OutboundGroupInput,
   ProviderInput,
   ProviderView,
+  RouteInspectView,
+  RouteProbeVerdict,
   RoutingMode,
   SnapshotView,
   SyncConfigInput,
@@ -15,9 +19,12 @@ import type {
   ThemePref,
   TickView,
   UWPStatus,
+  WindowsServiceStatus,
   YAMLCheckResult,
 } from './types';
-import { redactUrlToOrigin } from './utils/format';
+import { inferMatchTokens, redactUrlToOrigin } from './utils/format';
+
+export type { DaemonStatePayload };
 
 interface WailsDesktopAPI {
   GetBootstrapState(): Promise<BootstrapState>;
@@ -25,10 +32,14 @@ interface WailsDesktopAPI {
   SetTakeover(enabled: boolean, method: string): Promise<SnapshotView>;
   SetMode(mode: string): Promise<SnapshotView>;
   SelectOutbound(groupID: string, targetID: string): Promise<SnapshotView>;
+  UpsertOutboundGroup(input: OutboundGroupInput): Promise<SnapshotView>;
+  RemoveOutboundGroup(id: string): Promise<SnapshotView>;
   ProbeLatency(target: string): Promise<Record<string, number>>;
   ProbeExit(nodeID: string): Promise<ExitInfo>;
   SetRouteTarget(index: number, to: string): Promise<SnapshotView>;
   UpsertRoute(match: string[], to: string): Promise<SnapshotView>;
+  InspectRoute(index: number, query: string, limit: number): Promise<RouteInspectView>;
+  UpdateRouteRules(index: number, match: string[], exclude: string[]): Promise<SnapshotView>;
   RemoveRoute(index: number): Promise<SnapshotView>;
   GetConnections(): Promise<ConnectionsView>;
   CloseConnection(id: string): Promise<boolean>;
@@ -49,10 +60,15 @@ interface WailsDesktopAPI {
   FlushDNSCache(): Promise<SnapshotView>;
   GetUWPStatus(): Promise<UWPStatus>;
   ExemptAllUWP(): Promise<number>;
+  GetWindowsServiceStatus(): Promise<WindowsServiceStatus>;
+  CopyServiceInstallCommand(): Promise<string>;
   MigrateV1(fromDir: string, apply: boolean): Promise<MigrateV1Result>;
   GetRawYAML(): Promise<string>;
   ValidateYAML(raw: string): Promise<YAMLCheckResult>;
   SaveRawYAML(raw: string): Promise<SnapshotView>;
+  WindowMinimise(): Promise<void>;
+  WindowToggleMaximise(): Promise<void>;
+  WindowClose(): Promise<void>;
 }
 
 interface WailsRuntime {
@@ -161,19 +177,71 @@ outbounds:
   - id: ai-clean
     name: AI 美区优选
     type: select
-    providers: [main]
-    regions: [US, JP]
+    mode: include
+    nodes:
+      - self-us-lax
+      - main:🇺🇸 圣何塞 CN2 01
+  - id: hk-fast
+    name: 香港低延迟
+    type: auto
+    mode: include
+    nodes:
+      - main:🇭🇰 香港 IEPL 01
+      - main:🇭🇰 香港 IEPL 02
 
 routes:
   - match: ruleset:ads
     to: block
-  - match: [domain:claude.ai, suffix:anthropic.com]
-    to: ai-clean
   - match: ruleset:ai
-    to: us-auto
-  - match: [app:Weixin.exe, app:com.tencent.mm]
+    to: proxy
+  - match: ruleset:steam-cn
     to: direct
 `;
+
+const PREVIEW_BUILTIN_RULESETS: Record<string, Array<{ token: string; source: string }>> = {
+  ai: [
+    { token: 'suffix:claude.ai', source: 'Anthropic' },
+    { token: 'suffix:anthropic.com', source: 'Anthropic' },
+    { token: 'cidr:160.79.104.0/23', source: '补充域名与网段' },
+    { token: 'suffix:chatgpt.com', source: 'OpenAI' },
+    { token: 'suffix:openai.com', source: 'OpenAI' },
+    { token: 'suffix:gemini.google.com', source: 'Google Gemini' },
+    { token: 'domain:copilot.microsoft.com', source: '全球 AI 聚合' },
+    { token: 'suffix:perplexity.ai', source: '全球 AI 聚合' },
+  ],
+  ads: [
+    { token: 'suffix:doubleclick.net', source: '广告与追踪库' },
+    { token: 'suffix:googlesyndication.com', source: '广告与追踪库' },
+    { token: 'suffix:adservice.google.com', source: '广告与追踪库' },
+    { token: 'suffix:pangle.io', source: '国内联盟与 PCDN' },
+  ],
+  'steam-cn': [
+    { token: 'suffix:steamcontent.com', source: 'Steam 下载与 CDN' },
+    { token: 'suffix:dl.steam.clngaa.com', source: 'Steam 下载与 CDN' },
+    { token: 'suffix:st.dl.eccdnx.com', source: 'Steam 下载与 CDN' },
+  ],
+  github: [
+    { token: 'suffix:github.com', source: 'GitHub' },
+    { token: 'suffix:githubusercontent.com', source: 'GitHub' },
+    { token: 'suffix:githubassets.com', source: 'GitHub' },
+  ],
+};
+
+function slugifyPreviewId(raw: string, existing: Set<string>, prefix = 'grp'): string {
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 20);
+  const reserved = new Set(['direct', 'block', 'reject', 'proxy', 'auto', 'inline', 'dns-out']);
+  let base = slug && !reserved.has(slug) ? slug : `${prefix}-${slug || 'custom'}`;
+  if (!existing.has(base)) return base;
+  let seq = 2;
+  while (existing.has(`${base}-${seq}`)) {
+    seq += 1;
+  }
+  return `${base}-${seq}`;
+}
 
 function createPreviewState(): {
   boot: BootstrapState;
@@ -182,9 +250,93 @@ function createPreviewState(): {
 } {
   const params = new URLSearchParams(window.location.search);
   const queryTheme = params.get('theme');
+  const queryOff = params.get('off') === '1';
   const effectiveTheme: EffectiveTheme = queryTheme === 'dark' ? 'dark' : 'light';
-  const themePref: ThemePref = queryTheme === 'dark' ? 'dark' : queryTheme === 'light' ? 'light' : 'system';
+  const themePref: ThemePref =
+    queryTheme === 'dark' ? 'dark' : queryTheme === 'light' ? 'light' : 'system';
   const nowSec = Math.floor(Date.now() / 1000);
+
+  const allNodes = [
+    {
+      tag: 'main:🇭🇰 香港 IEPL 01',
+      id: 'main:🇭🇰 香港 IEPL 01',
+      name: '🇭🇰 香港 IEPL 01',
+      sourceId: 'main',
+      sourceBadge: '主力',
+      protocol: 'vless',
+      region: 'HK',
+      latencyMs: 28,
+    },
+    {
+      tag: 'main:🇭🇰 香港 IEPL 02',
+      id: 'main:🇭🇰 香港 IEPL 02',
+      name: '🇭🇰 香港 IEPL 02',
+      sourceId: 'main',
+      sourceBadge: '主力',
+      protocol: 'hysteria2',
+      region: 'HK',
+      latencyMs: 34,
+    },
+    {
+      tag: 'main:🇯🇵 东京 BGP 01',
+      id: 'main:🇯🇵 东京 BGP 01',
+      name: '🇯🇵 东京 BGP 01',
+      sourceId: 'main',
+      sourceBadge: '主力',
+      protocol: 'vless',
+      region: 'JP',
+      latencyMs: 56,
+    },
+    {
+      tag: 'main:🇺🇸 圣何塞 CN2 01',
+      id: 'main:🇺🇸 圣何塞 CN2 01',
+      name: '🇺🇸 圣何塞 CN2 01',
+      sourceId: 'main',
+      sourceBadge: '主力',
+      protocol: 'trojan',
+      region: 'US',
+      latencyMs: 138,
+    },
+    {
+      tag: 'backup:🇳🇱 阿姆斯特丹 BGP 01',
+      id: 'backup:🇳🇱 阿姆斯特丹 BGP 01',
+      name: '🇳🇱 阿姆斯特丹 BGP 01',
+      sourceId: 'backup',
+      sourceBadge: '备用',
+      protocol: 'vmess',
+      region: 'NL',
+      latencyMs: 174,
+    },
+    {
+      tag: 'backup:🇸🇬 新加坡直连 01',
+      id: 'backup:🇸🇬 新加坡直连 01',
+      name: '🇸🇬 新加坡直连 01',
+      sourceId: 'backup',
+      sourceBadge: '备用',
+      protocol: 'shadowsocks',
+      region: 'SG',
+      latencyMs: 68,
+    },
+    {
+      tag: 'self-us-lax',
+      id: 'self-us-lax',
+      name: '美西自建纯净落地',
+      sourceId: 'inline',
+      sourceBadge: '自建',
+      protocol: 'vless',
+      region: 'OTHER',
+      latencyMs: 146,
+      exit: {
+        nodeTag: 'self-us-lax',
+        ip: '198.51.100.24',
+        country: 'US',
+        colo: 'LAX',
+        checkedAt: nowSec - 60,
+      },
+    },
+  ];
+
+  const allTags = allNodes.map((n) => n.tag);
 
   const snap: SnapshotView = {
     version: '2.0.0-alpha.1',
@@ -199,12 +351,12 @@ function createPreviewState(): {
     local: {
       mixedPort: 17891,
       allowLan: false,
-      takeoverEnabled: true,
+      takeoverEnabled: !queryOff,
       takeoverMethod: 'system-proxy',
       mode: 'rule',
       mainOutbound: 'auto',
       selected: {
-        proxy: 'hk-auto',
+        proxy: 'auto',
         'ai-clean': 'self-us-lax',
       },
       mcpAllowWrite: false,
@@ -217,7 +369,22 @@ function createPreviewState(): {
     },
     config: {
       nodes: [{ id: 'self-us-lax', name: '美西自建纯净落地', badge: '自建', enabled: true }],
-      outbounds: [{ id: 'ai-clean', name: 'AI 美区优选', type: 'select' }],
+      outbounds: [
+        {
+          id: 'ai-clean',
+          name: 'AI 美区优选',
+          type: 'select',
+          mode: 'include',
+          nodes: ['self-us-lax', 'main:🇺🇸 圣何塞 CN2 01'],
+        },
+        {
+          id: 'hk-fast',
+          name: '香港低延迟',
+          type: 'auto',
+          mode: 'include',
+          nodes: ['main:🇭🇰 香港 IEPL 01', 'main:🇭🇰 香港 IEPL 02'],
+        },
+      ],
     },
     providers: [
       {
@@ -261,54 +428,79 @@ function createPreviewState(): {
         name: '主出口',
         type: 'selector',
         builtin: true,
-        selected: 'hk-auto',
-        members: ['auto', 'hk-auto', 'jp-auto', 'us-auto', 'sg-auto', 'ai-clean', 'main:香港 IEPL 01', 'main:东京 BGP 01', 'self-us-lax'],
+        selected: 'auto',
+        members: ['auto', 'ai-clean', 'hk-fast', ...allTags],
       },
-      { id: 'auto', name: '自动选择', type: 'urltest', builtin: true, selected: 'main:香港 IEPL 01', members: ['main:香港 IEPL 01', 'main:香港 IEPL 02'] },
-      { id: 'hk-auto', name: '香港自动', type: 'urltest', builtin: true, selected: 'main:香港 IEPL 01', members: ['main:香港 IEPL 01', 'main:香港 IEPL 02'] },
-      { id: 'jp-auto', name: '日本自动', type: 'urltest', builtin: true, selected: 'main:东京 BGP 01', members: ['main:东京 BGP 01', 'backup:大阪 IIJ 01'] },
-      { id: 'us-auto', name: '美国自动', type: 'urltest', builtin: true, selected: 'self-us-lax', members: ['main:圣何塞 CN2 01', 'self-us-lax'] },
-      { id: 'sg-auto', name: '狮城自动', type: 'urltest', builtin: true, selected: 'backup:新加坡直连 01', members: ['backup:新加坡直连 01'] },
-      { id: 'ai-clean', name: 'AI 美区优选', type: 'selector', selected: 'self-us-lax', members: ['self-us-lax', 'main:圣何塞 CN2 01', 'main:东京 BGP 01'] },
-    ],
-    nodes: [
-      { tag: 'main:香港 IEPL 01', id: 'main:香港 IEPL 01', name: '香港 IEPL 01', sourceId: 'main', sourceBadge: '主力', protocol: 'vless', region: 'HK', latencyMs: 28 },
-      { tag: 'main:香港 IEPL 02', id: 'main:香港 IEPL 02', name: '香港 IEPL 02', sourceId: 'main', sourceBadge: '主力', protocol: 'hysteria2', region: 'HK', latencyMs: 34 },
-      { tag: 'main:东京 BGP 01', id: 'main:东京 BGP 01', name: '东京 BGP 01', sourceId: 'main', sourceBadge: '主力', protocol: 'vless', region: 'JP', latencyMs: 56 },
-      { tag: 'main:圣何塞 CN2 01', id: 'main:圣何塞 CN2 01', name: '圣何塞 CN2 01', sourceId: 'main', sourceBadge: '主力', protocol: 'trojan', region: 'US', latencyMs: 138 },
-      { tag: 'backup:大阪 IIJ 01', id: 'backup:大阪 IIJ 01', name: '大阪 IIJ 01', sourceId: 'backup', sourceBadge: '备用', protocol: 'vmess', region: 'JP', latencyMs: 74 },
-      { tag: 'backup:新加坡直连 01', id: 'backup:新加坡直连 01', name: '新加坡直连 01', sourceId: 'backup', sourceBadge: '备用', protocol: 'shadowsocks', region: 'SG', latencyMs: 68 },
       {
-        tag: 'self-us-lax',
-        id: 'self-us-lax',
-        name: '美西自建纯净落地',
-        sourceId: 'inline',
-        sourceBadge: '自建',
-        protocol: 'vless',
-        region: 'US',
-        latencyMs: 146,
-        exit: { nodeTag: 'self-us-lax', ip: '198.51.100.24', country: 'US', colo: 'LAX', checkedAt: nowSec - 60 },
+        id: 'auto',
+        name: '自动选择',
+        type: 'urltest',
+        builtin: true,
+        selected: 'main:🇭🇰 香港 IEPL 01',
+        members: allTags,
+      },
+      {
+        id: 'hk-fast',
+        name: '香港低延迟',
+        type: 'urltest',
+        mode: 'include',
+        configuredNodes: ['main:🇭🇰 香港 IEPL 01', 'main:🇭🇰 香港 IEPL 02'],
+        selected: 'main:🇭🇰 香港 IEPL 01',
+        members: ['main:🇭🇰 香港 IEPL 01', 'main:🇭🇰 香港 IEPL 02'],
+      },
+      {
+        id: 'ai-clean',
+        name: 'AI 美区优选',
+        type: 'selector',
+        mode: 'include',
+        configuredNodes: ['self-us-lax', 'main:🇺🇸 圣何塞 CN2 01'],
+        selected: 'self-us-lax',
+        members: ['self-us-lax', 'main:🇺🇸 圣何塞 CN2 01'],
       },
     ],
+    nodes: allNodes,
     routes: [
-      { index: 0, match: ['ruleset:ads'], configuredTarget: 'block', effectiveTarget: 'block', action: 'reject' },
-      { index: 1, match: ['domain:claude.ai', 'suffix:anthropic.com'], configuredTarget: 'ai-clean', effectiveTarget: 'ai-clean', action: 'route' },
-      { index: 2, match: ['ruleset:ai'], configuredTarget: 'us-auto', effectiveTarget: 'us-auto', action: 'route' },
-      { index: 3, match: ['app:Weixin.exe', 'app:com.tencent.mm'], configuredTarget: 'direct', effectiveTarget: 'direct', action: 'route' },
+      {
+        index: 0,
+        match: ['ruleset:ads'],
+        configuredTarget: 'block',
+        effectiveTarget: 'block',
+        action: 'reject',
+      },
+      {
+        index: 1,
+        match: ['ruleset:ai'],
+        configuredTarget: 'proxy',
+        effectiveTarget: 'proxy',
+        action: 'route',
+      },
+      {
+        index: 2,
+        match: ['ruleset:steam-cn'],
+        configuredTarget: 'direct',
+        effectiveTarget: 'direct',
+        action: 'route',
+      },
     ],
     traffic: {
       upBps: 24_576,
       downBps: 864_256,
       sessionUp: 48_234_496,
       sessionDown: 612_368_384,
-      todayDate: '2026-12-12',
+      todayDate: '2026-12-13',
       todayUp: 96_468_992,
       todayDown: 1_482_686_464,
       history: [],
       activeConns: 4,
     },
     sysProxy: { supported: true, noSystemProxy: true, state: 'unused', enabled: false },
-    hostNet: { tailscaleActive: true, tailscaleInterface: 'Tailscale', magicDnsSuffix: 'tailnet.ts.net' },
+    hostNet: {
+      tailscaleActive: true,
+      tailscaleInterface: 'Tailscale',
+      tailscaleIPv4: '100.122.10.8',
+      magicDnsSuffix: 'tail000000.ts.net',
+      tunExcludePrefixes: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'],
+    },
     sync: {
       configured: true,
       hasSecrets: true,
@@ -347,7 +539,7 @@ function createPreviewState(): {
         ip: '160.79.104.10',
         port: 443,
         app: 'chrome.exe',
-        rule: 'domain:claude.ai => ai-clean',
+        rule: 'ruleset:ai',
         chains: ['ai-clean', 'self-us-lax'],
         outbound: 'self-us-lax',
         upload: 184_320,
@@ -366,9 +558,9 @@ function createPreviewState(): {
         ip: '140.82.114.6',
         port: 443,
         app: 'Code.exe',
-        rule: 'geosite:github => proxy',
-        chains: ['proxy', 'hk-auto', 'main:香港 IEPL 01'],
-        outbound: 'main:香港 IEPL 01',
+        rule: 'ruleset:github',
+        chains: ['proxy', 'hk-fast', 'main:🇭🇰 香港 IEPL 01'],
+        outbound: 'main:🇭🇰 香港 IEPL 01',
         upload: 92_160,
         download: 2_314_240,
         startedAt: new Date(Date.now() - 215_000).toISOString(),
@@ -382,12 +574,12 @@ function createPreviewState(): {
         source: '127.0.0.1:60114',
         destination: 'rr2---sn-i3b7kn7d.googlevideo.com:443',
         domain: 'rr2---sn-i3b7kn7d.googlevideo.com',
-        ip: '142.250.199.14',
+        ip: '2404:6800:4005:80a::200e',
         port: 443,
         app: 'chrome.exe',
-        rule: 'geosite:youtube => proxy',
-        chains: ['proxy', 'hk-auto', 'main:香港 IEPL 01'],
-        outbound: 'main:香港 IEPL 01',
+        rule: 'geosite:youtube',
+        chains: ['proxy', 'hk-fast', 'main:🇭🇰 香港 IEPL 01'],
+        outbound: 'main:🇭🇰 香港 IEPL 01',
         upload: 412_672,
         download: 38_912_000,
         startedAt: new Date(Date.now() - 340_000).toISOString(),
@@ -404,7 +596,7 @@ function createPreviewState(): {
         ip: '183.3.235.11',
         port: 443,
         app: 'Weixin.exe',
-        rule: 'app:Weixin.exe => direct',
+        rule: 'app:Weixin.exe',
         chains: ['direct'],
         outbound: 'direct',
         upload: 34_816,
@@ -424,9 +616,9 @@ function createPreviewState(): {
         domain: 'registry.npmjs.org',
         port: 443,
         app: 'node.exe',
-        rule: 'final => proxy',
-        chains: ['proxy', 'hk-auto', 'main:香港 IEPL 01'],
-        outbound: 'main:香港 IEPL 01',
+        rule: 'final',
+        chains: ['proxy', 'hk-fast', 'main:🇭🇰 香港 IEPL 01'],
+        outbound: 'main:🇭🇰 香港 IEPL 01',
         upload: 24_576,
         download: 1_572_864,
         startedAt: new Date(Date.now() - 900_000).toISOString(),
@@ -434,6 +626,14 @@ function createPreviewState(): {
         active: false,
       },
     ],
+  };
+
+  const service: WindowsServiceStatus = {
+    serviceName: 'VaneServiceV2',
+    installed: false,
+    running: false,
+    legacyV1Running: true,
+    installCommand: 'vaned.exe install --data-dir "%LOCALAPPDATA%\\Vane" --user-sid S-1-5-21-1001',
   };
 
   return {
@@ -447,6 +647,7 @@ function createPreviewState(): {
       autoStart: true,
       snapshot: snap,
       uwp: { supported: true, total: 28, exempted: 24 },
+      service,
     },
     conns,
     yaml: PREVIEW_YAML,
@@ -459,6 +660,90 @@ function ensurePreview() {
     previewStore = createPreviewState();
   }
   return previewStore;
+}
+
+// --- Preview Route Probe Matchers ---
+
+function previewNormalizeProbeQuery(raw: string): string {
+  let q = raw.trim();
+  if (/^[a-z]+:\/\//i.test(q)) {
+    try {
+      const u = new URL(q);
+      if (u.hostname) q = u.hostname;
+    } catch {
+      // keep raw
+    }
+  }
+  q = q.replace(/^[a-z_]+:/i, '').trim();
+  if (q.includes('/') && !/^[0-9a-f:.]+\/\d+$/i.test(q)) {
+    q = q.split('/')[0];
+  }
+  if (/^[^[\]]+:\d+$/.test(q) && (q.match(/:/g)?.length ?? 0) === 1) {
+    q = q.split(':')[0];
+  }
+  return q.replace(/^\.+|\.+$/g, '').toLowerCase();
+}
+
+function previewIpv4ToUint(ip: string): number | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    acc = ((acc << 8) | n) >>> 0;
+  }
+  return acc;
+}
+
+function previewTokenMatchesQuery(ruleToken: string, rawQuery: string): boolean {
+  const qNorm = previewNormalizeProbeQuery(rawQuery);
+  if (!qNorm) return false;
+
+  const t = ruleToken.trim();
+  const sep = t.indexOf(':');
+  const kind = sep > 0 ? t.slice(0, sep).toLowerCase() : 'domain';
+  const rawVal = (sep > 0 ? t.slice(sep + 1) : t).trim().toLowerCase();
+  const val = rawVal.replace(/^\.+|\.+$/g, '');
+  if (!val) return false;
+
+  switch (kind) {
+    case 'suffix':
+    case 'domain_suffix':
+      return qNorm === val || qNorm.endsWith(`.${val}`);
+    case 'domain':
+    case 'full':
+      return qNorm === val;
+    case 'keyword':
+    case 'domain_keyword':
+      return qNorm.includes(val);
+    case 'app':
+    case 'process':
+    case 'process_name':
+    case 'package':
+    case 'package_name':
+      return qNorm === rawVal || qNorm.replace(/\.exe$/, '') === rawVal.replace(/\.exe$/, '');
+    case 'cidr':
+    case 'ip':
+    case 'ip_cidr': {
+      const qIpStr = qNorm.split('/')[0];
+      if (rawVal === qNorm || rawVal === `${qIpStr}/32` || rawVal === `${qIpStr}/128`) {
+        return true;
+      }
+      const [netStr, bitsStr] = rawVal.split('/');
+      const bits = Number(bitsStr);
+      const qUint = previewIpv4ToUint(qIpStr);
+      const netUint = previewIpv4ToUint(netStr);
+      if (qUint !== null && netUint !== null && Number.isInteger(bits) && bits >= 0 && bits <= 32) {
+        const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+        return (qUint & mask) >>> 0 === (netUint & mask) >>> 0;
+      }
+      return false;
+    }
+    default:
+      return qNorm === val;
+  }
 }
 
 // --- Unified API surface ---
@@ -505,6 +790,81 @@ export const backend = {
     return structuredClone(snap);
   },
 
+  async upsertOutboundGroup(input: OutboundGroupInput): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.UpsertOutboundGroup(input);
+    const p = ensurePreview();
+    const snap = p.boot.snapshot!;
+    const existingIds = new Set<string>([
+      ...snap.groups.map((g) => g.id.toLowerCase()),
+      ...snap.providers.map((x) => x.id.toLowerCase()),
+      ...snap.nodes.map((n) => n.id.toLowerCase()),
+    ]);
+    const id = input.id.trim() || slugifyPreviewId(input.name || 'group', existingIds, 'grp');
+    const cleanName = (input.name || id).trim();
+    const mode = input.mode === 'exclude' ? 'exclude' : 'include';
+    const cfgNodes = input.nodes ?? [];
+    const cfgSet = new Set(cfgNodes);
+    const members =
+      mode === 'exclude'
+        ? snap.nodes.filter((n) => !cfgSet.has(n.tag) && !cfgSet.has(n.id)).map((n) => n.tag)
+        : snap.nodes.filter((n) => cfgSet.has(n.tag) || cfgSet.has(n.id)).map((n) => n.tag);
+    const groupType = input.type === 'select' || input.type === 'selector' ? 'selector' : 'urltest';
+
+    const nextGrp = {
+      id,
+      name: cleanName,
+      type: groupType,
+      builtin: false,
+      mode,
+      configuredNodes: cfgNodes,
+      members,
+      selected: members[0] || '',
+    };
+    const idx = snap.groups.findIndex((g) => g.id === id);
+    if (idx >= 0) {
+      snap.groups[idx] = { ...snap.groups[idx], ...nextGrp };
+    } else {
+      snap.groups.push(nextGrp);
+      const proxyGrp = snap.groups.find((g) => g.id === 'proxy');
+      if (proxyGrp && proxyGrp.members && !proxyGrp.members.includes(id)) {
+        proxyGrp.members.splice(1, 0, id);
+      }
+    }
+    const outbounds = snap.config.outbounds ?? [];
+    const cfgIdx = outbounds.findIndex((o) => o.id === id);
+    const nextCfg = {
+      id,
+      name: cleanName,
+      type: groupType === 'selector' ? 'select' : 'auto',
+      mode,
+      nodes: cfgNodes,
+    };
+    if (cfgIdx >= 0) {
+      outbounds[cfgIdx] = nextCfg;
+    } else {
+      outbounds.push(nextCfg);
+    }
+    snap.config.outbounds = outbounds;
+    return structuredClone(snap);
+  },
+
+  async removeOutboundGroup(id: string): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.RemoveOutboundGroup(id);
+    const p = ensurePreview();
+    const snap = p.boot.snapshot!;
+    snap.groups = snap.groups.filter((g) => g.id !== id || g.builtin);
+    snap.config.outbounds = (snap.config.outbounds ?? []).filter((o) => o.id !== id);
+    for (const r of snap.routes) {
+      if (r.configuredTarget === id || r.effectiveTarget === id) {
+        r.effectiveTarget = 'proxy';
+        r.degraded = true;
+      }
+    }
+    return structuredClone(snap);
+  },
+
   async probeLatency(target: string): Promise<Record<string, number>> {
     const app = getWailsApp();
     if (app) return app.ProbeLatency(target);
@@ -521,14 +881,20 @@ export const backend = {
     if (app) return app.ProbeExit(nodeID);
     const p = ensurePreview();
     const node = p.boot.snapshot!.nodes.find((n) => n.tag === nodeID);
+    const country = node?.region && node.region !== 'OTHER' ? node.region : 'US';
     const info: ExitInfo = {
       nodeTag: nodeID,
       ip: '104.28.210.45',
-      country: node?.region || 'US',
-      colo: node?.region === 'HK' ? 'HKG' : node?.region === 'JP' ? 'NRT' : 'LAX',
+      country,
+      colo: country === 'HK' ? 'HKG' : country === 'JP' ? 'NRT' : 'LAX',
       checkedAt: Math.floor(Date.now() / 1000),
     };
-    if (node) node.exit = info;
+    if (node) {
+      node.exit = info;
+      if (!node.region || node.region === 'OTHER') {
+        node.region = country;
+      }
+    }
     return info;
   },
 
@@ -540,6 +906,7 @@ export const backend = {
     if (r) {
       r.configuredTarget = to;
       r.effectiveTarget = to;
+      r.degraded = false;
       r.action = to === 'block' ? 'reject' : 'route';
     }
     return structuredClone(p.boot.snapshot!);
@@ -557,6 +924,106 @@ export const backend = {
       effectiveTarget: to,
       action: to === 'block' ? 'reject' : 'route',
     });
+    return structuredClone(p.boot.snapshot!);
+  },
+
+  async inspectRoute(index: number, query: string, limit = 120): Promise<RouteInspectView> {
+    const app = getWailsApp();
+    if (app) return app.InspectRoute(index, query, limit);
+    const p = ensurePreview();
+    const route = p.boot.snapshot!.routes[index];
+    if (!route) {
+      throw new Error(`未找到分流规则 #${index}`);
+    }
+    const baseRulesets: string[] = [];
+    const addedRules: string[] = [];
+    const excludedRules = [...(route.exclude ?? [])];
+    const allBuiltin: BuiltinRuleItem[] = [];
+    const sourceMap = new Map<string, number>();
+
+    for (const tok of route.match) {
+      const lower = tok.toLowerCase();
+      if (lower.startsWith('ruleset:')) {
+        baseRulesets.push(lower);
+        const key = lower.slice('ruleset:'.length);
+        for (const item of PREVIEW_BUILTIN_RULESETS[key] ?? []) {
+          sourceMap.set(item.source, (sourceMap.get(item.source) ?? 0) + 1);
+          allBuiltin.push({
+            token: item.token,
+            source: item.source,
+            excluded: excludedRules.some(
+              (ex) =>
+                ex.toLowerCase() === item.token.toLowerCase() ||
+                previewTokenMatchesQuery(ex, item.token),
+            ),
+          });
+        }
+      } else {
+        addedRules.push(tok);
+      }
+    }
+
+    const q = query.trim();
+    const qLower = previewNormalizeProbeQuery(q);
+    const filtered = allBuiltin.filter(
+      (item) =>
+        !qLower ||
+        previewTokenMatchesQuery(item.token, q) ||
+        item.token.toLowerCase().includes(qLower),
+    );
+
+    let probe: RouteProbeVerdict | undefined;
+    if (q) {
+      let suggested = '';
+      try {
+        suggested = inferMatchTokens(q, { bareDomainMode: 'suffix' })[0] ?? '';
+      } catch {
+        suggested = `keyword:${q}`;
+      }
+      const exHit = excludedRules.find((ex) => previewTokenMatchesQuery(ex, q));
+      const addHit = addedRules.find((ad) => previewTokenMatchesQuery(ad, q));
+      const builtinHit = allBuiltin.find((item) => previewTokenMatchesQuery(item.token, q));
+      if (exHit) {
+        probe = { status: 'excluded', matchedToken: exHit, suggestedToken: suggested };
+      } else if (builtinHit?.excluded) {
+        probe = { status: 'excluded', matchedToken: builtinHit.token, suggestedToken: suggested };
+      } else if (addHit) {
+        probe = { status: 'matched', matchedToken: addHit, suggestedToken: suggested };
+      } else if (builtinHit) {
+        probe = {
+          status: 'matched',
+          matchedToken: `${builtinHit.token} (${builtinHit.source})`,
+          suggestedToken: suggested,
+        };
+      } else {
+        probe = { status: 'unmatched', suggestedToken: suggested };
+      }
+    }
+
+    return {
+      index,
+      match: [...route.match],
+      baseRulesets,
+      addedRules,
+      excludedRules,
+      builtinTotal: allBuiltin.length,
+      filteredTotal: filtered.length,
+      sources: Array.from(sourceMap.entries()).map(([name, count]) => ({ name, count })),
+      query: q,
+      probe,
+      builtinItems: filtered.slice(0, limit),
+    };
+  },
+
+  async updateRouteRules(index: number, match: string[], exclude: string[]): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.UpdateRouteRules(index, match, exclude);
+    const p = ensurePreview();
+    const r = p.boot.snapshot!.routes[index];
+    if (r) {
+      r.match = [...match];
+      r.exclude = exclude.length > 0 ? [...exclude] : undefined;
+    }
     return structuredClone(p.boot.snapshot!);
   },
 
@@ -615,24 +1082,33 @@ export const backend = {
     if (app) return app.UpsertProvider(input);
     const p = ensurePreview();
     const list = p.boot.snapshot!.providers;
-    const existing = list.find((x) => x.id === input.id);
+    const existingIds = new Set(list.map((x) => x.id.toLowerCase()));
+    const origin = redactUrlToOrigin(input.url);
+    const host = origin.replace(/^[a-z]+:\/\//i, '').split(':')[0] || 'sub';
+    const resolvedId =
+      input.id.trim() || slugifyPreviewId(input.name || host.split('.')[0] || 'sub', existingIds, 'sub');
+    const resolvedName = input.name.trim() || host || resolvedId;
+    const resolvedBadge = input.badge.trim() || resolvedName.slice(0, 4) || resolvedId;
+    const existing = list.find((x) => x.id === resolvedId);
     if (existing) {
-      existing.name = input.name || input.id;
-      existing.badge = input.badge || existing.badge;
+      existing.name = resolvedName;
+      existing.badge = resolvedBadge;
       existing.url = input.url;
-      existing.redactedUrl = redactUrlToOrigin(input.url);
+      existing.redactedUrl = origin;
       existing.enabled = input.enabled;
       existing.update = input.update;
+      existing.updatedAt = new Date().toISOString();
     } else {
       list.push({
-        id: input.id,
-        name: input.name || input.id,
-        badge: input.badge || input.name.slice(0, 4) || input.id,
+        id: resolvedId,
+        name: resolvedName,
+        badge: resolvedBadge,
         url: input.url,
-        redactedUrl: redactUrlToOrigin(input.url),
+        redactedUrl: origin,
         enabled: input.enabled,
         update: input.update,
         nodeCount: 0,
+        updatedAt: new Date().toISOString(),
         usage: { upload: 0, download: 0, total: 0, expire: 0 },
       });
     }
@@ -650,7 +1126,14 @@ export const backend = {
   async refreshProviders(ids: string[]): Promise<ProviderView[]> {
     const app = getWailsApp();
     if (app) return app.RefreshProviders(ids);
-    return structuredClone(ensurePreview().boot.snapshot!.providers);
+    const p = ensurePreview();
+    const nowIso = new Date().toISOString();
+    for (const item of p.boot.snapshot!.providers) {
+      if (ids.length === 0 || ids.includes(item.id)) {
+        item.updatedAt = nowIso;
+      }
+    }
+    return structuredClone(p.boot.snapshot!.providers);
   },
 
   async copyProviderURL(providerID: string, fallbackUrl?: string): Promise<void> {
@@ -677,12 +1160,14 @@ export const backend = {
     p.boot.snapshot!.sync = {
       ...p.boot.snapshot!.sync,
       configured: true,
-      hasSecrets: true,
+      hasSecrets: p.boot.snapshot!.sync.hasSecrets || Boolean(input.passphrase),
       baseUrl: redactUrlToOrigin(input.baseUrl),
       remotePath: input.remotePath,
       username: input.username,
       deviceName: input.deviceName,
     };
+    p.boot.snapshot!.local.webdav.url = input.baseUrl;
+    p.boot.snapshot!.local.webdav.username = input.username;
     p.boot.snapshot!.local.webdav.autoSync = input.autoSync;
     return structuredClone(p.boot.snapshot!);
   },
@@ -769,6 +1254,22 @@ export const backend = {
     return added;
   },
 
+  async getWindowsServiceStatus(): Promise<WindowsServiceStatus> {
+    const app = getWailsApp();
+    if (app) return app.GetWindowsServiceStatus();
+    return structuredClone(ensurePreview().boot.service!);
+  },
+
+  async copyServiceInstallCommand(): Promise<string> {
+    const app = getWailsApp();
+    if (app) return app.CopyServiceInstallCommand();
+    const cmd = ensurePreview().boot.service!.installCommand;
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(cmd);
+    }
+    return cmd;
+  },
+
   async migrateV1(fromDir: string, apply: boolean): Promise<MigrateV1Result> {
     const app = getWailsApp();
     if (app) return app.MigrateV1(fromDir, apply);
@@ -802,6 +1303,25 @@ export const backend = {
     p.yaml = raw;
     return structuredClone(p.boot.snapshot!);
   },
-};
 
-export type { DaemonStatePayload };
+  async windowMinimise(): Promise<void> {
+    const app = getWailsApp();
+    if (app?.WindowMinimise) {
+      await app.WindowMinimise();
+    }
+  },
+
+  async windowToggleMaximise(): Promise<void> {
+    const app = getWailsApp();
+    if (app?.WindowToggleMaximise) {
+      await app.WindowToggleMaximise();
+    }
+  },
+
+  async windowClose(): Promise<void> {
+    const app = getWailsApp();
+    if (app?.WindowClose) {
+      await app.WindowClose();
+    }
+  },
+};

@@ -3,7 +3,12 @@
 package win32shell
 
 import (
+	"bytes"
+	_ "embed"
 	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
 	"math"
 	"runtime"
 	"strings"
@@ -13,6 +18,9 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+//go:embed vane_icon_64.png
+var embeddedVaneIcon64 []byte
 
 const (
 	trayWindowClassName = "VaneNativeTrayMsgWndV2"
@@ -67,6 +75,8 @@ const (
 	idmQuitApp         = 1031
 	idmMainTargetStart = 2000
 	idmMainTargetLimit = 2499
+
+	smCxSmIcon = 49
 )
 
 var (
@@ -85,6 +95,7 @@ var (
 	procAppendMenuW            = moduser32.NewProc("AppendMenuW")
 	procTrackPopupMenu         = moduser32.NewProc("TrackPopupMenu")
 	procGetCursorPos           = moduser32.NewProc("GetCursorPos")
+	procGetSystemMetrics       = moduser32.NewProc("GetSystemMetrics")
 	procCreateIconIndirect     = moduser32.NewProc("CreateIconIndirect")
 	procDestroyIcon            = moduser32.NewProc("DestroyIcon")
 	procShellNotifyIconW       = modshell32.NewProc("Shell_NotifyIconW")
@@ -270,8 +281,8 @@ func (t *Tray) loop() {
 		return
 	}
 
-	t.iconActive = createDualWingIcon(true)
-	t.iconIdle = createDualWingIcon(false)
+	t.iconActive = createVaneTrayIcon(true)
+	t.iconIdle = createVaneTrayIcon(false)
 
 	t.mu.Lock()
 	t.hwnd = hwnd
@@ -490,10 +501,10 @@ func (t *Tray) showPopupMenu(hwnd uintptr) {
 	}
 	appendMenuSep(hMenu)
 
-	// 4. Main outbound quick switch submenu (自动优选 + available regional/custom groups)
+	// 4. Main outbound quick switch submenu (自动选择 + available custom groups)
 	targets := st.MainTargets
 	if len(targets) == 0 {
-		targets = []MainTargetOption{{ID: "auto", Label: "自动优选"}}
+		targets = []MainTargetOption{{ID: "auto", Label: "自动选择"}}
 	}
 	if len(targets) > (idmMainTargetLimit - idmMainTargetStart) {
 		targets = targets[:idmMainTargetLimit-idmMainTargetStart]
@@ -602,14 +613,56 @@ func (t *Tray) dispatchMenuCommand(cmd uint32, st TrayState, targets []MainTarge
 	}
 }
 
-// createDualWingIcon rasterizes a crisp 32x32 32-bit premultiplied ARGB Vane
-// dual-wing tray icon (blue-cobalt when active, cool slate when idle).
-func createDualWingIcon(active bool) uintptr {
-	const size = 32
+var (
+	trayBaseIconOnce sync.Once
+	trayBaseIconRGBA *image.RGBA
+)
+
+func loadEmbeddedTrayBaseRGBA() *image.RGBA {
+	trayBaseIconOnce.Do(func() {
+		if len(embeddedVaneIcon64) == 0 {
+			return
+		}
+		img, err := png.Decode(bytes.NewReader(embeddedVaneIcon64))
+		if err != nil || img == nil {
+			return
+		}
+		b := img.Bounds()
+		if b.Dx() <= 0 || b.Dy() <= 0 {
+			return
+		}
+		rgba := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+		draw.Draw(rgba, rgba.Bounds(), img, b.Min, draw.Src)
+		trayBaseIconRGBA = rgba
+	})
+	return trayBaseIconRGBA
+}
+
+func resolveSmallTrayIconSize() int {
+	if procGetSystemMetrics.Find() == nil {
+		if v, _, _ := procGetSystemMetrics.Call(smCxSmIcon); v >= 16 && v <= 64 {
+			return int(v)
+		}
+	}
+	return 24
+}
+
+// createVaneTrayIcon decodes the embedded Vane 2.0 interlocking-rings squircle
+// PNG and scales/composites it to SM_CXSMICON (e.g. 24x24 at 150% DPI) into a
+// 32-bit top-down premultiplied BGRA HICON, overlaying a crisp #34C759 emerald
+// live dot at bottom-right when active == true.
+func createVaneTrayIcon(active bool) uintptr {
+	size := resolveSmallTrayIconSize()
+	base := loadEmbeddedTrayBaseRGBA()
+	pixelBuf := renderTrayIconPixels(base, size, active)
+	if len(pixelBuf) != size*size {
+		return 0
+	}
+
 	hdr := bitmapInfoHeader{
 		BiSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
-		BiWidth:       size,
-		BiHeight:      -size, // top-down DIB
+		BiWidth:       int32(size),
+		BiHeight:      -int32(size), // top-down DIB
 		BiPlanes:      1,
 		BiBitCount:    32,
 		BiCompression: 0, // BI_RGB
@@ -628,53 +681,19 @@ func createDualWingIcon(active bool) uintptr {
 	}
 	defer procDeleteObject.Call(hColor)
 
-	pixels := unsafe.Slice((*uint32)(bits), size*size)
+	dst := unsafe.Slice((*uint32)(bits), size*size)
+	copy(dst, pixelBuf)
 
-	// Base badge colors (BGRA in little-endian uint32: 0xAARRGGBB)
-	var bgR, bgG, bgB float64
-	if active {
-		bgR, bgG, bgB = 37, 99, 235 // #2563EB active brand cobalt
-	} else {
-		bgR, bgG, bgB = 75, 85, 99 // #4B5563 neutral slate idle
-	}
-
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			// 2x2 supersampled anti-aliasing for 150% DPI crispness
-			var sumA, sumR, sumG, sumB float64
-			for sy := 0; sy < 2; sy++ {
-				for sx := 0; sx < 2; sx++ {
-					fx := (float64(x) + (float64(sx)+0.5)*0.5) / float64(size)
-					fy := (float64(y) + (float64(sy)+0.5)*0.5) / float64(size)
-
-					// Rounded squircle container [0.06 .. 0.94], radius 0.24
-					if insideRoundedRect(fx, fy, 0.06, 0.06, 0.88, 0.88, 0.22) {
-						r, g, b := bgR, bgG, bgB
-						// Dual-wing Vane glyph in crisp white
-						if insideDualWing(fx, fy) {
-							r, g, b = 255, 255, 255
-						}
-						sumA += 255
-						sumR += r
-						sumG += g
-						sumB += b
-					}
-				}
-			}
-			a := uint32(math.Round(sumA / 4.0))
-			if a == 0 {
-				pixels[y*size+x] = 0
-				continue
-			}
-			r := uint32(math.Round(sumR / 4.0))
-			g := uint32(math.Round(sumG / 4.0))
-			b := uint32(math.Round(sumB / 4.0))
-			pixels[y*size+x] = (a << 24) | (r << 16) | (g << 8) | b
-		}
-	}
-
-	maskBytes := make([]byte, (size*size)/8)
-	hMask, _, _ := procCreateBitmap.Call(size, size, 1, 1, uintptr(unsafe.Pointer(&maskBytes[0])))
+	// Win32 CreateBitmap requires 1bpp monochrome scanlines to be WORD/DWORD aligned.
+	maskRowBytes := ((size + 31) / 32) * 4
+	maskBytes := make([]byte, maskRowBytes*size)
+	hMask, _, _ := procCreateBitmap.Call(
+		uintptr(size),
+		uintptr(size),
+		1,
+		1,
+		uintptr(unsafe.Pointer(&maskBytes[0])),
+	)
 	if hMask == 0 {
 		return 0
 	}
@@ -689,6 +708,139 @@ func createDualWingIcon(active bool) uintptr {
 	return hIcon
 }
 
+func renderTrayIconPixels(base *image.RGBA, size int, active bool) []uint32 {
+	if size <= 0 {
+		return nil
+	}
+	out := make([]uint32, size*size)
+	fSize := float64(size)
+
+	// Bottom-right #34C759 emerald status badge geometry (in output pixel coordinates).
+	dotCX := 0.79 * fSize
+	dotCY := 0.79 * fSize
+	rDot := math.Max(2.6, 0.165*fSize)
+	rRing := rDot + math.Max(0.85, 0.048*fSize)
+
+	const grid = 4
+	const invSamples = 1.0 / float64(grid*grid)
+
+	var sw, sh float64
+	if base != nil {
+		sw = float64(base.Bounds().Dx())
+		sh = float64(base.Bounds().Dy())
+	}
+
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			var sumR, sumG, sumB, sumA float64
+			for sy := 0; sy < grid; sy++ {
+				py := float64(y) + (float64(sy)+0.5)/float64(grid)
+				v := py / fSize
+				for sx := 0; sx < grid; sx++ {
+					px := float64(x) + (float64(sx)+0.5)/float64(grid)
+					u := px / fSize
+
+					var pr, pg, pb, pa float64
+					if base != nil && sw > 0 && sh > 0 {
+						pr, pg, pb, pa = samplePremulRGBA(base, u*sw-0.5, v*sh-0.5)
+					} else if insideRoundedRect(u, v, 0.06, 0.06, 0.88, 0.88, 0.22) {
+						pr, pg, pb, pa = 245, 247, 250, 255
+					}
+
+					if !active {
+						// Softened calm porcelain state when takeover is OFF.
+						lum := 0.299*pr + 0.587*pg + 0.114*pb
+						pr = (0.62*pr + 0.38*lum) * 0.88
+						pg = (0.62*pg + 0.38*lum) * 0.88
+						pb = (0.62*pb + 0.38*lum) * 0.88
+						pa *= 0.88
+					} else {
+						dist := math.Hypot(px-dotCX, py-dotCY)
+						if dist <= rDot {
+							// Solid #34C759 (R=52, G=199, B=89) emerald indicator dot.
+							pr, pg, pb, pa = 52, 199, 89, 255
+						} else if dist <= rRing {
+							// Crisp white separator rim around emerald dot.
+							pr, pg, pb, pa = 255, 255, 255, 255
+						}
+					}
+
+					sumR += pr
+					sumG += pg
+					sumB += pb
+					sumA += pa
+				}
+			}
+
+			a := clampByte(sumA * invSamples)
+			if a == 0 {
+				out[y*size+x] = 0
+				continue
+			}
+			r := minUint32(clampByte(sumR*invSamples), a)
+			g := minUint32(clampByte(sumG*invSamples), a)
+			b := minUint32(clampByte(sumB*invSamples), a)
+			out[y*size+x] = (a << 24) | (r << 16) | (g << 8) | b
+		}
+	}
+	return out
+}
+
+func samplePremulRGBA(img *image.RGBA, fx, fy float64) (r, g, b, a float64) {
+	w := img.Bounds().Dx()
+	h := img.Bounds().Dy()
+	if w <= 0 || h <= 0 {
+		return 0, 0, 0, 0
+	}
+	x0 := int(math.Floor(fx))
+	y0 := int(math.Floor(fy))
+	tx := fx - float64(x0)
+	ty := fy - float64(y0)
+
+	r00, g00, b00, a00 := pixelAtClamped(img, x0, y0, w, h)
+	r10, g10, b10, a10 := pixelAtClamped(img, x0+1, y0, w, h)
+	r01, g01, b01, a01 := pixelAtClamped(img, x0, y0+1, w, h)
+	r11, g11, b11, a11 := pixelAtClamped(img, x0+1, y0+1, w, h)
+
+	w00 := (1 - tx) * (1 - ty)
+	w10 := tx * (1 - ty)
+	w01 := (1 - tx) * ty
+	w11 := tx * ty
+
+	r = w00*r00 + w10*r10 + w01*r01 + w11*r11
+	g = w00*g00 + w10*g10 + w01*g01 + w11*g11
+	b = w00*b00 + w10*b10 + w01*b01 + w11*b11
+	a = w00*a00 + w10*a10 + w01*a01 + w11*a11
+	return r, g, b, a
+}
+
+func pixelAtClamped(img *image.RGBA, x, y, w, h int) (r, g, b, a float64) {
+	if x < 0 || x >= w || y < 0 || y >= h {
+		return 0, 0, 0, 0
+	}
+	off := y*img.Stride + x*4
+	pix := img.Pix[off : off+4]
+	return float64(pix[0]), float64(pix[1]), float64(pix[2]), float64(pix[3])
+}
+
+func clampByte(v float64) uint32 {
+	n := int(math.Round(v))
+	if n <= 0 {
+		return 0
+	}
+	if n >= 255 {
+		return 255
+	}
+	return uint32(n)
+}
+
+func minUint32(a, b uint32) uint32 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 func insideRoundedRect(x, y, rx, ry, rw, rh, rad float64) bool {
 	if x < rx || x > rx+rw || y < ry || y > ry+rh {
 		return false
@@ -698,23 +850,4 @@ func insideRoundedRect(x, y, rx, ry, rw, rh, rad float64) bool {
 	dx := x - cx
 	dy := y - cy
 	return dx*dx+dy*dy <= rad*rad
-}
-
-func insideDualWing(x, y float64) bool {
-	// Left swept wing + right swept wing converging into a clean Vane chevron
-	inLeft := pointInTriangle(x, y, 0.22, 0.30, 0.38, 0.30, 0.50, 0.72) ||
-		pointInTriangle(x, y, 0.22, 0.30, 0.50, 0.72, 0.42, 0.72)
-	inRight := pointInTriangle(x, y, 0.62, 0.30, 0.78, 0.30, 0.58, 0.72) ||
-		pointInTriangle(x, y, 0.62, 0.30, 0.58, 0.72, 0.50, 0.72)
-	inAccentWing := pointInTriangle(x, y, 0.52, 0.26, 0.74, 0.26, 0.60, 0.44)
-	return inLeft || inRight || inAccentWing
-}
-
-func pointInTriangle(px, py, ax, ay, bx, by, cx, cy float64) bool {
-	d1 := (px-bx)*(ay-by) - (ax-bx)*(py-by)
-	d2 := (px-cx)*(by-cy) - (bx-cx)*(py-cy)
-	d3 := (px-ax)*(cy-ay) - (cx-ax)*(py-ay)
-	hasNeg := (d1 < 0) || (d2 < 0) || (d3 < 0)
-	hasPos := (d1 > 0) || (d2 > 0) || (d3 > 0)
-	return !(hasNeg && hasPos)
 }

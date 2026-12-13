@@ -1030,6 +1030,16 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		"action":        "route",
 		"server":        LocalDNSTag,
 	})
+	if winTailscale {
+		// Route unqualified single-label hostnames (e.g. bare MagicDNS peer name "node-a"
+		// sent directly to TUN :53 without Windows suffix expansion) to dns-tailscale
+		// (or its local fallback) ahead of Fake-IP so they never receive 198.18.0.0/15.
+		dnsRules = append(dnsRules, map[string]any{
+			"domain_regex": []string{"^[^.]+$"},
+			"action":       "route",
+			"server":       TailscaleDNSTag,
+		})
+	}
 	if len(privateDNSRuleSets) > 0 {
 		dnsRules = append(dnsRules, map[string]any{
 			"rule_set": privateDNSRuleSets,

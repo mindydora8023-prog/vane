@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -62,12 +64,13 @@ func TestParseDesktopFlags(t *testing.T) {
 		t.Fatalf("unexpected dev flags/profile: %+v / %+v", f, prof)
 	}
 
-	f2, prof2, err := ParseDesktopFlags([]string{"--pipe", `\\.\pipe\custom-vane`})
+	customDir := filepath.Join(t.TempDir(), "custom-data")
+	f2, prof2, err := ParseDesktopFlags([]string{"--pipe", `\\.\pipe\custom-vane`, "--data-dir", customDir, "--no-system-proxy"})
 	if err != nil {
-		t.Fatalf("ParseDesktopFlags custom pipe: %v", err)
+		t.Fatalf("ParseDesktopFlags custom flags: %v", err)
 	}
-	if f2.Dev || prof2.PipeName != `\\.\pipe\custom-vane` {
-		t.Fatalf("unexpected custom pipe flags/profile: %+v / %+v", f2, prof2)
+	if f2.Dev || prof2.PipeName != `\\.\pipe\custom-vane` || prof2.DataDir != filepath.Clean(customDir) || !f2.NoSystemProxy || !prof2.NoSystemProxy {
+		t.Fatalf("unexpected custom flags/profile: %+v / %+v", f2, prof2)
 	}
 }
 
@@ -118,10 +121,14 @@ func TestFirstFrameAndMutationWinINetSysProxyAlignment(t *testing.T) {
 			Theme:           config.ThemeDark,
 		},
 		Groups: []ipcclient.GroupView{
-			{ID: "proxy", Name: "主出口", Type: "selector", Selected: "hk-auto"},
-			{ID: "auto", Name: "自动优选", Type: "urltest"},
-			{ID: "hk-auto", Name: "香港自动", Type: "urltest"},
-			{ID: "us-auto", Name: "美国自动", Type: "urltest"},
+			{ID: "proxy", Name: "主出口", Type: "selector", Selected: "ai", Members: []string{"auto", "ai", "main:HK-01"}},
+			{ID: "auto", Name: "自动选择", Type: "urltest", Members: []string{"main:HK-01", "main:US-01"}},
+			{ID: "ai", Name: "🇺🇸 AI 服务", Type: "urltest", Mode: "include", Members: []string{"main:US-01"}, ConfiguredNodes: []string{"main:US-01"}},
+			{ID: "empty-grp", Name: "空分组", Type: "urltest", Members: nil},
+		},
+		Nodes: []ipcclient.NodeStatusView{
+			{Tag: "main:HK-01", ID: "HK-01", Name: "🇭🇰 香港 IEPL 01", Region: "HK"},
+			{Tag: "main:US-01", ID: "US-01", Name: "🇺🇸 美国 GIA 01", Region: "US"},
 		},
 	}
 
@@ -247,9 +254,389 @@ func TestFirstFrameAndMutationWinINetSysProxyAlignment(t *testing.T) {
 		t.Fatalf("expected WinINet disabled when switching to TUN, got %+v", cur)
 	}
 
-	// 4. Verify TrayState derivation reflects live regional groups & checkmarks!
+	// 4. Verify TrayState derivation uses "自动选择", filters empty groups, and strips leading flag emojis!
 	ts := DeriveTrayState(daemonSnap)
-	if ts.MainSelected != "hk-auto" || len(ts.MainTargets) < 3 {
+	if ts.MainSelected != "ai" || len(ts.MainTargets) != 2 {
 		t.Fatalf("unexpected derived TrayState: %+v", ts)
 	}
+	if ts.MainTargets[0].ID != "auto" || ts.MainTargets[0].Label != "自动选择" {
+		t.Fatalf("expected auto target '自动选择', got %+v", ts.MainTargets[0])
+	}
+	if ts.MainTargets[1].ID != "ai" || ts.MainTargets[1].Label != "AI 服务" {
+		t.Fatalf("expected stripped group label 'AI 服务', got %+v", ts.MainTargets[1])
+	}
+
+	// Verify pinned single-node in proxy also strips leading flag emojis!
+	pinnedSnap := daemonSnap
+	pinnedSnap.Groups = append([]ipcclient.GroupView(nil), daemonSnap.Groups...)
+	pinnedSnap.Groups[0].Selected = "main:HK-01"
+	pinnedTS := DeriveTrayState(pinnedSnap)
+	if pinnedTS.MainSelected != "main:HK-01" || len(pinnedTS.MainTargets) != 3 {
+		t.Fatalf("unexpected pinned TrayState: %+v", pinnedTS)
+	}
+	if pinnedTS.MainTargets[2].Label != "香港 IEPL 01" {
+		t.Fatalf("expected stripped pinned node label '香港 IEPL 01', got %q", pinnedTS.MainTargets[2].Label)
+	}
+}
+
+func TestNoSystemProxyFlagPreventsWinINetMutation(t *testing.T) {
+	mockReg := &mockSysProxyRegistry{}
+	prof := buildinfo.DefaultProfile(false)
+	prof.NoSystemProxy = true
+	app := NewDesktopApp(DesktopAppOptions{
+		Flags:           DesktopFlags{Dev: false, NoSystemProxy: true, PipeName: `\\.\pipe\vane-nosysproxy-test`},
+		Profile:         prof,
+		SysProxyBackend: mockReg,
+		DisableTray:     true,
+	})
+	app.applySnapshot(ipcclient.SnapshotView{
+		NoSystemProxy: false,
+		Running:       true,
+		Local: config.LocalConfig{
+			MixedPort:       17890,
+			TakeoverEnabled: true,
+			TakeoverMethod:  config.TakeoverSystemProxy,
+		},
+	}, true)
+
+	cur, _ := mockReg.ReadCurrentUser()
+	if cur.Enabled || cur.Server != "" {
+		t.Fatalf("expected --no-system-proxy flag to block HKCU WinINet writes, got %+v", cur)
+	}
+}
+
+func TestDesktopAppWailsParityContracts(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows Named Pipe parity contract test")
+	}
+
+	pipeName := fmt.Sprintf(`\\.\pipe\vane-desktop-contracts-%d`, time.Now().UnixNano())
+	ln, err := ipcclient.ListenLocalTestPipe(pipeName)
+	if err != nil {
+		t.Fatalf("ListenLocalTestPipe: %v", err)
+	}
+	defer ln.Close()
+
+	var (
+		mu              sync.Mutex
+		upsertedGroups  []config.OutboundGroupConfig
+		removedGroupID  string
+		upsertedProvs   []config.ProviderConfig
+		refreshedProvs  [][]string
+		inspectLimits   []int
+		updatedMatch    []string
+		updatedExclude  []string
+		migrateFromDirs []string
+		daemonSnap      = ipcclient.SnapshotView{
+			Version:  buildinfo.Version,
+			Platform: "windows",
+			Running:  true,
+			Groups: []ipcclient.GroupView{
+				{ID: "proxy", Name: "主出口", Type: "selector", Selected: "auto", Members: []string{"auto"}},
+				{ID: "auto", Name: "自动选择", Type: "urltest", Members: []string{"existing:node-1"}},
+			},
+			Providers: []ipcclient.ProviderView{
+				{ID: "existing", Name: "Existing", URL: "https://old.example.com/sub", Enabled: true, NodeCount: 3},
+			},
+			Routes: []ipcclient.RouteView{
+				{Index: 0, Match: config.MatchList{"ruleset:openai"}, ConfiguredTarget: "proxy", EffectiveTarget: "proxy", Action: "route"},
+			},
+		}
+	)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc := bufio.NewScanner(c)
+				writeResp := func(id string, res any) {
+					raw, _ := json.Marshal(res)
+					b, _ := json.Marshal(ipcclient.Response{ID: id, OK: true, Result: raw})
+					_, _ = c.Write(append(b, '\n'))
+				}
+				for sc.Scan() {
+					var req ipcclient.Request
+					if json.Unmarshal(sc.Bytes(), &req) != nil {
+						return
+					}
+					switch req.Method {
+					case ipcclient.MethodSnapshot:
+						mu.Lock()
+						s := daemonSnap
+						mu.Unlock()
+						writeResp(req.ID, s)
+					case ipcclient.MethodOutboundUpsert:
+						var g config.OutboundGroupConfig
+						_ = json.Unmarshal(req.Params, &g)
+						mu.Lock()
+						upsertedGroups = append(upsertedGroups, g)
+						daemonSnap.Groups = append(daemonSnap.Groups, ipcclient.GroupView{
+							ID:              g.ID,
+							Name:            g.Name,
+							Type:            "urltest",
+							Mode:            g.Mode,
+							Members:         g.Nodes,
+							ConfiguredNodes: g.Nodes,
+						})
+						s := daemonSnap
+						mu.Unlock()
+						writeResp(req.ID, s)
+					case ipcclient.MethodOutboundRemove:
+						var p struct {
+							ID string `json:"id"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						mu.Lock()
+						removedGroupID = p.ID
+						s := daemonSnap
+						mu.Unlock()
+						writeResp(req.ID, s)
+					case ipcclient.MethodRouteInspect:
+						var p struct {
+							Index int    `json:"index"`
+							Query string `json:"query"`
+							Limit int    `json:"limit"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						mu.Lock()
+						inspectLimits = append(inspectLimits, p.Limit)
+						mu.Unlock()
+						writeResp(req.ID, ipcclient.RouteInspectView{
+							Index:         p.Index,
+							Match:         []string{"ruleset:openai"},
+							BaseRulesets:  []string{"openai"},
+							ExcludedRules: updatedExclude,
+							BuiltinTotal:  12,
+							FilteredTotal: 1,
+							Query:         p.Query,
+							Probe: &ipcclient.RouteProbeVerdict{
+								Status:       "matched",
+								MatchedToken: "suffix:openai.com",
+							},
+						})
+					case ipcclient.MethodRouteUpdateRules:
+						var p struct {
+							Index   int      `json:"index"`
+							Match   []string `json:"match"`
+							Exclude []string `json:"exclude"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						mu.Lock()
+						updatedMatch = p.Match
+						updatedExclude = p.Exclude
+						daemonSnap.Routes[0].Match = p.Match
+						daemonSnap.Routes[0].Exclude = p.Exclude
+						s := daemonSnap
+						mu.Unlock()
+						writeResp(req.ID, s)
+					case ipcclient.MethodProviderUpsert:
+						var p struct {
+							Provider config.ProviderConfig `json:"provider"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						mu.Lock()
+						upsertedProvs = append(upsertedProvs, p.Provider)
+						daemonSnap.Providers = append(daemonSnap.Providers, ipcclient.ProviderView{
+							ID:        p.Provider.ID,
+							Name:      p.Provider.Name,
+							URL:       p.Provider.URL,
+							Enabled:   p.Provider.IsEnabled(),
+							NodeCount: 0,
+						})
+						s := daemonSnap
+						mu.Unlock()
+						writeResp(req.ID, s)
+					case ipcclient.MethodProviderRefresh:
+						var p struct {
+							IDs []string `json:"ids"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						mu.Lock()
+						refreshedProvs = append(refreshedProvs, p.IDs)
+						for i := range daemonSnap.Providers {
+							for _, id := range p.IDs {
+								if daemonSnap.Providers[i].ID == id {
+									daemonSnap.Providers[i].NodeCount = 8
+								}
+							}
+						}
+						views := append([]ipcclient.ProviderView(nil), daemonSnap.Providers...)
+						mu.Unlock()
+						writeResp(req.ID, views)
+					case ipcclient.MethodMigrateV1:
+						var p struct {
+							FromDir string `json:"fromDir"`
+							Apply   bool   `json:"apply"`
+						}
+						_ = json.Unmarshal(req.Params, &p)
+						mu.Lock()
+						migrateFromDirs = append(migrateFromDirs, p.FromDir)
+						mu.Unlock()
+						writeResp(req.ID, ipcclient.MigrateV1Result{
+							YAML: "providers: []\n",
+						})
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	prodDir := filepath.Join(t.TempDir(), "VaneProd")
+	var copiedText string
+	app := NewDesktopApp(DesktopAppOptions{
+		Flags:       DesktopFlags{Dev: false, PipeName: pipeName},
+		Profile:     buildinfo.Profile{Dev: false, PipeName: pipeName, DataDir: prodDir, MixedPort: 17890, ServiceName: buildinfo.ProdServiceName},
+		DisableTray: true,
+		ServiceStatusFunc: func() WindowsServiceStatus {
+			return WindowsServiceStatus{
+				ServiceName:     buildinfo.ProdServiceName,
+				Installed:       false,
+				Running:         false,
+				LegacyV1Running: true,
+				InstallCommand:  `vaned.exe install --data-dir "` + prodDir + `" --user-sid "S-1-5-21-1000-1001"`,
+			}
+		},
+		ClipboardSetFunc: func(text string) error {
+			copiedText = text
+			return nil
+		},
+	})
+
+	// Seed initial snapshot so collision-free slug derivation sees existing IDs.
+	if _, err := app.ReconnectDaemon(); err != nil {
+		t.Fatalf("ReconnectDaemon: %v", err)
+	}
+
+	// 1. BootstrapState includes Service status & CopyServiceInstallCommand copies install command.
+	boot := app.GetBootstrapState()
+	if boot.Service.ServiceName != buildinfo.ProdServiceName || !boot.Service.LegacyV1Running {
+		t.Fatalf("unexpected BootstrapState.Service: %+v", boot.Service)
+	}
+	cmdStr, err := app.CopyServiceInstallCommand()
+	if err != nil || cmdStr == "" || copiedText != cmdStr {
+		t.Fatalf("CopyServiceInstallCommand failed: cmd=%q copied=%q err=%v", cmdStr, copiedText, err)
+	}
+
+	// 2. UpsertOutboundGroup auto-derives collision-free slug IDs (ASCII, duplicate, reserved, pure-CJK).
+	if _, err := app.UpsertOutboundGroup(config.OutboundGroupConfig{
+		Name:  "AI 服务",
+		Type:  config.OutboundTypeAuto,
+		Mode:  config.OutboundModeInclude,
+		Nodes: []string{"existing:node-1"},
+	}); err != nil {
+		t.Fatalf("UpsertOutboundGroup(AI 服务): %v", err)
+	}
+	if _, err := app.UpsertOutboundGroup(config.OutboundGroupConfig{
+		Name:  "AI 备用",
+		Type:  config.OutboundTypeSelect,
+		Nodes: []string{"existing:node-1"},
+	}); err != nil {
+		t.Fatalf("UpsertOutboundGroup(AI 备用): %v", err)
+	}
+	if _, err := app.UpsertOutboundGroup(config.OutboundGroupConfig{
+		Name:  "Auto",
+		Type:  config.OutboundTypeAuto,
+		Nodes: []string{"existing:node-1"},
+	}); err != nil {
+		t.Fatalf("UpsertOutboundGroup(Auto): %v", err)
+	}
+	if _, err := app.UpsertOutboundGroup(config.OutboundGroupConfig{
+		Name:  "流媒体组",
+		Type:  config.OutboundTypeSelect,
+		Nodes: []string{"existing:node-1"},
+	}); err != nil {
+		t.Fatalf("UpsertOutboundGroup(流媒体组): %v", err)
+	}
+
+	mu.Lock()
+	gotGroups := append([]config.OutboundGroupConfig(nil), upsertedGroups...)
+	mu.Unlock()
+	if len(gotGroups) != 4 {
+		t.Fatalf("expected 4 upserted groups, got %d", len(gotGroups))
+	}
+	if gotGroups[0].ID != "ai" || gotGroups[1].ID != "ai-2" || gotGroups[2].ID != "grp-auto" || !strings.HasPrefix(gotGroups[3].ID, "grp-") {
+		t.Fatalf("unexpected auto-derived group IDs: %q, %q, %q, %q", gotGroups[0].ID, gotGroups[1].ID, gotGroups[2].ID, gotGroups[3].ID)
+	}
+
+	if _, err := app.RemoveOutboundGroup("ai-2"); err != nil {
+		t.Fatalf("RemoveOutboundGroup: %v", err)
+	}
+	mu.Lock()
+	gotRemoved := removedGroupID
+	mu.Unlock()
+	if gotRemoved != "ai-2" {
+		t.Fatalf("expected removed group 'ai-2', got %q", gotRemoved)
+	}
+
+	// 3. InspectRoute defaults limit=200 when <= 0; UpdateRouteRules updates match & exclude.
+	inspected, err := app.InspectRoute(0, "api.openai.com", 0)
+	if err != nil {
+		t.Fatalf("InspectRoute: %v", err)
+	}
+	if inspected.Probe == nil || inspected.Probe.Status != "matched" {
+		t.Fatalf("unexpected InspectRoute result: %+v", inspected)
+	}
+	mu.Lock()
+	gotLimits := append([]int(nil), inspectLimits...)
+	mu.Unlock()
+	if len(gotLimits) != 1 || gotLimits[0] != 200 {
+		t.Fatalf("expected InspectRoute default limit 200, got %v", gotLimits)
+	}
+
+	updatedSnap, err := app.UpdateRouteRules(0, []string{"ruleset:openai", "suffix:chatgpt.com"}, []string{"domain:platform.openai.com"})
+	if err != nil {
+		t.Fatalf("UpdateRouteRules: %v", err)
+	}
+	if len(updatedSnap.Routes) == 0 || len(updatedSnap.Routes[0].Exclude) != 1 || len(updatedMatch) != 2 {
+		t.Fatalf("unexpected UpdateRouteRules snapshot: %+v", updatedSnap.Routes)
+	}
+
+	// 4. UpsertProvider auto-derives ID & Name from URL hostname and triggers RefreshProviders in one step!
+	provSnap, err := app.UpsertProvider(ProviderInput{
+		URL:     "https://sub.fast-cloud.com/api/v1/client/subscribe?token=secret123",
+		Enabled: true,
+		Update:  "24h",
+	})
+	if err != nil {
+		t.Fatalf("UpsertProvider: %v", err)
+	}
+	mu.Lock()
+	gotProvs := append([]config.ProviderConfig(nil), upsertedProvs...)
+	gotRefreshes := append([][]string(nil), refreshedProvs...)
+	mu.Unlock()
+	if len(gotProvs) != 1 || gotProvs[0].ID != "fast-cloud" || gotProvs[0].Name != "sub.fast-cloud.com" {
+		t.Fatalf("unexpected auto-derived provider: %+v", gotProvs)
+	}
+	if len(gotRefreshes) != 1 || len(gotRefreshes[0]) != 1 || gotRefreshes[0][0] != "fast-cloud" {
+		t.Fatalf("expected immediate RefreshProviders([fast-cloud]), got %v", gotRefreshes)
+	}
+	foundPopulated := false
+	for _, p := range provSnap.Providers {
+		if p.ID == "fast-cloud" && p.NodeCount == 8 {
+			foundPopulated = true
+		}
+	}
+	if !foundPopulated {
+		t.Fatalf("expected UpsertProvider returned snapshot to reflect refreshed NodeCount=8: %+v", provSnap.Providers)
+	}
+
+	// 5. MigrateV1 defaults blank fromDir to production DataDir.
+	if _, err := app.MigrateV1("", false); err != nil {
+		t.Fatalf("MigrateV1: %v", err)
+	}
+	mu.Lock()
+	gotMigrateDirs := append([]string(nil), migrateFromDirs...)
+	mu.Unlock()
+	if len(gotMigrateDirs) != 1 || gotMigrateDirs[0] != filepath.Clean(prodDir) {
+		t.Fatalf("expected MigrateV1 default dir %q, got %v", filepath.Clean(prodDir), gotMigrateDirs)
+	}
+
+	// 6. Frameless Apple-style window control methods are safe when wailsCtx is nil.
+	app.WindowMinimise()
+	app.WindowToggleMaximise()
+	app.WindowClose()
 }

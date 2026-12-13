@@ -170,8 +170,54 @@ func renderRoutesText(w io.Writer, routes []compiler.RouteView) {
 		if len(notes) > 0 {
 			suffix = " (" + strings.Join(notes, ", ") + ")"
 		}
+		matchLabel := strings.Join(r.Match, ", ")
+		if len(r.Exclude) > 0 {
+			matchLabel += fmt.Sprintf(" [豁免: %s]", strings.Join(r.Exclude, ", "))
+		}
 		fmt.Fprintf(w, "[%d] %-36s -> %s%s\n",
-			r.Index, strings.Join(r.Match, ", "), r.EffectiveTarget, suffix)
+			r.Index, matchLabel, r.EffectiveTarget, suffix)
+	}
+}
+
+func renderRouteInspectText(w io.Writer, view compiler.RouteInspectView) {
+	fmt.Fprintf(w, "规则 #%d: %s\n", view.Index, strings.Join(view.Match, ", "))
+	if len(view.BaseRulesets) > 0 {
+		var srcParts []string
+		for _, s := range view.Sources {
+			srcParts = append(srcParts, fmt.Sprintf("%s (%d)", s.Name, s.Count))
+		}
+		srcDetail := ""
+		if len(srcParts) > 0 {
+			srcDetail = " — " + strings.Join(srcParts, ", ")
+		}
+		fmt.Fprintf(w, "基础规则集: %s (内置条目 %d)%s\n",
+			strings.Join(view.BaseRulesets, ", "), view.BuiltinTotal, srcDetail)
+	}
+	if len(view.AddedRules) > 0 {
+		fmt.Fprintf(w, "手动补充 (%d): %s\n", len(view.AddedRules), strings.Join(view.AddedRules, ", "))
+	}
+	if len(view.ExcludedRules) > 0 {
+		fmt.Fprintf(w, "豁免条目 (%d): %s\n", len(view.ExcludedRules), strings.Join(view.ExcludedRules, ", "))
+	}
+	if view.Probe != nil {
+		line := fmt.Sprintf("探测判定: %s -> %s", view.Query, view.Probe.Status)
+		if view.Probe.MatchedToken != "" {
+			line += fmt.Sprintf(" (命中 %s)", view.Probe.MatchedToken)
+		}
+		if view.Probe.SuggestedToken != "" {
+			line += fmt.Sprintf(" [建议令牌: %s]", view.Probe.SuggestedToken)
+		}
+		fmt.Fprintln(w, line)
+	}
+	if len(view.BuiltinItems) > 0 {
+		fmt.Fprintf(w, "内置条目预览 (%d/%d):\n", len(view.BuiltinItems), view.FilteredTotal)
+		for _, item := range view.BuiltinItems {
+			exTag := ""
+			if item.Excluded {
+				exTag = " [已豁免]"
+			}
+			fmt.Fprintf(w, "  - %-34s (%s)%s\n", item.Token, item.Source, exTag)
+		}
 	}
 }
 

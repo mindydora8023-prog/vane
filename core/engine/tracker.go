@@ -23,7 +23,7 @@ import (
 
 const (
 	TrafficFileName      = "traffic.json"
-	SpeedRingCapacity    = 60
+	SpeedRingCapacity    = 300
 	MaxClosedConnections = 200
 )
 
@@ -34,7 +34,7 @@ type SpeedSample struct {
 	DownBps   int64 `json:"downBps"`
 }
 
-// TrafficSnapshot summarizes live bandwidth, 60s history, session totals, and
+// TrafficSnapshot summarizes live bandwidth, 5-minute (300s) history, session totals, and
 // persisted daily totals (automatically rolling over at local midnight).
 type TrafficSnapshot struct {
 	UpBps       int64         `json:"upBps"`
@@ -102,7 +102,7 @@ func (h *activeConnHandle) snapshot(active bool, closedAt time.Time) ConnectionR
 	return rec
 }
 
-// Tracker aggregates real-time connection telemetry, 60s speed samples, session
+// Tracker aggregates real-time connection telemetry, 5-minute (300s) speed samples, session
 // totals, and daily persisted traffic across sing-box instance rebuilds.
 type Tracker struct {
 	trafficPath string

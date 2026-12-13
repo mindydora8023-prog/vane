@@ -32,6 +32,7 @@ const (
 	cacheDBFileName          = "cache.db"
 	exitCacheFileName        = "exits.json"
 	defaultAutoCheckInterval = time.Minute
+	defaultAutoSyncDebounce  = 2 * time.Second
 )
 
 // Options configures a dual-platform core app.Service instance.
@@ -50,6 +51,7 @@ type Options struct {
 	HTTPClient            *http.Client
 	HostNetworkFunc       func() sysproxy.HostNetwork
 	AutoRefreshTick       time.Duration
+	AutoSyncDebounce      time.Duration
 	ListenAddr            string
 	DisableEngineStart    bool
 	ForceAndroidTUN       bool
@@ -91,6 +93,11 @@ type Service struct {
 	nextSubID   uint64
 	subscribers map[uint64]chan Event
 
+	syncErrMu       gosync.RWMutex
+	lastSyncErr     string
+	autoSyncTrigger chan struct{}
+	refreshBootCh   chan struct{}
+
 	closeOnce gosync.Once
 	stopCh    chan struct{}
 	wg        gosync.WaitGroup
@@ -130,6 +137,8 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 			profile.MixedPort = buildinfo.ProdMixedPort
 		}
 	}
+
+	migrateLegacyV1IfNeeded(dataDir)
 
 	yamlFile, err := config.OpenYAMLFile(filepath.Join(dataDir, config.YAMLFileName))
 	if err != nil {
@@ -202,9 +211,11 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 		tsStore:       tsStore,
 		engineMgr:     engineMgr,
 		hostNetFunc:   opts.HostNetworkFunc,
-		exitCache:     loadPersistedExitCache(dataDir),
-		subscribers:   make(map[uint64]chan Event),
-		stopCh:        make(chan struct{}),
+		exitCache:       loadPersistedExitCache(dataDir),
+		subscribers:     make(map[uint64]chan Event),
+		autoSyncTrigger: make(chan struct{}, 1),
+		refreshBootCh:   make(chan struct{}, 1),
+		stopCh:          make(chan struct{}),
 	}
 	if s.hostNetFunc == nil {
 		if s.platform == compiler.PlatformWindows {
@@ -240,9 +251,14 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 	if refreshTick <= 0 {
 		refreshTick = defaultAutoCheckInterval
 	}
-	s.wg.Add(2)
+	autoSyncDebounce := opts.AutoSyncDebounce
+	if autoSyncDebounce <= 0 {
+		autoSyncDebounce = defaultAutoSyncDebounce
+	}
+	s.wg.Add(3)
 	go s.tickBroadcastLoop()
 	go s.autoRefreshLoop(refreshTick)
+	go s.autoSyncLoop(autoSyncDebounce)
 
 	return s, nil
 }
@@ -358,6 +374,9 @@ func (s *Service) Snapshot() SnapshotView {
 
 	sysStatus, _ := s.sysProxy.Inspect(local.MixedPort)
 	syncStatus, _ := s.syncMgr.Status()
+	if lastErr := s.getLastSyncError(); lastErr != "" {
+		syncStatus.LastError = lastErr
+	}
 
 	return SnapshotView{
 		Version:       buildinfo.Version,
@@ -629,6 +648,7 @@ func (s *Service) SetProviderEnabled(ctx context.Context, id string, enabled boo
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -647,6 +667,7 @@ func (s *Service) UpsertProvider(ctx context.Context, p config.ProviderConfig) e
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -667,6 +688,7 @@ func (s *Service) RemoveProvider(ctx context.Context, id string) error {
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -695,6 +717,7 @@ func (s *Service) UpsertOutboundGroup(ctx context.Context, g config.OutboundGrou
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -746,6 +769,7 @@ func (s *Service) RemoveOutboundGroup(ctx context.Context, id string) error {
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -764,6 +788,7 @@ func (s *Service) SetRouteTarget(ctx context.Context, index int, to string) erro
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -782,6 +807,7 @@ func (s *Service) UpsertRoute(ctx context.Context, match config.MatchList, to st
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -800,6 +826,7 @@ func (s *Service) UpdateRouteRules(ctx context.Context, index int, match, exclud
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -838,6 +865,7 @@ func (s *Service) RemoveRoute(ctx context.Context, index int) error {
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -874,6 +902,7 @@ func (s *Service) SaveRawYAML(ctx context.Context, raw []byte) error {
 	if err := s.compileAndApplyLocked(ctx); err != nil {
 		return err
 	}
+	s.scheduleAutoSync()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -1164,6 +1193,7 @@ func (s *Service) ConfigureSync(cfg sync.Config, secrets sync.Secrets, autoSync 
 	if err := s.syncMgr.Configure(cfg, secrets); err != nil {
 		return errors.New(redact.RedactText(err.Error()))
 	}
+	s.setLastSyncError("")
 	if err := s.localStore.Update(func(c *config.LocalConfig) error {
 		c.WebDAV.URL = cfg.BaseURL
 		c.WebDAV.Username = cfg.Username
@@ -1209,12 +1239,15 @@ func (s *Service) RunSync(ctx context.Context, action string, force bool) (sync.
 		return sync.SyncResult{}, fmt.Errorf("app: unsupported sync action %q (expected sync, push, or pull)", action)
 	}
 	if err != nil {
+		redMsg := redact.RedactText(err.Error())
+		s.setLastSyncError(redMsg)
 		var conflictErr *sync.ConflictError
 		if errors.As(err, &conflictErr) {
 			return res, conflictErr
 		}
-		return res, errors.New(redact.RedactText(err.Error()))
+		return res, errors.New(redMsg)
 	}
+	s.setLastSyncError("")
 
 	if st, serr := s.syncMgr.Status(); serr == nil {
 		_ = s.localStore.Update(func(c *config.LocalConfig) error {
@@ -1239,6 +1272,9 @@ func (s *Service) RunSync(ctx context.Context, action string, force bool) (sync.
 func (s *Service) MigrateV1(ctx context.Context, fromDir string, apply bool) (config.MigrateReport, []byte, error) {
 	target := strings.TrimSpace(fromDir)
 	if target == "" {
+		target = strings.TrimSpace(s.dataDir)
+	}
+	if target == "" {
 		return config.MigrateReport{}, nil, errors.New("app: fromDir is required")
 	}
 	if info, err := os.Stat(target); err == nil && info.IsDir() {
@@ -1257,19 +1293,24 @@ func (s *Service) MigrateV1(ctx context.Context, fromDir string, apply bool) (co
 	}
 
 	s.opMu.Lock()
-	defer s.opMu.Unlock()
-
 	if prev, lerr := s.yamlFile.LoadRaw(); lerr == nil && len(prev) > 0 && !bytes.Equal(prev, migratedYAML) {
 		if err := writeBackupAtomic(s.yamlFile.Path()+".bak", prev); err != nil {
+			s.opMu.Unlock()
 			return report, nil, err
 		}
 	}
 	if err := s.yamlFile.SaveRaw(migratedYAML); err != nil {
+		s.opMu.Unlock()
 		return report, nil, err
 	}
 	if err := s.compileAndApplyLocked(ctx); err != nil {
+		s.opMu.Unlock()
 		return report, migratedYAML, err
 	}
+	s.opMu.Unlock()
+
+	s.scheduleAutoSync()
+	s.triggerBootOrMigrateProviderRefresh()
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return report, migratedYAML, nil
 }
@@ -1568,10 +1609,10 @@ func (s *Service) tickBroadcastLoop() {
 func (s *Service) autoRefreshLoop(interval time.Duration) {
 	defer s.wg.Done()
 
-	// Automatically re-fetch any enabled providers whose on-disk cache predates
-	// sub.CurrentCacheSchemaVersion (e.g., upgrading in place to pick up newly
-	// supported AnyTLS flags, ECH configs, and proxy-server-nameserver resolvers).
-	s.refreshLegacySchemaProvidersOnBoot()
+	// Automatically fetch enabled providers that have no on-disk cache yet
+	// (e.g. first-boot shared.json -> vane.yaml migration) or whose cache predates
+	// sub.CurrentCacheSchemaVersion.
+	s.refreshMissingOrLegacyProviders()
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -1580,9 +1621,144 @@ func (s *Service) autoRefreshLoop(interval time.Duration) {
 		select {
 		case <-s.stopCh:
 			return
+		case <-s.refreshBootCh:
+			s.refreshMissingOrLegacyProviders()
 		case <-ticker.C:
 			s.checkScheduledProviderRefreshes()
 		}
+	}
+}
+
+func (s *Service) triggerBootOrMigrateProviderRefresh() {
+	select {
+	case <-s.stopCh:
+		return
+	default:
+	}
+	select {
+	case s.refreshBootCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) setLastSyncError(msg string) {
+	s.syncErrMu.Lock()
+	s.lastSyncErr = msg
+	s.syncErrMu.Unlock()
+}
+
+func (s *Service) getLastSyncError() string {
+	s.syncErrMu.RLock()
+	defer s.syncErrMu.RUnlock()
+	return s.lastSyncErr
+}
+
+func (s *Service) scheduleAutoSync() {
+	if s.syncMgr == nil || !s.localStore.Get().WebDAV.AutoSync || !s.syncMgr.Configured() {
+		return
+	}
+	select {
+	case <-s.stopCh:
+		return
+	default:
+	}
+	select {
+	case s.autoSyncTrigger <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) autoSyncLoop(debounce time.Duration) {
+	defer s.wg.Done()
+
+	var (
+		timer   *time.Timer
+		timerCh <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerCh = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-s.autoSyncTrigger:
+			if timer == nil {
+				timer = time.NewTimer(debounce)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(debounce)
+			}
+			timerCh = timer.C
+		case <-timerCh:
+			timerCh = nil
+			if !s.localStore.Get().WebDAV.AutoSync || !s.syncMgr.Configured() {
+				continue
+			}
+			ctx, cancel := s.newStopAwareTimeoutContext(30 * time.Second)
+			_, err := s.RunSync(ctx, "push", false)
+			cancel()
+			if err != nil && !errors.Is(err, context.Canceled) {
+				s.emitEvent(Event{
+					Type:      EventWarnings,
+					Timestamp: time.Now().Unix(),
+					Message:   redact.RedactText(err.Error()),
+				})
+				s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+			}
+		}
+	}
+}
+
+// migrateLegacyV1IfNeeded performs a one-shot migration from <dataDir>/shared.json
+// to <dataDir>/vane.yaml before OpenYAMLFile creates DefaultYAML(), when upgrading
+// a v0.x data directory in place.
+func migrateLegacyV1IfNeeded(dataDir string) {
+	cleanDir := strings.TrimSpace(dataDir)
+	if cleanDir == "" {
+		return
+	}
+	yamlPath := filepath.Join(cleanDir, config.YAMLFileName)
+	if info, err := os.Stat(yamlPath); err == nil && !info.IsDir() && info.Size() > 0 {
+		return
+	}
+	legacyPath := filepath.Join(cleanDir, "shared.json")
+	info, err := os.Stat(legacyPath)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return
+	}
+	migratedBytes, _, merr := config.MigrateV1File(legacyPath)
+	if merr != nil || len(migratedBytes) == 0 {
+		return
+	}
+	if _, verr := config.ParseAndValidate(migratedBytes); verr != nil {
+		return
+	}
+	if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+		return
+	}
+	tmpPath := yamlPath + ".v1mig.tmp"
+	if err := os.WriteFile(tmpPath, migratedBytes, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, yamlPath); err != nil {
+		_ = os.Remove(tmpPath)
 	}
 }
 
@@ -1603,27 +1779,27 @@ func (s *Service) newStopAwareTimeoutContext(timeout time.Duration) (context.Con
 	}
 }
 
-func (s *Service) refreshLegacySchemaProvidersOnBoot() {
+func (s *Service) refreshMissingOrLegacyProviders() {
 	cfg, err := s.yamlFile.Load()
 	if err != nil || cfg == nil {
 		return
 	}
-	var upgradeIDs []string
+	var refreshIDs []string
 	for _, p := range cfg.Providers {
 		if !p.IsEnabled() || strings.TrimSpace(p.URL) == "" {
 			continue
 		}
 		cache, cerr := s.cacheStore.Load(p.ID)
-		if cerr == nil && cache != nil && cache.SchemaVersion < sub.CurrentCacheSchemaVersion {
-			upgradeIDs = append(upgradeIDs, p.ID)
+		if cerr != nil || cache == nil || cache.SchemaVersion < sub.CurrentCacheSchemaVersion {
+			refreshIDs = append(refreshIDs, p.ID)
 		}
 	}
-	if len(upgradeIDs) == 0 {
+	if len(refreshIDs) == 0 {
 		return
 	}
 	ctx, cancel := s.newStopAwareTimeoutContext(45 * time.Second)
 	defer cancel()
-	_, _ = s.RefreshProviders(ctx, upgradeIDs)
+	_, _ = s.RefreshProviders(ctx, refreshIDs)
 }
 
 func (s *Service) checkScheduledProviderRefreshes() {

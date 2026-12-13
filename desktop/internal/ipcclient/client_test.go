@@ -95,6 +95,41 @@ func TestClientSubscribeAndRPCs(t *testing.T) {
 		t.Fatalf("mode = %q, want global", snap.Local.Mode)
 	}
 
+	// Verify OutboundGroup CRUD RPCs and GroupView Mode/ConfiguredNodes fields.
+	upSnap, err := client.UpsertOutboundGroup(ctx, config.OutboundGroupConfig{
+		ID:    "ai",
+		Name:  "AI 服务",
+		Type:  config.OutboundTypeAuto,
+		Mode:  config.OutboundModeInclude,
+		Nodes: []string{"main:US-01"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertOutboundGroup: %v", err)
+	}
+	if len(upSnap.Groups) != 1 || upSnap.Groups[0].ID != "ai" || upSnap.Groups[0].Mode != "include" || len(upSnap.Groups[0].ConfiguredNodes) != 1 {
+		t.Fatalf("unexpected groups after UpsertOutboundGroup: %+v", upSnap.Groups)
+	}
+	rmSnap, err := client.RemoveOutboundGroup(ctx, "ai")
+	if err != nil || len(rmSnap.Groups) != 0 {
+		t.Fatalf("RemoveOutboundGroup: groups=%+v err=%v", rmSnap.Groups, err)
+	}
+
+	// Verify InspectRoute and UpdateRouteRules RPCs.
+	inspected, err := client.InspectRoute(ctx, 0, "claude.ai", 50)
+	if err != nil {
+		t.Fatalf("InspectRoute: %v", err)
+	}
+	if inspected.Index != 0 || inspected.Probe == nil || inspected.Probe.Status != "matched" || len(inspected.BuiltinItems) != 1 {
+		t.Fatalf("unexpected RouteInspectView: %+v", inspected)
+	}
+	updRouteSnap, err := client.UpdateRouteRules(ctx, 0, []string{"ruleset:ai", "suffix:claude.ai"}, []string{"domain:api.example.com"})
+	if err != nil {
+		t.Fatalf("UpdateRouteRules: %v", err)
+	}
+	if len(updRouteSnap.Routes) != 1 || len(updRouteSnap.Routes[0].Exclude) != 1 || updRouteSnap.Routes[0].Exclude[0] != "domain:api.example.com" {
+		t.Fatalf("unexpected routes after UpdateRouteRules: %+v", updRouteSnap.Routes)
+	}
+
 	// Verify ConflictError decoding in RunSync.
 	outcome, err := client.RunSync(ctx, "sync", false)
 	if err != nil {
@@ -163,6 +198,66 @@ func handleMockConn(conn net.Conn, snap SnapshotView) {
 			_ = json.Unmarshal(req.Params, &p)
 			s := snap
 			s.Local.Mode = p.Mode
+			res, _ := json.Marshal(s)
+			_ = writeJSON(Response{ID: req.ID, OK: true, Result: res})
+		case MethodOutboundUpsert:
+			var g config.OutboundGroupConfig
+			_ = json.Unmarshal(req.Params, &g)
+			s := snap
+			s.Groups = []GroupView{{
+				ID:              g.ID,
+				Name:            g.Name,
+				Type:            "urltest",
+				Mode:            g.Mode,
+				ConfiguredNodes: g.Nodes,
+				Members:         g.Nodes,
+			}}
+			res, _ := json.Marshal(s)
+			_ = writeJSON(Response{ID: req.ID, OK: true, Result: res})
+		case MethodOutboundRemove:
+			s := snap
+			s.Groups = nil
+			res, _ := json.Marshal(s)
+			_ = writeJSON(Response{ID: req.ID, OK: true, Result: res})
+		case MethodRouteInspect:
+			var p struct {
+				Index int    `json:"index"`
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			res, _ := json.Marshal(RouteInspectView{
+				Index:         p.Index,
+				Match:         []string{"ruleset:ai"},
+				BaseRulesets:  []string{"ai"},
+				BuiltinTotal:  120,
+				FilteredTotal: 1,
+				Query:         p.Query,
+				Sources:       []RulesetSourceSummary{{Name: "geosite-anthropic.srs", Count: 12}},
+				Probe: &RouteProbeVerdict{
+					Status:         "matched",
+					MatchedToken:   "suffix:claude.ai",
+					SuggestedToken: "domain:claude.ai",
+				},
+				BuiltinItems: []BuiltinRuleItem{{Token: "suffix:claude.ai", Source: "geosite-anthropic.srs"}},
+			})
+			_ = writeJSON(Response{ID: req.ID, OK: true, Result: res})
+		case MethodRouteUpdateRules:
+			var p struct {
+				Index   int      `json:"index"`
+				Match   []string `json:"match"`
+				Exclude []string `json:"exclude"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			s := snap
+			s.Routes = []RouteView{{
+				Index:            p.Index,
+				Match:            config.MatchList(p.Match),
+				Exclude:          p.Exclude,
+				ConfiguredTarget: "proxy",
+				EffectiveTarget:  "proxy",
+				Action:           "route",
+			}}
 			res, _ := json.Marshal(s)
 			_ = writeJSON(Response{ID: req.ID, OK: true, Result: res})
 		case MethodSyncRun:

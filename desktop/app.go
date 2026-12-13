@@ -2,7 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +23,16 @@ import (
 )
 
 const windowTitle = "Vane"
+
+// WindowsServiceStatus reports non-elevated Windows SCM state for VaneServiceV2
+// alongside legacy v1 coexistence and a ready-to-paste elevated install command.
+type WindowsServiceStatus struct {
+	ServiceName     string `json:"serviceName"`
+	Installed       bool   `json:"installed"`
+	Running         bool   `json:"running"`
+	LegacyV1Running bool   `json:"legacyV1Running"`
+	InstallCommand  string `json:"installCommand"`
+}
 
 // DaemonStatePayload reports Named Pipe connectivity without blocking UI rendering.
 type DaemonStatePayload struct {
@@ -40,6 +55,7 @@ type BootstrapState struct {
 	AutoStart      bool                    `json:"autoStart"`
 	Snapshot       *ipcclient.SnapshotView `json:"snapshot,omitempty"`
 	UWP            sysproxy.UWPStatus      `json:"uwp"`
+	Service        WindowsServiceStatus    `json:"service"`
 }
 
 // ProviderInput carries structured subscription creation/update fields from the UI.
@@ -71,25 +87,29 @@ type YAMLCheckResult struct {
 
 // DesktopAppOptions configures dependencies for DesktopApp (allowing pure in-memory tests).
 type DesktopAppOptions struct {
-	Flags           DesktopFlags
-	Profile         buildinfo.Profile
-	Client          *ipcclient.Client
-	SysProxyBackend sysproxy.RegistryBackend
-	AutoStart       *win32shell.AutoStartManager
-	DisableTray     bool
-	EmitEvent       func(eventName string, data any)
+	Flags             DesktopFlags
+	Profile           buildinfo.Profile
+	Client            *ipcclient.Client
+	SysProxyBackend   sysproxy.RegistryBackend
+	AutoStart         *win32shell.AutoStartManager
+	DisableTray       bool
+	EmitEvent         func(eventName string, data any)
+	ServiceStatusFunc func() WindowsServiceStatus
+	ClipboardSetFunc  func(text string) error
 }
 
 // DesktopApp owns the Named Pipe subscription stream, user-session WinINet
 // alignment, Win11 DWM Mica theme synchronization, and native Win32 system tray.
 type DesktopApp struct {
-	flags     DesktopFlags
-	profile   buildinfo.Profile
-	client    *ipcclient.Client
-	autoStart *win32shell.AutoStartManager
-	sysBackend sysproxy.RegistryBackend
-	disableTray bool
-	emitOverride func(eventName string, data any)
+	flags           DesktopFlags
+	profile         buildinfo.Profile
+	client          *ipcclient.Client
+	autoStart       *win32shell.AutoStartManager
+	sysBackend      sysproxy.RegistryBackend
+	disableTray     bool
+	emitOverride    func(eventName string, data any)
+	serviceStatusFn func() WindowsServiceStatus
+	clipboardSetFn  func(text string) error
 
 	mu            sync.RWMutex
 	wailsCtx      context.Context
@@ -119,6 +139,12 @@ func NewDesktopApp(opts DesktopAppOptions) *DesktopApp {
 		if opts.Flags.Dev {
 			extra = append(extra, "--dev")
 		}
+		if opts.Flags.NoSystemProxy {
+			extra = append(extra, "--no-system-proxy")
+		}
+		if opts.Flags.DataDir != "" {
+			extra = append(extra, "--data-dir", opts.Flags.DataDir)
+		}
 		autoMgr = win32shell.NewAutoStartManager(win32shell.AutoStartOptions{
 			Dev:       opts.Flags.Dev,
 			DataDir:   opts.Profile.DataDir,
@@ -127,16 +153,18 @@ func NewDesktopApp(opts DesktopAppOptions) *DesktopApp {
 	}
 	sysLight := win32shell.ReadSystemLightTheme()
 	return &DesktopApp{
-		flags:         opts.Flags,
-		profile:       opts.Profile,
-		client:        client,
-		autoStart:     autoMgr,
-		sysBackend:    opts.SysProxyBackend,
-		disableTray:   opts.DisableTray,
-		emitOverride:  opts.EmitEvent,
-		reconnectWake: make(chan struct{}, 1),
-		systemLight:   sysLight,
-		themePref:     config.ThemeSystem,
+		flags:           opts.Flags,
+		profile:         opts.Profile,
+		client:          client,
+		autoStart:       autoMgr,
+		sysBackend:      opts.SysProxyBackend,
+		disableTray:     opts.DisableTray,
+		emitOverride:    opts.EmitEvent,
+		serviceStatusFn: opts.ServiceStatusFunc,
+		clipboardSetFn:  opts.ClipboardSetFunc,
+		reconnectWake:   make(chan struct{}, 1),
+		systemLight:     sysLight,
+		themePref:       config.ThemeSystem,
 	}
 }
 
@@ -244,12 +272,10 @@ func (a *DesktopApp) resolveMainHWND() uintptr {
 	return found
 }
 
-// ShowWindow restores and brings the 880x620 main window to the foreground.
+// ShowWindow restores and brings the 608x860 main window to the foreground,
+// syncing Wails WebView2 controller visibility alongside Win32 ShowWindow so
+// restoring from --minimized never leaves WebView2 blank.
 func (a *DesktopApp) ShowWindow() {
-	if hwnd := a.resolveMainHWND(); hwnd != 0 {
-		win32shell.ShowMainWindow(hwnd)
-		return
-	}
 	a.mu.RLock()
 	ctx := a.wailsCtx
 	a.mu.RUnlock()
@@ -257,15 +283,60 @@ func (a *DesktopApp) ShowWindow() {
 		runtime.WindowShow(ctx)
 		runtime.WindowUnminimise(ctx)
 	}
+	if hwnd := a.resolveMainHWND(); hwnd != 0 {
+		win32shell.ShowMainWindow(hwnd)
+	}
 }
 
-// ToggleWindowVisibility toggles the 880x620 main window on tray left-click.
+// HideWindow hides the 608x860 main window into the system tray without exiting,
+// keeping Win32 HWND visibility and Wails runtime state synchronized.
+func (a *DesktopApp) HideWindow() {
+	if hwnd := a.resolveMainHWND(); hwnd != 0 {
+		win32shell.HideMainWindow(hwnd)
+	}
+	a.mu.RLock()
+	ctx := a.wailsCtx
+	a.mu.RUnlock()
+	if ctx != nil {
+		runtime.WindowHide(ctx)
+	}
+}
+
+// ToggleWindowVisibility toggles the 608x860 main window on tray left-click.
 func (a *DesktopApp) ToggleWindowVisibility() {
 	if hwnd := a.resolveMainHWND(); hwnd != 0 {
-		win32shell.ToggleMainWindow(hwnd)
-		return
+		if win32shell.IsWindowVisibleAndRestored(hwnd) {
+			a.HideWindow()
+			return
+		}
 	}
 	a.ShowWindow()
+}
+
+// WindowMinimise minimizes the frameless main window to the Windows taskbar.
+func (a *DesktopApp) WindowMinimise() {
+	a.mu.RLock()
+	ctx := a.wailsCtx
+	a.mu.RUnlock()
+	if ctx != nil {
+		runtime.WindowMinimise(ctx)
+	}
+}
+
+// WindowToggleMaximise toggles between normal 608x860 and maximized window state.
+func (a *DesktopApp) WindowToggleMaximise() {
+	a.mu.RLock()
+	ctx := a.wailsCtx
+	a.mu.RUnlock()
+	if ctx != nil {
+		runtime.WindowToggleMaximise(ctx)
+	}
+}
+
+// WindowClose hides the frameless main window cleanly into the system tray
+// (matching HideWindowOnClose semantics).
+func (a *DesktopApp) WindowClose() {
+	a.HideWindow()
 }
 
 // QuitApp removes the Win32 tray icon and exits the GUI process cleanly.
@@ -364,8 +435,8 @@ func (a *DesktopApp) applySnapshot(snap ipcclient.SnapshotView, alignUserProxy b
 }
 
 func (a *DesktopApp) alignUserSessionSysProxy(snap ipcclient.SnapshotView) {
-	// Never mutate host HKCU WinINet when either --dev or snapshot.NoSystemProxy is true.
-	if a.flags.Dev || snap.NoSystemProxy {
+	// Never mutate host HKCU WinINet when --dev, --no-system-proxy, or snapshot.NoSystemProxy is true.
+	if a.flags.Dev || a.flags.NoSystemProxy || a.profile.NoSystemProxy || snap.NoSystemProxy {
 		return
 	}
 	mgr := sysproxy.NewManager(sysproxy.Options{
@@ -493,21 +564,24 @@ func (a *DesktopApp) buildTrayState() win32shell.TrayState {
 		return win32shell.TrayState{
 			Connected:   false,
 			MixedPort:   port,
-			MainTargets: []win32shell.MainTargetOption{{ID: "auto", Label: "自动优选"}},
+			MainTargets: []win32shell.MainTargetOption{{ID: "auto", Label: "自动选择"}},
 		}
 	}
 	return DeriveTrayState(*snap)
 }
 
-// DeriveTrayState builds the native Win32 tray menu model from a SnapshotView.
+// DeriveTrayState builds the native Win32 tray menu model from a SnapshotView,
+// filtering out empty groups and stripping leading flag emoji pairs so Win32
+// GDI menus never render missing-glyph tofu boxes.
 func DeriveTrayState(snap ipcclient.SnapshotView) win32shell.TrayState {
 	targets := []win32shell.MainTargetOption{
-		{ID: "auto", Label: "自动优选"},
+		{ID: "auto", Label: "自动选择"},
 	}
 	seen := map[string]struct{}{
 		"auto":  {},
 		"proxy": {},
 	}
+	skippedEmpty := make(map[string]struct{})
 	var mainSelected string
 
 	for _, g := range snap.Groups {
@@ -518,8 +592,18 @@ func DeriveTrayState(snap ipcclient.SnapshotView) win32shell.TrayState {
 		if _, dup := seen[g.ID]; dup {
 			continue
 		}
+		if strings.EqualFold(g.Type, config.OutboundTypeDetour) {
+			if len(g.Members) == 0 && strings.TrimSpace(g.Node) == "" {
+				skippedEmpty[g.ID] = struct{}{}
+				continue
+			}
+		} else if len(g.Members) == 0 {
+			skippedEmpty[g.ID] = struct{}{}
+			continue
+		}
+
 		seen[g.ID] = struct{}{}
-		label := strings.TrimSpace(g.Name)
+		label := win32shell.StripLeadingFlagEmoji(strings.TrimSpace(g.Name))
 		if label == "" {
 			label = g.ID
 		}
@@ -537,15 +621,26 @@ func DeriveTrayState(snap ipcclient.SnapshotView) win32shell.TrayState {
 	if mainSelected == "" {
 		mainSelected = "auto"
 	}
+	if _, wasEmpty := skippedEmpty[mainSelected]; wasEmpty {
+		mainSelected = "auto"
+	}
 
-	// If proxy is currently pinned to a specific single node, include it so checkmark shows cleanly.
+	// If proxy is currently pinned to a specific single node, include it (with flag emoji stripped)
+	// so the Win32 menu checkmark displays cleanly.
 	if _, ok := seen[mainSelected]; !ok {
-		nodeLabel := mainSelected
+		nodeLabel := win32shell.StripLeadingFlagEmoji(mainSelected)
 		for _, n := range snap.Nodes {
 			if n.Tag == mainSelected || n.ID == mainSelected {
-				nodeLabel = n.Name
+				if clean := win32shell.StripLeadingFlagEmoji(n.Name); clean != "" {
+					nodeLabel = clean
+				} else if strings.TrimSpace(n.ID) != "" {
+					nodeLabel = strings.TrimSpace(n.ID)
+				}
 				break
 			}
+		}
+		if nodeLabel == "" {
+			nodeLabel = mainSelected
 		}
 		targets = append(targets, win32shell.MainTargetOption{
 			ID:    mainSelected,
@@ -569,12 +664,258 @@ func DeriveTrayState(snap ipcclient.SnapshotView) win32shell.TrayState {
 	}
 }
 
+func (a *DesktopApp) setClipboardText(text string) error {
+	if a.clipboardSetFn != nil {
+		return a.clipboardSetFn(text)
+	}
+	return win32shell.SetClipboardText(text)
+}
+
+func (a *DesktopApp) resolveProductionDataDir() string {
+	dataDir := ""
+	if !a.flags.Dev && strings.TrimSpace(a.profile.DataDir) != "" {
+		dataDir = strings.TrimSpace(a.profile.DataDir)
+	} else {
+		dataDir = strings.TrimSpace(buildinfo.DefaultProfile(false).DataDir)
+	}
+	if dataDir != "" {
+		if abs, err := filepath.Abs(dataDir); err == nil {
+			return filepath.Clean(abs)
+		}
+	}
+	return dataDir
+}
+
+func resolveVanedExecutablePath() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return "vaned.exe"
+	}
+	exeDir := filepath.Dir(exe)
+	candidates := []string{
+		filepath.Join(exeDir, "vaned.exe"),
+		filepath.Join(exeDir, "bin", "vaned.exe"),
+		filepath.Clean(filepath.Join(exeDir, "..", "..", "..", "build", "vaned.exe")),
+	}
+	for _, cand := range candidates {
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+			if abs, absErr := filepath.Abs(cand); absErr == nil {
+				return filepath.Clean(abs)
+			}
+			return filepath.Clean(cand)
+		}
+	}
+	fallback := filepath.Join(exeDir, "vaned.exe")
+	if abs, absErr := filepath.Abs(fallback); absErr == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(fallback)
+}
+
+func buildServiceInstallCommand(vanedPath, dataDir, userSID string) string {
+	exeToken := strings.TrimSpace(vanedPath)
+	if exeToken == "" {
+		exeToken = "vaned.exe"
+	}
+	if strings.ContainsAny(exeToken, " \t") {
+		exeToken = `& "` + exeToken + `"`
+	}
+	parts := []string{exeToken, "install"}
+	if d := strings.TrimSpace(dataDir); d != "" {
+		parts = append(parts, "--data-dir", `"`+d+`"`)
+	}
+	if sid := strings.TrimSpace(userSID); sid != "" {
+		parts = append(parts, "--user-sid", `"`+sid+`"`)
+	}
+	return strings.Join(parts, " ")
+}
+
+var reservedConfigIDs = map[string]struct{}{
+	"direct":  {},
+	"block":   {},
+	"reject":  {},
+	"proxy":   {},
+	"auto":    {},
+	"inline":  {},
+	"dns-out": {},
+}
+
+func isReservedConfigID(id string) bool {
+	_, ok := reservedConfigIDs[strings.ToLower(strings.TrimSpace(id))]
+	return ok
+}
+
+func (a *DesktopApp) collectTakenIDs() map[string]struct{} {
+	taken := make(map[string]struct{}, len(reservedConfigIDs)+16)
+	for k := range reservedConfigIDs {
+		taken[k] = struct{}{}
+	}
+	a.mu.RLock()
+	snap := a.latestSnap
+	a.mu.RUnlock()
+	if snap == nil {
+		return taken
+	}
+	for _, p := range snap.Providers {
+		if id := strings.ToLower(strings.TrimSpace(p.ID)); id != "" {
+			taken[id] = struct{}{}
+		}
+	}
+	for _, g := range snap.Groups {
+		if id := strings.ToLower(strings.TrimSpace(g.ID)); id != "" {
+			taken[id] = struct{}{}
+		}
+	}
+	for _, n := range snap.Nodes {
+		if id := strings.ToLower(strings.TrimSpace(n.ID)); id != "" {
+			taken[id] = struct{}{}
+		}
+		if tag := strings.ToLower(strings.TrimSpace(n.Tag)); tag != "" {
+			taken[tag] = struct{}{}
+		}
+	}
+	return taken
+}
+
+func slugifyASCII(raw string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastDash = false
+		default:
+			if b.Len() > 0 && !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+		if b.Len() >= 24 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func extractURLHostname(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		if !strings.Contains(trimmed, "://") {
+			if u2, err2 := url.Parse("https://" + trimmed); err2 == nil {
+				return strings.ToLower(strings.TrimSpace(u2.Hostname()))
+			}
+		}
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
+func hostnameSlugCandidate(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || net.ParseIP(h) != nil {
+		return ""
+	}
+	parts := strings.Split(h, ".")
+	if len(parts) >= 3 {
+		switch parts[0] {
+		case "www", "sub", "subs", "api", "link", "client", "subscribe":
+			parts = parts[1:]
+		}
+	}
+	if len(parts) >= 2 {
+		switch parts[len(parts)-1] {
+		case "com", "net", "org", "io", "cn", "xyz", "top", "me", "cc", "dev", "app", "cloud", "club", "pro", "info":
+			parts = parts[:len(parts)-1]
+		}
+	}
+	return slugifyASCII(strings.Join(parts, "-"))
+}
+
+func deriveCollisionFreeID(prefix string, candidates []string, taken map[string]struct{}) string {
+	base := ""
+	firstNonEmpty := ""
+	for _, c := range candidates {
+		t := strings.TrimSpace(c)
+		if t == "" {
+			continue
+		}
+		if firstNonEmpty == "" {
+			firstNonEmpty = t
+		}
+		if slug := slugifyASCII(t); slug != "" {
+			base = slug
+			break
+		}
+	}
+	if base == "" {
+		if firstNonEmpty != "" {
+			sum := sha256.Sum256([]byte(firstNonEmpty))
+			base = fmt.Sprintf("%s-%x", prefix, sum[:3])
+		} else {
+			base = prefix
+		}
+	}
+	if isReservedConfigID(base) {
+		base = prefix + "-" + base
+	}
+	if _, exists := taken[strings.ToLower(base)]; !exists {
+		return base
+	}
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if !isReservedConfigID(cand) {
+			if _, exists := taken[strings.ToLower(cand)]; !exists {
+				return cand
+			}
+		}
+	}
+}
+
 // --- Wails Bound RPC Methods (called by Frontend TypeScript) ---
+
+// GetWindowsServiceStatus performs a non-elevated read-only SCM check for
+// VaneServiceV2 and legacy VaneService, returning a ready-to-copy install command.
+func (a *DesktopApp) GetWindowsServiceStatus() WindowsServiceStatus {
+	if a.serviceStatusFn != nil {
+		return a.serviceStatusFn()
+	}
+	svcName := buildinfo.ProdServiceName
+	installed, running := win32shell.QueryServiceState(svcName)
+	_, legacyRunning := win32shell.QueryServiceState("VaneService")
+	installCmd := buildServiceInstallCommand(
+		resolveVanedExecutablePath(),
+		a.resolveProductionDataDir(),
+		win32shell.CurrentUserSID(),
+	)
+	return WindowsServiceStatus{
+		ServiceName:     svcName,
+		Installed:       installed,
+		Running:         running,
+		LegacyV1Running: legacyRunning,
+		InstallCommand:  installCmd,
+	}
+}
+
+// CopyServiceInstallCommand builds and copies the elevated `vaned.exe install`
+// command string directly to the Windows clipboard.
+func (a *DesktopApp) CopyServiceInstallCommand() (string, error) {
+	st := a.GetWindowsServiceStatus()
+	if err := a.setClipboardText(st.InstallCommand); err != nil {
+		return st.InstallCommand, err
+	}
+	return st.InstallCommand, nil
+}
 
 // GetBootstrapState returns immediately (< 1ms) with cached/initial state so
 // the UI mounts without any blocking startup splash screen.
 func (a *DesktopApp) GetBootstrapState() BootstrapState {
 	autoEnabled, _ := a.autoStart.IsEnabled()
+	svcStatus := a.GetWindowsServiceStatus()
 
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -596,6 +937,7 @@ func (a *DesktopApp) GetBootstrapState() BootstrapState {
 		AutoStart:      autoEnabled,
 		Snapshot:       snapCopy,
 		UWP:            a.uwpStatus,
+		Service:        svcStatus,
 	}
 }
 
@@ -647,6 +989,43 @@ func (a *DesktopApp) SelectOutbound(groupID, targetID string) (ipcclient.Snapsho
 	defer cancel()
 
 	snap, err := a.client.SelectOutbound(ctx, groupID, targetID)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
+// UpsertOutboundGroup adds or updates a custom strategy group in vane.yaml while
+// preserving comments. When in.ID is blank, a collision-free slug ID is derived from in.Name.
+func (a *DesktopApp) UpsertOutboundGroup(in config.OutboundGroupConfig) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	in.ID = strings.TrimSpace(in.ID)
+	in.Name = strings.TrimSpace(in.Name)
+	if in.ID == "" {
+		taken := a.collectTakenIDs()
+		in.ID = deriveCollisionFreeID("grp", []string{in.Name}, taken)
+	}
+	if in.Name == "" {
+		in.Name = in.ID
+	}
+
+	snap, err := a.client.UpsertOutboundGroup(ctx, in)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
+// RemoveOutboundGroup deletes a custom outbound group from vane.yaml while preserving comments.
+func (a *DesktopApp) RemoveOutboundGroup(id string) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	snap, err := a.client.RemoveOutboundGroup(ctx, strings.TrimSpace(id))
 	if err != nil {
 		return ipcclient.SnapshotView{}, err
 	}
@@ -723,6 +1102,32 @@ func (a *DesktopApp) RemoveRoute(index int) (ipcclient.SnapshotView, error) {
 	return snap, nil
 }
 
+// InspectRoute inspects routes[index] with optional live probe/search query,
+// defaulting limit to 200 when <= 0.
+func (a *DesktopApp) InspectRoute(index int, query string, limit int) (ipcclient.RouteInspectView, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	return a.client.InspectRoute(ctx, index, strings.TrimSpace(query), limit)
+}
+
+// UpdateRouteRules updates routes[index].match and routes[index].exclude in-place
+// while preserving comments in vane.yaml.
+func (a *DesktopApp) UpdateRouteRules(index int, match []string, exclude []string) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	snap, err := a.client.UpdateRouteRules(ctx, index, match, exclude)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
 // GetConnections fetches active and recent closed connections for the Connections tab.
 func (a *DesktopApp) GetConnections() (ipcclient.ConnectionsView, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -758,22 +1163,74 @@ func (a *DesktopApp) SetProviderEnabled(id string, enabled bool) (ipcclient.Snap
 }
 
 // UpsertProvider adds or updates a subscription provider in vane.yaml while preserving comments.
+// When ID is blank, a collision-free ID is derived from Name or URL hostname; when Name is
+// blank, it defaults to URL hostname. Newly added, URL-changed, or empty enabled providers
+// are automatically refreshed so nodes populate in one step.
 func (a *DesktopApp) UpsertProvider(in ProviderInput) (ipcclient.SnapshotView, error) {
+	id := strings.TrimSpace(in.ID)
+	name := strings.TrimSpace(in.Name)
+	rawURL := strings.TrimSpace(in.URL)
+	badge := strings.TrimSpace(in.Badge)
+	update := strings.TrimSpace(in.Update)
+	urlHost := extractURLHostname(rawURL)
+
+	if id == "" {
+		taken := a.collectTakenIDs()
+		id = deriveCollisionFreeID("sub", []string{name, hostnameSlugCandidate(urlHost), urlHost}, taken)
+	}
+	if name == "" {
+		if urlHost != "" {
+			name = urlHost
+		} else {
+			name = id
+		}
+	}
+
+	isNewOrURLChanged := true
+	a.mu.RLock()
+	if a.latestSnap != nil {
+		for _, p := range a.latestSnap.Providers {
+			if strings.EqualFold(p.ID, id) {
+				isNewOrURLChanged = strings.TrimSpace(p.URL) != rawURL
+				break
+			}
+		}
+	}
+	a.mu.RUnlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	en := in.Enabled
 	snap, err := a.client.UpsertProvider(ctx, config.ProviderConfig{
-		ID:      strings.TrimSpace(in.ID),
-		Name:    strings.TrimSpace(in.Name),
-		Badge:   strings.TrimSpace(in.Badge),
-		URL:     strings.TrimSpace(in.URL),
+		ID:      id,
+		Name:    name,
+		Badge:   badge,
+		URL:     rawURL,
 		Enabled: &en,
-		Update:  strings.TrimSpace(in.Update),
+		Update:  update,
 	})
 	if err != nil {
 		return ipcclient.SnapshotView{}, err
 	}
+
+	zeroNodes := true
+	for _, p := range snap.Providers {
+		if strings.EqualFold(p.ID, id) {
+			zeroNodes = p.NodeCount == 0
+			break
+		}
+	}
+
+	if in.Enabled && (isNewOrURLChanged || zeroNodes) {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer rCancel()
+		_, _ = a.client.RefreshProviders(rCtx, []string{id})
+		if refreshed, serr := a.client.Snapshot(rCtx); serr == nil {
+			snap = refreshed
+		}
+	}
+
 	a.applySnapshot(snap, false)
 	return snap, nil
 }
@@ -814,7 +1271,7 @@ func (a *DesktopApp) CopyProviderURL(providerID string) error {
 	}
 	for _, p := range snap.Providers {
 		if p.ID == providerID {
-			return win32shell.SetClipboardText(p.URL)
+			return a.setClipboardText(p.URL)
 		}
 	}
 	return fmt.Errorf("未找到订阅源 %q", providerID)
@@ -833,7 +1290,7 @@ func (a *DesktopApp) CopyTerminalProxyCommand(shell string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := win32shell.SetClipboardText(cmd); err != nil {
+	if err := a.setClipboardText(cmd); err != nil {
 		return cmd, err
 	}
 	return cmd, nil
@@ -1002,12 +1459,18 @@ func (a *DesktopApp) ExemptAllUWP() (int, error) {
 }
 
 // MigrateV1 previews (apply=false) or atomically applies (apply=true, writing .bak)
-// one-shot v1 shared.json migration.
+// one-shot v1 shared.json migration. When fromDir is blank, it defaults to the
+// production %LOCALAPPDATA%\Vane directory (or a.profile.DataDir when non-dev).
 func (a *DesktopApp) MigrateV1(fromDir string, apply bool) (ipcclient.MigrateV1Result, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	res, err := a.client.MigrateV1(ctx, strings.TrimSpace(fromDir), apply)
+	dir := strings.TrimSpace(fromDir)
+	if dir == "" {
+		dir = a.resolveProductionDataDir()
+	}
+
+	res, err := a.client.MigrateV1(ctx, dir, apply)
 	if err != nil {
 		return ipcclient.MigrateV1Result{}, err
 	}

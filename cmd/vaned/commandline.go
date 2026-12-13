@@ -3,17 +3,20 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/vane-proxy/vane/core/buildinfo"
 	"github.com/vane-proxy/vane/core/ipc"
 )
 
 const (
-	serviceDisplayName = "Vane 2.0 Network Service"
-	serviceDescription = "Runs Vane 2.0 embedded sing-box engine and user-SID Named Pipe control plane."
+	serviceDisplayName  = "Vane 2.0 Network Service"
+	serviceDescription  = "Runs Vane 2.0 embedded sing-box engine and user-SID Named Pipe control plane."
+	LegacyV1ServiceName = "VaneService"
 )
 
 // InstallInput holds raw CLI inputs for `vaned install`.
@@ -44,6 +47,59 @@ type InstallPlan struct {
 type SCMBackend interface {
 	Install(plan InstallPlan) error
 	Uninstall(serviceName string) error
+}
+
+// LegacyServiceController abstracts SCM operations used during production
+// VaneServiceV2 installation to stop and disable a legacy v1 VaneService so
+// port 17890 is released cleanly before cutover.
+type LegacyServiceController interface {
+	Exists(name string) (bool, error)
+	StopIfRunning(name string, timeout time.Duration) (wasRunning bool, err error)
+	DisableStart(name string) error
+	WaitPortReleased(addr string, timeout time.Duration)
+}
+
+// RetireLegacyV1Service stops and disables legacy VaneService (v0.x) when
+// installing production VaneServiceV2. It is a strict no-op for non-production
+// service names (such as --dev VaneServiceDev) or when VaneService is absent.
+func RetireLegacyV1Service(plan InstallPlan, ctrl LegacyServiceController) error {
+	if plan.ServiceName != buildinfo.ProdServiceName || ctrl == nil {
+		return nil
+	}
+	exists, err := ctrl.Exists(LegacyV1ServiceName)
+	if err != nil {
+		return fmt.Errorf("vaned install: check legacy %s: %w", LegacyV1ServiceName, err)
+	}
+	if !exists {
+		return nil
+	}
+	wasRunning, err := ctrl.StopIfRunning(LegacyV1ServiceName, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("vaned install: %w", err)
+	}
+	if err := ctrl.DisableStart(LegacyV1ServiceName); err != nil {
+		return fmt.Errorf("vaned install: %w", err)
+	}
+	if wasRunning {
+		ctrl.WaitPortReleased(fmt.Sprintf("127.0.0.1:%d", buildinfo.ProdMixedPort), 3*time.Second)
+	}
+	return nil
+}
+
+// WaitTCPPortFree polls addr until a local TCP listener can bind and close,
+// or until timeout elapses.
+func WaitTCPPortFree(addr string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if ln, err := net.Listen("tcp", addr); err == nil {
+			_ = ln.Close()
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func validateCleanAbsPath(raw, field string) (string, error) {

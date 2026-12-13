@@ -136,9 +136,9 @@ func TestCLIEndToEndCommandsAndMigrateV1(t *testing.T) {
 	execCLI("switch", "off")
 	execCLI("select", "auto", "--group", "proxy")
 
-	// 4. route add / set / list / explain / rm
-	execCLI("route", "add", "domain:claude.ai", "suffix:anthropic.com", "--to", "auto")
-	explainOut, _ := execCLI("explain", "api.anthropic.com", "--json")
+	// 4. route add / set / list / explain / rm (appended after DefaultYAML Golden 3 at index 3)
+	execCLI("route", "add", "domain:internal.mycorp.dev", "suffix:mycorp.dev", "--to", "auto")
+	explainOut, _ := execCLI("explain", "api.mycorp.dev", "--json")
 	var expRes compiler.ExplainResult
 	if err := json.Unmarshal([]byte(explainOut), &expRes); err != nil {
 		t.Fatalf("decode explain --json: %v", err)
@@ -147,13 +147,35 @@ func TestCLIEndToEndCommandsAndMigrateV1(t *testing.T) {
 		t.Fatalf("explain effectiveTarget = %q, want auto", expRes.EffectiveTarget)
 	}
 
-	execCLI("route", "set", "1", "main:HK-01")
-	explainOut2, _ := execCLI("explain", "claude.ai", "--json")
+	execCLI("route", "set", "3", "main:HK-01")
+	explainOut2, _ := execCLI("explain", "internal.mycorp.dev", "--json")
 	_ = json.Unmarshal([]byte(explainOut2), &expRes)
 	if expRes.EffectiveTarget != "main:HK-01" {
 		t.Fatalf("after route set, effectiveTarget = %q, want main:HK-01", expRes.EffectiveTarget)
 	}
-	execCLI("route", "rm", "1")
+	execCLI("route", "rm", "3")
+
+	// 4b. route list with exclude & `vane route inspect <index> [query]`
+	ipcCli := ipc.NewClient(pipeName)
+	if _, err := ipcCli.UpdateRouteRules(ctx, 0, []string{"ruleset:ads"}, []string{"domain:addata.jd.com"}); err != nil {
+		t.Fatalf("UpdateRouteRules via IPC: %v", err)
+	}
+	routeListTxt, _ := execCLI("route", "list")
+	if !strings.Contains(routeListTxt, "豁免: domain:addata.jd.com") {
+		t.Fatalf("expected `vane route list` to display r.Exclude, got:\n%s", routeListTxt)
+	}
+	inspectTxt, _ := execCLI("route", "inspect", "0", "addata.jd.com")
+	if !strings.Contains(inspectTxt, "excluded") || !strings.Contains(inspectTxt, "豁免条目") {
+		t.Fatalf("unexpected `vane route inspect` text output:\n%s", inspectTxt)
+	}
+	inspectJSON, _ := execCLI("route", "inspect", "0", "dsp-x.jd.com", "--limit", "20", "--json")
+	var inspectView compiler.RouteInspectView
+	if err := json.Unmarshal([]byte(inspectJSON), &inspectView); err != nil {
+		t.Fatalf("decode `vane route inspect --json`: %v", err)
+	}
+	if inspectView.Probe == nil || inspectView.Probe.Status != "matched" {
+		t.Fatalf("expected dsp-x.jd.com probe status=matched, got %+v", inspectView.Probe)
+	}
 
 	// 5. dns flush
 	flushOut, _ := execCLI("dns", "flush")

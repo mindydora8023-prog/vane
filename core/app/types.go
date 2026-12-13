@@ -89,6 +89,7 @@ func (s SnapshotView) Redacted() SnapshotView {
 	out.Config = s.Config.Redacted()
 	out.Local.WebDAV.URL = redact.RedactURL(s.Local.WebDAV.URL)
 	out.Sync.BaseURL = redact.RedactURL(s.Sync.BaseURL)
+	out.Sync.LastError = redact.RedactText(s.Sync.LastError)
 
 	if len(s.Providers) > 0 {
 		out.Providers = make([]ProviderView, len(s.Providers))

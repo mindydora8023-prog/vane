@@ -53,6 +53,8 @@ export interface GroupView {
   name: string;
   type: 'selector' | 'urltest' | 'detour' | string;
   builtin?: boolean;
+  mode?: 'include' | 'exclude' | string;
+  configuredNodes?: string[];
   members?: string[];
   selected?: string;
   node?: string;
@@ -62,6 +64,7 @@ export interface GroupView {
 export interface RouteView {
   index: number;
   match: string[];
+  exclude?: string[];
   configuredTarget: string;
   effectiveTarget: string;
   action: 'route' | 'reject' | 'skipped' | string;
@@ -69,6 +72,37 @@ export interface RouteView {
   disabled?: boolean;
   skipped?: boolean;
   skipReason?: string;
+}
+
+export interface RulesetSourceSummary {
+  name: string;
+  count: number;
+}
+
+export interface BuiltinRuleItem {
+  token: string;
+  source: string;
+  excluded?: boolean;
+}
+
+export interface RouteProbeVerdict {
+  status: 'matched' | 'excluded' | 'unmatched' | string;
+  matchedToken?: string;
+  suggestedToken?: string;
+}
+
+export interface RouteInspectView {
+  index: number;
+  match: string[];
+  baseRulesets?: string[];
+  addedRules?: string[];
+  excludedRules?: string[];
+  builtinTotal: number;
+  filteredTotal: number;
+  sources?: RulesetSourceSummary[];
+  query?: string;
+  probe?: RouteProbeVerdict;
+  builtinItems?: BuiltinRuleItem[];
 }
 
 export interface InlineNodeConfig {
@@ -83,6 +117,22 @@ export interface OutboundGroupConfig {
   id: string;
   name?: string;
   type: string;
+  mode?: 'include' | 'exclude' | string;
+  nodes?: string[];
+  providers?: string[];
+  regions?: string[];
+  filter?: string;
+  exclude?: string;
+  node?: string;
+  via?: string;
+}
+
+export interface OutboundGroupInput {
+  id: string;
+  name?: string;
+  type: 'auto' | 'select' | 'detour' | string;
+  mode?: 'include' | 'exclude' | string;
+  nodes?: string[];
   providers?: string[];
   regions?: string[];
   filter?: string;
@@ -104,7 +154,7 @@ export interface DeclarativeConfig {
   providers?: ProviderConfig[];
   nodes?: InlineNodeConfig[];
   outbounds?: OutboundGroupConfig[];
-  routes?: Array<{ match: string[]; to: string; disabled?: boolean }>;
+  routes?: Array<{ match: string[]; exclude?: string[]; to: string; disabled?: boolean }>;
 }
 
 export interface WebDAVLocal {
@@ -155,10 +205,12 @@ export interface SysProxyStatus {
 }
 
 export interface HostNetwork {
-  lanCIDRs?: string[];
   tailscaleActive: boolean;
   tailscaleInterface?: string;
+  tailscaleIPv4?: string;
   magicDnsSuffix?: string;
+  tunExcludePrefixes?: string[];
+  lanCIDRs?: string[];
 }
 
 export interface SyncStateSnapshot {
@@ -245,6 +297,14 @@ export interface UWPStatus {
   error?: string;
 }
 
+export interface WindowsServiceStatus {
+  serviceName: string;
+  installed: boolean;
+  running: boolean;
+  legacyV1Running: boolean;
+  installCommand: string;
+}
+
 export interface ConflictError {
   remoteDevice: string;
   remoteUpdatedAt: number;
@@ -304,6 +364,7 @@ export interface BootstrapState {
   autoStart: boolean;
   snapshot?: SnapshotView;
   uwp: UWPStatus;
+  service?: WindowsServiceStatus;
 }
 
 export interface ProviderInput {

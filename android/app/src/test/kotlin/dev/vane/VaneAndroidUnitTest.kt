@@ -20,7 +20,10 @@ import dev.vane.data.VaneFormatters
 import dev.vane.data.resolveEffectiveSplitTunnel
 import dev.vane.data.resolveEffectiveTunDnsServers
 import dev.vane.data.resolveFoldPosture
+import dev.vane.ui.components.SPARKLINE_MAX_RENDER_POINTS
+import dev.vane.ui.components.SPARKLINE_WINDOW_SECONDS
 import dev.vane.ui.components.UiHumanizers
+import dev.vane.ui.components.downsampleSparklinePoints
 import dev.vane.ui.theme.resolveRegionFlagEmoji
 import dev.vane.vpn.VaneVpnService
 import org.junit.Assert.assertEquals
@@ -93,7 +96,21 @@ class VaneAndroidUnitTest {
         assertEquals("3 天前", VaneFormatters.formatRelativeTimeCn(now - 3 * 86400, now))
         assertEquals("13 天后到期", VaneFormatters.formatExpireDaysCn(now + 13 * 86400 + 3600, now))
         assertEquals("已过期", VaneFormatters.formatExpireDaysCn(now - 10, now))
+        assertNull(VaneFormatters.formatExpireRemainingCn(0L, now))
+        assertNull(VaneFormatters.formatExpireRemainingCn(-100L, now))
+        assertEquals("剩余 24 天", VaneFormatters.formatExpireRemainingCn(now + 24 * 86400 + 3600, now))
+        assertEquals("今日到期", VaneFormatters.formatExpireRemainingCn(now + 6 * 3600, now))
+        assertEquals("已过期", VaneFormatters.formatExpireRemainingCn(now - 60, now))
         assertEquals("36 个节点", VaneFormatters.formatNodeCountCn(36))
+
+        // 5-minute (300s) sparkline window & smooth downsampling to <= 60 Bezier points
+        assertEquals(300, SPARKLINE_WINDOW_SECONDS)
+        assertEquals(60, SPARKLINE_MAX_RENDER_POINTS)
+        assertEquals(listOf(100L, 200L, 300L), downsampleSparklinePoints(listOf(100L, 200L, 300L)))
+        val fiveMinSamples = List(300) { idx -> (idx * 1024).toLong() }
+        val downsampled = downsampleSparklinePoints(fiveMinSamples)
+        assertEquals(60, downsampled.size)
+        assertTrue(downsampled.last() > downsampled.first())
 
         // Strip redundant trailing Chinese period & duplicate leading flag emoji
         assertEquals("连接超时，已沿用本地缓存", VaneFormatters.cleanBackendDetail("连接超时，已沿用本地缓存。 "))
@@ -314,8 +331,29 @@ class VaneAndroidUnitTest {
             ),
         )
         assertEquals(
-            "https://203.0.113.10.sslip.io · 剩余 136 GB · 刚刚",
+            "203.0.113.10.sslip.io · 2 节点 · 刚刚",
             UiHumanizers.formatProviderSubtitle(prov, now),
+        )
+        assertEquals(
+            "sub-main.example.com · 37 节点 · 30 分钟前",
+            UiHumanizers.formatProviderSubtitle(
+                prov.copy(
+                    url = "https://sub-main.example.com/api/v1/client/subscribe?token=secret",
+                    nodeCount = 37,
+                    updatedAtEpochSec = now - 30 * 60,
+                ),
+                now,
+            ),
+        )
+        assertEquals(
+            "sub-main.example.com · 已停用",
+            UiHumanizers.formatProviderSubtitle(
+                prov.copy(
+                    url = "http://sub-main.example.com/sub?key=1",
+                    enabled = false,
+                ),
+                now,
+            ),
         )
 
         val conn = ConnectionRecordDto(

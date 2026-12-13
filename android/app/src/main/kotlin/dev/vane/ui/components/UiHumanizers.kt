@@ -338,24 +338,23 @@ object UiHumanizers {
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
     ): String {
         val origin = VaneFormatters.redactUrlToOrigin(provider.url)
+        val compactHost = when {
+            origin.isEmpty() || origin == "<redacted>" -> ""
+            origin.startsWith("https://", ignoreCase = true) -> origin.substring(8)
+            origin.startsWith("http://", ignoreCase = true) -> origin.substring(7)
+            else -> origin
+        }
         if (!provider.enabled) {
             return listOfNotNull(
-                origin.takeIf { it.isNotEmpty() },
+                compactHost.takeIf { it.isNotEmpty() },
                 "已停用",
             ).joinToString(" · ")
         }
-        val quotaOrNodes = when {
-            provider.usage.hasTrafficQuota -> {
-                val remaining = (provider.usage.total - provider.usage.used).coerceAtLeast(0L)
-                "剩余 ${VaneFormatters.formatBytes(remaining)}"
-            }
-            provider.nodeCount > 0 -> VaneFormatters.formatNodeCountCn(provider.nodeCount)
-            else -> null
-        }
+        val nodeCountText = if (provider.nodeCount > 0) "${provider.nodeCount} 节点" else null
         val updated = VaneFormatters.formatRelativeTimeCn(provider.updatedAtEpochSec, nowEpochSec)
         return listOfNotNull(
-            origin.takeIf { it.isNotEmpty() },
-            quotaOrNodes,
+            compactHost.takeIf { it.isNotEmpty() },
+            nodeCountText,
             updated,
         ).joinToString(" · ")
     }

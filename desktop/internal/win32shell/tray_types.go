@@ -1,7 +1,7 @@
 package win32shell
 
 // MainTargetOption represents one selectable main outbound target shown in the
-// native Win32 tray menu ("自动优选" plus available regional/custom groups).
+// native Win32 tray menu ("自动选择" plus available custom strategy groups).
 type MainTargetOption struct {
 	ID    string
 	Label string

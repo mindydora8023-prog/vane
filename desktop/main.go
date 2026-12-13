@@ -48,10 +48,13 @@ func main() {
 
 	err = wails.Run(&options.App{
 		Title:             windowTitle,
-		Width:             880,
-		Height:            620,
-		MinWidth:          760,
-		MinHeight:         540,
+		Width:             608,
+		Height:            860,
+		MinWidth:          425,
+		MinHeight:         620,
+		Frameless:         true,
+		CSSDragProperty:   "--wails-draggable",
+		CSSDragValue:      "drag",
 		StartHidden:       flags.Minimized,
 		HideWindowOnClose: true,
 		BackgroundColour:  &options.RGBA{R: bgR, G: bgG, B: bgB, A: 0},

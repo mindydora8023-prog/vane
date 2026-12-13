@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	dwmwaUseImmersiveDarkMode = 20
-	dwmwaSystemBackdropType   = 38
-	dwmsbtMainWindow          = 2 // Native Windows 11 Mica
+	dwmwaUseImmersiveDarkMode   = 20
+	dwmwaWindowCornerPreference = 33
+	dwmwcpRound                 = 2 // Native Windows 11 rounded corners + shadow on frameless window
+	dwmwaSystemBackdropType     = 38
+	dwmsbtMainWindow            = 2 // Native Windows 11 Mica
 
 	personalizeKeyPath = `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
 
@@ -117,6 +119,13 @@ func ApplyWindowMicaAndTheme(hwnd uintptr, dark bool) {
 		uintptr(unsafe.Pointer(&darkVal)),
 		unsafe.Sizeof(darkVal),
 	)
+	corner := int32(dwmwcpRound)
+	_, _, _ = procDwmSetWindowAttribute.Call(
+		hwnd,
+		dwmwaWindowCornerPreference,
+		uintptr(unsafe.Pointer(&corner)),
+		unsafe.Sizeof(corner),
+	)
 	backdrop := int32(dwmsbtMainWindow)
 	_, _, _ = procDwmSetWindowAttribute.Call(
 		hwnd,
@@ -208,6 +217,62 @@ func IsValidWindow(hwnd uintptr) bool {
 	}
 	r, _, _ := procIsWindow.Call(hwnd)
 	return r != 0
+}
+
+// IsWindowVisibleAndRestored reports whether hwnd is currently visible and not minimized.
+func IsWindowVisibleAndRestored(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	return vis != 0 && iconic == 0
+}
+
+// QueryServiceState performs a strictly read-only, non-elevated Windows SCM
+// check (SC_MANAGER_CONNECT + SERVICE_QUERY_STATUS) reporting whether
+// serviceName is registered and currently in SERVICE_RUNNING state.
+func QueryServiceState(serviceName string) (installed bool, running bool) {
+	name := strings.TrimSpace(serviceName)
+	if name == "" {
+		return false, false
+	}
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return false, false
+	}
+	defer windows.CloseServiceHandle(scm)
+
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return false, false
+	}
+	svcHandle, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS)
+	if err != nil {
+		return false, false
+	}
+	defer windows.CloseServiceHandle(svcHandle)
+
+	var st windows.SERVICE_STATUS
+	if err := windows.QueryServiceStatus(svcHandle, &st); err != nil {
+		return true, false
+	}
+	return true, st.CurrentState == windows.SERVICE_RUNNING
+}
+
+// CurrentUserSID returns the current Windows process token's user SID string
+// (e.g. "S-1-5-21-...-1001"), or "" if unavailable.
+func CurrentUserSID() string {
+	tok, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return ""
+	}
+	defer tok.Close()
+	u, err := tok.GetTokenUser()
+	if err != nil || u.User.Sid == nil {
+		return ""
+	}
+	return u.User.Sid.String()
 }
 
 // SetClipboardText writes UTF-16 text directly into the Windows system clipboard.

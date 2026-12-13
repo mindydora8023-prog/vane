@@ -293,3 +293,78 @@ func (m *mockRegistryBackend) NotifyChanged() error {
 	m.notifyCount++
 	return nil
 }
+
+type mockLegacyController struct {
+	exists       bool
+	running      bool
+	stopCalls    int
+	disableCalls int
+	waitedPort   string
+}
+
+func (m *mockLegacyController) Exists(name string) (bool, error) {
+	if name != LegacyV1ServiceName {
+		return false, fmt.Errorf("unexpected legacy service name %q", name)
+	}
+	return m.exists, nil
+}
+
+func (m *mockLegacyController) StopIfRunning(_ string, _ time.Duration) (bool, error) {
+	m.stopCalls++
+	if !m.running {
+		return false, nil
+	}
+	m.running = false
+	return true, nil
+}
+
+func (m *mockLegacyController) DisableStart(_ string) error {
+	m.disableCalls++
+	return nil
+}
+
+func (m *mockLegacyController) WaitPortReleased(addr string, _ time.Duration) {
+	m.waitedPort = addr
+}
+
+func TestRetireLegacyV1ServiceCutover(t *testing.T) {
+	prodPlan := InstallPlan{ServiceName: buildinfo.ProdServiceName}
+	devPlan := InstallPlan{ServiceName: buildinfo.DevServiceName}
+
+	// 1. --dev service name MUST NEVER touch legacy VaneService!
+	devCtrl := &mockLegacyController{exists: true, running: true}
+	if err := RetireLegacyV1Service(devPlan, devCtrl); err != nil {
+		t.Fatalf("RetireLegacyV1Service(--dev) failed: %v", err)
+	}
+	if devCtrl.stopCalls != 0 || devCtrl.disableCalls != 0 || !devCtrl.running {
+		t.Fatalf("--dev install must never touch legacy VaneService: %+v", devCtrl)
+	}
+
+	// 2. Production VaneServiceV2 when VaneService is running: stop, disable, and wait for 127.0.0.1:17890 release.
+	prodRunning := &mockLegacyController{exists: true, running: true}
+	if err := RetireLegacyV1Service(prodPlan, prodRunning); err != nil {
+		t.Fatalf("RetireLegacyV1Service(prod running) failed: %v", err)
+	}
+	wantAddr := fmt.Sprintf("127.0.0.1:%d", buildinfo.ProdMixedPort)
+	if prodRunning.stopCalls != 1 || prodRunning.disableCalls != 1 || prodRunning.waitedPort != wantAddr {
+		t.Fatalf("unexpected prod running retirement actions: %+v", prodRunning)
+	}
+
+	// 3. Production VaneServiceV2 when VaneService is already stopped: disable start without unnecessary port wait.
+	prodStopped := &mockLegacyController{exists: true, running: false}
+	if err := RetireLegacyV1Service(prodPlan, prodStopped); err != nil {
+		t.Fatalf("RetireLegacyV1Service(prod stopped) failed: %v", err)
+	}
+	if prodStopped.stopCalls != 1 || prodStopped.disableCalls != 1 || prodStopped.waitedPort != "" {
+		t.Fatalf("unexpected prod stopped retirement actions: %+v", prodStopped)
+	}
+
+	// 4. Production VaneServiceV2 when VaneService is not installed: clean no-op.
+	prodAbsent := &mockLegacyController{exists: false}
+	if err := RetireLegacyV1Service(prodPlan, prodAbsent); err != nil {
+		t.Fatalf("RetireLegacyV1Service(prod absent) failed: %v", err)
+	}
+	if prodAbsent.stopCalls != 0 || prodAbsent.disableCalls != 0 {
+		t.Fatalf("expected no stop/disable calls when VaneService is absent: %+v", prodAbsent)
+	}
+}

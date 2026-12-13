@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { backend, onBackendEvent, type DaemonStatePayload } from './bridge';
-import { Segmented, SpeedReadout, VaneLogo, VaneSwitch } from './components/Primitives';
+import { ActiveConnCountLeaf, Segmented, VaneLogo } from './components/Primitives';
 import { YamlDrawer } from './components/YamlDrawer';
 import { ConfigPage } from './pages/ConfigPage';
 import { ConnectionsPage } from './pages/ConnectionsPage';
@@ -13,12 +13,27 @@ import type {
   TakeoverMethod,
   ThemePref,
   UWPStatus,
+  WindowsServiceStatus,
 } from './types';
 
 function resolveInitialTab(): TabKey {
   const q = new URLSearchParams(window.location.search).get('tab');
   if (q === 'connections' || q === 'config') return q;
   return 'proxy';
+}
+
+function readInitialEffectiveTheme(): EffectiveTheme {
+  const q = new URLSearchParams(window.location.search).get('theme');
+  if (q === 'dark' || q === 'light') return q;
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function persistThemePreference(pref: ThemePref, effective: EffectiveTheme): void {
+  try {
+    localStorage.setItem('vane-theme', pref === 'system' ? effective : pref);
+  } catch {
+    // Ignore storage write errors in restricted WebView contexts
+  }
 }
 
 export const App: React.FC = () => {
@@ -29,17 +44,28 @@ export const App: React.FC = () => {
   const [reconnecting, setReconnecting] = useState<boolean>(false);
 
   const [themePref, setThemePref] = useState<ThemePref>('system');
-  const [effectiveTheme, setEffectiveTheme] = useState<EffectiveTheme>(() =>
-    new URLSearchParams(window.location.search).get('theme') === 'dark' ? 'dark' : 'light',
-  );
+  const [effectiveTheme, setEffectiveTheme] = useState<EffectiveTheme>(readInitialEffectiveTheme);
   const [autoStart, setAutoStart] = useState<boolean>(false);
   const [uwp, setUwp] = useState<UWPStatus>({ supported: true, total: 0, exempted: 0 });
+  const [serviceStatus, setServiceStatus] = useState<WindowsServiceStatus | undefined>(undefined);
   const [snapshot, setSnapshot] = useState<SnapshotView | undefined>(undefined);
 
   const [yamlOpen, setYamlOpen] = useState<boolean>(() =>
     new URLSearchParams(window.location.search).get('drawer') === 'yaml',
   );
+  const [windowFocused, setWindowFocused] = useState<boolean>(true);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
+
+  useEffect(() => {
+    const onFocus = () => setWindowFocused(true);
+    const onBlur = () => setWindowFocused(false);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
 
   const showToast = (msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -51,10 +77,11 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Synchronize <html data-theme="..."> immediately on effectiveTheme change
+  // Synchronize <html data-theme="..."> & localStorage immediately on theme change
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', effectiveTheme);
-  }, [effectiveTheme]);
+    persistThemePreference(themePref, effectiveTheme);
+  }, [themePref, effectiveTheme]);
 
   // Zero-loading-screen bootstrap & backend real-time stream subscriptions
   useEffect(() => {
@@ -66,11 +93,22 @@ export const App: React.FC = () => {
       setDaemonError(boot.daemonError || '');
       setThemePref(boot.themePref);
       const urlTheme = new URLSearchParams(window.location.search).get('theme');
-      setEffectiveTheme(
-        urlTheme === 'dark' ? 'dark' : urlTheme === 'light' ? 'light' : boot.effectiveTheme,
-      );
+      const nextEff: EffectiveTheme =
+        urlTheme === 'dark' ? 'dark' : urlTheme === 'light' ? 'light' : boot.effectiveTheme;
+      setEffectiveTheme(nextEff);
+      persistThemePreference(boot.themePref, nextEff);
       setAutoStart(boot.autoStart);
       setUwp(boot.uwp);
+      if (boot.service) {
+        setServiceStatus(boot.service);
+      } else {
+        void backend
+          .getWindowsServiceStatus()
+          .then((st) => {
+            if (mounted) setServiceStatus(st);
+          })
+          .catch(() => {});
+      }
       if (boot.snapshot) {
         setSnapshot(boot.snapshot);
       }
@@ -94,8 +132,10 @@ export const App: React.FC = () => {
       'vane:theme',
       (th) => {
         if (!mounted || !th) return;
+        const nextEff: EffectiveTheme = th.effectiveTheme === 'dark' ? 'dark' : 'light';
         setThemePref(th.themePref);
-        setEffectiveTheme(th.effectiveTheme === 'dark' ? 'dark' : 'light');
+        setEffectiveTheme(nextEff);
+        persistThemePreference(th.themePref, nextEff);
       },
     );
 
@@ -120,8 +160,6 @@ export const App: React.FC = () => {
   }, []);
 
   const takeoverEnabled = snapshot?.local.takeoverEnabled ?? false;
-  const takeoverMethod: TakeoverMethod = snapshot?.local.takeoverMethod ?? 'system-proxy';
-  const routingMode: RoutingMode = snapshot?.local.mode ?? 'rule';
 
   const handleToggleTakeover = async (nextEnabled: boolean) => {
     if (!connected || !snapshot) return;
@@ -177,6 +215,7 @@ export const App: React.FC = () => {
       const boot = await backend.reconnectDaemon();
       setConnected(boot.connected);
       setDaemonError(boot.daemonError || '');
+      if (boot.service) setServiceStatus(boot.service);
       if (boot.snapshot) setSnapshot(boot.snapshot);
       if (boot.connected) showToast('已重新连接至本地核心服务');
     } finally {
@@ -189,6 +228,7 @@ export const App: React.FC = () => {
     try {
       const eff = await backend.setTheme(pref);
       setEffectiveTheme(eff);
+      persistThemePreference(pref, eff);
     } catch (err) {
       showToast(`切换主题失败：${err instanceof Error ? err.message : String(err)}`, true);
     }
@@ -208,84 +248,112 @@ export const App: React.FC = () => {
 
   return (
     <div className="v-shell">
-      {/* Compact Single-Row TopBar (all controls strictly 28px + 36x20 Master Switch) */}
-      <header className="v-topbar">
-        <div className="v-brand">
-          <VaneLogo active={connected && takeoverEnabled} />
-          <span className="v-brand__name">Vane</span>
+      {/* Seamless Frameless Apple Window Controls & Drag Strip (continuous Mica canvas, zero border) */}
+      <div
+        className="v-winbar"
+        onDoubleClick={() => void backend.windowToggleMaximise()}
+      >
+        <div
+          className={`v-traffic-lights ${windowFocused ? '' : 'is-unfocused'}`}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="v-tl-btn v-tl-btn--close"
+            title="隐藏至系统托盘"
+            aria-label="隐藏至系统托盘"
+            onClick={() => void backend.windowClose()}
+          >
+            <svg width="7" height="7" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+              <path
+                d="M1.6 1.6L6.4 6.4M6.4 1.6L1.6 6.4"
+                stroke="currentColor"
+                strokeWidth="1.3"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="v-tl-btn v-tl-btn--min"
+            title="最小化窗口"
+            aria-label="最小化窗口"
+            onClick={() => void backend.windowMinimise()}
+          >
+            <svg width="7" height="7" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+              <path
+                d="M1.4 4H6.6"
+                stroke="currentColor"
+                strokeWidth="1.3"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="v-tl-btn v-tl-btn--max"
+            title="最大化或还原窗口"
+            aria-label="最大化或还原窗口"
+            onClick={() => void backend.windowToggleMaximise()}
+          >
+            <svg width="7" height="7" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+              <path
+                d="M4 1.5V6.5M1.5 4H6.5"
+                stroke="currentColor"
+                strokeWidth="1.3"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
         </div>
+      </div>
 
-        <Segmented<TabKey>
-          size="sm"
-          ariaLabel="主视图导航"
-          value={activeTab}
-          onChange={setActiveTab}
-          options={[
-            { value: 'proxy', label: '代理' },
-            { value: 'connections', label: '连接' },
-            { value: 'config', label: '配置' },
-          ]}
-        />
+      {/* VaneUnifiedTopBar (1:1 MainActivity.kt INNER_PORTRAIT: 540px centered, 24px Brand Icon + 19px Bold Vane + 222px 34px Groove) */}
+      <header className="v-topbar">
+        <div className="v-topbar__inner">
+          <div className="v-brand">
+            <VaneLogo size={24} />
+            <span className="v-brand__name">Vane</span>
+          </div>
 
-        <div className="v-topbar__right">
-          <SpeedReadout
-            initialUp={snapshot?.traffic.upBps ?? 0}
-            initialDown={snapshot?.traffic.downBps ?? 0}
-          />
-
-          <Segmented<RoutingMode>
-            size="sm"
-            ariaLabel="路由分流模式"
-            value={routingMode}
-            disabled={!connected}
-            onChange={(m) => void handleChangeMode(m)}
-            options={[
-              { value: 'rule', label: '规则' },
-              { value: 'global', label: '全局' },
-              { value: 'direct', label: '直连' },
-            ]}
-          />
-
-          <div className="v-takeover-box">
-            <Segmented<TakeoverMethod>
-              size="sm"
-              ariaLabel="流量接管方式"
-              value={takeoverMethod}
-              disabled={!connected}
-              onChange={(m) => void handleChangeMethod(m)}
+          <div className="v-topnav-wrap">
+            <Segmented<TabKey>
+              size="md"
+              fullWidth
+              ariaLabel="主视图导航"
+              value={activeTab}
+              onChange={setActiveTab}
               options={[
-                { value: 'system-proxy', label: '系统代理' },
-                { value: 'tun', label: 'TUN' },
+                { value: 'proxy', label: '代理' },
+                {
+                  value: 'connections',
+                  label: '连接',
+                  badge: <ActiveConnCountLeaf initialCount={snapshot?.traffic.activeConns ?? 0} />,
+                },
+                { value: 'config', label: '配置' },
               ]}
-            />
-            <VaneSwitch
-              checked={connected && takeoverEnabled}
-              disabled={!connected}
-              ariaLabel="代理总开关"
-              onChange={(next) => void handleToggleTakeover(next)}
             />
           </div>
         </div>
       </header>
 
-      {/* Non-blocking Daemon Offline Status Bar or Degradation Warning Bar (zero full-screen splash!) */}
+      {/* Soft borderless status banner only on daemon disconnect or active degradation warning */}
       {!connected && (
         <div className="v-banner-wrap">
           <div className="v-banner" role="status">
             <div className="v-banner__main">
-              <strong>本地核心服务未连接</strong>
               <span className="v-ellipsis">
-                管道 <span className="mono">{pipeName}</span> 暂不可达
+                本地核心服务未连接 · 管道 <span className="mono">{pipeName}</span> 暂不可达
                 {daemonError ? ` · ${daemonError}` : ''}
               </span>
             </div>
             <button
               type="button"
-              className="v-btn v-ctl--sm"
+              className="v-text-btn"
               disabled={reconnecting}
               onClick={() => void handleReconnect()}
             >
-              <span className="v-text-cap">{reconnecting ? '连接中…' : '立即重连'}</span>
+              {reconnecting ? '连接中…' : '立即重连'}
             </button>
           </div>
         </div>
@@ -295,9 +363,8 @@ export const App: React.FC = () => {
         <div className="v-banner-wrap">
           <div className="v-banner" role="status">
             <div className="v-banner__main">
-              <strong>容错降级提示</strong>
               <span className="v-ellipsis" title={warnings.join('；')}>
-                {warnings[0]}
+                容错提示 · {warnings[0]}
               </span>
             </div>
           </div>
@@ -311,6 +378,9 @@ export const App: React.FC = () => {
             snapshot={snapshot}
             connected={connected}
             onSnapshot={setSnapshot}
+            onToggleTakeover={(next) => void handleToggleTakeover(next)}
+            onChangeMethod={(m) => void handleChangeMethod(m)}
+            onChangeMode={(m) => void handleChangeMode(m)}
             onOpenYaml={() => setYamlOpen(true)}
             onToast={showToast}
           />
@@ -330,10 +400,12 @@ export const App: React.FC = () => {
             themePref={themePref}
             autoStart={autoStart}
             uwp={uwp}
+            serviceStatus={serviceStatus}
             onSnapshot={setSnapshot}
             onThemeChange={(p) => void handleThemeChange(p)}
             onAutoStartChange={(en) => void handleAutoStartChange(en)}
             onUwpChange={setUwp}
+            onServiceStatusChange={setServiceStatus}
             onOpenYaml={() => setYamlOpen(true)}
             onToast={showToast}
           />

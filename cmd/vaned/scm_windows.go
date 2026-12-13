@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -78,6 +79,12 @@ func (windowsSCMBackend) Install(plan InstallPlan) error {
 		return fmt.Errorf("vaned install: connect to Windows SCM (administrator privileges required): %w", err)
 	}
 	defer manager.Disconnect()
+
+	// Production cutover: if legacy v1 VaneService exists when installing VaneServiceV2,
+	// stop it, disable its auto-start, and wait briefly for port 17890 release.
+	if err := RetireLegacyV1Service(plan, &windowsLegacyServiceController{mgr: manager}); err != nil {
+		return err
+	}
 
 	if existing, openErr := manager.OpenService(plan.ServiceName); openErr == nil {
 		if st, qerr := existing.Query(); qerr == nil && st.State != svc.Stopped {
@@ -192,4 +199,74 @@ func waitServiceGone(m *mgr.Mgr, name string, timeout time.Duration) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+type windowsLegacyServiceController struct {
+	mgr *mgr.Mgr
+}
+
+func (c *windowsLegacyServiceController) Exists(name string) (bool, error) {
+	s, err := c.mgr.OpenService(name)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open legacy service %s: %w", name, err)
+	}
+	_ = s.Close()
+	return true, nil
+}
+
+func (c *windowsLegacyServiceController) StopIfRunning(name string, timeout time.Duration) (bool, error) {
+	s, err := c.mgr.OpenService(name)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open legacy service %s: %w", name, err)
+	}
+	defer s.Close()
+
+	st, err := s.Query()
+	if err != nil {
+		return false, fmt.Errorf("query legacy service %s: %w", name, err)
+	}
+	if st.State == svc.Stopped {
+		return false, nil
+	}
+	if st.State != svc.StopPending {
+		_, _ = s.Control(svc.Stop)
+	}
+	if !waitServiceStopped(s, timeout) {
+		return true, fmt.Errorf("legacy service %s did not stop within %s", name, timeout)
+	}
+	return true, nil
+}
+
+func (c *windowsLegacyServiceController) DisableStart(name string) error {
+	s, err := c.mgr.OpenService(name)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return nil
+		}
+		return fmt.Errorf("open legacy service %s: %w", name, err)
+	}
+	defer s.Close()
+
+	cfg, err := s.Config()
+	if err != nil {
+		return fmt.Errorf("read legacy service %s config: %w", name, err)
+	}
+	if cfg.StartType == mgr.StartDisabled {
+		return nil
+	}
+	cfg.StartType = mgr.StartDisabled
+	if err := s.UpdateConfig(cfg); err != nil {
+		return fmt.Errorf("disable legacy service %s start type: %w", name, err)
+	}
+	return nil
+}
+
+func (c *windowsLegacyServiceController) WaitPortReleased(addr string, timeout time.Duration) {
+	WaitTCPPortFree(addr, timeout)
 }

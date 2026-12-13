@@ -33,12 +33,16 @@ const (
 	MethodSysProxyAlign       = "sysproxy.align"
 	MethodModeSet             = "mode.set"
 	MethodOutboundSelect      = "outbound.select"
+	MethodOutboundUpsert      = "outbound.upsert"
+	MethodOutboundRemove      = "outbound.remove"
 	MethodProviderRefresh     = "provider.refresh"
 	MethodProviderSetEnabled  = "provider.set_enabled"
 	MethodProviderUpsert      = "provider.upsert"
 	MethodProviderRemove      = "provider.remove"
 	MethodRouteSetTarget      = "route.set_target"
 	MethodRouteUpsert         = "route.upsert"
+	MethodRouteUpdateRules    = "route.update_rules"
+	MethodRouteInspect        = "route.inspect"
 	MethodRouteRemove         = "route.remove"
 	MethodRouteExplain        = "route.explain"
 	MethodYAMLGetRaw          = "yaml.get_raw"
@@ -129,20 +133,23 @@ type NodeStatusView struct {
 
 // GroupView exposes a compiled outbound group or chained detour outbound.
 type GroupView struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Type     string   `json:"type"` // "selector" | "urltest" | "detour"
-	Builtin  bool     `json:"builtin,omitempty"`
-	Members  []string `json:"members,omitempty"`
-	Selected string   `json:"selected,omitempty"`
-	Node     string   `json:"node,omitempty"`
-	Via      string   `json:"via,omitempty"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Type            string   `json:"type"` // "selector" | "urltest" | "detour"
+	Builtin         bool     `json:"builtin,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	ConfiguredNodes []string `json:"configuredNodes,omitempty"`
+	Members         []string `json:"members,omitempty"`
+	Selected        string   `json:"selected,omitempty"`
+	Node            string   `json:"node,omitempty"`
+	Via             string   `json:"via,omitempty"`
 }
 
 // RouteView exposes the compiled status of a user route rule in vane.yaml.
 type RouteView struct {
 	Index            int              `json:"index"`
 	Match            config.MatchList `json:"match"`
+	Exclude          []string         `json:"exclude,omitempty"`
 	ConfiguredTarget string           `json:"configuredTarget"`
 	EffectiveTarget  string           `json:"effectiveTarget"`
 	Action           string           `json:"action"` // "route" | "reject" | "skipped"
@@ -150,6 +157,43 @@ type RouteView struct {
 	Disabled         bool             `json:"disabled,omitempty"`
 	Skipped          bool             `json:"skipped,omitempty"`
 	SkipReason       string           `json:"skipReason,omitempty"`
+}
+
+// RulesetSourceSummary summarizes one logical or binary rule-set source inside a route.
+type RulesetSourceSummary struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// BuiltinRuleItem represents a single unpacked human-readable rule token inside a route's rule-sets.
+type BuiltinRuleItem struct {
+	Token    string `json:"token"`
+	Source   string `json:"source"`
+	Excluded bool   `json:"excluded,omitempty"`
+}
+
+// RouteProbeVerdict reports whether a user-entered domain, IP, CIDR, or app
+// matches or is exempted from a specific route rule.
+type RouteProbeVerdict struct {
+	Status         string `json:"status"` // "matched" | "excluded" | "unmatched"
+	MatchedToken   string `json:"matchedToken,omitempty"`
+	SuggestedToken string `json:"suggestedToken,omitempty"`
+}
+
+// RouteInspectView provides a white-box view of a single route rule, unpacking
+// binary .srs files + built-in supplements alongside user-added and exempted tokens.
+type RouteInspectView struct {
+	Index         int                    `json:"index"`
+	Match         []string               `json:"match"`
+	BaseRulesets  []string               `json:"baseRulesets,omitempty"`
+	AddedRules    []string               `json:"addedRules,omitempty"`
+	ExcludedRules []string               `json:"excludedRules,omitempty"`
+	BuiltinTotal  int                    `json:"builtinTotal"`
+	FilteredTotal int                    `json:"filteredTotal"`
+	Sources       []RulesetSourceSummary `json:"sources,omitempty"`
+	Query         string                 `json:"query,omitempty"`
+	Probe         *RouteProbeVerdict     `json:"probe,omitempty"`
+	BuiltinItems  []BuiltinRuleItem      `json:"builtinItems,omitempty"`
 }
 
 // SpeedSample represents a 1-second bandwidth measurement in bytes/sec.
@@ -211,6 +255,9 @@ func (s *SnapshotView) DecorateRedacted() {
 	}
 	for i := range s.Warnings {
 		s.Warnings[i] = redact.RedactText(s.Warnings[i])
+	}
+	if s.Sync.LastError != "" {
+		s.Sync.LastError = redact.RedactText(s.Sync.LastError)
 	}
 }
 

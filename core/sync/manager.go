@@ -109,6 +109,7 @@ type StateSnapshot struct {
 	LastSyncAt       int64  `json:"lastSyncAt,omitempty"`
 	LastRemoteDevice string `json:"lastRemoteDevice,omitempty"`
 	LocalSHA256      string `json:"localSha256,omitempty"`
+	LastError        string `json:"lastError,omitempty"`
 }
 
 type persistedState struct {
@@ -208,16 +209,29 @@ func (m *Manager) Configure(cfg Config, secrets Secrets) error {
 		}
 	}
 
-	if strings.TrimSpace(secrets.Passphrase) == "" {
-		return errors.New("sync: sync passphrase is required")
-	}
-
 	// Validate WebDAV URL syntax upfront before persisting anything.
 	if _, err := NewWebDAVClient(WebDAVConfig{
 		BaseURL:    cfg.BaseURL,
 		RemotePath: cfg.RemotePath,
 	}); err != nil {
 		return err
+	}
+
+	// Preserve existing sealed secrets when callers submit blank Password or
+	// Passphrase ("leave blank to keep existing" UX).
+	if strings.TrimSpace(secrets.Passphrase) == "" || strings.TrimSpace(secrets.Password) == "" {
+		if existing, lerr := m.loadSecretsLocked(); lerr == nil {
+			if strings.TrimSpace(secrets.Passphrase) == "" {
+				secrets.Passphrase = existing.Passphrase
+			}
+			if strings.TrimSpace(secrets.Password) == "" {
+				secrets.Password = existing.Password
+			}
+		}
+	}
+
+	if strings.TrimSpace(secrets.Passphrase) == "" {
+		return errors.New("sync: sync passphrase is required")
 	}
 
 	rawSecrets, err := json.Marshal(secrets)
@@ -281,6 +295,13 @@ func (m *Manager) Status() (StateSnapshot, error) {
 	}, nil
 }
 
+// Configured reports whether both a non-empty WebDAV BaseURL and sealed secrets
+// are present on disk.
+func (m *Manager) Configured() bool {
+	st, err := m.Status()
+	return err == nil && st.Configured
+}
+
 // TestConnection verifies WebDAV reachability, MKCOL permissions, and stored credentials.
 func (m *Manager) TestConnection(ctx context.Context) error {
 	m.mu.Lock()
@@ -320,37 +341,40 @@ func (m *Manager) Push(ctx context.Context, opts SyncOptions) (SyncResult, error
 	if remoteObj.Exists {
 		remotePayload, err := OpenEnvelope(remoteObj.Data, secrets.Passphrase)
 		if err != nil {
-			return SyncResult{}, err
-		}
-		if remotePayload.PlainSHA256 == localSHA {
-			now := time.Now().Unix()
-			st.LastBaseSHA256 = localSHA
-			if remoteObj.ETag != "" {
-				st.LastETag = remoteObj.ETag
-			}
-			st.LastSyncAt = now
-			st.LastRemoteDevice = remotePayload.DeviceName
-			if err := m.saveStateLocked(st); err != nil {
+			if !opts.Force || !errors.Is(err, ErrWrongPassphrase) {
 				return SyncResult{}, err
 			}
-			return SyncResult{
-				Action:          ActionNone,
-				LocalSHA256:     localSHA,
-				RemoteSHA256:    remotePayload.PlainSHA256,
-				ETag:            remoteObj.ETag,
-				RemoteDevice:    remotePayload.DeviceName,
-				RemoteUpdatedAt: remotePayload.UpdatedAt,
-			}, nil
-		}
+		} else {
+			if remotePayload.PlainSHA256 == localSHA {
+				now := time.Now().Unix()
+				st.LastBaseSHA256 = localSHA
+				if remoteObj.ETag != "" {
+					st.LastETag = remoteObj.ETag
+				}
+				st.LastSyncAt = now
+				st.LastRemoteDevice = remotePayload.DeviceName
+				if err := m.saveStateLocked(st); err != nil {
+					return SyncResult{}, err
+				}
+				return SyncResult{
+					Action:          ActionNone,
+					LocalSHA256:     localSHA,
+					RemoteSHA256:    remotePayload.PlainSHA256,
+					ETag:            remoteObj.ETag,
+					RemoteDevice:    remotePayload.DeviceName,
+					RemoteUpdatedAt: remotePayload.UpdatedAt,
+				}, nil
+			}
 
-		remoteChanged := st.LastBaseSHA256 == "" || remotePayload.PlainSHA256 != st.LastBaseSHA256
-		if !opts.Force && remoteChanged {
-			return SyncResult{}, &ConflictError{
-				RemoteDevice:    remotePayload.DeviceName,
-				RemoteUpdatedAt: remotePayload.UpdatedAt,
-				LocalSHA256:     localSHA,
-				RemoteSHA256:    remotePayload.PlainSHA256,
-				BaseSHA256:      st.LastBaseSHA256,
+			remoteChanged := st.LastBaseSHA256 == "" || remotePayload.PlainSHA256 != st.LastBaseSHA256
+			if !opts.Force && remoteChanged {
+				return SyncResult{}, &ConflictError{
+					RemoteDevice:    remotePayload.DeviceName,
+					RemoteUpdatedAt: remotePayload.UpdatedAt,
+					LocalSHA256:     localSHA,
+					RemoteSHA256:    remotePayload.PlainSHA256,
+					BaseSHA256:      st.LastBaseSHA256,
+				}
 			}
 		}
 	}

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -81,7 +83,8 @@ func (m *AutoStartManager) Command() string {
 	return strings.Join(parts, " ")
 }
 
-// IsEnabled reports whether login silent autostart is currently enabled.
+// IsEnabled reports whether login silent autostart is currently enabled and
+// points to the current executable path (case-insensitive, rejecting stale v1 paths).
 func (m *AutoStartManager) IsEnabled() (bool, error) {
 	if m == nil || m.backend == nil {
 		return false, nil
@@ -90,7 +93,79 @@ func (m *AutoStartManager) IsEnabled() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return ok && strings.TrimSpace(val) != "", nil
+	trimmed := strings.TrimSpace(val)
+	if !ok || trimmed == "" {
+		return false, nil
+	}
+	if strings.TrimSpace(m.exePath) == "" {
+		return true, nil
+	}
+	regExe := extractCommandExePath(trimmed)
+	if regExe == "" {
+		return false, nil
+	}
+	return sameWindowsExePath(regExe, m.exePath), nil
+}
+
+func extractCommandExePath(cmd string) string {
+	s := strings.TrimSpace(cmd)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, `"`) {
+		rest := s[1:]
+		if end := strings.IndexByte(rest, '"'); end >= 0 {
+			return strings.TrimSpace(rest[:end])
+		}
+		return strings.TrimSpace(strings.Trim(s, `"`))
+	}
+	lower := strings.ToLower(s)
+	if idx := strings.Index(lower, ".exe"); idx >= 0 {
+		after := idx + 4
+		if after == len(s) || unicode.IsSpace(rune(s[after])) {
+			return strings.TrimSpace(s[:after])
+		}
+	}
+	if fields := strings.Fields(s); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+func sameWindowsExePath(a, b string) bool {
+	na := filepath.Clean(strings.ReplaceAll(strings.TrimSpace(a), "/", `\`))
+	nb := filepath.Clean(strings.ReplaceAll(strings.TrimSpace(b), "/", `\`))
+	return na != "" && nb != "" && strings.EqualFold(na, nb)
+}
+
+// StripLeadingFlagEmoji strips leading Unicode Regional Indicator flag symbols
+// (U+1F1E6..U+1F1FF), variation selectors (U+FE0F), and separating whitespace
+// so Win32 GDI menus never render broken two-letter Regional Indicator glyphs.
+func StripLeadingFlagEmoji(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	consumed := 0
+	sawFlag := false
+	for idx, r := range trimmed {
+		if r >= 0x1F1E6 && r <= 0x1F1FF {
+			sawFlag = true
+			consumed = idx + utf8.RuneLen(r)
+		} else if sawFlag && (r == 0xFE0F || unicode.IsSpace(r)) {
+			consumed = idx + utf8.RuneLen(r)
+		} else {
+			break
+		}
+	}
+	if !sawFlag || consumed <= 0 {
+		return trimmed
+	}
+	stripped := strings.TrimSpace(trimmed[consumed:])
+	if stripped == "" {
+		return trimmed
+	}
+	return stripped
 }
 
 // SetEnabled enables or disables login silent autostart (--minimized).

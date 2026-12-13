@@ -266,6 +266,27 @@ func TestNamedPipeEndToEndRPCSDDLAntiSquatAnd1HzStream(t *testing.T) {
 		t.Fatalf("expected MainOutbound fallback to auto after RemoveOutboundGroup, got %q", afterRemove.Local.MainOutbound)
 	}
 
+	// Verify UpdateRouteRules & InspectRoute typed client wrappers over Named Pipe IPC.
+	afterRouteUpdate, err := client.UpdateRouteRules(
+		ctx,
+		0,
+		[]string{"ruleset:ads", "suffix:custom-ad.example.com"},
+		[]string{"domain:addata.jd.com"},
+	)
+	if err != nil {
+		t.Fatalf("UpdateRouteRules: %v", err)
+	}
+	if len(afterRouteUpdate.Routes) == 0 || len(afterRouteUpdate.Routes[0].Exclude) != 1 || afterRouteUpdate.Routes[0].Exclude[0] != "domain:addata.jd.com" {
+		t.Fatalf("unexpected Routes[0] after UpdateRouteRules: %+v", afterRouteUpdate.Routes)
+	}
+	inspectView, err := client.InspectRoute(ctx, 0, "addata.jd.com", 50)
+	if err != nil {
+		t.Fatalf("InspectRoute: %v", err)
+	}
+	if inspectView.Probe == nil || inspectView.Probe.Status != "excluded" {
+		t.Fatalf("expected InspectRoute probe status=excluded for addata.jd.com, got %+v", inspectView.Probe)
+	}
+
 	// 4. Confirm the live subscription stream received both snapshot updates and >=1 1Hz tick.
 	var (
 		gotSnapshotUpdate bool

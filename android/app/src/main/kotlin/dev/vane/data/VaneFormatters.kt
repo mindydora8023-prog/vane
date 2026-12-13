@@ -128,6 +128,21 @@ object VaneFormatters {
         return if (days < 1L) "不足 1 天到期" else "$days 天后到期"
     }
 
+    /**
+     * Formats subscription remaining days (`剩余 24 天`, `今日到期`, `已过期`),
+     * or returns `null` when [expireEpochSeconds] <= 0L (no expiration header).
+     */
+    fun formatExpireRemainingCn(
+        expireEpochSeconds: Long,
+        nowEpochSeconds: Long = System.currentTimeMillis() / 1000L,
+    ): String? {
+        if (expireEpochSeconds <= 0L) return null
+        val diff = expireEpochSeconds - nowEpochSeconds
+        if (diff <= 0L) return "已过期"
+        val days = diff / 86400L
+        return if (days < 1L) "今日到期" else "剩余 $days 天"
+    }
+
     fun formatNodeCountCn(count: Int): String = "$count 个节点"
 
     /** Strips trailing Chinese period `。` and trims whitespace from backend messages. */

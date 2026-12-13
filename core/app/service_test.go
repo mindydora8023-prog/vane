@@ -8,9 +8,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	gosync "sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -436,5 +439,258 @@ func TestServicePersistedExitCachePromotesUnknownNodeRegion(t *testing.T) {
 	afterExitsRaw, _ := os.ReadFile(filepath.Join(dataDir, "cache", "exits.json"))
 	if strings.Contains(string(afterExitsRaw), "gcp:GCP-Reality") {
 		t.Fatalf("expected RemoveProvider to prune gcp exit cache entries, got: %s", string(afterExitsRaw))
+	}
+}
+
+func TestServiceDebouncedAutoSyncAndNonFatalError(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+
+	var (
+		davMu     gosync.Mutex
+		davFiles  = make(map[string][]byte)
+		putCalls  atomic.Int32
+		failPuts  atomic.Bool
+	)
+	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "alice" || p != "secret-webdav-pass" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		davMu.Lock()
+		defer davMu.Unlock()
+
+		switch r.Method {
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet, http.MethodHead:
+			data, exists := davFiles[r.URL.Path]
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("ETag", `"v1"`)
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(data)
+			}
+		case http.MethodPut:
+			if failPuts.Load() {
+				http.Error(w, "upstream storage quota exceeded token=SECRET_DAV_ERR", http.StatusInternalServerError)
+				return
+			}
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			davFiles[r.URL.Path] = buf.Bytes()
+			putCalls.Add(1)
+			w.Header().Set("ETag", `"v2"`)
+			w.WriteHeader(http.StatusCreated)
+		case "MOVE":
+			src := davFiles[r.URL.Path]
+			delete(davFiles, r.URL.Path)
+			destPath := "/vane" + sync.DefaultRemotePath
+			if u, uerr := url.Parse(r.Header.Get("Destination")); uerr == nil && u.Path != "" {
+				destPath = u.Path
+			}
+			davFiles[destPath] = src
+			w.Header().Set("ETag", `"v2"`)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodDelete:
+			delete(davFiles, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer davSrv.Close()
+
+	profile := buildinfo.ResolveProfile(true, dataDir)
+	profile.DataDir = dataDir
+	profile.MixedPort = freeLoopbackPort(t)
+	profile.NoSystemProxy = true
+
+	svc, err := app.NewService(ctx, app.Options{
+		Profile:            profile,
+		DataDir:            dataDir,
+		Platform:           compiler.PlatformWindows,
+		NoSystemProxy:      true,
+		SecretBox:          sync.NewMemorySecretBox(),
+		AutoSyncDebounce:   150 * time.Millisecond,
+		DisableEngineStart: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer func() { _ = svc.Close() }()
+
+	if err := svc.ConfigureSync(sync.Config{
+		BaseURL:    davSrv.URL + "/vane",
+		Username:   "alice",
+		DeviceName: "Win11-AutoSync",
+	}, sync.Secrets{
+		Password:   "secret-webdav-pass",
+		Passphrase: "autosync-passphrase",
+	}, true); err != nil {
+		t.Fatalf("ConfigureSync: %v", err)
+	}
+
+	// Rapid burst of 3 YAML mutations within one debounce window must coalesce into 1 WebDAV PUT.
+	if err := svc.UpsertRoute(ctx, config.MatchList{"domain:claude.ai"}, "proxy"); err != nil {
+		t.Fatalf("UpsertRoute 1: %v", err)
+	}
+	if err := svc.SetRouteTarget(ctx, 1, "direct"); err != nil {
+		t.Fatalf("SetRouteTarget: %v", err)
+	}
+	if err := svc.UpsertRoute(ctx, config.MatchList{"suffix:openai.com"}, "proxy"); err != nil {
+		t.Fatalf("UpsertRoute 2: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if putCalls.Load() >= 1 && svc.Snapshot().Sync.LastSyncAt > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := putCalls.Load(); got != 1 {
+		t.Fatalf("expected 3 rapid YAML edits to coalesce into 1 debounced PUT, got %d", got)
+	}
+
+	// Re-ConfigureSync with blank Password & Passphrase (keeping AutoSync=true) must keep secrets working.
+	if err := svc.ConfigureSync(sync.Config{
+		BaseURL:    davSrv.URL + "/vane",
+		Username:   "alice",
+		DeviceName: "Win11-AutoSync-2",
+	}, sync.Secrets{}, true); err != nil {
+		t.Fatalf("ConfigureSync blank secrets: %v", err)
+	}
+
+	// Simulate WebDAV server outage: local YAML mutation must still succeed, and non-fatal redacted LastError must be recorded.
+	failPuts.Store(true)
+	if err := svc.SetRouteTarget(ctx, 1, "proxy"); err != nil {
+		t.Fatalf("local SetRouteTarget must not fail when WebDAV is down: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.Snapshot().Sync.LastError != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	redSnap := svc.RedactedSnapshot()
+	if redSnap.Sync.LastError == "" {
+		t.Fatal("expected non-fatal background AutoSync error to be recorded in Snapshot().Sync.LastError")
+	}
+	if strings.Contains(redSnap.Sync.LastError, "SECRET_DAV_ERR") {
+		t.Fatalf("Sync.LastError leaked unredacted token: %q", redSnap.Sync.LastError)
+	}
+}
+
+func TestServiceFirstBootV1AutoMigrationBlankFromDirAndAutoRefresh(t *testing.T) {
+	ctx := context.Background()
+
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Join([]string{
+			"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#HK-01",
+			"ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.2:8388#US-01",
+		}, "\n")))
+	}))
+	defer subSrv.Close()
+
+	// Case A: First boot with only <dataDir>/shared.json (no vane.yaml) auto-migrates
+	// shared.json -> vane.yaml (mapping "proxy" action -> "proxy") and fetches uncached providers on boot!
+	bootDir := t.TempDir()
+	v1BootJSON := `{
+		"schemaVersion": 1,
+		"providers": [
+			{"id": "main", "name": "主力", "kind": "subscription", "url": "` + subSrv.URL + `/sub", "enabled": true, "updateHours": 24}
+		],
+		"routeGroups": [
+			{"id": "ai", "action": "proxy", "rules": [{"type": "DOMAIN", "value": "claude.ai"}]}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(bootDir, "shared.json"), []byte(v1BootJSON), 0o600); err != nil {
+		t.Fatalf("write shared.json: %v", err)
+	}
+
+	profA := buildinfo.ResolveProfile(true, bootDir)
+	profA.DataDir = bootDir
+	profA.MixedPort = freeLoopbackPort(t)
+	profA.NoSystemProxy = true
+
+	svcA, err := app.NewService(ctx, app.Options{
+		Profile:            profA,
+		DataDir:            bootDir,
+		Platform:           compiler.PlatformWindows,
+		NoSystemProxy:      true,
+		SecretBox:          sync.NewMemorySecretBox(),
+		DisableEngineStart: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService first-boot migration: %v", err)
+	}
+	defer func() { _ = svcA.Close() }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(svcA.Snapshot().Nodes) == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	snapA := svcA.Snapshot()
+	if len(snapA.Providers) != 1 || len(snapA.Nodes) != 2 {
+		t.Fatalf("expected auto-migrated provider + 2 auto-fetched nodes on boot, got providers=%d nodes=%d", len(snapA.Providers), len(snapA.Nodes))
+	}
+	foundClaudeProxy := false
+	for _, r := range snapA.Routes {
+		if len(r.Match) == 1 && r.Match[0] == "domain:claude.ai" && r.ConfiguredTarget == "proxy" {
+			foundClaudeProxy = true
+		}
+	}
+	if !foundClaudeProxy {
+		t.Fatalf("expected migrated claude.ai route target to be 'proxy', got routes=%+v", snapA.Routes)
+	}
+
+	// Case B: MigrateV1 with blank fromDir ("") defaults to s.DataDir() and triggers post-migrate provider refresh.
+	migDir := t.TempDir()
+	profB := buildinfo.ResolveProfile(true, migDir)
+	profB.DataDir = migDir
+	profB.MixedPort = freeLoopbackPort(t)
+	profB.NoSystemProxy = true
+
+	svcB, err := app.NewService(ctx, app.Options{
+		Profile:            profB,
+		DataDir:            migDir,
+		Platform:           compiler.PlatformWindows,
+		NoSystemProxy:      true,
+		SecretBox:          sync.NewMemorySecretBox(),
+		DisableEngineStart: true,
+	})
+	if err != nil {
+		t.Fatalf("NewService B: %v", err)
+	}
+	defer func() { _ = svcB.Close() }()
+
+	if err := os.WriteFile(filepath.Join(migDir, "shared.json"), []byte(v1BootJSON), 0o600); err != nil {
+		t.Fatalf("write migDir shared.json: %v", err)
+	}
+	rep, _, err := svcB.MigrateV1(ctx, "", true)
+	if err != nil {
+		t.Fatalf("MigrateV1(fromDir=\"\", apply=true) failed: %v", err)
+	}
+	if rep.ProvidersMigrated != 1 {
+		t.Fatalf("unexpected MigrateV1 report: %+v", rep)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(svcB.Snapshot().Nodes) == 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if gotNodes := len(svcB.Snapshot().Nodes); gotNodes != 2 {
+		t.Fatalf("expected post-MigrateV1 async refresh to populate 2 nodes, got %d", gotNodes)
 	}
 }

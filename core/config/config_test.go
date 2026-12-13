@@ -18,8 +18,11 @@ func TestDefaultYAMLAndMatchTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultYAML failed ParseAndValidate: %v", err)
 	}
-	if len(cfg.Routes) != 1 || cfg.Routes[0].To != "block" || !slices.Equal([]string(cfg.Routes[0].Match), []string{"ruleset:ads"}) {
-		t.Fatalf("unexpected DefaultYAML routes: %+v", cfg.Routes)
+	if len(cfg.Routes) != 3 ||
+		cfg.Routes[0].To != "block" || !slices.Equal([]string(cfg.Routes[0].Match), []string{"ruleset:ads"}) ||
+		cfg.Routes[1].To != "proxy" || !slices.Equal([]string(cfg.Routes[1].Match), []string{"ruleset:ai"}) ||
+		cfg.Routes[2].To != "direct" || !slices.Equal([]string(cfg.Routes[2].Match), []string{"ruleset:steam-cn"}) {
+		t.Fatalf("unexpected DefaultYAML Golden 3 routes: %+v", cfg.Routes)
 	}
 
 	validTokens := []struct {
@@ -562,7 +565,9 @@ func TestMigrateV1(t *testing.T) {
 				"action": "proxy",
 				"rules": [
 					{"id": "r1", "type": "DOMAIN-SUFFIX", "value": "anthropic.com"},
-					{"id": "r2", "type": "DOMAIN", "value": "claude.ai"}
+					{"id": "r2", "type": "DOMAIN", "value": "claude.ai"},
+					{"id": "preset-ai-1", "type": "DOMAIN", "value": "openai-api.arkoselabs.com"},
+					{"id": "preset-ai-2", "type": "IP-CIDR", "value": "160.79.104.0/21"}
 				]
 			},
 			{
@@ -570,7 +575,9 @@ func TestMigrateV1(t *testing.T) {
 				"action": "direct",
 				"rules": [
 					{"id": "r3", "type": "PROCESS-NAME", "value": "Weixin.exe"},
-					{"id": "r4", "type": "IP-CIDR", "value": "192.168.50.0/24"}
+					{"id": "r4", "type": "IP-CIDR", "value": "192.168.50.0/24"},
+					{"id": "preset-steam", "type": "DOMAIN-SUFFIX", "value": "steamcontent.com"},
+					{"id": "preset-dl", "type": "PROCESS-NAME", "value": "qbittorrent.exe"}
 				]
 			}
 		]
@@ -597,7 +604,16 @@ func TestMigrateV1(t *testing.T) {
 	if len(cfg.Nodes) != 2 || cfg.Nodes[1].Name != "香港自建" {
 		t.Fatalf("unexpected migrated inline nodes: %+v", cfg.Nodes)
 	}
-	if len(cfg.Routes) != 5 || cfg.Routes[0].To != "block" {
-		t.Fatalf("unexpected migrated routes: %+v", cfg.Routes)
+	if len(cfg.Routes) != 7 ||
+		cfg.Routes[0].To != "block" || !slices.Equal([]string(cfg.Routes[0].Match), []string{"ruleset:ads"}) ||
+		cfg.Routes[1].To != "proxy" || !slices.Equal([]string(cfg.Routes[1].Match), []string{"ruleset:ai"}) ||
+		cfg.Routes[2].To != "direct" || !slices.Equal([]string(cfg.Routes[2].Match), []string{"ruleset:steam-cn"}) {
+		t.Fatalf("unexpected migrated Golden 3 baseline routes: %+v", cfg.Routes)
+	}
+	if cfg.Routes[3].To != "proxy" || cfg.Routes[4].To != "proxy" {
+		t.Fatalf("expected legacy v1 'proxy' custom routes to migrate to 'proxy', got: %+v", cfg.Routes)
+	}
+	if cfg.Routes[5].To != "direct" || cfg.Routes[6].To != "direct" {
+		t.Fatalf("expected legacy v1 'direct' custom routes to migrate to 'direct', got: %+v", cfg.Routes)
 	}
 }

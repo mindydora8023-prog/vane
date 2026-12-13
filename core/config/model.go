@@ -307,6 +307,10 @@ outbounds: []
 routes:
   - match: ruleset:ads
     to: block
+  - match: ruleset:ai
+    to: proxy
+  - match: ruleset:steam-cn
+    to: direct
 `)
 }
 

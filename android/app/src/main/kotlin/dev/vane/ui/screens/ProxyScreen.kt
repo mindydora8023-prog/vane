@@ -289,6 +289,12 @@ fun ProxyScreen(
                         },
                     )
                 }
+                item(key = "sparkline", contentType = "sparkline") {
+                    TrafficSparklineCard(
+                        tickFlow = tickFlow,
+                        initialHistory = snapshot.traffic.history,
+                    )
+                }
                 item(key = "routes_section", contentType = "routes") {
                     RouteAssignmentsSection(
                         snapshot = snapshot,
@@ -479,7 +485,7 @@ private fun HeroConnectionCard(
                     HeroSpeedSubtitleLeaf(tickFlow = tickFlow)
                 } else {
                     Text(
-                        text = "轻触右侧开关启动系统 VPN",
+                        text = "轻触右侧开关启动网络接管",
                         style = VaneTypo.tabular(size = 13.sp, color = colors.textSecondary),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

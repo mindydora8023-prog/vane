@@ -1,9 +1,7 @@
 package dev.vane.ui.components
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -82,8 +80,34 @@ fun ActiveConnCountLeaf(
     )
 }
 
+internal const val SPARKLINE_WINDOW_SECONDS = 300
+internal const val SPARKLINE_MAX_RENDER_POINTS = 60
+
+internal fun downsampleSparklinePoints(
+    raw: List<Long>,
+    maxPoints: Int = SPARKLINE_MAX_RENDER_POINTS,
+): List<Long> {
+    if (raw.size <= maxPoints || maxPoints <= 1) return raw
+    return List(maxPoints) { bucketIdx ->
+        val start = (bucketIdx * raw.size) / maxPoints
+        val end = (((bucketIdx + 1) * raw.size) / maxPoints)
+            .coerceAtLeast(start + 1)
+            .coerceAtMost(raw.size)
+        var sum = 0L
+        var maxInBucket = 0L
+        for (i in start until end) {
+            val v = raw[i].coerceAtLeast(0L)
+            sum += v
+            if (v > maxInBucket) maxInBucket = v
+        }
+        val avg = sum / (end - start)
+        (avg * 7L + maxInBucket * 3L) / 10L
+    }
+}
+
 /**
- * Borderless 18.dp soft throughput micro-curve card for InnerLandscape left column.
+ * Borderless 18.dp 5-minute (300s) smooth cubic Bezier throughput sparkline card across all postures.
+ * Curve left/right endpoints align strictly on the 20.dp text axis of Header and Footer.
  * Collects [tickFlow] strictly inside this leaf card.
  */
 @Composable
@@ -98,7 +122,7 @@ fun TrafficSparklineCard(
 
     LaunchedEffect(initialHistory) {
         if (samples.isEmpty() && initialHistory.isNotEmpty()) {
-            initialHistory.takeLast(60).forEach { s ->
+            initialHistory.takeLast(SPARKLINE_WINDOW_SECONDS).forEach { s ->
                 samples.add(s.downBps to s.upBps)
             }
         }
@@ -107,116 +131,139 @@ fun TrafficSparklineCard(
     LaunchedEffect(tick.timestamp) {
         if (tick.timestamp > 0L) {
             samples.add(tick.downBps to tick.upBps)
-            while (samples.size > 60) {
+            while (samples.size > SPARKLINE_WINDOW_SECONDS) {
                 samples.removeAt(0)
             }
         }
     }
 
+    val todayTotal = (tick.todayDown + tick.todayUp).coerceAtLeast(0L)
+    val sessionTotal = (tick.sessionDown + tick.sessionUp).coerceAtLeast(0L)
+    val peakDownBps = maxOf(
+        tick.downBps,
+        samples.maxOfOrNull { it.first } ?: 0L,
+    ).coerceAtLeast(0L)
+    val lineColor = colors.accent
+
     VaneGroupedCard(modifier = Modifier.clearAndSetSemantics {}) {
-        Column(modifier = Modifier.padding(20.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "实时吞吐",
-                        style = VaneTypo.tabular(size = 12.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = "↓ ${VaneFormatters.formatRate(tick.downBps)}",
-                        style = VaneTypo.tabular(size = 17.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
-                    )
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = "上行",
-                        style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = "↑ ${VaneFormatters.formatRate(tick.upBps)}",
-                        style = VaneTypo.tabular(size = 14.sp, weight = FontWeight.Medium, color = colors.textSecondary),
-                    )
-                }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "实时吞吐",
+                style = VaneTypo.tabular(
+                    size = 13.sp,
+                    weight = FontWeight.Medium,
+                    color = colors.textSecondary,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "今日 ${VaneFormatters.formatBytes(todayTotal)} · 会话 ${VaneFormatters.formatBytes(sessionTotal)}",
+                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                maxLines = 1,
+            )
+        }
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .height(56.dp),
+        ) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
+
+            val rawDown = if (samples.size >= 2) {
+                samples.map { it.first.coerceAtLeast(0L) }
+            } else {
+                val cur = tick.downBps.coerceAtLeast(0L)
+                listOf(cur, cur)
+            }
+            val downValues = downsampleSparklinePoints(rawDown, SPARKLINE_MAX_RENDER_POINTS)
+            val scalePeak = downValues.maxOrNull()?.coerceAtLeast(64L * 1024L)?.toFloat() ?: (64f * 1024f)
+            val strokePx = 1.75.dp.toPx()
+            val halfStroke = strokePx * 0.5f
+            val topPad = 4f
+            val botPad = 3f
+            val usableH = (h - topPad - botPad).coerceAtLeast(1f)
+            val usableW = (w - strokePx).coerceAtLeast(1f)
+            val stepX = usableW / (downValues.size - 1).coerceAtLeast(1)
+            val maxY = (h - 2f).coerceAtLeast(2f)
+
+            val coords = downValues.mapIndexed { idx, v ->
+                val x = halfStroke + idx * stepX
+                val norm = (v.toFloat() / scalePeak).coerceIn(0f, 1f)
+                val y = (topPad + usableH * (1f - norm)).coerceIn(2f, maxY)
+                x to y
             }
 
-            Spacer(Modifier.height(14.dp))
+            val strokePath = Path()
+            val fillPath = Path()
+            val (x0, y0) = coords.first()
+            strokePath.moveTo(x0, y0)
+            fillPath.moveTo(x0, h)
+            fillPath.lineTo(x0, y0)
 
-            val lineColor = colors.accent
-            val upColor = colors.textMuted.copy(alpha = 0.45f)
+            for (i in 0 until coords.size - 1) {
+                val (px0, py0) = coords[i]
+                val (px1, py1) = coords[i + 1]
+                val midX = (px0 + px1) * 0.5f
+                val cy0 = py0.coerceIn(2f, maxY)
+                val cy1 = py1.coerceIn(2f, maxY)
+                strokePath.cubicTo(midX, cy0, midX, cy1, px1, py1)
+                fillPath.cubicTo(midX, cy0, midX, cy1, px1, py1)
+            }
 
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-            ) {
-                val w = size.width
-                val h = size.height
-                val pts = if (samples.size >= 2) samples.toList() else listOf(0L to 0L, 0L to 0L)
-                val peak = pts.maxOf { maxOf(it.first, it.second) }.coerceAtLeast(1024L).toFloat()
-                val stepX = w / (pts.size - 1).coerceAtLeast(1)
+            fillPath.lineTo(coords.last().first, h)
+            fillPath.close()
 
-                val downStroke = Path()
-                val downFill = Path()
-                val upStroke = Path()
-
-                pts.forEachIndexed { i, (dn, up) ->
-                    val x = i * stepX
-                    val yDn = h - (dn.toFloat() / peak).coerceIn(0f, 1f) * (h - 6f) - 3f
-                    val yUp = h - (up.toFloat() / peak).coerceIn(0f, 1f) * (h - 6f) - 3f
-                    if (i == 0) {
-                        downStroke.moveTo(x, yDn)
-                        downFill.moveTo(x, h)
-                        downFill.lineTo(x, yDn)
-                        upStroke.moveTo(x, yUp)
-                    } else {
-                        downStroke.lineTo(x, yDn)
-                        downFill.lineTo(x, yDn)
-                        upStroke.lineTo(x, yUp)
-                    }
-                }
-                downFill.lineTo(w, h)
-                downFill.close()
-
-                drawPath(
-                    path = downFill,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(lineColor.copy(alpha = 0.18f), Color.Transparent),
-                        startY = 0f,
-                        endY = h,
+            drawPath(
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to lineColor.copy(alpha = 0.20f),
+                        0.62f to lineColor.copy(alpha = 0.05f),
+                        1.0f to Color.Transparent,
                     ),
-                )
-                drawPath(
-                    path = upStroke,
-                    color = upColor,
-                    style = Stroke(width = 1.3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-                )
-                drawPath(
-                    path = downStroke,
-                    color = lineColor,
-                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-                )
-            }
+                    startY = 0f,
+                    endY = h,
+                ),
+            )
+            drawPath(
+                path = strokePath,
+                color = lineColor,
+                style = Stroke(
+                    width = strokePx,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                ),
+            )
+        }
 
-            Spacer(Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "今日 ${VaneFormatters.formatBytes(tick.todayDown + tick.todayUp)}",
-                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "${tick.activeConns} 条活动连接",
-                    style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
-                )
-            }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "近 5 分钟",
+                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "峰值 ${VaneFormatters.formatRate(peakDownBps)}",
+                style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                maxLines = 1,
+            )
         }
     }
 }

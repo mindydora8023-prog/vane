@@ -1,8 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { backend } from '../bridge';
 import type { SnapshotView, YAMLCheckResult } from '../types';
-import { IconButton } from './Primitives';
+import { SlideSheet } from './Primitives';
 
 export const YamlDrawer: React.FC<{
   open: boolean;
@@ -41,29 +40,18 @@ export const YamlDrawer: React.FC<{
 
   // Debounced live yaml.validate check
   useEffect(() => {
-    if (!open) return;
+    if (!open || loading) return;
     const timer = window.setTimeout(() => {
-      void backend.validateYAML(content).then(setCheck);
-    }, 200);
+      void backend.validateYAML(content).then(setCheck).catch(() => {});
+    }, 180);
     return () => window.clearTimeout(timer);
-  }, [content, open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [content, open, loading]);
 
   const lineCount = useMemo(() => Math.max(1, content.split('\n').length), [content]);
   const lineNumbers = useMemo(
     () => Array.from({ length: lineCount }, (_, idx) => idx + 1).join('\n'),
     [lineCount],
   );
-
-  if (!open) return null;
 
   const dirty = content !== initialContent;
 
@@ -88,87 +76,89 @@ export const YamlDrawer: React.FC<{
     }
   };
 
-  return createPortal(
-    <div className="v-drawer-backdrop" onMouseDown={onClose}>
-      <aside
-        className="v-drawer"
-        aria-label="vane.yaml 代码编辑器"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="v-drawer__header">
-          <div className="v-drawer__title-group">
-            <strong className="mono">vane.yaml</strong>
-            <span className={`v-badge ${check.valid ? 'v-badge--accent' : ''}`}>
-              {check.valid ? '校验通过' : '语法错误'}
-            </span>
-          </div>
-          <div className="v-drawer__actions">
-            <button
-              type="button"
-              className="v-btn v-ctl--sm"
-              disabled={loading || saving}
-              onClick={() => void loadRaw()}
-            >
-              <span className="v-text-cap">重新加载</span>
-            </button>
-            <button
-              type="button"
-              className="v-btn v-btn--primary v-ctl--sm"
-              disabled={loading || saving || !check.valid || !dirty}
-              onClick={() => void handleSave()}
-            >
-              <span className="v-text-cap">{saving ? '保存中…' : '保注释保存'}</span>
-            </button>
-            <IconButton title="关闭编辑器" size="sm" onClick={onClose}>
-              <svg className="v-svg" width="16" height="16" viewBox="0 0 16 16" fill="none">
-                <path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-              </svg>
-            </IconButton>
-          </div>
-        </div>
+  const subtitle = check.valid
+    ? `共 ${lineCount} 行 · 校验通过，保存时完整保留手写注释`
+    : '语法或结构校验未通过';
 
-        <div className="v-yaml-editor-wrap">
-          <div ref={gutterRef} className="v-yaml-gutter mono tnum" aria-hidden="true">
-            <pre style={{ margin: 0 }}>{lineNumbers}</pre>
-          </div>
-          <textarea
-            ref={textareaRef}
-            spellCheck={false}
-            aria-label="vane.yaml 源码内容"
-            className="v-yaml-textarea mono"
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            onScroll={(e) => {
-              if (gutterRef.current) {
-                gutterRef.current.scrollTop = e.currentTarget.scrollTop;
-              }
+  return (
+    <SlideSheet
+      open={open}
+      title="vane.yaml"
+      subtitle={subtitle}
+      width={520}
+      closeVariant="cancel"
+      onClose={onClose}
+      headerRight={
+        <button
+          type="button"
+          className="v-text-btn v-text-btn--muted"
+          disabled={loading || saving}
+          onClick={() => void loadRaw()}
+        >
+          重新加载
+        </button>
+      }
+      footer={
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
+          <span
+            className="tnum v-ellipsis"
+            style={{
+              fontSize: '12px',
+              color: check.valid ? 'var(--text-muted)' : 'var(--danger)',
             }}
-            onKeyDown={(e) => {
-              if (e.key === 'Tab') {
-                e.preventDefault();
-                const el = e.currentTarget;
-                const start = el.selectionStart;
-                const end = el.selectionEnd;
-                const next = `${content.slice(0, start)}  ${content.slice(end)}`;
-                setContent(next);
-                requestAnimationFrame(() => {
-                  if (textareaRef.current) {
-                    textareaRef.current.selectionStart = start + 2;
-                    textareaRef.current.selectionEnd = start + 2;
-                  }
-                });
-              }
-            }}
-          />
+          >
+            {check.valid
+              ? dirty
+                ? '已修改 · 保存后自动热重建路由并保留全部注释'
+                : '当前内容与磁盘配置一致'
+              : check.error || '配置校验未通过'}
+          </span>
+          <button
+            type="button"
+            className="v-primary-btn"
+            style={{ width: '100%' }}
+            disabled={loading || saving || !check.valid || !dirty}
+            onClick={() => void handleSave()}
+          >
+            {saving ? '保存中…' : '保存配置（保留注释）'}
+          </button>
         </div>
-
-        <div className={`v-drawer__status ${check.valid ? '' : 'is-error'}`}>
-          {check.valid
-            ? `共 ${lineCount} 行 · 结构化校验合法，保存后保留全部手写注释并自动热重建路由`
-            : check.error || '配置校验未通过'}
+      }
+    >
+      <div className="v-yaml-surface">
+        <div ref={gutterRef} className="v-yaml-gutter mono tnum" aria-hidden="true">
+          <pre style={{ margin: 0 }}>{lineNumbers}</pre>
         </div>
-      </aside>
-    </div>,
-    document.body,
+        <textarea
+          ref={textareaRef}
+          spellCheck={false}
+          aria-label="vane.yaml 源码内容"
+          className="v-yaml-textarea mono"
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          onScroll={(e) => {
+            if (gutterRef.current) {
+              gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Tab') {
+              e.preventDefault();
+              const el = e.currentTarget;
+              const start = el.selectionStart;
+              const end = el.selectionEnd;
+              const next = `${content.slice(0, start)}  ${content.slice(end)}`;
+              setContent(next);
+              requestAnimationFrame(() => {
+                if (textareaRef.current) {
+                  textareaRef.current.selectionStart = start + 2;
+                  textareaRef.current.selectionEnd = start + 2;
+                }
+              });
+            }
+          }}
+        />
+      </div>
+    </SlideSheet>
   );
 };

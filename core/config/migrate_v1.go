@@ -158,7 +158,20 @@ func MigrateV1(v1SharedJSON []byte) ([]byte, MigrateReport, error) {
 		}
 	}
 
-	adsAdded := false
+	// Always emit the Golden 3 baseline routes matching Mobile & Desktop defaults 1:1
+	// (LAN/Tailscale & geosite-cn/geoip-cn -> direct and final -> proxy are already
+	// handled automatically by compiler.go in ModeRule).
+	goldenBaseline := []RouteRuleConfig{
+		{Match: MatchList{"ruleset:ads"}, To: "block"},
+		{Match: MatchList{"ruleset:ai"}, To: "proxy"},
+		{Match: MatchList{"ruleset:steam-cn"}, To: "direct"},
+	}
+	for _, br := range goldenBaseline {
+		key := fmt.Sprintf("%s->%s/false", br.Match[0], br.To)
+		seenRoutes[key] = struct{}{}
+		routes = append(routes, br)
+	}
+
 	for _, g := range old.RouteGroups {
 		target := mapV1ActionTarget(g.Action)
 		for _, r := range g.Rules {
@@ -171,7 +184,10 @@ func MigrateV1(v1SharedJSON []byte) ([]byte, MigrateReport, error) {
 				report.SkippedItems = append(report.SkippedItems, fmt.Sprintf("rule %q in group %q: unsupported rule syntax", desc, g.ID))
 				continue
 			}
-			dedupKey := fmt.Sprintf("%s->%s/%v", tok, target, r.Disabled)
+			if isRedundantV1BuiltinPresetRule(tok, target) {
+				continue
+			}
+			dedupKey := fmt.Sprintf("%s->%s/%v", strings.ToLower(tok), target, r.Disabled)
 			if _, exists := seenRoutes[dedupKey]; exists {
 				continue
 			}
@@ -182,22 +198,6 @@ func MigrateV1(v1SharedJSON []byte) ([]byte, MigrateReport, error) {
 				Disabled: r.Disabled,
 			})
 			report.RoutesMigrated++
-		}
-		if g.Action == "reject" {
-			for _, svc := range g.Services {
-				if strings.EqualFold(strings.TrimSpace(svc), "ads") && !adsAdded {
-					adsAdded = true
-				}
-			}
-		}
-	}
-
-	if len(routes) == 0 || adsAdded {
-		if _, hasAds := seenRoutes["ruleset:ads->block/false"]; !hasAds {
-			routes = append([]RouteRuleConfig{{
-				Match: MatchList{"ruleset:ads"},
-				To:    "block",
-			}}, routes...)
 		}
 	}
 
@@ -210,6 +210,73 @@ func MigrateV1(v1SharedJSON []byte) ([]byte, MigrateReport, error) {
 		return nil, MigrateReport{}, err
 	}
 	return outYAML, report, nil
+}
+
+var (
+	v1RedundantAISupplements = map[string]struct{}{
+		"domain:openai-api.arkoselabs.com":    {},
+		"suffix:client-api.arkoselabs.com":    {},
+		"suffix:arkoselabs.com":               {},
+		"suffix:ai.com":                       {},
+		"suffix:featuregates.org":             {},
+		"suffix:openaiapi-site.azureedge.net": {},
+		"suffix:openaicom.imgix.net":          {},
+		"suffix:v0.dev":                       {},
+		"cidr:24.199.123.28/32":               {},
+		"cidr:64.23.132.171/32":               {},
+		"cidr:160.79.104.0/21":                {},
+		"cidr:153.61.208.0/20":                {},
+		"cidr:153.61.224.0/22":                {},
+		"cidr:2607:6bc0::/48":                 {},
+	}
+
+	v1RedundantSteamCNSupplements = map[string]struct{}{
+		"suffix:steamcontent.com":                   {},
+		"suffix:steamserver.net":                    {},
+		"suffix:steamcdn-a.akamaihd.net":            {},
+		"suffix:steamchina.com":                     {},
+		"suffix:wmsjsteam.com":                      {},
+		"suffix:dl.steam.clngaa.com":                {},
+		"suffix:st.dl.eccdnx.com":                   {},
+		"suffix:st.dl.pinyuncloud.com":              {},
+		"suffix:st.dl.bscstorage.net":               {},
+		"suffix:cdn.steam.tools":                    {},
+		"domain:steampipe.steamcontent.tnkjmec.com": {},
+	}
+
+	v1RedundantDownloadToolApps = map[string]struct{}{
+		"app:qbittorrent.exe":  {},
+		"app:aria2c.exe":       {},
+		"app:thunder.exe":      {},
+		"app:baidunetdisk.exe": {},
+		"app:weiyun.exe":       {},
+		"app:fdm.exe":          {},
+		"app:utorrent.exe":     {},
+		"app:transmission.exe": {},
+		"app:motrix.exe":       {},
+	}
+)
+
+// isRedundantV1BuiltinPresetRule omits legacy v1 built-in preset rules that are
+// already baked into the Golden 3 rulesets (ruleset:ai, ruleset:steam-cn) or
+// legacy desktop download-tool .exe presets, while keeping genuine user-added
+// custom domain, CIDR, keyword, and app rules.
+func isRedundantV1BuiltinPresetRule(tok, target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(tok))
+	switch target {
+	case "proxy":
+		if _, ok := v1RedundantAISupplements[lower]; ok {
+			return true
+		}
+	case "direct":
+		if _, ok := v1RedundantSteamCNSupplements[lower]; ok {
+			return true
+		}
+		if _, ok := v1RedundantDownloadToolApps[lower]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func renderMigratedYAML(cfg Config) ([]byte, error) {
@@ -385,7 +452,7 @@ func mapV1ActionTarget(action string) string {
 	case "reject":
 		return "block"
 	default:
-		return "auto"
+		return "proxy"
 	}
 }
 

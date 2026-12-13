@@ -443,7 +443,7 @@ func (c *CLI) cmdSub(ctx context.Context, client *ipc.Client, g globalOpts, args
 
 func (c *CLI) cmdRoute(ctx context.Context, client *ipc.Client, g globalOpts, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: vane route <list|set <index> <to>|add <match...> --to <target>|rm <index>>")
+		return errors.New("usage: vane route <list|inspect <index> [query] [--limit <n>]|set <index> <to>|add <match...> --to <target>|rm <index>>")
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
@@ -458,6 +458,65 @@ func (c *CLI) cmdRoute(ctx context.Context, client *ipc.Client, g globalOpts, ar
 			return writeJSON(stdout, snap.Routes)
 		}
 		renderRoutesText(stdout, snap.Routes)
+		return nil
+
+	case "inspect":
+		var (
+			pos   []string
+			limit int
+		)
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			switch {
+			case a == "--limit" || a == "-limit":
+				if i+1 >= len(rest) {
+					return errors.New("--limit requires an integer")
+				}
+				i++
+				n, err := strconv.Atoi(strings.TrimSpace(rest[i]))
+				if err != nil || n < 0 {
+					return fmt.Errorf("invalid --limit %q", rest[i])
+				}
+				limit = n
+			case strings.HasPrefix(a, "--limit="):
+				rawLim := strings.TrimSpace(strings.TrimPrefix(a, "--limit="))
+				n, err := strconv.Atoi(rawLim)
+				if err != nil || n < 0 {
+					return fmt.Errorf("invalid --limit %q", rawLim)
+				}
+				limit = n
+			case strings.HasPrefix(a, "-limit="):
+				rawLim := strings.TrimSpace(strings.TrimPrefix(a, "-limit="))
+				n, err := strconv.Atoi(rawLim)
+				if err != nil || n < 0 {
+					return fmt.Errorf("invalid --limit %q", rawLim)
+				}
+				limit = n
+			case strings.HasPrefix(a, "-"):
+				return fmt.Errorf("unknown flag %q", a)
+			default:
+				pos = append(pos, strings.TrimSpace(a))
+			}
+		}
+		if len(pos) < 1 || len(pos) > 2 {
+			return errors.New("usage: vane route inspect <index> [query] [--limit <n>]")
+		}
+		idx, err := strconv.Atoi(pos[0])
+		if err != nil {
+			return fmt.Errorf("invalid route index %q: %w", pos[0], err)
+		}
+		var query string
+		if len(pos) == 2 {
+			query = pos[1]
+		}
+		view, err := client.InspectRoute(ctx, idx, query, limit)
+		if err != nil {
+			return err
+		}
+		if g.jsonOut {
+			return writeJSON(stdout, view)
+		}
+		renderRouteInspectText(stdout, view)
 		return nil
 
 	case "set":
@@ -959,7 +1018,7 @@ Commands:
   vane switch <on|off|sysproxy|tun|rule|global|direct>
   vane select <target> [--group <groupID>]
   vane sub <list|refresh [id...]|enable <id>|disable <id>|add <id> <url> [--name ...] [--badge ...] [--update 24h]|rm <id>>
-  vane route <list|set <index> <to>|add <match...> --to <target>|rm <index>>
+  vane route <list|inspect <index> [query] [--limit <n>]|set <index> <to>|add <match...> --to <target>|rm <index>>
   vane explain <host_or_ip> [--app <proc_or_pkg>]
   vane dns <domain|flush>
   vane probe <latency [target]|exit <nodeTag>>

@@ -645,3 +645,96 @@ func TestWebDAVRejectsInvalidRemoteYAMLWithoutMutatingLocalFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigurePreservesExistingSecretsWhenBlank(t *testing.T) {
+	ctx := context.Background()
+	dav := newMemWebDAVServer("alice", "init-app-pass")
+	srv := httptest.NewServer(dav)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	mgr, err := NewManager(ManagerOptions{
+		DataDir:   dir,
+		SecretBox: NewMemorySecretBox(),
+		KDFParams: fastTestKDF(),
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if mgr.Configured() {
+		t.Fatal("expected Configured() == false before initial Configure")
+	}
+
+	baseCfg := Config{
+		BaseURL:    srv.URL + "/dav/vane",
+		Username:   "alice",
+		DeviceName: "Win11-Initial",
+	}
+
+	// First-time Configure with blank Passphrase must still fail.
+	if err := mgr.Configure(baseCfg, Secrets{Password: "init-app-pass", Passphrase: ""}); err == nil {
+		t.Fatal("expected initial Configure with blank Passphrase to fail")
+	}
+
+	// Valid initial Configure.
+	if err := mgr.Configure(baseCfg, Secrets{
+		Password:   "init-app-pass",
+		Passphrase: "init-e2e-passphrase",
+	}); err != nil {
+		t.Fatalf("initial Configure: %v", err)
+	}
+	if !mgr.Configured() {
+		t.Fatal("expected Configured() == true after initial Configure")
+	}
+
+	yamlBytes := []byte("routes:\n  - match: ruleset:ads\n    to: block\n")
+	if err := os.WriteFile(mgr.ConfigPath(), yamlBytes, 0o600); err != nil {
+		t.Fatalf("write vane.yaml: %v", err)
+	}
+
+	// 1. Re-Configure with BOTH Password="" and Passphrase="" (updating DeviceName) must preserve both secrets.
+	updatedCfg := baseCfg
+	updatedCfg.DeviceName = "Win11-Renamed"
+	if err := mgr.Configure(updatedCfg, Secrets{Password: "", Passphrase: ""}); err != nil {
+		t.Fatalf("re-Configure with blank secrets failed: %v", err)
+	}
+	if _, err := mgr.Push(ctx, SyncOptions{}); err != nil {
+		t.Fatalf("Push after blank-secret re-Configure failed (Password not preserved?): %v", err)
+	}
+	dav.mu.Lock()
+	rawEnv := append([]byte(nil), dav.files["/dav/vane"+DefaultRemotePath]...)
+	dav.mu.Unlock()
+	opened, err := OpenEnvelope(rawEnv, "init-e2e-passphrase")
+	if err != nil || opened.DeviceName != "Win11-Renamed" {
+		t.Fatalf("expected preserved passphrase & updated DeviceName, got opened=%+v err=%v", opened, err)
+	}
+
+	// 2. Rotate ONLY WebDAV Password while keeping Passphrase blank.
+	dav.mu.Lock()
+	dav.pass = "rotated-app-pass"
+	dav.mu.Unlock()
+	if err := mgr.Configure(updatedCfg, Secrets{Password: "rotated-app-pass", Passphrase: ""}); err != nil {
+		t.Fatalf("re-Configure rotating only Password failed: %v", err)
+	}
+	if err := mgr.TestConnection(ctx); err != nil {
+		t.Fatalf("TestConnection with rotated Password failed: %v", err)
+	}
+
+	// 3. Rotate ONLY Passphrase while keeping Password blank.
+	if err := mgr.Configure(updatedCfg, Secrets{Password: "", Passphrase: "rotated-e2e-passphrase"}); err != nil {
+		t.Fatalf("re-Configure rotating only Passphrase failed: %v", err)
+	}
+	yamlV2 := []byte("routes:\n  - match: domain:claude.ai\n    to: proxy\n")
+	if err := os.WriteFile(mgr.ConfigPath(), yamlV2, 0o600); err != nil {
+		t.Fatalf("write vane.yaml v2: %v", err)
+	}
+	if _, err := mgr.Push(ctx, SyncOptions{Force: true}); err != nil {
+		t.Fatalf("Push with rotated Passphrase & preserved Password failed: %v", err)
+	}
+	dav.mu.Lock()
+	rawEnv2 := append([]byte(nil), dav.files["/dav/vane"+DefaultRemotePath]...)
+	dav.mu.Unlock()
+	if _, err := OpenEnvelope(rawEnv2, "rotated-e2e-passphrase"); err != nil {
+		t.Fatalf("OpenEnvelope with rotated passphrase failed: %v", err)
+	}
+}
