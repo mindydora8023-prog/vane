@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,13 +57,19 @@ type androidPlatformAdapter struct {
 	monitors         []*androidInterfaceMonitor
 }
 
+var defaultFallbackInterfaceAddresses = []netip.Prefix{
+	netip.MustParsePrefix("192.0.0.2/29"),
+}
+
 func newAndroidPlatformAdapter(bridge PlatformBridge) *androidPlatformAdapter {
 	return &androidPlatformAdapter{
 		bridge: bridge,
 		defaultInterface: &control.Interface{
-			Index: 1,
-			Name:  "wlan0",
-			Flags: net.FlagUp | net.FlagRunning | net.FlagMulticast,
+			Index:     1,
+			MTU:       1500,
+			Name:      "wlan0",
+			Addresses: append([]netip.Prefix(nil), defaultFallbackInterfaceAddresses...),
+			Flags:     net.FlagUp | net.FlagRunning | net.FlagMulticast,
 		},
 	}
 }
@@ -248,13 +255,15 @@ func (a *androidPlatformAdapter) WriteMessage(_ boxlog.Level, message string) {
 }
 
 func (a *androidPlatformAdapter) updateDefaultInterface(name string, index int32, expensive, constrained bool) bool {
-	cleanName := strings.TrimSpace(name)
+	cleanName, addrs := parseInterfaceNameAndAddresses(name)
 	var nextDef *control.Interface
 	if index >= 0 && cleanName != "" {
 		nextDef = &control.Interface{
-			Index: int(index),
-			Name:  cleanName,
-			Flags: net.FlagUp | net.FlagRunning | net.FlagMulticast,
+			Index:     int(index),
+			MTU:       1500,
+			Name:      cleanName,
+			Addresses: addrs,
+			Flags:     net.FlagUp | net.FlagRunning | net.FlagMulticast,
 		}
 	}
 
@@ -262,7 +271,8 @@ func (a *androidPlatformAdapter) updateDefaultInterface(name string, index int32
 	sameIf := (a.defaultInterface == nil && nextDef == nil) ||
 		(a.defaultInterface != nil && nextDef != nil &&
 			a.defaultInterface.Name == nextDef.Name &&
-			a.defaultInterface.Index == nextDef.Index)
+			a.defaultInterface.Index == nextDef.Index &&
+			slices.Equal(a.defaultInterface.Addresses, nextDef.Addresses))
 	sameMeta := a.isExpensive == expensive && a.isConstrained == constrained
 	if sameIf && sameMeta {
 		a.mu.Unlock()
@@ -415,4 +425,50 @@ func deriveTunDNSServers(options *tun.Options) []string {
 		}
 	}
 	return dns
+}
+
+// parseInterfaceNameAndAddresses splits an optional "ifName|cidr1,cidr2,..."
+// spec from Android LinkProperties into a clean interface name and non-empty
+// interface prefixes (falling back to RFC 7335 192.0.0.2/29 when no usable CIDR
+// was supplied so embedded tsnet netmon.AnyInterfaceUp() never stalls false).
+func parseInterfaceNameAndAddresses(rawSpec string) (string, []netip.Prefix) {
+	trimmed := strings.TrimSpace(rawSpec)
+	if trimmed == "" {
+		return "", nil
+	}
+	namePart, addrPart, hasAddrs := strings.Cut(trimmed, "|")
+	cleanName := strings.TrimSpace(namePart)
+	if cleanName == "" {
+		return "", nil
+	}
+	var parsed []netip.Prefix
+	if hasAddrs {
+		for _, tok := range strings.Split(addrPart, ",") {
+			cand := strings.TrimSpace(tok)
+			if cand == "" {
+				continue
+			}
+			if idx := strings.IndexByte(cand, '%'); idx > 0 {
+				if slash := strings.IndexByte(cand, '/'); slash > idx {
+					cand = cand[:idx] + cand[slash:]
+				}
+			}
+			pfx, err := netip.ParsePrefix(cand)
+			if err != nil {
+				continue
+			}
+			addr := pfx.Addr().Unmap()
+			if addr.IsLoopback() || addr.IsUnspecified() {
+				continue
+			}
+			normPfx := netip.PrefixFrom(addr, pfx.Bits())
+			if !slices.Contains(parsed, normPfx) {
+				parsed = append(parsed, normPfx)
+			}
+		}
+	}
+	if len(parsed) == 0 {
+		parsed = append([]netip.Prefix(nil), defaultFallbackInterfaceAddresses...)
+	}
+	return cleanName, parsed
 }

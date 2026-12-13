@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -120,4 +121,82 @@ func (m *MemoryTailscaleAuthKeyStore) ClearAuthKey() error {
 	defer m.mu.Unlock()
 	m.key = ""
 	return nil
+}
+
+// HasTailscaleState reports whether <dataDir>/tailscale/tailscaled.state contains
+// an already-enrolled tsnet node profile.
+func HasTailscaleState(dataDir string) bool {
+	enrolled, _ := InspectTailscaleState(dataDir)
+	return enrolled
+}
+
+// InspectTailscaleState inspects <dataDir>/tailscale/tailscaled.state without
+// logging or exposing private keys, reporting whether an enrolled node profile
+// exists and any persisted MagicDNS tailnet suffix (e.g. "tailxxxx.ts.net").
+func InspectTailscaleState(dataDir string) (enrolled bool, magicDNSSuffix string) {
+	cleanDir := strings.TrimSpace(dataDir)
+	if cleanDir == "" {
+		return false, ""
+	}
+	raw, err := os.ReadFile(filepath.Join(cleanDir, "tailscale", "tailscaled.state"))
+	if err != nil || len(raw) == 0 {
+		return false, ""
+	}
+	var storeMap map[string][]byte
+	if err := json.Unmarshal(raw, &storeMap); err != nil || len(storeMap) == 0 {
+		return false, ""
+	}
+	curKey := strings.TrimSpace(string(storeMap["_current-profile"]))
+	if curKey == "" {
+		return false, ""
+	}
+	profBytes := storeMap[curKey]
+	if len(profBytes) == 0 {
+		return false, ""
+	}
+	var prefs struct {
+		Config *struct {
+			PrivateNodeKey string `json:"PrivateNodeKey"`
+			NodeID         string `json:"NodeID"`
+			UserProfile    struct {
+				ID        int64  `json:"ID"`
+				LoginName string `json:"LoginName"`
+			} `json:"UserProfile"`
+		} `json:"Config"`
+	}
+	if err := json.Unmarshal(profBytes, &prefs); err != nil || prefs.Config == nil {
+		return false, ""
+	}
+	hasIdentity := strings.TrimSpace(prefs.Config.NodeID) != "" ||
+		prefs.Config.UserProfile.ID != 0 ||
+		strings.TrimSpace(prefs.Config.UserProfile.LoginName) != ""
+	if !hasIdentity || strings.TrimSpace(prefs.Config.PrivateNodeKey) == "" {
+		return false, ""
+	}
+
+	if profilesRaw := storeMap["_profiles"]; len(profilesRaw) > 0 {
+		var profiles map[string]struct {
+			Key            string `json:"Key"`
+			NetworkProfile struct {
+				MagicDNSName string `json:"MagicDNSName"`
+			} `json:"NetworkProfile"`
+		}
+		if json.Unmarshal(profilesRaw, &profiles) == nil {
+			for _, p := range profiles {
+				if p.Key == curKey {
+					magicDNSSuffix = strings.Trim(strings.TrimSpace(p.NetworkProfile.MagicDNSName), ".")
+					break
+				}
+			}
+			if magicDNSSuffix == "" {
+				for _, p := range profiles {
+					if m := strings.Trim(strings.TrimSpace(p.NetworkProfile.MagicDNSName), "."); m != "" {
+						magicDNSSuffix = m
+						break
+					}
+				}
+			}
+		}
+	}
+	return true, magicDNSSuffix
 }

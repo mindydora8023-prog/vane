@@ -2,6 +2,7 @@ package androidbind
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,9 +18,11 @@ import (
 
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
+	"github.com/vane-proxy/vane/core/app"
 	"github.com/vane-proxy/vane/core/compiler"
 	"github.com/vane-proxy/vane/core/config"
 	"github.com/vane-proxy/vane/core/engine"
+	"github.com/vane-proxy/vane/core/sync"
 )
 
 func TestDeriveTunDNSServers(t *testing.T) {
@@ -266,5 +269,124 @@ func TestOpenTunForwardsHTTPProxyPlatformOptions(t *testing.T) {
 		!strings.Contains(bridge.lastOptionsJSON, `"httpProxyServer":"127.0.0.1"`) ||
 		!strings.Contains(bridge.lastOptionsJSON, wantPort) {
 		t.Fatalf("OpenTun payload missing HTTP proxy options: %s", bridge.lastOptionsJSON)
+	}
+}
+
+func TestMigrateLegacyV1TailscaleFromFilesDataDir(t *testing.T) {
+	filesDir := t.TempDir()
+	legacyDataDir := filepath.Join(filesDir, "data")
+	legacyTSDir := filepath.Join(legacyDataDir, "tailscale")
+	coreDir := filepath.Join(filesDir, "core")
+	if err := stdos.MkdirAll(legacyTSDir, 0o700); err != nil {
+		t.Fatalf("mkdir legacy ts dir: %v", err)
+	}
+
+	// Verify empty "{}" unauthenticated tailscaled.state is NOT treated as enrolled.
+	emptyStatePath := filepath.Join(legacyTSDir, "tailscaled.state")
+	if err := stdos.WriteFile(emptyStatePath, []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write empty state: %v", err)
+	}
+	if app.HasTailscaleState(legacyDataDir) {
+		t.Fatal("empty {} tailscaled.state must not report enrolled")
+	}
+
+	// Build realistic enrolled tailscaled.state with _current-profile & _profiles MagicDNSName.
+	profJSON := []byte(`{"Config":{"PrivateNodeKey":"privkey:1111111111111111111111111111111111111111111111111111111111111111","NodeID":"nxRKzvNdTm11CNTRL","UserProfile":{"ID":404378,"LoginName":"user@example.com"}}}`)
+	profilesJSON := []byte(`{"profile-1":{"Key":"profile-1","NetworkProfile":{"MagicDNSName":"tail000000.ts.net."}}}`)
+	rawStore, err := json.Marshal(map[string][]byte{
+		"_current-profile": []byte("profile-1"),
+		"profile-1":        profJSON,
+		"_profiles":        profilesJSON,
+	})
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+	if err := stdos.WriteFile(emptyStatePath, rawStore, 0o600); err != nil {
+		t.Fatalf("write enrolled state: %v", err)
+	}
+
+	// Simulate v1->v2 Keystore fallback SecretBox (v1 prefix vs v2 prefix).
+	v1Sealed := []byte("v1:tskey-auth-migrated-key-123")
+	if err := stdos.WriteFile(filepath.Join(legacyDataDir, "tailscale-authkey.bin"), v1Sealed, 0o600); err != nil {
+		t.Fatalf("write legacy key: %v", err)
+	}
+	legacyLocal := `{"mixedPort":17890,"tailscale":{"enabled":true,"hostname":"vane-phone","suffix":""}}`
+	if err := stdos.WriteFile(filepath.Join(legacyDataDir, "local.json"), []byte(legacyLocal), 0o600); err != nil {
+		t.Fatalf("write legacy local.json: %v", err)
+	}
+
+	dualBox := sync.NewCallbackSecretBox(
+		func(plain []byte) ([]byte, error) {
+			return append([]byte("v2:"), plain...), nil
+		},
+		func(sealed []byte) ([]byte, error) {
+			s := string(sealed)
+			if strings.HasPrefix(s, "v2:") {
+				return []byte(strings.TrimPrefix(s, "v2:")), nil
+			}
+			if strings.HasPrefix(s, "v1:") {
+				return []byte(strings.TrimPrefix(s, "v1:")), nil
+			}
+			return nil, fmt.Errorf("unknown envelope")
+		},
+	)
+
+	// Pre-create core/local.json (as happens when Vane 2.0 already booted once before migration).
+	if _, err := config.NewLocalStore(coreDir, 17890); err != nil {
+		t.Fatalf("init core local.json: %v", err)
+	}
+
+	migrateLegacyV1TailscaleIfNeeded(coreDir, dualBox, true, 17890)
+
+	enrolled, magic := app.InspectTailscaleState(coreDir)
+	if !enrolled || magic != "tail000000.ts.net" {
+		t.Fatalf("InspectTailscaleState(coreDir) = (%v, %q), want (true, tail000000.ts.net)", enrolled, magic)
+	}
+
+	reSealedRaw, err := stdos.ReadFile(filepath.Join(coreDir, "tailscale-authkey.bin"))
+	if err != nil || !strings.HasPrefix(string(reSealedRaw), "v2:") {
+		t.Fatalf("expected re-sealed v2 authkey in coreDir, got %q (err=%v)", string(reSealedRaw), err)
+	}
+
+	store, err := config.NewLocalStore(coreDir, 17890)
+	if err != nil {
+		t.Fatalf("open core LocalStore: %v", err)
+	}
+	gotTS := store.Get().Tailscale
+	if !gotTS.CredentialStored || gotTS.Hostname != "vane-phone" || gotTS.MagicDNSSuffix != "tail000000.ts.net" {
+		t.Fatalf("migrated Tailscale local prefs = %+v", gotTS)
+	}
+
+	// Simulate user resetting Tailscale; subsequent calls must respect marker and NOT re-import v1 state.
+	_ = stdos.Remove(filepath.Join(coreDir, "tailscale-authkey.bin"))
+	_ = stdos.RemoveAll(filepath.Join(coreDir, "tailscale"))
+	_ = store.Update(func(c *config.LocalConfig) error {
+		c.Tailscale.Enabled = false
+		c.Tailscale.CredentialStored = false
+		return nil
+	})
+	migrateLegacyV1TailscaleIfNeeded(coreDir, dualBox, true, 17890)
+	if app.HasTailscaleState(coreDir) || store.Get().Tailscale.CredentialStored {
+		t.Fatal("marker file failed to prevent re-importing v1 Tailscale after user reset")
+	}
+}
+
+func TestAndroidPlatformAdapterPopulatesInterfaceAddressesForTsnet(t *testing.T) {
+	adp := newAndroidPlatformAdapter(&noopBridge{})
+	initIfs, err := adp.Interfaces()
+	if err != nil || len(initIfs) != 1 || len(initIfs[0].Addresses) == 0 {
+		t.Fatalf("initial default interface must carry non-empty fallback addresses for tsnet netmon, got: %+v (err=%v)", initIfs, err)
+	}
+
+	changed := adp.updateDefaultInterface("rmnet_data2|10.42.8.9/24,2409:8900::1234%rmnet_data2/64", 7, true, false)
+	if !changed {
+		t.Fatal("expected updateDefaultInterface with real LinkProperties CIDRs to report changed=true")
+	}
+	ifs, err := adp.Interfaces()
+	if err != nil || len(ifs) != 1 {
+		t.Fatalf("Interfaces() = %+v, err=%v", ifs, err)
+	}
+	if ifs[0].Name != "rmnet_data2" || ifs[0].Index != 7 || len(ifs[0].Addresses) != 2 {
+		t.Fatalf("unexpected updated interface: %+v", ifs[0])
 	}
 }

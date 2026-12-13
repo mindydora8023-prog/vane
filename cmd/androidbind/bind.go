@@ -155,6 +155,7 @@ func StartServiceWithOptions(
 
 	cleanDataDir := strings.TrimSpace(dataDir)
 	migrateLegacyV1IfNeeded(cleanDataDir)
+	migrateLegacyV1TailscaleIfNeeded(cleanDataDir, secretBox, bridge != nil, profile.MixedPort)
 
 	opts := app.Options{
 		Profile:         profile,
@@ -199,9 +200,11 @@ func migrateLegacyV1IfNeeded(cleanDataDir string) {
 	if info, err := stdos.Stat(yamlPath); err == nil && !info.IsDir() && info.Size() > 0 {
 		return
 	}
+	filesDir := filepath.Dir(cleanDataDir)
 	candidates := []string{
 		filepath.Join(cleanDataDir, "shared.json"),
-		filepath.Join(filepath.Dir(cleanDataDir), "shared.json"),
+		filepath.Join(filesDir, "data", "shared.json"),
+		filepath.Join(filesDir, "shared.json"),
 	}
 	for _, legacyPath := range candidates {
 		info, err := stdos.Stat(legacyPath)
@@ -221,6 +224,178 @@ func migrateLegacyV1IfNeeded(cleanDataDir string) {
 		}
 		return
 	}
+}
+
+const v1TailscaleMigratedMarker = ".v1-tailscale-migrated"
+
+// migrateLegacyV1TailscaleIfNeeded performs a one-shot migration of legacy v0.x
+// Android embedded Tailscale artifacts (in <filesDir>/data/ or <filesDir>/) into
+// <dataDir> (<filesDir>/core/) when upgrading in place:
+//   - copies <legacyDir>/tailscale/* (persisted tailscaled.state node identity)
+//   - unseals <legacyDir>/tailscale-authkey.bin (via Keystore v1 alias fallback)
+//     and re-seals it under Vane 2.0's SecretBox
+//   - migrates <legacyDir>/local.json tailscale.{enabled,hostname,suffix}
+//
+// A marker file ensures subsequent user toggles or resetTailscale actions are
+// never overwritten on future restarts.
+func migrateLegacyV1TailscaleIfNeeded(cleanDataDir string, secretBox sync.SecretBox, hasRealSecretBox bool, defaultPort uint16) {
+	if cleanDataDir == "" {
+		return
+	}
+	markerPath := filepath.Join(cleanDataDir, v1TailscaleMigratedMarker)
+	if _, err := stdos.Stat(markerPath); err == nil {
+		return
+	}
+
+	filesDir := filepath.Dir(cleanDataDir)
+	rawCandidates := []string{
+		filepath.Join(filesDir, "data"),
+		filesDir,
+	}
+	var legacyDir string
+	for _, cand := range rawCandidates {
+		if cand == "" || filepath.Clean(cand) == filepath.Clean(cleanDataDir) {
+			continue
+		}
+		if hasLegacyV1TailscaleArtifacts(cand) {
+			legacyDir = cand
+			break
+		}
+	}
+	if legacyDir == "" {
+		return
+	}
+
+	if err := stdos.MkdirAll(cleanDataDir, 0o700); err != nil {
+		return
+	}
+
+	// 1. Migrate persisted tsnet state directory (<legacyDir>/tailscale -> <cleanDataDir>/tailscale).
+	if !app.HasTailscaleState(cleanDataDir) && app.HasTailscaleState(legacyDir) {
+		_ = copyFlatOrNestedDir(filepath.Join(legacyDir, "tailscale"), filepath.Join(cleanDataDir, "tailscale"))
+	}
+
+	// 2. Migrate & re-seal Keystore-protected tailscale-authkey.bin if present.
+	tsStore := app.NewSecretBoxTailscaleStore(cleanDataDir, secretBox)
+	hadLegacyKeyFile := false
+	if existingKey, _ := tsStore.LoadAuthKey(); strings.TrimSpace(existingKey) == "" {
+		if legacySealed, err := stdos.ReadFile(filepath.Join(legacyDir, "tailscale-authkey.bin")); err == nil && len(legacySealed) > 0 {
+			hadLegacyKeyFile = true
+			if secretBox != nil {
+				if plain, oerr := secretBox.Open(legacySealed); oerr == nil {
+					if cleanKey := strings.TrimSpace(string(plain)); cleanKey != "" {
+						_ = tsStore.SaveAuthKey(cleanKey)
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Migrate legacy local.json tailscale preferences (enabled, hostname, suffix).
+	var legacyCfg struct {
+		Tailscale *struct {
+			Enabled        bool   `json:"enabled"`
+			Hostname       string `json:"hostname"`
+			Suffix         string `json:"suffix"`
+			MagicDNSSuffix string `json:"magicDnsSuffix"`
+		} `json:"tailscale"`
+	}
+	if rawLocal, err := stdos.ReadFile(filepath.Join(legacyDir, config.LocalFileName)); err == nil && len(rawLocal) > 0 {
+		_ = json.Unmarshal(rawLocal, &legacyCfg)
+	}
+
+	storedKey, _ := tsStore.LoadAuthKey()
+	enrolledState, stateMagic := app.InspectTailscaleState(cleanDataDir)
+	hasCred := strings.TrimSpace(storedKey) != "" || enrolledState
+
+	if localStore, err := config.NewLocalStore(cleanDataDir, defaultPort); err == nil {
+		cur := localStore.Get()
+		if !cur.Tailscale.Enabled && !cur.Tailscale.CredentialStored {
+			_ = localStore.Update(func(c *config.LocalConfig) error {
+				if legacyCfg.Tailscale != nil {
+					if h := strings.TrimSpace(legacyCfg.Tailscale.Hostname); h != "" {
+						c.Tailscale.Hostname = h
+					}
+					suf := strings.TrimSpace(legacyCfg.Tailscale.MagicDNSSuffix)
+					if suf == "" {
+						suf = strings.TrimSpace(legacyCfg.Tailscale.Suffix)
+					}
+					if suf != "" {
+						c.Tailscale.MagicDNSSuffix = suf
+					}
+					if hasCred && legacyCfg.Tailscale.Enabled && hasTailscaleTag() {
+						c.Tailscale.Enabled = true
+					}
+				}
+				if c.Tailscale.MagicDNSSuffix == "" && stateMagic != "" {
+					c.Tailscale.MagicDNSSuffix = stateMagic
+				}
+				c.Tailscale.CredentialStored = hasCred
+				return nil
+			})
+		}
+	}
+
+	if hasRealSecretBox || !hadLegacyKeyFile || strings.TrimSpace(storedKey) != "" {
+		_ = stdos.WriteFile(markerPath, []byte("1\n"), 0o600)
+	}
+}
+
+func hasLegacyV1TailscaleArtifacts(dir string) bool {
+	if app.HasTailscaleState(dir) {
+		return true
+	}
+	if info, err := stdos.Stat(filepath.Join(dir, "tailscale-authkey.bin")); err == nil && !info.IsDir() && info.Size() > 0 {
+		return true
+	}
+	raw, err := stdos.ReadFile(filepath.Join(dir, config.LocalFileName))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	var doc struct {
+		Tailscale *struct {
+			Enabled  bool   `json:"enabled"`
+			Hostname string `json:"hostname"`
+			Suffix   string `json:"suffix"`
+		} `json:"tailscale"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || doc.Tailscale == nil {
+		return false
+	}
+	return doc.Tailscale.Enabled || strings.TrimSpace(doc.Tailscale.Suffix) != ""
+}
+
+func copyFlatOrNestedDir(srcDir, dstDir string) error {
+	entries, err := stdos.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	if err := stdos.MkdirAll(dstDir, 0o700); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		srcPath := filepath.Join(srcDir, entry.Name())
+		dstPath := filepath.Join(dstDir, entry.Name())
+		if entry.IsDir() {
+			if err := copyFlatOrNestedDir(srcPath, dstPath); err != nil {
+				return err
+			}
+			continue
+		}
+		data, rerr := stdos.ReadFile(srcPath)
+		if rerr != nil {
+			return rerr
+		}
+		tmpPath := dstPath + ".mig.tmp"
+		if werr := stdos.WriteFile(tmpPath, data, 0o600); werr != nil {
+			return werr
+		}
+		if nerr := stdos.Rename(tmpPath, dstPath); nerr != nil {
+			_ = stdos.Remove(tmpPath)
+			return nerr
+		}
+	}
+	return nil
 }
 
 // StopService stops the running core service and releases all resources.

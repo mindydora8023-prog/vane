@@ -71,9 +71,11 @@ var (
 )
 
 // AndroidTailscaleInput configures the embedded tsnet endpoint on Android when
-// both local preference Enabled and a Keystore-unsealed AuthKey are present.
+// local preference Enabled is set and either a Keystore-unsealed AuthKey or an
+// already-enrolled tsnet state file (HasState) is present.
 type AndroidTailscaleInput struct {
 	Armed          bool
+	HasState       bool
 	AuthKey        string
 	StateDirectory string
 	Hostname       string
@@ -736,7 +738,8 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	isTUN := winTUN || andTUN
 
 	winTailscale := platform == PlatformWindows && in.HostNet.TailscaleActive
-	andTailscale := platform == PlatformAndroid && in.AndroidTailscale.Armed && strings.TrimSpace(in.AndroidTailscale.AuthKey) != ""
+	andTailscale := platform == PlatformAndroid && in.AndroidTailscale.Armed &&
+		(strings.TrimSpace(in.AndroidTailscale.AuthKey) != "" || in.AndroidTailscale.HasState)
 
 	tailscaleMode := ""
 	magicSuffix := ""
@@ -765,9 +768,11 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			"type":            "tailscale",
 			"tag":             TailscaleEndpointTag,
 			"state_directory": stateDir,
-			"auth_key":        strings.TrimSpace(in.AndroidTailscale.AuthKey),
 			"hostname":        hostname,
 			"accept_routes":   true,
+		}
+		if authKey := strings.TrimSpace(in.AndroidTailscale.AuthKey); authKey != "" {
+			epObj["auth_key"] = authKey
 		}
 		epRaw, _ := json.Marshal(epObj)
 		endpointsJSON = append(endpointsJSON, epRaw)

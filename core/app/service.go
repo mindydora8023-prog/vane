@@ -153,6 +153,24 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 	if tsStore == nil {
 		tsStore = NewSecretBoxTailscaleStore(dataDir, secretBox)
 	}
+	if platformName == compiler.PlatformAndroid {
+		storedKey, _ := tsStore.LoadAuthKey()
+		enrolledState, stateMagic := InspectTailscaleState(dataDir)
+		hasCred := strings.TrimSpace(storedKey) != "" || enrolledState
+		curLocal := localStore.Get()
+		if (hasCred && !curLocal.Tailscale.CredentialStored) ||
+			(curLocal.Tailscale.MagicDNSSuffix == "" && stateMagic != "") {
+			_ = localStore.Update(func(c *config.LocalConfig) error {
+				if hasCred {
+					c.Tailscale.CredentialStored = true
+				}
+				if c.Tailscale.MagicDNSSuffix == "" && stateMagic != "" {
+					c.Tailscale.MagicDNSSuffix = stateMagic
+				}
+				return nil
+			})
+		}
+	}
 
 	sysProxyMgr := sysproxy.NewManager(sysproxy.Options{
 		NoSystemProxy: noSysProxy,
@@ -922,7 +940,7 @@ func (s *Service) ConfigureTailscale(ctx context.Context, enabled bool, hostname
 		}
 	}
 	storedKey, _ := s.tsStore.LoadAuthKey()
-	hasCred := strings.TrimSpace(storedKey) != ""
+	hasCred := strings.TrimSpace(storedKey) != "" || HasTailscaleState(s.dataDir)
 
 	if err := s.localStore.Update(func(c *config.LocalConfig) error {
 		c.Tailscale.Enabled = enabled
@@ -1397,13 +1415,21 @@ func (s *Service) buildCompileInput(cfg *config.Config, local config.LocalConfig
 
 	var tsInput compiler.AndroidTailscaleInput
 	if s.platform == compiler.PlatformAndroid && local.Tailscale.Enabled {
-		if authKey, err := s.tsStore.LoadAuthKey(); err == nil && strings.TrimSpace(authKey) != "" {
+		authKey, _ := s.tsStore.LoadAuthKey()
+		cleanKey := strings.TrimSpace(authKey)
+		enrolledState, stateMagic := InspectTailscaleState(s.dataDir)
+		if cleanKey != "" || enrolledState {
+			magic := local.Tailscale.MagicDNSSuffix
+			if strings.TrimSpace(magic) == "" {
+				magic = stateMagic
+			}
 			tsInput = compiler.AndroidTailscaleInput{
 				Armed:          true,
-				AuthKey:        authKey,
+				HasState:       enrolledState,
+				AuthKey:        cleanKey,
 				StateDirectory: filepath.Join(s.dataDir, "tailscale"),
 				Hostname:       local.Tailscale.Hostname,
-				MagicDNSSuffix: local.Tailscale.MagicDNSSuffix,
+				MagicDNSSuffix: magic,
 			}
 		}
 	}

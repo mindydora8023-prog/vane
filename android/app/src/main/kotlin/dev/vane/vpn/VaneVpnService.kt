@@ -114,6 +114,8 @@ class VaneVpnService : VpnService() {
     @Volatile
     private var lastPushedIfName: String = ""
     @Volatile
+    private var lastPushedIfAddrs: String = ""
+    @Volatile
     private var lastPushedIfIndex: Int = -1
     @Volatile
     private var lastPushedExpensive: Boolean = false
@@ -152,6 +154,7 @@ class VaneVpnService : VpnService() {
             if (currentPhysicalNetwork == null) {
                 lastPushedNetHandle = -1L
                 lastPushedIfName = ""
+                lastPushedIfAddrs = ""
                 lastPushedIfIndex = -1
                 syncActiveUnderlyingNetwork(null)
                 syncStandbyProcessNetworkBinding(cm)
@@ -761,12 +764,22 @@ class VaneVpnService : VpnService() {
         syncActiveUnderlyingNetwork(network)
         val ifName = lp.interfaceName?.trim().orEmpty()
         if (ifName.isEmpty()) return
+        val addrCsv = lp.linkAddresses
+            .mapNotNull { la ->
+                val host = la.address?.hostAddress?.substringBefore('%')?.trim().orEmpty()
+                if (host.isEmpty()) null else "$host/${la.prefixLength}"
+            }
+            .distinct()
+            .sorted()
+            .joinToString(",")
+        val ifSpec = if (addrCsv.isNotEmpty()) "$ifName|$addrCsv" else ifName
         val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: 1 }.getOrDefault(1)
         val isExpensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
         val isConstrained = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
         val netHandle = network.networkHandle
         if (netHandle == lastPushedNetHandle &&
             ifName == lastPushedIfName &&
+            addrCsv == lastPushedIfAddrs &&
             ifIndex == lastPushedIfIndex &&
             isExpensive == lastPushedExpensive &&
             isConstrained == lastPushedConstrained
@@ -780,10 +793,11 @@ class VaneVpnService : VpnService() {
             ifIndex == lastPushedIfIndex
         lastPushedNetHandle = netHandle
         lastPushedIfName = ifName
+        lastPushedIfAddrs = addrCsv
         lastPushedIfIndex = ifIndex
         lastPushedExpensive = isExpensive
         lastPushedConstrained = isConstrained
-        Vane.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
+        Vane.updateDefaultInterface(ifSpec, ifIndex, isExpensive, isConstrained)
         if (sameIfNewHandle) {
             runCatching { Vane.resetNetwork() }
         }

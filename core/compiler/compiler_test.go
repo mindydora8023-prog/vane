@@ -439,6 +439,37 @@ func TestCompileWindowsAndAndroidTailscaleSynergy(t *testing.T) {
 	if got := compiler.Explain(andPlan, compiler.ExplainQuery{IP: "100.88.1.2"}); got.Source != "tailnet" || got.EffectiveTarget != compiler.TailscaleEndpointTag {
 		t.Fatalf("Explain(100.88.1.2 on Android) = %+v, want tailnet -> ep-tailnet", got)
 	}
+
+	// 3. Android VPN TUN + Already-enrolled persisted tailscaled.state (HasState=true, AuthKey="").
+	stateOnlyPlan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:     cfg,
+		Local:      andLocal,
+		Providers:  map[string]*sub.ProviderCache{"main": cache},
+		Platform:   compiler.PlatformAndroid,
+		AndroidTUN: true,
+		AndroidTailscale: compiler.AndroidTailscaleInput{
+			Armed:          true,
+			HasState:       true,
+			StateDirectory: "/data/user/0/dev.vane.android/files/core/tailscale",
+			Hostname:       "vane-phone",
+			MagicDNSSuffix: "tail000000.ts.net",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Android persisted-state Tailscale Compile failed: %v", err)
+	}
+	var stateDoc struct {
+		Endpoints []map[string]any `json:"endpoints"`
+	}
+	if err := json.Unmarshal(stateOnlyPlan.RawJSON, &stateDoc); err != nil {
+		t.Fatalf("unmarshal stateOnlyPlan JSON: %v", err)
+	}
+	if len(stateDoc.Endpoints) != 1 || stateDoc.Endpoints[0]["auth_key"] != nil {
+		t.Fatalf("expected persisted-state endpoint without auth_key, got: %+v", stateDoc.Endpoints)
+	}
+	if got := compiler.Explain(stateOnlyPlan, compiler.ExplainQuery{Domain: "server-a.tail000000.ts.net"}); got.Source != "tailnet" || got.EffectiveTarget != compiler.TailscaleEndpointTag {
+		t.Fatalf("Explain(server-a.tail000000.ts.net on Android) = %+v, want tailnet -> ep-tailnet", got)
+	}
 }
 
 func TestCompileCustomOutboundModeIncludeAndExclude(t *testing.T) {
