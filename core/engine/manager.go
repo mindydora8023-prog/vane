@@ -46,9 +46,9 @@ type ManagerOptions struct {
 // Close -> New -> Start rebuilds, immediate Selector state restoration,
 // cache.db flushing, and telemetry tracking.
 type Manager struct {
-	tracker       *Tracker
-	history       *urltest.HistoryStorage
-	tunBackoffs   []time.Duration
+	tracker     *Tracker
+	history     *urltest.HistoryStorage
+	tunBackoffs []time.Duration
 
 	mu                sync.Mutex
 	closed            bool

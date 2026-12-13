@@ -121,7 +121,7 @@ func (n InlineNodeConfig) EffectiveBadge() string {
 type OutboundGroupConfig struct {
 	ID        string   `yaml:"id" json:"id"`
 	Name      string   `yaml:"name,omitempty" json:"name,omitempty"`
-	Type      string   `yaml:"type" json:"type"` // "auto" | "select" | "detour"
+	Type      string   `yaml:"type" json:"type"`                       // "auto" | "select" | "detour"
 	Mode      string   `yaml:"mode,omitempty" json:"mode,omitempty"`   // "" / "include" (仅选定节点) | "exclude" (排除选定节点)
 	Nodes     []string `yaml:"nodes,omitempty" json:"nodes,omitempty"` // 选定的节点 ID / Tag / Name 列表
 	Providers []string `yaml:"providers,omitempty" json:"providers,omitempty"`

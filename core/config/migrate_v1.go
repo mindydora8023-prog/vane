@@ -20,9 +20,9 @@ type MigrateReport struct {
 }
 
 type v1SharedConfig struct {
-	SchemaVersion int               `json:"schemaVersion"`
-	Providers     []v1ProviderSpec  `json:"providers"`
-	RouteGroups   []v1RouteGroup    `json:"routeGroups"`
+	SchemaVersion int              `json:"schemaVersion"`
+	Providers     []v1ProviderSpec `json:"providers"`
+	RouteGroups   []v1RouteGroup   `json:"routeGroups"`
 }
 
 type v1ProviderSpec struct {

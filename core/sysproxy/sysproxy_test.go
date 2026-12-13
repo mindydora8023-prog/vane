@@ -38,11 +38,11 @@ func (b *trapRegistryBackend) NotifyChanged() error {
 
 // memRegistryBackend simulates HKCU and HKEY_USERS\<SID> in memory without touching OS state.
 type memRegistryBackend struct {
-	current       ProxySetting
-	users         map[string]ProxySetting
-	writesCU      int
-	writesSID     int
-	notifyCalls   int
+	current     ProxySetting
+	users       map[string]ProxySetting
+	writesCU    int
+	writesSID   int
+	notifyCalls int
 }
 
 func newMemRegistryBackend() *memRegistryBackend {
