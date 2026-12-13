@@ -29,16 +29,20 @@ var (
 )
 
 type tunOpenPayload struct {
-	MTU            uint32   `json:"mtu"`
-	AutoRoute      bool     `json:"autoRoute"`
-	StrictRoute    bool     `json:"strictRoute"`
-	Inet4Address   []string `json:"inet4Address,omitempty"`
-	Inet6Address   []string `json:"inet6Address,omitempty"`
-	Inet4Routes    []string `json:"inet4Routes,omitempty"`
-	Inet6Routes    []string `json:"inet6Routes,omitempty"`
-	DNSServers     []string `json:"dnsServers,omitempty"`
-	IncludePackage []string `json:"includePackage,omitempty"`
-	ExcludePackage []string `json:"excludePackage,omitempty"`
+	MTU                    uint32   `json:"mtu"`
+	AutoRoute              bool     `json:"autoRoute"`
+	StrictRoute            bool     `json:"strictRoute"`
+	Inet4Address           []string `json:"inet4Address,omitempty"`
+	Inet6Address           []string `json:"inet6Address,omitempty"`
+	Inet4Routes            []string `json:"inet4Routes,omitempty"`
+	Inet6Routes            []string `json:"inet6Routes,omitempty"`
+	DNSServers             []string `json:"dnsServers,omitempty"`
+	IncludePackage         []string `json:"includePackage,omitempty"`
+	ExcludePackage         []string `json:"excludePackage,omitempty"`
+	HTTPProxyEnabled       bool     `json:"httpProxyEnabled,omitempty"`
+	HTTPProxyServer        string   `json:"httpProxyServer,omitempty"`
+	HTTPProxyPort          uint16   `json:"httpProxyPort,omitempty"`
+	HTTPProxyBypassDomains []string `json:"httpProxyBypassDomains,omitempty"`
 }
 
 type androidPlatformAdapter struct {
@@ -84,7 +88,7 @@ func (a *androidPlatformAdapter) AutoDetectInterfaceControl(fd int) error {
 	return a.bridge.ProtectSocket(int32(fd))
 }
 
-func (a *androidPlatformAdapter) OpenTun(options *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
+func (a *androidPlatformAdapter) OpenTun(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
 	if a.bridge == nil {
 		return nil, errors.New("androidbind: PlatformBridge is nil; cannot open Android VpnService TUN")
 	}
@@ -106,6 +110,14 @@ func (a *androidPlatformAdapter) OpenTun(options *tun.Options, _ option.TunPlatf
 		DNSServers:     deriveTunDNSServers(options),
 		IncludePackage: append([]string(nil), options.IncludePackage...),
 		ExcludePackage: append([]string(nil), options.ExcludePackage...),
+	}
+	if hp := platformOptions.HTTPProxy; hp != nil && hp.Enabled && strings.TrimSpace(hp.Server) != "" && hp.ServerPort > 0 {
+		payload.HTTPProxyEnabled = true
+		payload.HTTPProxyServer = strings.TrimSpace(hp.Server)
+		payload.HTTPProxyPort = hp.ServerPort
+		if len(hp.BypassDomain) > 0 {
+			payload.HTTPProxyBypassDomains = append([]string(nil), hp.BypassDomain...)
+		}
 	}
 	for _, pfx := range routeRanges {
 		if pfx.Addr().Is4() {

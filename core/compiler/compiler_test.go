@@ -902,3 +902,138 @@ func TestCompileProviderProxyServerNameserverAndDetourResolverStrip(t *testing.T
 	}
 	_ = instance.Close()
 }
+
+func TestAndroidTUNGooglePlaySplitBrainHTTPProxyAndAnyTLSUDPReject(t *testing.T) {
+	ctx := context.Background()
+	assetsDir := repoResourcesDir(t)
+
+	anytlsNoUDPYAML := `
+proxies:
+  - name: "🇺🇸 美国 AnyTLS 01"
+    type: anytls
+    server: us01.anytls.example.com
+    port: 443
+    password: secret
+    sni: us01.anytls.example.com
+    udp: false
+`
+	parsed, err := sub.ParseSubscription(ctx, []byte(anytlsNoUDPYAML), "main", "主力")
+	if err != nil {
+		t.Fatalf("ParseSubscription(anytls udp:false): %v", err)
+	}
+	if len(parsed.Nodes) != 1 || !parsed.Nodes[0].UDPDisabled {
+		t.Fatalf("expected 1 node with UDPDisabled=true, got %+v", parsed.Nodes)
+	}
+
+	cfg := &config.Config{
+		Providers: []config.ProviderConfig{
+			{ID: "main", Name: "主力", URL: "https://sub.example.com/clash"},
+		},
+		Routes: []config.RouteRuleConfig{
+			{Match: config.MatchList{"ruleset:ads"}, To: "block"},
+		},
+	}
+	local := config.DefaultLocalConfig(17890)
+	local.TakeoverEnabled = true
+	local.TakeoverMethod = config.TakeoverTUN
+
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:     cfg,
+		Local:      local,
+		Providers:  map[string]*sub.ProviderCache{"main": {ProviderID: "main", Nodes: parsed.Nodes}},
+		Platform:   compiler.PlatformAndroid,
+		AssetsDir:  assetsDir,
+		AndroidTUN: true,
+		ListenAddr: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("Compile AndroidTUN failed: %v", err)
+	}
+
+	// 1. China-ROM GMS Google Play domains (services.googleapis.cn / www.gstatic.cn) must NOT
+	// be hijacked by built-in geosite-cn -> direct when user has default vane.yaml, while
+	// genuine domestic CN domains (connect.rom.miui.com) still route direct.
+	for _, gDomain := range []string{
+		"services.googleapis.cn",
+		"googleapis.cn",
+		"www.gstatic.cn",
+		"play-fe.googleapis.com",
+		"r1---sn-ab5sznlk.xn--ngstr-lra8j.com",
+	} {
+		got := compiler.Explain(plan, compiler.ExplainQuery{Domain: gDomain, App: "com.android.vending"})
+		if got.EffectiveTarget != "proxy" {
+			t.Fatalf("Explain(%s) effectiveTarget = %q (source=%s), want \"proxy\"", gDomain, got.EffectiveTarget, got.Source)
+		}
+	}
+	if miui := compiler.Explain(plan, compiler.ExplainQuery{Domain: "connect.rom.miui.com"}); miui.EffectiveTarget != "direct" {
+		t.Fatalf("Explain(connect.rom.miui.com) effectiveTarget = %q, want \"direct\"", miui.EffectiveTarget)
+	}
+
+	// User-explicit route for googleapis.cn -> direct must still win over built-in Google Play CN protection.
+	cfgOverride := &config.Config{
+		Providers: cfg.Providers,
+		Routes: []config.RouteRuleConfig{
+			{Match: config.MatchList{"suffix:googleapis.cn"}, To: "direct"},
+		},
+	}
+	planOverride, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:     cfgOverride,
+		Local:      local,
+		Providers:  map[string]*sub.ProviderCache{"main": {ProviderID: "main", Nodes: parsed.Nodes}},
+		Platform:   compiler.PlatformAndroid,
+		AssetsDir:  assetsDir,
+		AndroidTUN: true,
+		ListenAddr: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("Compile override failed: %v", err)
+	}
+	if ov := compiler.Explain(planOverride, compiler.ExplainQuery{Domain: "services.googleapis.cn"}); ov.EffectiveTarget != "direct" || ov.Source != "route#1" {
+		t.Fatalf("explicit user route for googleapis.cn must win, got %+v", ov)
+	}
+
+	// 2. Android tun-in must attach platform.http_proxy pointing to 127.0.0.1:17890 so Android
+	// ConnectivityManager / Cronet (Google Play Store) uses local TCP HTTP CONNECT, and pure
+	// udp:false pools must emit fast QUIC UDP:443 reject before final.
+	var doc struct {
+		Inbounds []map[string]any `json:"inbounds"`
+		Route    struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(plan.RawJSON, &doc); err != nil {
+		t.Fatalf("unmarshal RawJSON: %v", err)
+	}
+	var tunIn map[string]any
+	for _, ib := range doc.Inbounds {
+		if ib["tag"] == "tun-in" {
+			tunIn = ib
+			break
+		}
+	}
+	if tunIn == nil {
+		t.Fatal("missing tun-in inbound")
+	}
+	plat, _ := tunIn["platform"].(map[string]any)
+	hp, _ := plat["http_proxy"].(map[string]any)
+	if hp == nil || hp["enabled"] != true || hp["server"] != "127.0.0.1" || hp["server_port"] != float64(17890) {
+		t.Fatalf("expected tun-in.platform.http_proxy enabled on 127.0.0.1:17890, got %+v", tunIn["platform"])
+	}
+
+	foundQUICReject := false
+	for _, r := range doc.Route.Rules {
+		if r["network"] == "udp" && r["port"] == float64(443) && r["action"] == "reject" {
+			foundQUICReject = true
+			break
+		}
+	}
+	if !foundQUICReject {
+		t.Fatalf("expected fast QUIC UDP:443 reject rule when all pool nodes have udp:false, rules=%+v", doc.Route.Rules)
+	}
+
+	instance, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox failed on AndroidTUN plan: %v", err)
+	}
+	_ = instance.Close()
+}

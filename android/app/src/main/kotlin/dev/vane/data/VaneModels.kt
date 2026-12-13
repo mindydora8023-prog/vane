@@ -688,6 +688,10 @@ data class TunOpenOptionsDto(
     val dnsServers: List<String> = emptyList(),
     val includePackage: List<String> = emptyList(),
     val excludePackage: List<String> = emptyList(),
+    val httpProxyEnabled: Boolean = false,
+    val httpProxyServer: String = "",
+    val httpProxyPort: Int = 0,
+    val httpProxyBypassDomains: List<String> = emptyList(),
 ) {
     companion object {
         fun parse(raw: String): TunOpenOptionsDto {
@@ -703,6 +707,10 @@ data class TunOpenOptionsDto(
                 dnsServers = o.stringList("dnsServers"),
                 includePackage = o.stringList("includePackage"),
                 excludePackage = o.stringList("excludePackage"),
+                httpProxyEnabled = o.bool("httpProxyEnabled", false),
+                httpProxyServer = o.str("httpProxyServer", "").trim(),
+                httpProxyPort = o.int("httpProxyPort", 0),
+                httpProxyBypassDomains = o.stringList("httpProxyBypassDomains"),
             )
         }
     }

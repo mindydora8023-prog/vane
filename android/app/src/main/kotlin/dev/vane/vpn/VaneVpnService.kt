@@ -15,6 +15,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
@@ -118,6 +119,8 @@ class VaneVpnService : VpnService() {
     private var lastPushedExpensive: Boolean = false
     @Volatile
     private var lastPushedConstrained: Boolean = false
+    @Volatile
+    private var lastUnderlyingNetHandle: Long = -1L
 
     private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -150,6 +153,7 @@ class VaneVpnService : VpnService() {
                 lastPushedNetHandle = -1L
                 lastPushedIfName = ""
                 lastPushedIfIndex = -1
+                syncActiveUnderlyingNetwork(null)
                 syncStandbyProcessNetworkBinding(cm)
                 Vane.resetNetwork()
             }
@@ -176,6 +180,20 @@ class VaneVpnService : VpnService() {
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 builder.setMetered(false)
+                if (opts.httpProxyEnabled && opts.httpProxyServer.isNotBlank() && opts.httpProxyPort in 1..65535) {
+                    runCatching {
+                        builder.setHttpProxy(
+                            ProxyInfo.buildDirectProxy(
+                                opts.httpProxyServer,
+                                opts.httpProxyPort,
+                                opts.httpProxyBypassDomains,
+                            ),
+                        )
+                    }
+                }
+            }
+            currentPhysicalNetwork?.let { net ->
+                runCatching { builder.setUnderlyingNetworks(arrayOf(net)) }
             }
 
             for (cidr in opts.inet4Address) {
@@ -221,6 +239,8 @@ class VaneVpnService : VpnService() {
             val pfd = builder.establish()
                 ?: throw IllegalStateException("VPN 隧道创建失败（请确认已授予系统 VPN 权限）")
             tunnelUpFlag.set(true)
+            lastUnderlyingNetHandle = -1L
+            syncActiveUnderlyingNetwork(currentPhysicalNetwork)
             syncTickForwarding()
             return pfd.detachFd()
         }
@@ -429,6 +449,7 @@ class VaneVpnService : VpnService() {
         callbacks.kill()
         activeListenerCount.set(0)
         tunnelUpFlag.set(false)
+        lastUnderlyingNetHandle = -1L
         Vane.setTickForwarding(false)
         runCatching { Vane.stopService() }
         lifecycleExecutor.shutdownNow()
@@ -498,6 +519,7 @@ class VaneVpnService : VpnService() {
             runCatching { Vane.invokeJSON("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}") }
             BootPrefs.setWasVpnActive(this, false)
             tunnelUpFlag.set(false)
+            lastUnderlyingNetHandle = -1L
             getSystemService(ConnectivityManager::class.java)?.let { cm ->
                 syncStandbyProcessNetworkBinding(cm)
             }
@@ -522,6 +544,7 @@ class VaneVpnService : VpnService() {
             }
             BootPrefs.setWasVpnActive(this, false)
             tunnelUpFlag.set(false)
+            lastUnderlyingNetHandle = -1L
             syncTickForwarding()
             getSystemService(ConnectivityManager::class.java)?.let { cm ->
                 syncStandbyProcessNetworkBinding(cm)
@@ -735,6 +758,7 @@ class VaneVpnService : VpnService() {
     }
 
     private fun pushInterfaceToCore(network: Network, lp: LinkProperties, caps: NetworkCapabilities) {
+        syncActiveUnderlyingNetwork(network)
         val ifName = lp.interfaceName?.trim().orEmpty()
         if (ifName.isEmpty()) return
         val ifIndex = runCatching { NetworkInterface.getByName(ifName)?.index ?: 1 }.getOrDefault(1)
@@ -762,6 +786,25 @@ class VaneVpnService : VpnService() {
         Vane.updateDefaultInterface(ifName, ifIndex, isExpensive, isConstrained)
         if (sameIfNewHandle) {
             runCatching { Vane.resetNetwork() }
+        }
+    }
+
+    private fun syncActiveUnderlyingNetwork(network: Network?) {
+        if (!tunnelUpFlag.get()) {
+            lastUnderlyingNetHandle = -1L
+            return
+        }
+        if (network == null) {
+            if (lastUnderlyingNetHandle != 0L) {
+                lastUnderlyingNetHandle = 0L
+                runCatching { setUnderlyingNetworks(emptyArray()) }
+            }
+            return
+        }
+        val handle = network.networkHandle
+        if (handle != lastUnderlyingNetHandle) {
+            lastUnderlyingNetHandle = handle
+            runCatching { setUnderlyingNetworks(arrayOf(network)) }
         }
     }
 

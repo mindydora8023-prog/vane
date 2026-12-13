@@ -107,6 +107,11 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 			continue
 		}
 
+		udpDisabled := outboundMapDisablesUDP(outMap)
+		if rawUDP, exists := m["udp"]; exists && !toBool(rawUDP) {
+			udpDisabled = true
+		}
+
 		res.Nodes = append(res.Nodes, NodeSpec{
 			ID:           nodeID,
 			Name:         name,
@@ -114,6 +119,7 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 			SourceBadge:  badge,
 			Protocol:     proto,
 			Region:       DetectRegion(name),
+			UDPDisabled:  udpDisabled,
 			OutboundJSON: json.RawMessage(outBytes),
 		})
 	}

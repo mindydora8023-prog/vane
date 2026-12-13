@@ -166,6 +166,12 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 		}
 	}
 
+	// 4b. Keep China-ROM GMS Google Play delivery domains (.googleapis.cn / .gstatic.cn)
+	// aligned with proxy before built-in geosite-cn direct fallback unless overridden above.
+	if plan.MainOutbound == "proxy" && matchesGooglePlayCNDomain(domain) {
+		return resolveResult("google-play-cn", -1, "suffix:googleapis.cn/gstatic.cn", "route", "proxy", plan.MainOutbound, false)
+	}
+
 	// 5. Built-in CN direct fallback.
 	if matchesAnySRS(plan.cnRuleSets, srsMap, &inboundCtx) {
 		return resolveResult("cn-default", -1, "ruleset:cn", "route", "direct", "direct", false)
@@ -393,4 +399,16 @@ func matchesTailnet(domain string, ip netip.Addr, hasIP bool, magicSuffix string
 
 func isPrivateOrLoopbackAddr(ip netip.Addr) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func matchesGooglePlayCNDomain(domain string) bool {
+	if domain == "" {
+		return false
+	}
+	for _, suffix := range googlePlayCNDomainSuffixes {
+		if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
+			return true
+		}
+	}
+	return false
 }

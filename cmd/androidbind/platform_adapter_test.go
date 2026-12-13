@@ -10,8 +10,8 @@ import (
 	"net/url"
 	stdos "os"
 	"path/filepath"
-	"strings"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -101,8 +101,8 @@ func TestUpdateDefaultInterfaceDeduplicates5GCapabilitiesCallbacks(t *testing.T)
 
 type noopBridge struct{}
 
-func (noopBridge) ProtectSocket(fd int32) error                             { return nil }
-func (noopBridge) OpenTun(optionsJSON string) (int32, error)                { return -1, nil }
+func (noopBridge) ProtectSocket(fd int32) error              { return nil }
+func (noopBridge) OpenTun(optionsJSON string) (int32, error) { return -1, nil }
 func (noopBridge) FindConnectionOwner(int32, string, int32, string, int32) (int32, error) {
 	return -1, nil
 }
@@ -217,5 +217,54 @@ func TestMigrateLegacyV1IfNeededSeedsVaneYAMLFromParentFilesDir(t *testing.T) {
 	}
 	if !strings.Contains(string(yamlBytes), "https://sub.example.com/clash") {
 		t.Fatalf("migrated vane.yaml missing provider URL:\n%s", string(yamlBytes))
+	}
+}
+
+type captureTunBridge struct {
+	noopBridge
+	lastOptionsJSON string
+}
+
+func (b *captureTunBridge) OpenTun(optionsJSON string) (int32, error) {
+	b.lastOptionsJSON = optionsJSON
+	return -1, fmt.Errorf("expected test stop after payload capture")
+}
+
+func TestOpenTunForwardsHTTPProxyPlatformOptions(t *testing.T) {
+	bridge := &captureTunBridge{}
+	adp := newAndroidPlatformAdapter(bridge)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	mixedPort := uint16(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+
+	ctx := context.Background()
+	local := config.DefaultLocalConfig(mixedPort)
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:     &config.Config{},
+		Local:      local,
+		Platform:   compiler.PlatformAndroid,
+		AndroidTUN: true,
+		ListenAddr: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	mgr := engine.NewManager(engine.ManagerOptions{
+		DataDir:           t.TempDir(),
+		PlatformInterface: adp,
+	})
+	defer func() { _ = mgr.Close() }()
+
+	_ = mgr.Rebuild(ctx, plan.Options, plan.Selections, false)
+	wantPort := fmt.Sprintf(`"httpProxyPort":%d`, mixedPort)
+	if !strings.Contains(bridge.lastOptionsJSON, `"httpProxyEnabled":true`) ||
+		!strings.Contains(bridge.lastOptionsJSON, `"httpProxyServer":"127.0.0.1"`) ||
+		!strings.Contains(bridge.lastOptionsJSON, wantPort) {
+		t.Fatalf("OpenTun payload missing HTTP proxy options: %s", bridge.lastOptionsJSON)
 	}
 }

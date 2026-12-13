@@ -41,6 +41,35 @@ const (
 	ProviderPSNSDNSPrefix = "dns-psns-"
 )
 
+var (
+	// googlePlayCNDomainSuffixes prevents China-ROM GMS Google Play delivery domains
+	// (e.g. services.googleapis.cn, www.gstatic.cn) from falling into built-in geosite-cn
+	// direct routing when play-fe.googleapis.com and *.xn--ngstr-lra8j.com egress via proxy.
+	googlePlayCNDomainSuffixes = []string{"googleapis.cn", "gstatic.cn"}
+
+	// defaultAndroidHTTPProxyBypass lists loopback and RFC1918 LAN patterns formatted
+	// strictly to Android ProxyInfo.buildDirectProxy EXCL_REGEX rules so system HTTP/Cronet
+	// clients (such as Google Play Store) tunnel public traffic over 127.0.0.1:mixedPort TCP
+	// while keeping local LAN sockets direct.
+	defaultAndroidHTTPProxyBypass = []string{
+		"localhost",
+		"*.local",
+		"*.lan",
+		"*.internal",
+		"*.home.arpa",
+		"127.*",
+		"10.*",
+		"172.16.*",
+		"172.17.*",
+		"172.18.*",
+		"172.19.*",
+		"172.2*",
+		"172.30.*",
+		"172.31.*",
+		"192.168.*",
+	}
+)
+
 // AndroidTailscaleInput configures the embedded tsnet endpoint on Android when
 // both local preference Enabled and a Keystore-unsealed AuthKey are present.
 type AndroidTailscaleInput struct {
@@ -320,6 +349,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 					Protocol:    spec.Protocol,
 					Region:      region,
 				},
+				udpDisabled:  spec.UDPDisabled || rawOutboundDisablesUDP(outBytes),
 				outboundJSON: outBytes,
 			})
 		}
@@ -354,6 +384,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				Protocol:    spec.Protocol,
 				Region:      inlineRegion,
 			},
+			udpDisabled:  spec.UDPDisabled || rawOutboundDisablesUDP(outBytes),
 			outboundJSON: outBytes,
 		})
 	}
@@ -904,6 +935,16 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				tunMap["exclude_package"] = local.SplitTunnelApps
 			}
 		}
+		if !in.DisableMixedInbound && local.MixedPort > 0 {
+			tunMap["platform"] = map[string]any{
+				"http_proxy": map[string]any{
+					"enabled":       true,
+					"server":        "127.0.0.1",
+					"server_port":   local.MixedPort,
+					"bypass_domain": defaultAndroidHTTPProxyBypass,
+				},
+			}
+		}
 		inboundsJSON = append(inboundsJSON, tunMap)
 	}
 
@@ -1036,6 +1077,29 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				}
 			}
 		}
+		if mainOutbound == "proxy" {
+			if fakeIPEnabled {
+				dnsRules = append(dnsRules,
+					map[string]any{
+						"domain_suffix": googlePlayCNDomainSuffixes,
+						"query_type":    []string{"HTTPS", "SVCB"},
+						"action":        "predefined",
+						"rcode":         "NOERROR",
+					},
+					map[string]any{
+						"domain_suffix": googlePlayCNDomainSuffixes,
+						"query_type":    []string{"A", "AAAA"},
+						"action":        "route",
+						"server":        FakeIPDNSTag,
+					},
+				)
+			}
+			dnsRules = append(dnsRules, map[string]any{
+				"domain_suffix": googlePlayCNDomainSuffixes,
+				"action":        "route",
+				"server":        RemoteDNSTag,
+			})
+		}
 		if len(cnDNSRuleSets) > 0 {
 			dnsRules = append(dnsRules, map[string]any{
 				"rule_set": cnDNSRuleSets,
@@ -1138,6 +1202,13 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		for _, cr := range compiledUserRoutes {
 			routeRules = append(routeRules, buildRouteRuleMap(cr.cond, cr.excludeCond, cr.view.Action, cr.view.EffectiveTarget))
 		}
+		if mainOutbound == "proxy" {
+			routeRules = append(routeRules, map[string]any{
+				"domain_suffix": googlePlayCNDomainSuffixes,
+				"action":        "route",
+				"outbound":      mainOutbound,
+			})
+		}
 		if len(cnRuleSets) > 0 {
 			routeRules = append(routeRules, map[string]any{
 				"rule_set": cnRuleSets,
@@ -1146,6 +1217,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			})
 		}
 		routeFinal = mainOutbound
+	}
+
+	if isTUN && local.Mode != config.ModeDirect && mainOutbound == "proxy" && allPoolEntriesDisableUDP(pool) {
+		routeRules = append(routeRules, map[string]any{
+			"network": "udp",
+			"port":    443,
+			"action":  "reject",
+		})
 	}
 
 	var ruleSetsJSON []map[string]any
@@ -1317,7 +1396,33 @@ func validateProviderDNSServer(ctx context.Context, srvMap map[string]any) error
 
 type poolEntry struct {
 	view         NodeView
+	udpDisabled  bool
 	outboundJSON json.RawMessage
+}
+
+func allPoolEntriesDisableUDP(pool []poolEntry) bool {
+	if len(pool) == 0 {
+		return false
+	}
+	for _, entry := range pool {
+		if !entry.udpDisabled {
+			return false
+		}
+	}
+	return true
+}
+
+func rawOutboundDisablesUDP(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var m struct {
+		Network string `json:"network"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(m.Network), "tcp")
 }
 
 func normalizeGroupSelectionMode(g config.OutboundGroupConfig) string {

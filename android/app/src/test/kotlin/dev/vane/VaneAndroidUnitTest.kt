@@ -546,6 +546,14 @@ class VaneAndroidUnitTest {
             """{"inet4Address":["172.19.0.1/32"],"inet6Address":["fdfe:dcba:9876::1/128"]}""",
         )
         assertTrue(resolveEffectiveTunDnsServers(hostOnlyOpts).isEmpty())
+
+        val proxyTunOpts = TunOpenOptionsDto.parse(
+            """{"mtu":1400,"autoRoute":true,"inet4Address":["172.19.0.1/30"],"httpProxyEnabled":true,"httpProxyServer":"127.0.0.1","httpProxyPort":17890,"httpProxyBypassDomains":["localhost","*.local","127.*","192.168.*"]}""",
+        )
+        assertTrue(proxyTunOpts.httpProxyEnabled)
+        assertEquals("127.0.0.1", proxyTunOpts.httpProxyServer)
+        assertEquals(17890, proxyTunOpts.httpProxyPort)
+        assertEquals(listOf("localhost", "*.local", "127.*", "192.168.*"), proxyTunOpts.httpProxyBypassDomains)
     }
 
     @Test

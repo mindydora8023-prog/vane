@@ -38,8 +38,9 @@ type NodeSpec struct {
 	SourceID     string          `json:"sourceId"`
 	SourceBadge  string          `json:"sourceBadge"`
 	Protocol     string          `json:"protocol"`
-	Region       string          `json:"region"`   // HK, JP, US, SG, TW, KR, DE, GB, OTHER
-	OutboundJSON json.RawMessage `json:"outbound"` // sing-box v1.12.25 outbound JSON verified via engine.UnmarshalOptions
+	Region       string          `json:"region"`                // HK, JP, US, SG, TW, KR, DE, GB, OTHER
+	UDPDisabled  bool            `json:"udpDisabled,omitempty"` // true when outbound explicitly disables UDP (e.g. Clash udp: false)
+	OutboundJSON json.RawMessage `json:"outbound"`              // sing-box v1.12.25 outbound JSON verified via engine.UnmarshalOptions
 }
 
 // SkippedItem records a single unsupported or malformed node skipped without
@@ -210,6 +211,7 @@ func ConvertInlineNode(ctx context.Context, id, name, badge, uri string, rawOutb
 		SourceBadge:  badge,
 		Protocol:     proto,
 		Region:       DetectRegion(displayName),
+		UDPDisabled:  outboundMapDisablesUDP(outMap),
 		OutboundJSON: json.RawMessage(rawJSON),
 	}, nil
 }
@@ -613,10 +615,19 @@ func tryParseSingBoxJSON(ctx context.Context, raw []byte, sourceID, sourceBadge 
 			SourceBadge:  effectiveBadge(sourceBadge, sourceID),
 			Protocol:     typ,
 			Region:       DetectRegion(name),
+			UDPDisabled:  outboundMapDisablesUDP(cloned),
 			OutboundJSON: json.RawMessage(outBytes),
 		})
 	}
 	return res, true, nil
+}
+
+func outboundMapDisablesUDP(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	netStr, _ := m["network"].(string)
+	return strings.EqualFold(strings.TrimSpace(netStr), "tcp")
 }
 
 type nodeDisambiguator struct {
