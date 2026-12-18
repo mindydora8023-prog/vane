@@ -82,6 +82,7 @@ type AndroidTailscaleInput struct {
 	HasState               bool
 	AuthKey                string
 	StateDirectory         string
+	TaildropDirectory      string
 	Hostname               string
 	MagicDNSSuffix         string
 	Ephemeral              bool
@@ -1022,6 +1023,19 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			"hostname":        hostname,
 			"accept_routes":   in.AndroidTailscale.AcceptRoutes,
 		}
+		// sing-box 1.14 resolves an omitted taildrop_directory relative to
+		// filemanager's base path ("/Taildrop" on Android), which is read-only.
+		// Always provide an app-private writable directory explicitly.
+		taildropDir := strings.TrimSpace(in.AndroidTailscale.TaildropDirectory)
+		if taildropDir == "" {
+			cleanState := strings.TrimRight(strings.TrimSpace(stateDir), `/\`)
+			if cleanState != "" {
+				taildropDir = cleanState + "/Taildrop"
+			} else {
+				taildropDir = "tailscale/Taildrop"
+			}
+		}
+		epObj["taildrop_directory"] = taildropDir
 		if in.AndroidTailscale.Ephemeral {
 			epObj["ephemeral"] = true
 		}

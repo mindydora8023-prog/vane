@@ -1530,6 +1530,7 @@ func (s *Service) buildCompileInput(cfg *config.Config, local config.LocalConfig
 				HasState:               enrolledState,
 				AuthKey:                cleanKey,
 				StateDirectory:         filepath.Join(s.dataDir, "tailscale"),
+				TaildropDirectory:      filepath.Join(s.dataDir, "taildrop"),
 				Hostname:               local.Tailscale.Hostname,
 				MagicDNSSuffix:         magic,
 				Ephemeral:              local.Tailscale.Ephemeral,

@@ -549,6 +549,9 @@ func TestCompileWindowsAndAndroidTailscaleSynergy(t *testing.T) {
 	if len(andDoc.Endpoints) != 1 || andDoc.Endpoints[0]["type"] != "tailscale" || andDoc.Endpoints[0]["tag"] != compiler.TailscaleEndpointTag {
 		t.Fatalf("expected Android tailscale endpoint ep-tailnet, got: %+v", andDoc.Endpoints)
 	}
+	if td, _ := andDoc.Endpoints[0]["taildrop_directory"].(string); td == "" || td == "/Taildrop" || !strings.HasPrefix(td, "/data/user/0/dev.vane.android/") {
+		t.Fatalf("expected app-private taildrop_directory for Android tailscale endpoint, got %q", td)
+	}
 	if got := compiler.Explain(andPlan, compiler.ExplainQuery{IP: "100.88.1.2"}); got.Source != "tailnet" || got.EffectiveTarget != compiler.TailscaleEndpointTag {
 		t.Fatalf("Explain(100.88.1.2 on Android) = %+v, want tailnet -> ep-tailnet", got)
 	}
