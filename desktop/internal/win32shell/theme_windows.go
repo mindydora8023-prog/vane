@@ -24,6 +24,7 @@ const (
 
 	swHide        = 0
 	swShowNormal  = 1
+	swShow        = 5
 	swRestore     = 9
 	cfUnicodeText = 13
 	gmemMoveable  = 0x0002
@@ -196,7 +197,7 @@ func ShowMainWindow(hwnd uintptr) {
 	if iconic != 0 {
 		_, _, _ = procShowWindow.Call(hwnd, swRestore)
 	} else {
-		_, _, _ = procShowWindow.Call(hwnd, swShowNormal)
+		_, _, _ = procShowWindow.Call(hwnd, swShow)
 	}
 	_, _, _ = procBringWindowToTop.Call(hwnd)
 	_, _, _ = procSetForegroundWindow.Call(hwnd)

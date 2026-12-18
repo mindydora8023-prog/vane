@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -96,6 +97,8 @@ type DesktopAppOptions struct {
 	EmitEvent         func(eventName string, data any)
 	ServiceStatusFunc func() WindowsServiceStatus
 	ClipboardSetFunc  func(text string) error
+	DaemonLauncher    DaemonLauncher
+	VanedPathFunc     func() string
 }
 
 // DesktopApp owns the Named Pipe subscription stream, user-session WinINet
@@ -110,13 +113,18 @@ type DesktopApp struct {
 	emitOverride    func(eventName string, data any)
 	serviceStatusFn func() WindowsServiceStatus
 	clipboardSetFn  func(text string) error
+	daemonLauncher  DaemonLauncher
+	vanedPathFn     func() string
 
-	mu            sync.RWMutex
-	wailsCtx      context.Context
-	streamCancel  context.CancelFunc
-	reconnectWake chan struct{}
-	mainHWND      uintptr
-	tray          *win32shell.Tray
+	mu               sync.RWMutex
+	wailsCtx         context.Context
+	streamCancel     context.CancelFunc
+	reconnectWake    chan struct{}
+	mainHWND         uintptr
+	tray             *win32shell.Tray
+	stopping         bool
+	childDaemon      ChildDaemonProcess
+	lastDaemonLaunch time.Time
 
 	connected   bool
 	daemonErr   string
@@ -151,6 +159,14 @@ func NewDesktopApp(opts DesktopAppOptions) *DesktopApp {
 			ExtraArgs: extra,
 		})
 	}
+	launcher := opts.DaemonLauncher
+	if launcher == nil && opts.ServiceStatusFunc == nil && !opts.DisableTray {
+		launcher = execChildDaemonLauncher{}
+	}
+	vanedPathFn := opts.VanedPathFunc
+	if vanedPathFn == nil {
+		vanedPathFn = resolveVanedExecutablePath
+	}
 	sysLight := win32shell.ReadSystemLightTheme()
 	return &DesktopApp{
 		flags:           opts.Flags,
@@ -162,6 +178,8 @@ func NewDesktopApp(opts DesktopAppOptions) *DesktopApp {
 		emitOverride:    opts.EmitEvent,
 		serviceStatusFn: opts.ServiceStatusFunc,
 		clipboardSetFn:  opts.ClipboardSetFunc,
+		daemonLauncher:  launcher,
+		vanedPathFn:     vanedPathFn,
 		reconnectWake:   make(chan struct{}, 1),
 		systemLight:     sysLight,
 		themePref:       config.ThemeSystem,
@@ -226,11 +244,20 @@ func (a *DesktopApp) StartStream(parent context.Context) {
 }
 
 func (a *DesktopApp) shutdown(_ context.Context) {
+	a.stopResources()
+}
+
+func (a *DesktopApp) stopResources() {
 	a.mu.Lock()
+	a.stopping = true
 	cancel := a.streamCancel
 	a.streamCancel = nil
 	tray := a.tray
 	a.tray = nil
+	child := a.childDaemon
+	a.childDaemon = nil
+	snap := a.latestSnap
+	port := a.profile.MixedPort
 	a.mu.Unlock()
 
 	if cancel != nil {
@@ -238,6 +265,29 @@ func (a *DesktopApp) shutdown(_ context.Context) {
 	}
 	if tray != nil {
 		tray.Close()
+	}
+	if child != nil {
+		select {
+		case <-child.Done():
+		default:
+			if !a.flags.Dev && !a.flags.NoSystemProxy && !a.profile.NoSystemProxy && (snap == nil || !snap.NoSystemProxy) {
+				var hostNet sysproxy.HostNetwork
+				if snap != nil {
+					if snap.Local.MixedPort > 0 {
+						port = snap.Local.MixedPort
+					}
+					hostNet = snap.HostNet
+				}
+				if port == 0 {
+					port = buildinfo.ProdMixedPort
+				}
+				mgr := sysproxy.NewManager(sysproxy.Options{
+					Backend: a.sysBackend,
+				})
+				_ = mgr.AlignUserSession(false, config.TakeoverSystemProxy, port, hostNet)
+			}
+			_ = child.Stop(2 * time.Second)
+		}
 	}
 }
 
@@ -333,28 +383,30 @@ func (a *DesktopApp) WindowToggleMaximise() {
 	}
 }
 
+// WindowIsMaximised reports whether the frameless main window is currently maximized.
+func (a *DesktopApp) WindowIsMaximised() bool {
+	a.mu.RLock()
+	ctx := a.wailsCtx
+	a.mu.RUnlock()
+	if ctx != nil {
+		return runtime.WindowIsMaximised(ctx)
+	}
+	return false
+}
+
 // WindowClose hides the frameless main window cleanly into the system tray
 // (matching HideWindowOnClose semantics).
 func (a *DesktopApp) WindowClose() {
 	a.HideWindow()
 }
 
-// QuitApp removes the Win32 tray icon and exits the GUI process cleanly.
+// QuitApp removes the Win32 tray icon, stops any self-launched user-mode
+// vaned child process (resetting WinINet proxy cleanly), and exits the GUI.
 func (a *DesktopApp) QuitApp() {
-	a.mu.Lock()
-	tray := a.tray
-	a.tray = nil
+	a.stopResources()
+	a.mu.RLock()
 	ctx := a.wailsCtx
-	cancel := a.streamCancel
-	a.streamCancel = nil
-	a.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if tray != nil {
-		tray.Close()
-	}
+	a.mu.RUnlock()
 	if ctx != nil {
 		runtime.Quit(ctx)
 	}
@@ -462,6 +514,15 @@ func (a *DesktopApp) streamLoop(ctx context.Context) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if errors.Is(err, ipcclient.ErrDaemonUnavailable) && a.maybeAutoLaunchDaemon(ctx) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(350 * time.Millisecond):
+				}
+				backoff = 400 * time.Millisecond
+				continue
 			}
 			cleanErr := redact.RedactText(err.Error())
 			a.mu.Lock()
@@ -695,6 +756,7 @@ func resolveVanedExecutablePath() string {
 	candidates := []string{
 		filepath.Join(exeDir, "vaned.exe"),
 		filepath.Join(exeDir, "bin", "vaned.exe"),
+		filepath.Clean(filepath.Join(exeDir, "..", "..", "bin", "vaned.exe")),
 		filepath.Clean(filepath.Join(exeDir, "..", "..", "..", "build", "vaned.exe")),
 	}
 	for _, cand := range candidates {
@@ -710,6 +772,120 @@ func resolveVanedExecutablePath() string {
 		return filepath.Clean(abs)
 	}
 	return filepath.Clean(fallback)
+}
+
+func (a *DesktopApp) buildDaemonLaunchSpec() DaemonLaunchSpec {
+	exePath := ""
+	if a.vanedPathFn != nil {
+		exePath = strings.TrimSpace(a.vanedPathFn())
+	}
+	if exePath == "" {
+		exePath = resolveVanedExecutablePath()
+	}
+	args := []string{"run"}
+	if dataDir := strings.TrimSpace(a.profile.DataDir); dataDir != "" {
+		if abs, err := filepath.Abs(dataDir); err == nil {
+			dataDir = filepath.Clean(abs)
+		}
+		args = append(args, "--data-dir", dataDir)
+	}
+	if exeDir := filepath.Dir(exePath); exeDir != "" && exeDir != "." {
+		for _, cand := range []string{
+			filepath.Join(exeDir, "resources"),
+			filepath.Clean(filepath.Join(exeDir, "..", "resources")),
+		} {
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				if abs, aerr := filepath.Abs(cand); aerr == nil {
+					cand = filepath.Clean(abs)
+				}
+				args = append(args, "--assets-dir", cand)
+				break
+			}
+		}
+	}
+	if pipe := strings.TrimSpace(a.flags.PipeName); pipe != "" {
+		args = append(args, "--pipe", pipe)
+	}
+	if a.flags.Dev {
+		args = append(args, "--dev")
+	}
+	if a.flags.NoSystemProxy || a.profile.NoSystemProxy {
+		args = append(args, "--no-system-proxy")
+	}
+	return DaemonLaunchSpec{
+		ExePath: exePath,
+		Args:    args,
+	}
+}
+
+func (a *DesktopApp) maybeAutoLaunchDaemon(ctx context.Context) bool {
+	if a.daemonLauncher == nil || ctx.Err() != nil {
+		return false
+	}
+
+	a.mu.Lock()
+	if a.stopping || ctx.Err() != nil {
+		a.mu.Unlock()
+		return false
+	}
+	if a.childDaemon != nil {
+		select {
+		case <-a.childDaemon.Done():
+			a.childDaemon = nil
+		default:
+			a.mu.Unlock()
+			return false
+		}
+	}
+	now := time.Now()
+	if !a.lastDaemonLaunch.IsZero() && now.Sub(a.lastDaemonLaunch) < 3*time.Second {
+		a.mu.Unlock()
+		return false
+	}
+	a.mu.Unlock()
+
+	if svc := a.GetWindowsServiceStatus(); svc.Installed {
+		return false
+	}
+
+	a.mu.Lock()
+	if a.stopping || ctx.Err() != nil {
+		a.mu.Unlock()
+		return false
+	}
+	now = time.Now()
+	if !a.lastDaemonLaunch.IsZero() && now.Sub(a.lastDaemonLaunch) < 3*time.Second {
+		a.mu.Unlock()
+		return false
+	}
+	a.lastDaemonLaunch = now
+	a.mu.Unlock()
+
+	spec := a.buildDaemonLaunchSpec()
+	proc, err := a.daemonLauncher.Start(spec)
+	if err != nil || proc == nil {
+		return false
+	}
+
+	a.mu.Lock()
+	if a.stopping || ctx.Err() != nil {
+		a.mu.Unlock()
+		_ = proc.Stop(1500 * time.Millisecond)
+		return false
+	}
+	a.childDaemon = proc
+	a.mu.Unlock()
+
+	go func(p ChildDaemonProcess) {
+		<-p.Done()
+		a.mu.Lock()
+		if a.childDaemon == p {
+			a.childDaemon = nil
+		}
+		a.mu.Unlock()
+	}(proc)
+
+	return true
 }
 
 func buildServiceInstallCommand(vanedPath, dataDir, userSID string) string {
@@ -1456,30 +1632,6 @@ func (a *DesktopApp) ExemptAllUWP() (int, error) {
 		a.emit("vane:uwp", st)
 	}
 	return count, nil
-}
-
-// MigrateV1 previews (apply=false) or atomically applies (apply=true, writing .bak)
-// one-shot v1 shared.json migration. When fromDir is blank, it defaults to the
-// production %LOCALAPPDATA%\Vane directory (or a.profile.DataDir when non-dev).
-func (a *DesktopApp) MigrateV1(fromDir string, apply bool) (ipcclient.MigrateV1Result, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	dir := strings.TrimSpace(fromDir)
-	if dir == "" {
-		dir = a.resolveProductionDataDir()
-	}
-
-	res, err := a.client.MigrateV1(ctx, dir, apply)
-	if err != nil {
-		return ipcclient.MigrateV1Result{}, err
-	}
-	if apply {
-		if snap, serr := a.client.Snapshot(ctx); serr == nil {
-			a.applySnapshot(snap, false)
-		}
-	}
-	return res, nil
 }
 
 // GetRawYAML reads raw vane.yaml bytes (with all user comments intact) for the built-in editor.

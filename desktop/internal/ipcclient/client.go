@@ -529,15 +529,6 @@ func (c *Client) RunSync(ctx context.Context, action string, force bool) (SyncOu
 	return SyncOutcome{Result: &res}, nil
 }
 
-func (c *Client) MigrateV1(ctx context.Context, fromDir string, apply bool) (MigrateV1Result, error) {
-	var res MigrateV1Result
-	err := c.Call(ctx, MethodMigrateV1, map[string]any{
-		"fromDir": fromDir,
-		"apply":   apply,
-	}, &res)
-	return res, err
-}
-
 func (c *Client) UWPLoopbackStatus(ctx context.Context) (sysproxy.UWPStatus, error) {
 	var st sysproxy.UWPStatus
 	err := c.Call(ctx, MethodUWPStatus, nil, &st)

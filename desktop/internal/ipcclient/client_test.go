@@ -29,7 +29,7 @@ func TestClientSubscribeAndRPCs(t *testing.T) {
 	defer ln.Close()
 
 	baseSnap := SnapshotView{
-		Version:       "2.0.0-alpha.1",
+		Version:       "2.0.0",
 		Platform:      "windows",
 		Dev:           true,
 		NoSystemProxy: true,

@@ -61,7 +61,6 @@ const (
 	MethodSyncConfigure       = "sync.configure"
 	MethodSyncTest            = "sync.test"
 	MethodSyncRun             = "sync.run"
-	MethodMigrateV1           = "migrate.v1"
 	MethodUWPStatus           = "uwp.status"
 	MethodUWPExemptAll        = "uwp.exempt_all"
 	MethodSubscribe           = "subscribe"
@@ -148,6 +147,8 @@ type GroupView struct {
 // RouteView exposes the compiled status of a user route rule in vane.yaml.
 type RouteView struct {
 	Index            int              `json:"index"`
+	Group            string           `json:"group,omitempty"`
+	RuleCount        int              `json:"ruleCount,omitempty"`
 	Match            config.MatchList `json:"match"`
 	Exclude          []string         `json:"exclude,omitempty"`
 	ConfiguredTarget string           `json:"configuredTarget"`
@@ -310,12 +311,6 @@ type ConnectionRecord struct {
 type ConnectionsView struct {
 	Active []ConnectionRecord `json:"active"`
 	Closed []ConnectionRecord `json:"closed"`
-}
-
-// MigrateV1Result holds a preview or applied v1 migration report and YAML text.
-type MigrateV1Result struct {
-	Report config.MigrateReport `json:"report"`
-	YAML   string               `json:"yaml"`
 }
 
 // SyncOutcome wraps either a normal SyncResult or a recoverable 3-way ConflictError

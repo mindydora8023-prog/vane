@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -326,7 +327,6 @@ func TestDesktopAppWailsParityContracts(t *testing.T) {
 		inspectLimits   []int
 		updatedMatch    []string
 		updatedExclude  []string
-		migrateFromDirs []string
 		daemonSnap      = ipcclient.SnapshotView{
 			Version:  buildinfo.Version,
 			Platform: "windows",
@@ -467,18 +467,6 @@ func TestDesktopAppWailsParityContracts(t *testing.T) {
 						views := append([]ipcclient.ProviderView(nil), daemonSnap.Providers...)
 						mu.Unlock()
 						writeResp(req.ID, views)
-					case ipcclient.MethodMigrateV1:
-						var p struct {
-							FromDir string `json:"fromDir"`
-							Apply   bool   `json:"apply"`
-						}
-						_ = json.Unmarshal(req.Params, &p)
-						mu.Lock()
-						migrateFromDirs = append(migrateFromDirs, p.FromDir)
-						mu.Unlock()
-						writeResp(req.ID, ipcclient.MigrateV1Result{
-							YAML: "providers: []\n",
-						})
 					}
 				}
 			}(conn)
@@ -624,19 +612,369 @@ func TestDesktopAppWailsParityContracts(t *testing.T) {
 		t.Fatalf("expected UpsertProvider returned snapshot to reflect refreshed NodeCount=8: %+v", provSnap.Providers)
 	}
 
-	// 5. MigrateV1 defaults blank fromDir to production DataDir.
-	if _, err := app.MigrateV1("", false); err != nil {
-		t.Fatalf("MigrateV1: %v", err)
-	}
-	mu.Lock()
-	gotMigrateDirs := append([]string(nil), migrateFromDirs...)
-	mu.Unlock()
-	if len(gotMigrateDirs) != 1 || gotMigrateDirs[0] != filepath.Clean(prodDir) {
-		t.Fatalf("expected MigrateV1 default dir %q, got %v", filepath.Clean(prodDir), gotMigrateDirs)
-	}
-
-	// 6. Frameless Apple-style window control methods are safe when wailsCtx is nil.
+	// 5. Frameless Windows 11 window control methods are safe when wailsCtx is nil.
 	app.WindowMinimise()
 	app.WindowToggleMaximise()
+	if app.WindowIsMaximised() {
+		t.Fatal("expected WindowIsMaximised=false when wailsCtx is nil")
+	}
 	app.WindowClose()
+}
+
+type mockChildDaemon struct {
+	done     chan struct{}
+	stopOnce sync.Once
+	mu       sync.Mutex
+	stopped  bool
+	onStop   func()
+}
+
+func newMockChildDaemon(onStop func()) *mockChildDaemon {
+	return &mockChildDaemon{
+		done:   make(chan struct{}),
+		onStop: onStop,
+	}
+}
+
+func (m *mockChildDaemon) Done() <-chan struct{} {
+	return m.done
+}
+
+func (m *mockChildDaemon) Stop(_ time.Duration) error {
+	m.stopOnce.Do(func() {
+		m.mu.Lock()
+		m.stopped = true
+		m.mu.Unlock()
+		if m.onStop != nil {
+			m.onStop()
+		}
+		close(m.done)
+	})
+	return nil
+}
+
+func (m *mockChildDaemon) IsStopped() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.stopped
+}
+
+type recordingDaemonLauncher struct {
+	mu      sync.Mutex
+	specs   []DaemonLaunchSpec
+	started chan DaemonLaunchSpec
+	startFn func(spec DaemonLaunchSpec) (ChildDaemonProcess, error)
+}
+
+func (l *recordingDaemonLauncher) Start(spec DaemonLaunchSpec) (ChildDaemonProcess, error) {
+	l.mu.Lock()
+	l.specs = append(l.specs, spec)
+	l.mu.Unlock()
+	if l.started != nil {
+		select {
+		case l.started <- spec:
+		default:
+		}
+	}
+	if l.startFn != nil {
+		return l.startFn(spec)
+	}
+	return newMockChildDaemon(nil), nil
+}
+
+func (l *recordingDaemonLauncher) Count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.specs)
+}
+
+func TestAutoLaunchUserDaemonWhenServiceUninstalledAndQuitCleanup(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows Named Pipe + user-mode vaned lifecycle test")
+	}
+
+	pipeName := fmt.Sprintf(`\\.\pipe\vane-desktop-autolaunch-%d`, time.Now().UnixNano())
+	tempRoot := t.TempDir()
+	binDir := filepath.Join(tempRoot, "Programs", "Vane")
+	resDir := filepath.Join(binDir, "resources")
+	dataDir := filepath.Join(tempRoot, "Data", "Vane")
+	fakeVaned := filepath.Join(binDir, "vaned.exe")
+	if err := os.MkdirAll(resDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll resources: %v", err)
+	}
+
+	var (
+		lnMu  sync.Mutex
+		ln    net.Listener
+		child *mockChildDaemon
+	)
+	defer func() {
+		lnMu.Lock()
+		if ln != nil {
+			_ = ln.Close()
+		}
+		lnMu.Unlock()
+	}()
+
+	launcher := &recordingDaemonLauncher{
+		started: make(chan DaemonLaunchSpec, 2),
+		startFn: func(_ DaemonLaunchSpec) (ChildDaemonProcess, error) {
+			pipeLn, err := ipcclient.ListenLocalTestPipe(pipeName)
+			if err != nil {
+				return nil, err
+			}
+			lnMu.Lock()
+			ln = pipeLn
+			lnMu.Unlock()
+
+			go func() {
+				for {
+					conn, err := pipeLn.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						sc := bufio.NewScanner(c)
+						for sc.Scan() {
+							var req ipcclient.Request
+							if json.Unmarshal(sc.Bytes(), &req) != nil {
+								return
+							}
+							switch req.Method {
+							case ipcclient.MethodSubscribe:
+								snap := ipcclient.SnapshotView{
+									Version:       buildinfo.Version,
+									Platform:      "windows",
+									Dev:           false,
+									NoSystemProxy: false,
+									Running:       true,
+									MainOutbound:  "proxy",
+									Local: config.LocalConfig{
+										MixedPort:       17890,
+										TakeoverEnabled: true,
+										TakeoverMethod:  config.TakeoverSystemProxy,
+										Mode:            config.ModeRule,
+									},
+								}
+								b, _ := json.Marshal(ipcclient.StreamEvent{
+									Type:      ipcclient.EventSnapshot,
+									Timestamp: time.Now().Unix(),
+									Snapshot:  &snap,
+								})
+								_, _ = c.Write(append(b, '\n'))
+								time.Sleep(2 * time.Second)
+								return
+							case ipcclient.MethodUWPStatus:
+								raw, _ := json.Marshal(sysproxy.UWPStatus{Supported: true})
+								b, _ := json.Marshal(ipcclient.Response{ID: req.ID, OK: true, Result: raw})
+								_, _ = c.Write(append(b, '\n'))
+							}
+						}
+					}(conn)
+				}
+			}()
+
+			child = newMockChildDaemon(func() {
+				lnMu.Lock()
+				if ln != nil {
+					_ = ln.Close()
+					ln = nil
+				}
+				lnMu.Unlock()
+			})
+			return child, nil
+		},
+	}
+
+	mockReg := &mockSysProxyRegistry{}
+	snapCh := make(chan struct{}, 4)
+	app := NewDesktopApp(DesktopAppOptions{
+		Flags:           DesktopFlags{Dev: false, PipeName: pipeName},
+		Profile:         buildinfo.Profile{Dev: false, PipeName: pipeName, DataDir: dataDir, MixedPort: 17890, ServiceName: buildinfo.ProdServiceName},
+		SysProxyBackend: mockReg,
+		DisableTray:     true,
+		DaemonLauncher:  launcher,
+		VanedPathFunc:   func() string { return fakeVaned },
+		ServiceStatusFunc: func() WindowsServiceStatus {
+			return WindowsServiceStatus{
+				ServiceName: buildinfo.ProdServiceName,
+				Installed:   false,
+				Running:     false,
+			}
+		},
+		EmitEvent: func(eventName string, _ any) {
+			if eventName == "vane:snapshot" {
+				select {
+				case snapCh <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.StartStream(ctx)
+
+	var launchedSpec DaemonLaunchSpec
+	select {
+	case launchedSpec = <-launcher.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for auto-launch of user-mode vaned")
+	}
+
+	if launchedSpec.ExePath != fakeVaned {
+		t.Fatalf("ExePath = %q, want %q", launchedSpec.ExePath, fakeVaned)
+	}
+	wantArgs := strings.Join([]string{
+		"run",
+		"--data-dir", filepath.Clean(dataDir),
+		"--assets-dir", filepath.Clean(resDir),
+		"--pipe", pipeName,
+	}, "|")
+	if gotArgs := strings.Join(launchedSpec.Args, "|"); gotArgs != wantArgs {
+		t.Fatalf("Args = %q, want %q", gotArgs, wantArgs)
+	}
+
+	select {
+	case <-snapCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream connection after user-mode vaned auto-launch")
+	}
+	if launcher.Count() != 1 {
+		t.Fatalf("expected exactly 1 daemon launch, got %d", launcher.Count())
+	}
+
+	// Verify WinINet system proxy was enabled on initial snapshot.
+	cur, _ := mockReg.ReadCurrentUser()
+	if !cur.Enabled || cur.Server != "127.0.0.1:17890" {
+		t.Fatalf("expected WinINet enabled at 127.0.0.1:17890, got %+v", cur)
+	}
+
+	// Hiding window via WindowClose (top-right X) must NOT stop child vaned or clear WinINet.
+	app.WindowClose()
+	if child == nil || child.IsStopped() {
+		t.Fatal("WindowClose (hide to tray) must not terminate child vaned")
+	}
+	cur, _ = mockReg.ReadCurrentUser()
+	if !cur.Enabled {
+		t.Fatal("WindowClose (hide to tray) must not disable WinINet system proxy")
+	}
+
+	// Tray QuitApp must reset WinINet proxy and terminate self-launched child vaned cleanly.
+	app.QuitApp()
+	if !child.IsStopped() {
+		t.Fatal("expected QuitApp to terminate self-launched child vaned")
+	}
+	cur, _ = mockReg.ReadCurrentUser()
+	if cur.Enabled {
+		t.Fatalf("expected QuitApp to disable user-session WinINet proxy before killing child vaned, got %+v", cur)
+	}
+
+	// Subsequent Wails OnShutdown callback must be idempotent.
+	app.shutdown(context.Background())
+}
+
+func TestAutoLaunchSkippedWhenWindowsServiceInstalled(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows Named Pipe test")
+	}
+
+	pipeName := fmt.Sprintf(`\\.\pipe\vane-desktop-svcinstalled-%d`, time.Now().UnixNano())
+	launcher := &recordingDaemonLauncher{}
+	mockReg := &mockSysProxyRegistry{
+		current: sysproxy.ProxySetting{Enabled: true, Server: "127.0.0.1:17890"},
+	}
+	daemonEvent := make(chan struct{}, 2)
+
+	app := NewDesktopApp(DesktopAppOptions{
+		Flags:           DesktopFlags{Dev: false, PipeName: pipeName},
+		Profile:         buildinfo.Profile{Dev: false, PipeName: pipeName, DataDir: t.TempDir(), MixedPort: 17890, ServiceName: buildinfo.ProdServiceName},
+		SysProxyBackend: mockReg,
+		DisableTray:     true,
+		DaemonLauncher:  launcher,
+		ServiceStatusFunc: func() WindowsServiceStatus {
+			return WindowsServiceStatus{
+				ServiceName: buildinfo.ProdServiceName,
+				Installed:   true,
+				Running:     false,
+			}
+		},
+		EmitEvent: func(name string, _ any) {
+			if name == "vane:daemon" {
+				select {
+				case daemonEvent <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.StartStream(ctx)
+
+	select {
+	case <-daemonEvent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for offline daemon event")
+	}
+
+	if launcher.Count() != 0 {
+		t.Fatalf("must not spawn user-mode vaned when VaneServiceV2 is installed; count=%d", launcher.Count())
+	}
+
+	// Quitting GUI when VaneServiceV2 owns the daemon (childDaemon == nil) must leave WinINet untouched.
+	app.QuitApp()
+	cur, _ := mockReg.ReadCurrentUser()
+	if !cur.Enabled {
+		t.Fatal("QuitApp must not disable WinINet when no self-launched child vaned exists")
+	}
+}
+
+func TestHelperDaemonSubprocess(t *testing.T) {
+	if os.Getenv("GO_WANT_VANE_HELPER_SLEEP") == "1" {
+		time.Sleep(30 * time.Second)
+	}
+}
+
+func TestExecDaemonLauncherHiddenProcessStopAndReap(t *testing.T) {
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	// 1. Long-running child terminated cleanly via Stop().
+	t.Setenv("GO_WANT_VANE_HELPER_SLEEP", "1")
+	proc, err := (execChildDaemonLauncher{}).Start(DaemonLaunchSpec{
+		ExePath: testExe,
+		Args:    []string{"-test.run=^TestHelperDaemonSubprocess$"},
+	})
+	if err != nil {
+		t.Fatalf("execChildDaemonLauncher.Start: %v", err)
+	}
+	if err := proc.Stop(3 * time.Second); err != nil {
+		t.Fatalf("proc.Stop: %v", err)
+	}
+	select {
+	case <-proc.Done():
+	default:
+		t.Fatal("expected proc.Done() to be closed after Stop()")
+	}
+
+	// 2. Short-lived child reaped automatically by background Wait() goroutine.
+	t.Setenv("GO_WANT_VANE_HELPER_SLEEP", "0")
+	proc2, err := (execChildDaemonLauncher{}).Start(DaemonLaunchSpec{
+		ExePath: testExe,
+		Args:    []string{"-test.run=^TestHelperDaemonSubprocess$"},
+	})
+	if err != nil {
+		t.Fatalf("execChildDaemonLauncher.Start(short): %v", err)
+	}
+	select {
+	case <-proc2.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for natural child exit reap")
+	}
 }
