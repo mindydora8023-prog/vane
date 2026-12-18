@@ -12,8 +12,8 @@ android {
         applicationId = "dev.vane.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 20
-        versionName = "2.0.0-alpha.1"
+        versionCode = 21
+        versionName = "2.0.0"
         // Core dev profile (isolated mixed port / data profile), decoupled from isDebuggable so the
         // R8-optimized devRelease keeps the exact same core profile as the debug install.
         buildConfigField("boolean", "VANE_DEV_PROFILE", "false")

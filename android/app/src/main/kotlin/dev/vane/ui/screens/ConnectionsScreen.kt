@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -398,6 +399,64 @@ private fun ConnectionActionSheet(
                         style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            val leafOutboundLabel = remember(snapshot, conn) {
+                UiHumanizers.displayConnectionOutbound(snapshot, conn)
+            }
+            val chainSummary = remember(snapshot, conn) {
+                UiHumanizers.formatConnectionChain(snapshot, conn)
+            }
+            val chainColor = when (leafOutboundLabel) {
+                "拦截" -> colors.danger
+                "直连" -> colors.textSecondary
+                else -> colors.textPrimary
+            }
+            VaneGroupedCard(inSheet = true) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "出站链路",
+                        style = VaneTypo.tabular(size = 14.sp, color = colors.textSecondary),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = chainSummary,
+                        style = VaneTypo.tabular(
+                            size = 14.sp,
+                            weight = FontWeight.Medium,
+                            color = chainColor,
+                        ),
+                        textAlign = TextAlign.End,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "流量",
+                        style = VaneTypo.tabular(size = 14.sp, color = colors.textSecondary),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "↓ ${VaneFormatters.formatBytes(conn.download)} · ↑ ${VaneFormatters.formatBytes(conn.upload)}",
+                        style = VaneTypo.tabular(size = 14.sp, color = colors.textPrimary),
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }

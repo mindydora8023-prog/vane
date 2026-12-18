@@ -82,8 +82,12 @@ class VaneAndroidUnitTest {
         assertEquals("0 B", VaneFormatters.formatBytes(0))
         assertEquals("900 B", VaneFormatters.formatBytes(900))
         assertEquals("1.5 KB", VaneFormatters.formatBytes(1536))
+        assertEquals("3.21 KB", VaneFormatters.formatBytes((3.21 * 1024).toLong()))
         assertEquals("12.5 MB", VaneFormatters.formatBytes((12.5 * 1024 * 1024).toLong()))
+        assertEquals("73.2 GB", VaneFormatters.formatBytes((73.2 * 1024 * 1024 * 1024).toLong()))
         assertEquals("128 GB", VaneFormatters.formatBytes(128L * 1024 * 1024 * 1024))
+        assertEquals("129.2 GB", VaneFormatters.formatBytes((129.2 * 1024 * 1024 * 1024).toLong()))
+        assertEquals("384.1 GB", VaneFormatters.formatBytes((384.1 * 1024 * 1024 * 1024).toLong()))
         assertFalse(VaneFormatters.formatBytes(123456789L).contains("0000"))
         assertEquals("1.5 KB/s", VaneFormatters.formatRate(1536))
 
@@ -370,13 +374,80 @@ class VaneAndroidUnitTest {
         )
         assertEquals("www.google.com", UiHumanizers.displayConnectionHost(conn))
         assertEquals("GCP-Hy2", UiHumanizers.displayConnectionOutbound(SnapshotDto(), conn))
+
+        // Defensive group-to-leaf penetration for connection rows & top-down chain formatting
+        val penetrationSnap = SnapshotDto.parse(
+            """
+            {
+              "groups": [
+                {"id": "proxy", "name": "主出口", "type": "selector", "builtin": true, "members": ["auto", "gcp:GCP-Reality"], "selected": "auto"},
+                {"id": "auto", "name": "自动选择", "type": "urltest", "builtin": true, "members": ["gcp:GCP-Reality", "tag:US-07"], "selected": "", "node": ""},
+                {"id": "ai", "name": "AI服务", "type": "urltest", "builtin": false, "members": ["tag:US-07"], "selected": "", "node": ""}
+              ],
+              "nodes": [
+                {"tag": "gcp:GCP-Reality", "id": "gcp:GCP-Reality", "name": "GCP-Reality", "sourceId": "gcp", "sourceBadge": "GCP", "protocol": "vless", "region": "TW"},
+                {"tag": "tag:US-07", "id": "tag:US-07", "name": "🇺🇸 美国-家宽 07丨5x US", "sourceId": "tag", "sourceBadge": "TAG", "protocol": "trojan", "region": "US"}
+              ],
+              "local": {
+                "mixedPort": 17890,
+                "tailscale": {"enabled": false},
+                "webdav": {"autoSync": true}
+              },
+              "sync": {
+                "configured": true,
+                "lastSyncAt": ${now - 5 * 60},
+                "lastRemoteDevice": "EXAMPLE-PC"
+              }
+            }
+            """.trimIndent(),
+        )
+        val autoConn = conn.copy(chains = listOf("proxy", "auto"), outbound = "auto")
+        assertEquals("GCP-Reality", UiHumanizers.displayConnectionOutbound(penetrationSnap, autoConn))
+        assertEquals("主出口 → 自动选择 → GCP-Reality", UiHumanizers.formatConnectionChain(penetrationSnap, autoConn))
+
+        val aiConn = conn.copy(chains = listOf("ai"), outbound = "ai")
+        assertEquals("美国-家宽 07丨5x US", UiHumanizers.displayConnectionOutbound(penetrationSnap, aiConn))
+        assertEquals("AI服务 → 美国-家宽 07丨5x US", UiHumanizers.formatConnectionChain(penetrationSnap, aiConn))
+
+        val directConn = conn.copy(chains = listOf("direct"), outbound = "direct")
+        assertEquals("直连", UiHumanizers.displayConnectionOutbound(penetrationSnap, directConn))
+        assertEquals("直连", UiHumanizers.formatConnectionChain(penetrationSnap, directConn))
+
+        // Unified WebDAV sync status & Config footer formatting
+        assertEquals("2.0.0", SnapshotDto().version)
+        assertEquals(
+            "自动 · 5 分钟前",
+            UiHumanizers.formatWebDavSyncStatus(penetrationSnap, syncing = false, hasConflict = false, nowEpochSec = now),
+        )
+        assertEquals(
+            "同步中…",
+            UiHumanizers.formatWebDavSyncStatus(penetrationSnap, syncing = true, hasConflict = false, nowEpochSec = now),
+        )
+        assertEquals(
+            "待处理冲突",
+            UiHumanizers.formatWebDavSyncStatus(penetrationSnap, syncing = false, hasConflict = true, nowEpochSec = now),
+        )
+        assertEquals(
+            "Vane 2.0.0 · 本地端口 17890",
+            UiHumanizers.formatConfigFooter(penetrationSnap),
+        )
+        assertEquals(
+            "Vane 2.0.0 · 本地端口 17890 · Tailscale 已启用",
+            UiHumanizers.formatConfigFooter(
+                penetrationSnap.copy(
+                    local = penetrationSnap.local.copy(
+                        tailscale = penetrationSnap.local.tailscale.copy(enabled = true),
+                    ),
+                ),
+            ),
+        )
     }
 
     @Test
     fun aidlJsonModelsAndOptimisticStateReconciliation() {
         val sampleSnapshotJson = """
             {
-              "version": "2.0.0-alpha.1",
+              "version": "2.0.0",
               "platform": "android",
               "dev": true,
               "running": true,
@@ -491,7 +562,8 @@ class VaneAndroidUnitTest {
                 {"id": "auto", "name": "自动选择", "type": "urltest", "builtin": true, "members": ["gcp:TW-01", "tag:US-01", "tag:JP-01"]},
                 {"id": "ai", "name": "AI 服务", "type": "urltest", "builtin": false, "mode": "include", "configuredNodes": ["gcp:TW-01", "tag:US-01"], "members": ["gcp:TW-01", "tag:US-01"]},
                 {"id": "non-hk", "name": "非港自动", "type": "urltest", "builtin": false, "mode": "exclude", "configuredNodes": ["tag:HK-01", "tag:HK-02"], "members": ["gcp:TW-01", "tag:US-01"]},
-                {"id": "pinned-us", "name": "美区固定", "type": "selector", "builtin": false, "mode": "include", "configuredNodes": ["tag:US-01"], "members": ["tag:US-01"], "selected": "tag:US-01"}
+                {"id": "pinned-us", "name": "美区固定", "type": "selector", "builtin": false, "mode": "include", "configuredNodes": ["tag:US-01"], "members": ["tag:US-01"], "selected": "tag:US-01"},
+                {"id": "vps-isp", "name": "VPS 到 ISP", "type": "chain", "builtin": false, "configuredNodes": ["gcp:TW-01", "tag:US-01"], "members": ["gcp:TW-01", "tag:US-01"], "selected": "tag:US-01", "node": "tag:US-01", "via": "gcp:TW-01"}
               ],
               "nodes": [
                 {"tag": "gcp:TW-01", "id": "TW-01", "name": "台湾 01", "sourceId": "gcp", "sourceBadge": "GCP", "protocol": "vless", "region": "TW"},
@@ -516,6 +588,14 @@ class VaneAndroidUnitTest {
         val pinnedGrp = customGroupSnap.groups.first { it.id == "pinned-us" }
         assertTrue(UiHumanizers.isPinnedSingleNodeGroup(pinnedGrp))
         assertEquals("固定单节点 · 美国 01", UiHumanizers.formatCustomGroupSubtitle(pinnedGrp, customGroupSnap))
+
+        val chainGrp = customGroupSnap.groups.first { it.id == "vps-isp" }
+        assertEquals("chain", chainGrp.type)
+        assertEquals(listOf("gcp:TW-01", "tag:US-01"), chainGrp.members)
+        assertEquals("tag:US-01", chainGrp.node)
+        assertEquals("gcp:TW-01", chainGrp.via)
+        assertFalse(UiHumanizers.isPinnedSingleNodeGroup(chainGrp))
+        assertEquals("链式代理 · 台湾 01 → 美国 01", UiHumanizers.formatCustomGroupSubtitle(chainGrp, customGroupSnap))
 
         val matchedTags = UiHumanizers.resolveMatchedNodeTags(
             nodes = customGroupSnap.nodes,

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ApplicationInfo
 import android.net.VpnService
+import android.net.Uri
 import android.os.IBinder
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -20,6 +21,7 @@ import dev.vane.data.SnapshotDto
 import dev.vane.data.SyncConflictDto
 import dev.vane.data.TickDto
 import dev.vane.data.VaneFormatters
+import org.json.JSONObject
 import dev.vane.data.VaneJson
 import dev.vane.data.buildJsonObj
 import dev.vane.data.buildJsonObjVal
@@ -58,6 +60,7 @@ data class UiTransientState(
     val conflictDialog: SyncConflictDto? = null,
     val bannerMessage: String? = null,
     val bannerIsError: Boolean = false,
+    val tailscaleStatus: String = "",
 )
 
 /**
@@ -79,7 +82,8 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
     private val _optimisticFlow = MutableStateFlow(OptimisticOverrides())
     val optimisticFlow: StateFlow<OptimisticOverrides> = _optimisticFlow.asStateFlow()
 
-    private val _uiStateFlow = MutableStateFlow(UiTransientState())
+    private val tsStatusPrefs = getApplication<Application>().getSharedPreferences("vane_tailscale_status", Context.MODE_PRIVATE)
+    private val _uiStateFlow = MutableStateFlow(UiTransientState(tailscaleStatus = tsStatusPrefs.getString("text", "").orEmpty()))
     val uiStateFlow: StateFlow<UiTransientState> = _uiStateFlow.asStateFlow()
 
     private val _connectionsFlow = MutableStateFlow(ConnectionsViewDto())
@@ -122,6 +126,39 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 "snapshot" -> {
+                    refreshSnapshotAsync()
+                }
+                "tailscale.notification" -> {
+                    val obj = runCatching { JSONObject(payload) }.getOrNull()
+                    if (obj?.optString("identifier") == "tailscale.status") {
+                        val body = runCatching { JSONObject(obj.optString("body")) }.getOrNull()
+                        val state = body?.optString("state").orEmpty()
+                        val self = body?.optJSONObject("status")?.optJSONObject("Self")
+                        val ip = self?.optJSONArray("TailscaleIPs")?.optString(0).orEmpty()
+                        val dns = self?.optString("DNSName").orEmpty().trimEnd('.')
+                        val text = when (state) {
+                            "Running" -> "Tailnet 已连接" + (if (ip.isNotBlank()) " · $ip" else "") + (if (dns.isNotBlank()) " · $dns" else "")
+                            "NeedsLogin" -> "Tailnet 需要浏览器登录"
+                            "Starting" -> "Tailscale 正在启动…"
+                            "Stopped" -> "Tailscale 已停止"
+                            else -> if (state.isNotBlank()) "Tailscale 状态：$state" else "Tailscale 状态未知"
+                        }
+                        _uiStateFlow.update { it.copy(tailscaleStatus = text) }
+                        tsStatusPrefs.edit().putString("text", text).apply()
+                        return@onVaneEvent
+                    }
+                    val url = obj?.optString("openUrl").orEmpty()
+                    val message = VaneFormatters.cleanBackendDetail(obj?.optString("body").orEmpty())
+                    if (message.isNotEmpty()) showBanner(message, isError = false)
+                    if (url.startsWith("https://")) {
+                        val pending = "Tailnet 需要浏览器登录 · 等待完成授权"
+                        _uiStateFlow.update { it.copy(tailscaleStatus = pending) }
+                        tsStatusPrefs.edit().putString("text", pending).apply()
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            getApplication<Application>().startActivity(intent)
+                        }.onFailure { showBanner("无法打开 Tailscale 登录页面", isError = true) }
+                    }
                     refreshSnapshotAsync()
                 }
                 "warnings", "error" -> {
@@ -831,6 +868,12 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
         hostname: String,
         magicDnsSuffix: String,
         authKey: String,
+        ephemeral: Boolean = false,
+        acceptRoutes: Boolean = false,
+        exitNode: String = "",
+        exitNodeAllowLanAccess: Boolean = false,
+        controlUrl: String = "",
+        upstream: String = "",
         onSaved: (() -> Unit)? = null,
     ) {
         viewModelScope.launch {
@@ -841,6 +884,12 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
                     put("hostname", hostname.trim())
                     put("magicDnsSuffix", magicDnsSuffix.trim())
                     put("authKey", authKey.trim())
+                    put("ephemeral", ephemeral)
+                    put("acceptRoutes", acceptRoutes)
+                    put("exitNode", exitNode.trim())
+                    put("exitNodeAllowLanAccess", exitNodeAllowLanAccess)
+                    put("controlUrl", controlUrl.trim())
+                    put("upstream", upstream.trim())
                 },
             )
             if (!env.ok) {

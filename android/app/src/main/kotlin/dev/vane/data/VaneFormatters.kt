@@ -90,7 +90,6 @@ object VaneFormatters {
 
     private fun formatUnit(value: Double, unit: String): String {
         return when {
-            value >= 100.0 -> String.format(Locale.US, "%.0f %s", value, unit)
             value >= 10.0 -> trimTrailingZero(String.format(Locale.US, "%.1f", value)) + " $unit"
             else -> trimTrailingZero(String.format(Locale.US, "%.2f", value)) + " $unit"
         }

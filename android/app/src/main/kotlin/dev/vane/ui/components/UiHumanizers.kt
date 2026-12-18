@@ -328,9 +328,86 @@ object UiHumanizers {
         return conn.destination.ifBlank { "未知目标" }
     }
 
+    /**
+     * Penetrates intermediate group IDs (`proxy`, `auto`, `ai`, etc.) via
+     * `group.node || group.selected || group.members[0]` (up to 8 hops, cycle-safe)
+     * until a concrete leaf node in `snapshot.nodes` (or `direct`/`block`/`reject`) is reached.
+     */
+    fun resolveConnectionLeafTag(snapshot: SnapshotDto, conn: ConnectionRecordDto): String {
+        var cur = conn.outbound.trim()
+            .ifEmpty { conn.chains.lastOrNull { it.isNotBlank() }?.trim().orEmpty() }
+            .ifEmpty { "direct" }
+        val visited = HashSet<String>()
+        for (hop in 0 until 8) {
+            val lower = cur.lowercase(Locale.ROOT)
+            if (lower == "direct" || lower == "block" || lower == "reject") return cur
+            if (!visited.add(lower)) break
+            if (snapshot.nodes.any { it.tag.equals(cur, ignoreCase = true) || it.id.equals(cur, ignoreCase = true) }) {
+                return cur
+            }
+            val grp = snapshot.groups.firstOrNull { it.id.equals(cur, ignoreCase = true) } ?: break
+            val next = grp.node.trim()
+                .ifEmpty { grp.selected.trim() }
+                .ifEmpty { grp.members.firstOrNull { it.isNotBlank() }?.trim().orEmpty() }
+            if (next.isEmpty()) break
+            cur = next
+        }
+        return cur
+    }
+
     fun displayConnectionOutbound(snapshot: SnapshotDto, conn: ConnectionRecordDto): String {
-        val leaf = conn.outbound.ifBlank { conn.chains.lastOrNull().orEmpty() }.ifBlank { "direct" }
-        return displayOutboundName(snapshot, leaf)
+        val leafTag = resolveConnectionLeafTag(snapshot, conn)
+        return displayOutboundName(snapshot, leafTag)
+    }
+
+    /**
+     * Formats `conn.chains` into a human-readable top-down route path joined by ` → `,
+     * deduplicating adjacent labels and ensuring the final item is the resolved concrete leaf node.
+     */
+    fun formatConnectionChain(snapshot: SnapshotDto, conn: ConnectionRecordDto): String {
+        val parts = ArrayList<String>()
+        for (raw in conn.chains) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            val label = displayOutboundName(snapshot, trimmed)
+            if (label.isNotEmpty() && parts.lastOrNull() != label) {
+                parts.add(label)
+            }
+        }
+        val leafLabel = displayConnectionOutbound(snapshot, conn)
+        if (leafLabel.isNotEmpty() && parts.lastOrNull() != leafLabel) {
+            parts.add(leafLabel)
+        }
+        return if (parts.isEmpty()) "直连" else parts.joinToString(" → ")
+    }
+
+    /** Unified cross-platform WebDAV row status formula. */
+    fun formatWebDavSyncStatus(
+        snapshot: SnapshotDto,
+        syncing: Boolean,
+        hasConflict: Boolean = false,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+    ): String = when {
+        syncing -> "同步中…"
+        hasConflict -> "待处理冲突"
+        !snapshot.sync.configured -> "未配置"
+        snapshot.local.webdav.autoSync -> {
+            if (snapshot.sync.lastSyncAt > 0L) {
+                "自动 · ${VaneFormatters.formatRelativeTimeCn(snapshot.sync.lastSyncAt, nowEpochSec)}"
+            } else {
+                "自动同步"
+            }
+        }
+        snapshot.sync.lastSyncAt > 0L -> VaneFormatters.formatRelativeTimeCn(snapshot.sync.lastSyncAt, nowEpochSec)
+        else -> "已配置"
+    }
+
+    /** Unified cross-platform Config footer text with single-space middle-dot separator. */
+    fun formatConfigFooter(snapshot: SnapshotDto): String = buildString {
+        append("Vane ${snapshot.version} · 本地端口 ${snapshot.local.mixedPort}")
+        if (snapshot.local.tailscale.enabled) {
+            append(" · Tailscale 已启用")
+        }
     }
 
     fun formatProviderSubtitle(
@@ -376,6 +453,18 @@ object UiHumanizers {
 
     /** Formats the secondary summary line for user-defined strategy groups (`3 个节点 · 自动选择` / `已排除 7 个节点` / `固定单节点 · 美国 01`). */
     fun formatCustomGroupSubtitle(group: GroupViewDto, snapshot: SnapshotDto? = null): String {
+        if (group.type.equals("chain", ignoreCase = true)) {
+            val refs = if (group.members.isNotEmpty()) group.members else group.configuredNodes
+            val path = refs.map { ref ->
+                if (snapshot != null) {
+                    displayOutboundName(snapshot, ref)
+                } else {
+                    val stripped = if (ref.contains(':')) ref.substringAfter(':') else ref
+                    VaneFormatters.stripLeadingFlagEmoji(stripped)
+                }
+            }.filter { it.isNotBlank() }
+            return if (path.isNotEmpty()) "链式代理 · ${path.joinToString(" → ")}" else "链式代理"
+        }
         if (isPinnedSingleNodeGroup(group)) {
             val pinRef = group.members.firstOrNull()?.takeIf { it.isNotBlank() }
                 ?: group.configuredNodes.firstOrNull()?.takeIf { it.isNotBlank() }

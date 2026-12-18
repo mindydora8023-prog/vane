@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -100,7 +101,7 @@ fun ConfigScreen(
     onDismissConflict: () -> Unit,
     onOpenSplitTunnelApps: () -> Unit,
     onSaveSplitTunnel: (mode: String, apps: List<String>, onDone: () -> Unit) -> Unit,
-    onConfigureTailscale: (enabled: Boolean, hostname: String, magicDnsSuffix: String, authKey: String) -> Unit,
+    onConfigureTailscale: (enabled: Boolean, hostname: String, magicDnsSuffix: String, authKey: String, ephemeral: Boolean, acceptRoutes: Boolean, exitNode: String, allowLan: Boolean, controlUrl: String, upstream: String) -> Unit,
     onResetTailscale: () -> Unit,
     onSetAutoStart: (Boolean) -> Unit,
     onSetTheme: (String) -> Unit,
@@ -188,6 +189,7 @@ fun ConfigScreen(
                         SyncAndConfigGroupedSection(
                             snapshot = snapshot,
                             syncing = uiState.syncing,
+                            hasConflict = uiState.conflictDialog != null,
                             onOpenWebDav = { showSyncSheet = true },
                             onOpenYamlEditor = { showYamlEditorSheet = true },
                             onSetTheme = onSetTheme,
@@ -240,6 +242,7 @@ fun ConfigScreen(
                     SyncAndConfigGroupedSection(
                         snapshot = snapshot,
                         syncing = uiState.syncing,
+                        hasConflict = uiState.conflictDialog != null,
                         onOpenWebDav = { showSyncSheet = true },
                         onOpenYamlEditor = { showYamlEditorSheet = true },
                         onSetTheme = onSetTheme,
@@ -274,11 +277,12 @@ fun ConfigScreen(
     }
 
     if (showTailscaleSheet) {
-        TailscaleConfigSheet(
-            snapshot = snapshot,
+    TailscaleConfigSheet(
+        snapshot = snapshot,
+        status = uiState.tailscaleStatus,
             onDismiss = { showTailscaleSheet = false },
-            onSave = { enabled, hostname, magic, authKey ->
-                onConfigureTailscale(enabled, hostname, magic, authKey)
+        onSave = { enabled, hostname, magic, authKey, ephemeral, acceptRoutes, exitNode, allowLan, controlUrl, upstream ->
+            onConfigureTailscale(enabled, hostname, magic, authKey, ephemeral, acceptRoutes, exitNode, allowLan, controlUrl, upstream)
                 showTailscaleSheet = false
             },
             onReset = {
@@ -353,7 +357,7 @@ private fun ProvidersGroupedSection(
     Column(modifier = Modifier.fillMaxWidth()) {
         VaneSectionHeader(
             title = "节点源",
-            actionText = if (providers.size >= 2) "全部刷新" else null,
+            actionText = if (providers.isNotEmpty()) "全部刷新" else null,
             onAction = onRefreshAll,
         )
 
@@ -366,7 +370,12 @@ private fun ProvidersGroupedSection(
                 val expireText = remember(p.usage.expire, nowSec / 60L) {
                     VaneFormatters.formatExpireRemainingCn(p.usage.expire, nowSec)
                 }
-                val expireUrgent = p.usage.expire > 0L && (p.usage.expire - nowSec) <= 7L * 86400L
+                val expireColor = when {
+                    p.usage.expire <= 0L -> colors.textMuted
+                    p.usage.expire <= nowSec || expireText == "已过期" -> colors.danger
+                    (p.usage.expire - nowSec) <= 7L * 86400L -> colors.warning
+                    else -> colors.textMuted
+                }
 
                 Row(
                     modifier = Modifier
@@ -450,7 +459,7 @@ private fun ProvidersGroupedSection(
                                         text = expireText,
                                         style = VaneTypo.tabular(
                                             size = 12.sp,
-                                            color = if (expireUrgent) colors.warning else colors.textMuted,
+                                            color = expireColor,
                                         ),
                                         maxLines = 1,
                                     )
@@ -462,7 +471,7 @@ private fun ProvidersGroupedSection(
                                 text = expireText,
                                 style = VaneTypo.tabular(
                                     size = 12.sp,
-                                    color = if (expireUrgent) colors.warning else colors.textMuted,
+                                    color = expireColor,
                                 ),
                                 maxLines = 1,
                             )
@@ -604,17 +613,18 @@ private fun NetworkAndTunnelGroupedSection(
 private fun SyncAndConfigGroupedSection(
     snapshot: SnapshotDto,
     syncing: Boolean,
+    hasConflict: Boolean,
     onOpenWebDav: () -> Unit,
     onOpenYamlEditor: () -> Unit,
     onSetTheme: (String) -> Unit,
 ) {
     val colors = VaneTheme.colors
-    val syncStatus = when {
-        syncing -> "同步中…"
-        !snapshot.sync.configured -> "未配置"
-        snapshot.sync.lastSyncAt > 0L -> VaneFormatters.formatRelativeTimeCn(snapshot.sync.lastSyncAt)
-        else -> "已配置"
-    }
+    val syncStatus = UiHumanizers.formatWebDavSyncStatus(
+        snapshot = snapshot,
+        syncing = syncing,
+        hasConflict = hasConflict,
+    )
+    val syncStatusColor = if (!syncing && hasConflict) colors.warning else colors.textSecondary
     val currentTheme = snapshot.local.theme.lowercase().let {
         if (it == "light" || it == "dark") it else "system"
     }
@@ -626,6 +636,7 @@ private fun SyncAndConfigGroupedSection(
             SettingsNavRow(
                 title = "WebDAV 加密同步",
                 value = syncStatus,
+                valueColor = syncStatusColor,
                 onClick = onOpenWebDav,
             )
             VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
@@ -672,9 +683,11 @@ private fun SyncAndConfigGroupedSection(
 private fun SettingsNavRow(
     title: String,
     value: String,
+    valueColor: Color = Color.Unspecified,
     onClick: () -> Unit,
 ) {
     val colors = VaneTheme.colors
+    val resolvedValueColor = if (valueColor == Color.Unspecified) colors.textSecondary else valueColor
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -693,10 +706,10 @@ private fun SettingsNavRow(
         Spacer(Modifier.width(12.dp))
         Text(
             text = value,
-            style = VaneTypo.tabular(size = 14.sp, color = colors.textSecondary),
+            style = VaneTypo.tabular(size = 14.sp, color = resolvedValueColor),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 172.dp),
+            modifier = Modifier.widthIn(max = 188.dp),
         )
         Spacer(Modifier.width(5.dp))
         Icon(
@@ -712,7 +725,7 @@ private fun SettingsNavRow(
 private fun ConfigVersionFooter(snapshot: SnapshotDto) {
     val colors = VaneTheme.colors
     Text(
-        text = "Vane ${snapshot.version}  ·  本地端口 ${snapshot.local.mixedPort}",
+        text = UiHumanizers.formatConfigFooter(snapshot),
         style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
         textAlign = TextAlign.Center,
         modifier = Modifier
@@ -897,8 +910,9 @@ private fun ProviderDetailSheet(
 @Composable
 private fun TailscaleConfigSheet(
     snapshot: SnapshotDto,
+    status: String = "",
     onDismiss: () -> Unit,
-    onSave: (enabled: Boolean, hostname: String, magicDnsSuffix: String, authKey: String) -> Unit,
+    onSave: (enabled: Boolean, hostname: String, magicDnsSuffix: String, authKey: String, ephemeral: Boolean, acceptRoutes: Boolean, exitNode: String, allowLan: Boolean, controlUrl: String, upstream: String) -> Unit,
     onReset: () -> Unit,
 ) {
     val colors = VaneTheme.colors
@@ -908,6 +922,12 @@ private fun TailscaleConfigSheet(
     var hostname by remember(ts.hostname) { mutableStateOf(ts.hostname) }
     var magicSuffix by remember(ts.magicDnsSuffix) { mutableStateOf(ts.magicDnsSuffix) }
     var authKeyInput by remember { mutableStateOf("") }
+    var ephemeral by remember(ts.ephemeral) { mutableStateOf(ts.ephemeral) }
+    var acceptRoutes by remember(ts.acceptRoutes) { mutableStateOf(ts.acceptRoutes) }
+    var exitNode by remember(ts.exitNode) { mutableStateOf(ts.exitNode) }
+    var allowLan by remember(ts.exitNodeAllowLANAccess) { mutableStateOf(ts.exitNodeAllowLANAccess) }
+    var controlUrl by remember(ts.controlUrl) { mutableStateOf(ts.controlUrl) }
+    var upstream by remember(ts.upstream) { mutableStateOf(if (ts.upstream == "proxy") "proxy" else "direct") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -948,6 +968,10 @@ private fun TailscaleConfigSheet(
                 }
             }
 
+            if (status.isNotBlank()) {
+                Text(status, style = VaneTypo.tabular(size = 13.sp, weight = FontWeight.Medium, color = colors.accent), modifier = Modifier.padding(horizontal = 4.dp))
+            }
+
             VaneGroupedCard(inSheet = true) {
                 Row(
                     modifier = Modifier
@@ -957,7 +981,7 @@ private fun TailscaleConfigSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "启用内置 tsnet 节点",
+                        text = "启用 Tailscale",
                         style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
                         modifier = Modifier.weight(1f),
                     )
@@ -976,12 +1000,12 @@ private fun TailscaleConfigSheet(
                     } else {
                         "当前已关闭 · 可预先填入 AuthKey 密封保存，开启后免装独立客户端直连 Tailnet"
                     }
-                    !hasKey -> "已开启但尚未保存 AuthKey，请填入密钥后保存"
-                    else -> "单系统 VPN 隧道同时承载代理分流与 100.64.0.0/10 内网路由"
+                    !hasKey -> "已开启 · 保存后使用浏览器登录 Tailscale，也可填入 AuthKey 免交互"
+                    else -> "Tailscale 将使用已保存的认证密钥连接；单隧道同时承载代理与 Tailnet 内网路由"
                 },
                 style = VaneTypo.tabular(
                     size = 12.sp,
-                    color = if (enabled && !hasKey) colors.warning else colors.textSecondary,
+                    color = colors.textSecondary,
                 ),
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
@@ -1011,8 +1035,56 @@ private fun TailscaleConfigSheet(
             VaneSecretField(
                 value = authKeyInput,
                 onValueChange = { authKeyInput = it },
-                label = "AuthKey（Keystore 硬件密封）",
-                placeholder = if (ts.credentialStored) "已密封保存，留空保持不变" else "tskey-auth-...",
+                label = "AuthKey（可选，Keystore 硬件密封）",
+                placeholder = if (ts.credentialStored) "已密封保存，留空保持不变" else "留空使用浏览器登录，或填入 tskey-auth-...",
+            )
+
+            VaneGroupedCard(inSheet = true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(50.dp).padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("前置代理", style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary), modifier = Modifier.weight(1f))
+                    listOf("direct" to "直连", "proxy" to "主出口").forEach { (value, label) ->
+                        Text(
+                            text = label,
+                            style = VaneTypo.tabular(size = 14.sp, weight = if (upstream == value) FontWeight.SemiBold else FontWeight.Normal, color = if (upstream == value) colors.accent else colors.textSecondary),
+                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button) { upstream = value }.padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+
+            VaneGroupedCard(inSheet = true) {
+                listOf(
+                    Triple("临时设备", ephemeral, { v: Boolean -> ephemeral = v }),
+                    Triple("接受子网路由", acceptRoutes, { v: Boolean -> acceptRoutes = v }),
+                    Triple("出口节点允许访问局域网", allowLan, { v: Boolean -> allowLan = v }),
+                ).forEachIndexed { idx, (label, checked, setter) ->
+                    if (idx > 0) VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(50.dp).padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(label, style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary), modifier = Modifier.weight(1f))
+                        VaneSwitch(checked = checked, onCheckedChange = setter)
+                    }
+                }
+            }
+
+            VaneTextField(
+                value = exitNode,
+                onValueChange = { exitNode = it.trim() },
+                label = "出口节点（可选）",
+                placeholder = "设备名或 Tailscale IP，留空不使用",
+                asciiMono = true,
+            )
+            VaneTextField(
+                value = controlUrl,
+                onValueChange = { controlUrl = it.trim() },
+                label = "控制服务器（可选）",
+                placeholder = "留空使用 Tailscale 官方",
+                asciiMono = true,
             )
 
             Spacer(Modifier.height(4.dp))
@@ -1029,7 +1101,7 @@ private fun TailscaleConfigSheet(
                 VaneButton(
                     text = "保存",
                     style = VaneButtonStyle.PRIMARY,
-                    onClick = { onSave(enabled, hostname, magicSuffix, authKeyInput) },
+                    onClick = { onSave(enabled, hostname, magicSuffix, authKeyInput, ephemeral, acceptRoutes, exitNode, allowLan, controlUrl, upstream) },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1164,19 +1236,35 @@ private fun WebDavSyncSheet(
                 asciiMono = true,
             )
 
+            val lastSyncSubtitle = remember(sync.lastSyncAt, sync.lastRemoteDevice) {
+                val rel = VaneFormatters.formatRelativeTimeCn(sync.lastSyncAt)
+                if (sync.lastRemoteDevice.isNotBlank()) {
+                    "上次同步：$rel · ${sync.lastRemoteDevice}"
+                } else {
+                    "上次同步：$rel"
+                }
+            }
             VaneGroupedCard(inSheet = true) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 16.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "配置变更后自动同步",
-                        style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
-                        modifier = Modifier.weight(1f),
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "配置变更后自动同步",
+                            style = VaneTypo.tabular(size = 15.sp, color = colors.textPrimary),
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = lastSyncSubtitle,
+                            style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
                     VaneSwitch(checked = autoSync, onCheckedChange = { autoSync = it })
                 }
             }

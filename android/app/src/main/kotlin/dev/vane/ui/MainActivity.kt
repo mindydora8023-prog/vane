@@ -354,8 +354,8 @@ private fun VaneAppShell(
                             onDismissConflict = viewModel::dismissConflict,
                             onOpenSplitTunnelApps = viewModel::loadInstalledAppsIfNeeded,
                             onSaveSplitTunnel = viewModel::setSplitTunnel,
-                            onConfigureTailscale = { en, host, magic, key ->
-                                viewModel.configureTailscale(en, host, magic, key)
+            onConfigureTailscale = { en, host, magic, key, ephemeral, acceptRoutes, exitNode, allowLan, controlUrl, upstream ->
+                viewModel.configureTailscale(en, host, magic, key, ephemeral, acceptRoutes, exitNode, allowLan, controlUrl, upstream)
                             },
                             onResetTailscale = viewModel::resetTailscale,
                             onSetAutoStart = viewModel::setAutoStart,

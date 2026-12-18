@@ -168,7 +168,7 @@ data class NodeStatusDto(
 data class GroupViewDto(
     val id: String,
     val name: String,
-    val type: String, // "selector" | "urltest" | "detour"
+    val type: String, // "selector" | "urltest" | "detour" | "chain"
     val builtin: Boolean = false,
     val members: List<String> = emptyList(),
     val selected: String = "",
@@ -197,6 +197,8 @@ data class GroupViewDto(
 
 data class RouteViewDto(
     val index: Int,
+    val group: String = "",
+    val ruleCount: Int = 0,
     val match: List<String>,
     val exclude: List<String> = emptyList(),
     val configuredTarget: String,
@@ -210,6 +212,8 @@ data class RouteViewDto(
     companion object {
         fun fromJson(o: JsonObj): RouteViewDto = RouteViewDto(
             index = o.int("index"),
+            group = o.str("group"),
+            ruleCount = o.int("ruleCount"),
             match = o.stringList("match"),
             exclude = o.stringList("exclude"),
             configuredTarget = o.str("configuredTarget"),
@@ -306,6 +310,12 @@ data class TailscaleLocalDto(
     val hostname: String = "vane-phone",
     val magicDnsSuffix: String = "",
     val credentialStored: Boolean = false,
+    val ephemeral: Boolean = false,
+    val acceptRoutes: Boolean = false,
+    val exitNode: String = "",
+    val exitNodeAllowLANAccess: Boolean = false,
+    val controlUrl: String = "",
+    val upstream: String = "",
 ) {
     companion object {
         fun fromJson(o: JsonObj?): TailscaleLocalDto {
@@ -315,6 +325,12 @@ data class TailscaleLocalDto(
                 hostname = o.str("hostname", "vane-phone").ifBlank { "vane-phone" },
                 magicDnsSuffix = o.str("magicDnsSuffix"),
                 credentialStored = o.bool("credentialStored"),
+                ephemeral = o.bool("ephemeral"),
+                acceptRoutes = o.bool("acceptRoutes"),
+                exitNode = o.str("exitNode"),
+                exitNodeAllowLANAccess = o.bool("exitNodeAllowLANAccess"),
+                controlUrl = o.str("controlUrl"),
+                upstream = o.str("upstream"),
             )
         }
     }
@@ -453,7 +469,7 @@ data class SyncStateDto(
 }
 
 data class SnapshotDto(
-    val version: String = "2.0.0-alpha.1",
+    val version: String = "2.0.0",
     val platform: String = "android",
     val dev: Boolean = false,
     val running: Boolean = false,
@@ -508,7 +524,7 @@ data class SnapshotDto(
             val cfgObj = o.obj("config")
             val inlineCount = cfgObj?.arr("nodes")?.size ?: 0
             return SnapshotDto(
-                version = o.str("version", "2.0.0-alpha.1"),
+                version = o.str("version", "2.0.0"),
                 platform = o.str("platform", "android"),
                 dev = o.bool("dev"),
                 running = o.bool("running"),
