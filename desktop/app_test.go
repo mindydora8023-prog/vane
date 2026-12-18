@@ -876,7 +876,7 @@ func TestAutoLaunchUserDaemonWhenServiceUninstalledAndQuitCleanup(t *testing.T) 
 	app.shutdown(context.Background())
 }
 
-func TestAutoLaunchSkippedWhenWindowsServiceInstalled(t *testing.T) {
+func TestAutoLaunchSkippedWhenWindowsServiceRunning(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows Named Pipe test")
 	}
@@ -898,7 +898,7 @@ func TestAutoLaunchSkippedWhenWindowsServiceInstalled(t *testing.T) {
 			return WindowsServiceStatus{
 				ServiceName: buildinfo.ProdServiceName,
 				Installed:   true,
-				Running:     false,
+				Running:     true,
 			}
 		},
 		EmitEvent: func(name string, _ any) {
@@ -922,7 +922,7 @@ func TestAutoLaunchSkippedWhenWindowsServiceInstalled(t *testing.T) {
 	}
 
 	if launcher.Count() != 0 {
-		t.Fatalf("must not spawn user-mode vaned when VaneServiceV2 is installed; count=%d", launcher.Count())
+		t.Fatalf("must not spawn user-mode vaned when VaneServiceV2 is running; count=%d", launcher.Count())
 	}
 
 	// Quitting GUI when VaneServiceV2 owns the daemon (childDaemon == nil) must leave WinINet untouched.
@@ -931,6 +931,41 @@ func TestAutoLaunchSkippedWhenWindowsServiceInstalled(t *testing.T) {
 	if !cur.Enabled {
 		t.Fatal("QuitApp must not disable WinINet when no self-launched child vaned exists")
 	}
+}
+
+func TestAutoLaunchUserDaemonWhenInstalledServiceStopped(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows Named Pipe test")
+	}
+
+	pipeName := fmt.Sprintf(`\\.\pipe\vane-desktop-svcstopped-%d`, time.Now().UnixNano())
+	launcher := &recordingDaemonLauncher{}
+	app := NewDesktopApp(DesktopAppOptions{
+		Flags:          DesktopFlags{Dev: false, PipeName: pipeName},
+		Profile:        buildinfo.Profile{Dev: false, PipeName: pipeName, DataDir: t.TempDir(), MixedPort: 17890, ServiceName: buildinfo.ProdServiceName},
+		DisableTray:    true,
+		DaemonLauncher: launcher,
+		ServiceStatusFunc: func() WindowsServiceStatus {
+			return WindowsServiceStatus{
+				ServiceName: buildinfo.ProdServiceName,
+				Installed:   true,
+				Running:     false,
+			}
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app.StartStream(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for launcher.Count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if launcher.Count() != 1 {
+		t.Fatalf("installed but stopped VaneServiceV2 must fall back to one user-mode vaned launch; count=%d", launcher.Count())
+	}
+	app.QuitApp()
 }
 
 func TestHelperDaemonSubprocess(t *testing.T) {

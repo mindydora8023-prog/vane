@@ -844,7 +844,10 @@ func (a *DesktopApp) maybeAutoLaunchDaemon(ctx context.Context) bool {
 	}
 	a.mu.Unlock()
 
-	if svc := a.GetWindowsServiceStatus(); svc.Installed {
+	// A registered but stopped service is not a usable core. This includes a
+	// stale disabled VaneServiceV2 left by an older installation; in that case
+	// fall back to the same user-mode daemon launch used when no service exists.
+	if svc := a.GetWindowsServiceStatus(); svc.Installed && svc.Running {
 		return false
 	}
 

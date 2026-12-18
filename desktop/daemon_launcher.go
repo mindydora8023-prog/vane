@@ -8,7 +8,7 @@ import (
 )
 
 // ChildDaemonProcess represents a user-mode vaned.exe process spawned and owned
-// by DesktopApp when VaneServiceV2 is not installed.
+// by DesktopApp when VaneServiceV2 is not running.
 type ChildDaemonProcess interface {
 	Done() <-chan struct{}
 	Stop(timeout time.Duration) error
