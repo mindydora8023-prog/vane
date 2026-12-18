@@ -358,6 +358,7 @@ class VaneVpnService : VpnService() {
                     else -> {
                         val result = Vane.invokeJSON(m, p)
                         if (m == "selectOutbound" || m == "setMode" || m == "setTakeover" ||
+                            m == "setLocalPortAndLan" ||
                             m == "outbound.upsert" || m == "outbound.remove"
                         ) {
                             refreshStatusFromSnapshot()

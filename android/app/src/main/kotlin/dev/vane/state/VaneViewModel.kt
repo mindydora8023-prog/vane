@@ -932,6 +932,32 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Applies the device-local mixed inbound port. The core persists local.json,
+     * rebinds the mixed listener, and on Android updates the VPN platform HTTP proxy.
+     */
+    fun setLocalPortAndLan(mixedPort: Int, allowLan: Boolean, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "setLocalPortAndLan",
+                buildJsonObj {
+                    put("mixedPort", mixedPort)
+                    put("allowLan", allowLan)
+                },
+            )
+            if (!env.ok) {
+                val detail = VaneFormatters.cleanBackendDetail(env.error).ifBlank { "修改端口失败" }
+                showBanner(detail, isError = true)
+                onResult(false, detail)
+            } else {
+                val message = "监听端口已应用为 $mixedPort"
+                showBanner(message)
+                refreshSnapshotAsync()
+                onResult(true, message)
+            }
+        }
+    }
+
     fun flushDnsCache() {
         viewModelScope.launch {
             val env = invokeRpc("flushDNSCache", "{}")

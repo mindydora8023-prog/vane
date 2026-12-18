@@ -675,6 +675,25 @@ class VaneAndroidUnitTest {
     }
 
     @Test
+    fun localPortParserValidatesPortRangeAndSummary() {
+        assertEquals(8023, VaneFormatters.parseLocalPort("8023"))
+        assertEquals(8023, VaneFormatters.parseLocalPort(" 8023 "))
+        assertEquals(1, VaneFormatters.parseLocalPort("1"))
+        assertEquals(65535, VaneFormatters.parseLocalPort("65535"))
+
+        assertNull(VaneFormatters.parseLocalPort(""))
+        assertNull(VaneFormatters.parseLocalPort("   "))
+        assertNull(VaneFormatters.parseLocalPort("0"))
+        assertNull(VaneFormatters.parseLocalPort("65536"))
+        assertNull(VaneFormatters.parseLocalPort("-1"))
+        assertNull(VaneFormatters.parseLocalPort("80a23"))
+        assertNull(VaneFormatters.parseLocalPort("８０２３"))
+
+        assertEquals("8023 · 仅本机", VaneFormatters.formatLocalPortSummary(8023, allowLan = false))
+        assertEquals("8023 · 允许局域网", VaneFormatters.formatLocalPortSummary(8023, allowLan = true))
+    }
+
+    @Test
     fun architectureBorderlessDesignAndComposeRedlinesHoldAcrossSourceTree() {
         val projectAppDir = sequenceOf(
             File("."),

@@ -190,4 +190,15 @@ object VaneFormatters {
             lastTwo
         }
     }
+
+    /** Parses a user-entered TCP/UDP port, returning null unless it is a plain integer in 1..65535. */
+    fun parseLocalPort(raw: String): Int? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 5 || trimmed.any { it !in '0'..'9' }) return null
+        return trimmed.toIntOrNull()?.takeIf { it in 1..65535 }
+    }
+
+    /** Compact settings-row value for the device-local mixed inbound. */
+    fun formatLocalPortSummary(port: Int, allowLan: Boolean): String =
+        "$port · ${if (allowLan) "允许局域网" else "仅本机"}"
 }

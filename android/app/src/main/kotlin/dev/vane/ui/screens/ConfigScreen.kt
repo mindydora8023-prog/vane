@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,7 +84,7 @@ import kotlinx.coroutines.delay
  * Pure Apple Settings / Tailscale Inset-Grouped Config Screen:
  * - Zero exposed input forms or multi-button footers on the main page.
  * - Group 1 (`节点源`): single borderless white card with clean subscription rows + `+ 添加订阅源` bottom row.
- * - Group 2 (`网络与系统`): `分应用代理`, `Tailscale 内网节点`, `开机自动启动`, `清空 DNS 与 Fake-IP 缓存`.
+ * - Group 2 (`网络与系统`): `本地混合端口`, `分应用代理`, `Tailscale 内网节点`, `开机自动启动`, `清空 DNS 与 Fake-IP 缓存`.
  * - Group 3 (`同步与配置`): `WebDAV 加密同步`, `vane.yaml 配置文件`, `外观主题` + minimal footer version.
  */
 @Composable
@@ -104,6 +105,7 @@ fun ConfigScreen(
     onConfigureTailscale: (enabled: Boolean, hostname: String, magicDnsSuffix: String, authKey: String, ephemeral: Boolean, acceptRoutes: Boolean, exitNode: String, allowLan: Boolean, controlUrl: String, upstream: String) -> Unit,
     onResetTailscale: () -> Unit,
     onSetAutoStart: (Boolean) -> Unit,
+    onSaveLocalPort: (Int, Boolean, (Boolean, String) -> Unit) -> Unit,
     onSetTheme: (String) -> Unit,
     onFlushDnsCache: () -> Unit,
     onLoadRawYaml: ((String) -> Unit) -> Unit,
@@ -116,6 +118,7 @@ fun ConfigScreen(
     var showSyncSheet by remember { mutableStateOf(false) }
     var showSplitTunnelSheet by remember { mutableStateOf(false) }
     var showYamlEditorSheet by remember { mutableStateOf(false) }
+    var showPortSheet by remember { mutableStateOf(false) }
 
     val existingProviderIds = remember(snapshot.providers) {
         snapshot.providers.map { it.id }.toSet()
@@ -181,6 +184,7 @@ fun ConfigScreen(
                                 showSplitTunnelSheet = true
                             },
                             onOpenTailscale = { showTailscaleSheet = true },
+                            onOpenLocalPort = { showPortSheet = true },
                             onSetAutoStart = onSetAutoStart,
                             onFlushDnsCache = onFlushDnsCache,
                         )
@@ -234,6 +238,7 @@ fun ConfigScreen(
                             showSplitTunnelSheet = true
                         },
                         onOpenTailscale = { showTailscaleSheet = true },
+                        onOpenLocalPort = { showPortSheet = true },
                         onSetAutoStart = onSetAutoStart,
                         onFlushDnsCache = onFlushDnsCache,
                     )
@@ -339,6 +344,16 @@ fun ConfigScreen(
                 onSaveRawYaml(yaml) {
                     showYamlEditorSheet = false
                 }
+            },
+        )
+    }
+
+    if (showPortSheet) {
+        LocalPortSheet(
+            initialPort = snapshot.local.mixedPort,
+            onDismiss = { showPortSheet = false },
+            onSave = { port, onResult ->
+                onSaveLocalPort(port, snapshot.local.allowLan, onResult)
             },
         )
     }
@@ -533,6 +548,7 @@ private fun NetworkAndTunnelGroupedSection(
     autoStart: Boolean,
     onOpenSplitTunnel: () -> Unit,
     onOpenTailscale: () -> Unit,
+    onOpenLocalPort: () -> Unit,
     onSetAutoStart: (Boolean) -> Unit,
     onFlushDnsCache: () -> Unit,
 ) {
@@ -550,6 +566,13 @@ private fun NetworkAndTunnelGroupedSection(
         VaneSectionHeader(title = "网络与系统")
 
         VaneGroupedCard {
+            SettingsNavRow(
+                title = "本地混合端口",
+                value = VaneFormatters.formatLocalPortSummary(snapshot.local.mixedPort, snapshot.local.allowLan),
+                onClick = onOpenLocalPort,
+            )
+            VaneInsetDivider(startIndent = 16.dp, endIndent = 16.dp)
+
             SettingsNavRow(
                 title = "分应用代理",
                 value = splitValue,
@@ -603,6 +626,103 @@ private fun NetworkAndTunnelGroupedSection(
                     ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LocalPortSheet(
+    initialPort: Int,
+    onDismiss: () -> Unit,
+    onSave: (Int, (Boolean, String) -> Unit) -> Unit,
+) {
+    val colors = VaneTheme.colors
+    var portText by remember(initialPort) { mutableStateOf(initialPort.toString()) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!saving) onDismiss() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = colors.sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
+        dragHandle = { VaneSheetDragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "本地混合端口",
+                style = VaneTypo.tabular(size = 18.sp, weight = FontWeight.SemiBold, color = colors.textPrimary),
+            )
+            Text(
+                text = "本机应用与系统 HTTP 代理通过此端口接入 Vane。保存后内核会重建隧道并自动切换到新端口。",
+                style = VaneTypo.tabular(size = 12.sp, color = colors.textSecondary),
+            )
+            VaneTextField(
+                value = portText,
+                onValueChange = { raw ->
+                    portText = raw.filter { it in '0'..'9' }.take(5)
+                    errorText = null
+                },
+                label = "混合监听端口（1 - 65535）",
+                placeholder = initialPort.toString(),
+                asciiMono = true,
+                keyboardType = KeyboardType.Number,
+            )
+            if (errorText != null) {
+                Text(
+                    text = errorText.orEmpty(),
+                    style = VaneTypo.tabular(size = 12.sp, color = colors.danger),
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                VaneButton(
+                    text = "取消",
+                    onClick = onDismiss,
+                    enabled = !saving,
+                    modifier = Modifier.weight(1f),
+                )
+                VaneButton(
+                    text = if (saving) "应用中…" else "保存并应用",
+                    style = VaneButtonStyle.PRIMARY,
+                    enabled = !saving && portText.isNotEmpty(),
+                    onClick = {
+                        val parsed = VaneFormatters.parseLocalPort(portText)
+                        if (parsed == null) {
+                            errorText = "端口号需在 1 - 65535 之间"
+                        } else if (parsed == initialPort) {
+                            onDismiss()
+                        } else {
+                            errorText = null
+                            saving = true
+                            onSave(parsed) { ok, message ->
+                                saving = false
+                                if (ok) {
+                                    onDismiss()
+                                } else {
+                                    errorText = message.ifBlank { "修改端口失败" }
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
                 )
             }
         }

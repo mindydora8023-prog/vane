@@ -359,6 +359,7 @@ private fun VaneAppShell(
                             },
                             onResetTailscale = viewModel::resetTailscale,
                             onSetAutoStart = viewModel::setAutoStart,
+                            onSaveLocalPort = viewModel::setLocalPortAndLan,
                             onSetTheme = viewModel::setTheme,
                             onFlushDnsCache = viewModel::flushDnsCache,
                             onLoadRawYaml = viewModel::loadRawYaml,
