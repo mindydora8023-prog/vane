@@ -1,23 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { backend } from '../bridge';
 import {
-  SectionHeader,
+  BottomSheet,
+  ChevronRight,
+  RegionOrSemanticLead,
   Segmented,
-  Select,
-  type SelectOption,
-  SlideSheet,
+  VaneInsetDivider,
+  VaneSearchBar,
 } from '../components/Primitives';
 import type { ConnectionRecord, ConnectionsView, SnapshotView } from '../types';
 import {
+  displayConnectionHost,
   formatBytes,
-  formatDurationSince,
-  formatIpCidrToken,
-  humanizeOutboundName,
+  formatConnectionChain,
   humanizeRuleToken,
-  inferMatchTokens,
-  isPureAscii,
+  resolveConnectionLeafOutbound,
   stripLeadingFlagEmoji,
 } from '../utils/format';
+import './sheets.css';
 
 function extractRootSuffix(domain: string): string {
   const clean = domain.trim().replace(/^\.+|\.+$/g, '').toLowerCase();
@@ -40,110 +40,44 @@ function extractRootSuffix(domain: string): string {
   return lastTwo;
 }
 
-function cleanConnectionRuleText(rawRule: string): string {
-  const arrowIdx = rawRule.indexOf('=>');
-  const trimmed = (arrowIdx >= 0 ? rawRule.slice(0, arrowIdx) : rawRule).trim();
-  if (!trimmed || trimmed.toLowerCase() === 'final') return '默认路由';
-  return trimmed;
-}
-
-function buildQuickRouteTargets(snapshot?: SnapshotView): SelectOption[] {
-  const opts: SelectOption[] = [{ value: 'proxy', label: '主出口' }];
-  const seen = new Set<string>(['proxy', 'auto', 'direct', 'block', 'reject']);
-  for (const g of snapshot?.groups ?? []) {
-    const id = g.id.trim();
-    const lower = id.toLowerCase();
-    if (!id || seen.has(lower) || g.builtin) continue;
-    const hasMembers =
-      g.type === 'detour'
-        ? Boolean(g.node || (g.members && g.members.length > 0))
-        : (g.members?.length ?? 0) > 0;
-    if (!hasMembers) continue;
-    seen.add(lower);
-    opts.push({
-      value: id,
-      label: stripLeadingFlagEmoji(g.name || id) || id,
-    });
+/** Match granularity options (1:1 Android ConnectionActionSheet): 域名 (root) | 子域 | 此应用 | 此 IP. */
+function buildMatchOptions(conn: ConnectionRecord): Array<{ value: string; label: string }> {
+  const opts: Array<{ value: string; label: string }> = [];
+  const rawDomain = (conn.domain ?? '').trim();
+  const lowerDomain = rawDomain.toLowerCase();
+  if (rawDomain) {
+    const root = extractRootSuffix(rawDomain);
+    if (root) opts.push({ value: `suffix:${root}`, label: `域名 (${root})` });
+    if (lowerDomain !== root.toLowerCase()) {
+      opts.push({ value: `domain:${rawDomain}`, label: '子域' });
+    }
   }
-  opts.push({ value: 'direct', label: '直连' });
-  opts.push({ value: 'block', label: '拦截' });
+  const app = (conn.app ?? '').trim();
+  if (app) opts.push({ value: `app:${app}`, label: '此应用' });
+  const ip = (conn.ip ?? '').trim();
+  if (ip && !rawDomain) {
+    opts.push({ value: `cidr:${ip}${ip.includes(':') ? '/128' : '/32'}`, label: '此 IP' });
+  }
   return opts;
 }
 
-function buildConnectionMatchCandidates(conn: ConnectionRecord): string[] {
-  const candidates: string[] = [];
-  if (conn.domain) {
-    const cleanDom = conn.domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
-    if (cleanDom) {
-      const root = extractRootSuffix(cleanDom);
-      if (root) {
-        try {
-          candidates.push(...inferMatchTokens(`.${root}`));
-        } catch {
-          candidates.push(`suffix:${root}`);
-        }
-      }
-      try {
-        candidates.push(...inferMatchTokens(cleanDom));
-      } catch {
-        candidates.push(`domain:${cleanDom}`);
-      }
-    }
+function buildTargetOptions(snapshot?: SnapshotView): Array<{ value: string; label: string }> {
+  const opts = [{ value: 'proxy', label: '主出口' }];
+  const seen = new Set(['proxy', 'auto', 'direct', 'block', 'reject']);
+  for (const g of snapshot?.groups ?? []) {
+    const lower = g.id.trim().toLowerCase();
+    if (!lower || seen.has(lower) || (g.members?.length ?? 0) === 0) continue;
+    seen.add(lower);
+    opts.push({ value: g.id, label: stripLeadingFlagEmoji(g.name || g.id) || g.id });
   }
-  if (conn.app && conn.app.trim()) {
-    candidates.push(`app:${conn.app.trim()}`);
-  }
-  if (conn.ip && conn.ip.trim()) {
-    const ipTok = formatIpCidrToken(conn.ip.trim());
-    if (ipTok) {
-      candidates.push(ipTok);
-    } else {
-      try {
-        candidates.push(...inferMatchTokens(conn.ip.trim()));
-      } catch {
-        // Ignore unparseable IP string
-      }
-    }
-  }
-  if (candidates.length === 0 && conn.destination.trim()) {
-    const rawDest = conn.destination.trim();
-    const directIp = formatIpCidrToken(rawDest);
-    if (directIp) {
-      candidates.push(directIp);
-    } else {
-      const closeBracket = rawDest.indexOf(']');
-      const hostOnly =
-        rawDest.startsWith('[') && closeBracket > 1
-          ? rawDest.slice(1, closeBracket)
-          : rawDest.replace(/:\d+$/, '');
-      if (hostOnly) {
-        try {
-          candidates.push(...inferMatchTokens(hostOnly));
-        } catch {
-          // Ignore unparseable destination
-        }
-      }
-    }
-  }
-  return Array.from(new Set(candidates));
+  opts.push({ value: 'direct', label: '直连' }, { value: 'block', label: '拦截' });
+  return opts;
 }
 
-function describeCandidateToken(token: string): string {
-  const parsed = humanizeRuleToken(token);
-  switch (parsed.kind) {
-    case 'suffix':
-      return '域名后缀匹配（含子域名）';
-    case 'domain':
-      return '精确域名匹配';
-    case 'app':
-      return '本地桌面进程匹配';
-    case 'cidr':
-      return token.includes(':') && token.endsWith('/128')
-        ? 'IPv6 单地址网段匹配'
-        : 'IP 地址与网段匹配';
-    default:
-      return `${parsed.kindLabel}匹配`;
-  }
+function connectionSubtitle(conn: ConnectionRecord): string {
+  return [conn.app?.trim(), conn.network ? conn.network.toUpperCase() : '']
+    .filter(Boolean)
+    .join(' · ');
 }
 
 export const ConnectionsPage: React.FC<{
@@ -157,19 +91,14 @@ export const ConnectionsPage: React.FC<{
   const [view, setView] = useState<ConnectionsView>({ active: [], closed: [] });
 
   const [selectedConn, setSelectedConn] = useState<ConnectionRecord | null>(null);
-  const [tokenCandidates, setTokenCandidates] = useState<string[]>([]);
-  const [routeToken, setRouteToken] = useState<string>('');
-  const [routeTarget, setRouteTarget] = useState<string>('proxy');
+  const [selectedMatch, setSelectedMatch] = useState<string>('');
   const [savingRule, setSavingRule] = useState<boolean>(false);
 
   const refreshConnections = async () => {
     if (!connected) return;
     try {
       const res = await backend.getConnections();
-      setView({
-        active: res.active ?? [],
-        closed: res.closed ?? [],
-      });
+      setView({ active: res.active ?? [], closed: res.closed ?? [] });
     } catch {
       // Preserve last known connection snapshot on transient poll errors
     }
@@ -185,29 +114,26 @@ export const ConnectionsPage: React.FC<{
 
   const activeList = view.active;
   const closedList = view.closed;
-  const targetOptions = useMemo(() => buildQuickRouteTargets(snapshot), [snapshot]);
+  const targetOptions = useMemo(() => buildTargetOptions(snapshot), [snapshot]);
 
   const filteredList = useMemo(() => {
     const raw = mode === 'active' ? activeList : closedList;
     const q = search.trim().toLowerCase();
     if (!q) return raw;
-    return raw.filter((c) => {
-      const friendlyOut = humanizeOutboundName(snapshot, c.outbound).toLowerCase();
-      const cleanedRule = cleanConnectionRuleText(c.rule).toLowerCase();
-      return (
-        (c.domain && c.domain.toLowerCase().includes(q)) ||
-        c.destination.toLowerCase().includes(q) ||
-        (c.ip && c.ip.toLowerCase().includes(q)) ||
-        (c.app && c.app.toLowerCase().includes(q)) ||
-        c.rule.toLowerCase().includes(q) ||
-        cleanedRule.includes(q) ||
-        c.outbound.toLowerCase().includes(q) ||
-        friendlyOut.includes(q)
-      );
-    });
+    return raw.filter((c) =>
+      [
+        displayConnectionHost(c),
+        c.destination ?? '',
+        c.domain ?? '',
+        c.ip ?? '',
+        c.app ?? '',
+        c.outbound ?? '',
+        resolveConnectionLeafOutbound(snapshot, c).label,
+      ].some((field) => field.toLowerCase().includes(q)),
+    );
   }, [activeList, closedList, mode, search, snapshot]);
 
-  // Keep open SlideSheet synchronized with live 1Hz byte/duration/active updates.
+  // Keep the open sheet synchronized with live 1Hz byte/active updates.
   const liveSelectedConn = useMemo(() => {
     if (!selectedConn) return null;
     return (
@@ -217,19 +143,38 @@ export const ConnectionsPage: React.FC<{
     );
   }, [selectedConn, activeList, closedList]);
 
+  const matchOptions = useMemo(
+    () => (selectedConn ? buildMatchOptions(selectedConn) : []),
+    [selectedConn],
+  );
+
+  const sheetLeaf = useMemo(
+    () => (liveSelectedConn ? resolveConnectionLeafOutbound(snapshot, liveSelectedConn) : null),
+    [liveSelectedConn, snapshot],
+  );
+
+  const sheetChainText = useMemo(
+    () => (liveSelectedConn ? formatConnectionChain(snapshot, liveSelectedConn) : ''),
+    [liveSelectedConn, snapshot],
+  );
+
+  const sheetChainColor =
+    sheetLeaf?.tone === 'block'
+      ? 'var(--danger)'
+      : sheetLeaf?.tone === 'direct'
+        ? 'var(--text-secondary)'
+        : 'var(--text-primary)';
+
   const openConnectionSheet = (conn: ConnectionRecord) => {
-    const cands = buildConnectionMatchCandidates(conn);
     setSelectedConn(conn);
-    setTokenCandidates(cands);
-    setRouteToken(cands[0] ?? '');
-    setRouteTarget('proxy');
+    setSelectedMatch(buildMatchOptions(conn)[0]?.value ?? '');
   };
 
   const handleCloseOne = async (id: string) => {
     try {
       await backend.closeConnection(id);
       await refreshConnections();
-      onToast('已断开该连接');
+      setSelectedConn(null);
     } catch (err) {
       onToast(`断开连接失败：${err instanceof Error ? err.message : String(err)}`, true);
     }
@@ -245,15 +190,13 @@ export const ConnectionsPage: React.FC<{
     }
   };
 
-  const handleConfirmQuickRule = async () => {
-    if (!connected || !routeToken.trim() || savingRule) return;
+  const handleAssignRoute = async (target: string) => {
+    if (!connected || !selectedMatch || savingRule) return;
     setSavingRule(true);
     try {
-      const normalized = inferMatchTokens(routeToken.trim());
-      const updated = await backend.upsertRoute(normalized, routeTarget);
+      const updated = await backend.upsertRoute([selectedMatch], target);
       onSnapshot(updated);
-      const targetName = humanizeOutboundName(updated, routeTarget);
-      onToast(`已写入例外分流：${normalized.join(', ')} → ${targetName}`);
+      onToast('已写入分流规则并保留注释');
       setSelectedConn(null);
     } catch (err) {
       onToast(`写入分流失败：${err instanceof Error ? err.message : String(err)}`, true);
@@ -262,80 +205,46 @@ export const ConnectionsPage: React.FC<{
     }
   };
 
-  const sheetPrimaryHost = liveSelectedConn
-    ? liveSelectedConn.domain || liveSelectedConn.ip || liveSelectedConn.destination
+  const sheetMeta = liveSelectedConn
+    ? [liveSelectedConn.app?.trim(), liveSelectedConn.destination?.trim()]
+        .filter(Boolean)
+        .join(' · ')
     : '';
-  const sheetSubtitle = liveSelectedConn
-    ? liveSelectedConn.app
-      ? `${liveSelectedConn.app} · ${liveSelectedConn.destination}`
-      : liveSelectedConn.destination
-    : undefined;
-  const sheetChainsText = useMemo(() => {
-    if (!liveSelectedConn) return '';
-    if (liveSelectedConn.chains && liveSelectedConn.chains.length > 0) {
-      return liveSelectedConn.chains
-        .map((c) => humanizeOutboundName(snapshot, c))
-        .join(' → ');
-    }
-    return humanizeOutboundName(snapshot, liveSelectedConn.outbound);
-  }, [liveSelectedConn, snapshot]);
 
   return (
-    <div className="v-page-col v-page-col--tight">
-      {/* Top Control Strip (1:1 ConnectionsScreen.kt INNER_PORTRAIT: 36px search + 148px 活动/近期 groove + 清空) */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px',
-          flexShrink: 0,
-        }}
-      >
-        <div className="v-search-slot" style={{ flex: 1, minWidth: 0 }}>
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 16 16"
-            fill="none"
-            aria-hidden="true"
-            style={{ flexShrink: 0, color: 'var(--text-muted)' }}
-          >
-            <circle cx="7.2" cy="7.2" r="4.8" stroke="currentColor" strokeWidth="1.5" />
-            <path
-              d="M10.8 10.8L13.8 13.8"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-            />
-          </svg>
-          <input
-            type="search"
-            aria-label="搜索域名、IP 或应用"
-            className="v-search-slot__input"
+    <div className="v-page-col v-page-col--tight v-page-col--connections">
+      {/* Top Bar: 36px VaneSearchBar + 10px + 148x36 Segmented + 8px + "清空" (ConnectionsScreen.kt:116-159) */}
+      <div className="v-conn-topbar">
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <VaneSearchBar
+            query={search}
+            onQueryChange={setSearch}
             placeholder="搜索域名、IP 或应用"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            height={36}
           />
         </div>
 
-        <div style={{ width: '148px', flexShrink: 0 }}>
+        <div style={{ width: '10px', flexShrink: 0 }} />
+
+        <div className="v-conn-mode">
           <Segmented<'active' | 'closed'>
-            size="md"
+            height={36}
             fullWidth
             ariaLabel="连接列表视图切换"
             value={mode}
             onChange={setMode}
             options={[
-              { value: 'active', label: '活动', badge: String(activeList.length) },
-              { value: 'closed', label: '近期', badge: String(closedList.length) },
+              { value: 'active', label: `活动 ${activeList.length}` },
+              { value: 'closed', label: `近期 ${closedList.length}` },
             ]}
           />
         </div>
 
+        <div style={{ width: '8px', flexShrink: 0 }} />
+
         <button
           type="button"
-          className="v-text-btn"
-          style={{ fontSize: '14px' }}
+          className="v-conn-clear-btn"
           disabled={!connected || activeList.length === 0}
           onClick={() => void handleCloseAll()}
         >
@@ -343,7 +252,6 @@ export const ConnectionsPage: React.FC<{
         </button>
       </div>
 
-      {/* Single Inset-Grouped Surface Card (1:1 ConnectionsScreen.kt:244-317 — NO leading [>_] icon box) */}
       <div className="v-surface">
         {filteredList.length === 0 ? (
           <div style={{ padding: '22px 18px' }}>
@@ -352,48 +260,32 @@ export const ConnectionsPage: React.FC<{
             </div>
             <div style={{ fontSize: '13px', color: 'var(--text-secondary)', marginTop: '4px' }}>
               {search.trim()
-                ? '未找到匹配的域名或应用进程'
+                ? '未找到匹配的域名或应用'
                 : '开启接管后访问网络，实时连接与所属应用将显示于此'}
             </div>
           </div>
         ) : (
           filteredList.map((conn, idx) => {
-            const primaryHost = conn.domain || conn.ip || conn.destination;
-            const hostAscii = isPureAscii(primaryHost);
-            const subText = [
-              conn.app,
-              conn.network ? conn.network.toUpperCase() : '',
-              cleanConnectionRuleText(conn.rule),
-            ]
-              .filter(Boolean)
-              .join(' · ');
-            const outboundLabel = humanizeOutboundName(snapshot, conn.outbound);
-            const outboundColor =
-              outboundLabel === '拦截'
+            const sub = connectionSubtitle(conn);
+            const leaf = resolveConnectionLeafOutbound(snapshot, conn);
+            const leafColor =
+              leaf.tone === 'block'
                 ? 'var(--danger)'
-                : outboundLabel === '直连'
+                : leaf.tone === 'direct'
                   ? 'var(--text-secondary)'
                   : 'var(--text-primary)';
-            const durationText = formatDurationSince(
-              conn.startedAt,
-              conn.active ? undefined : conn.closedAt,
-            );
-
             return (
               <React.Fragment key={conn.id}>
-                {idx > 0 && <div className="v-hairline v-hairline--inset16" />}
+                {idx > 0 && <VaneInsetDivider startIndent={16} endIndent={16} />}
                 <button
                   type="button"
                   className="v-row v-row--tall"
                   onClick={() => openConnectionSheet(conn)}
                 >
                   <span className="v-row__body">
-                    <span className={`v-row__title v-ellipsis ${hostAscii ? 'mono' : ''}`}>
-                      {primaryHost}
-                    </span>
-                    {subText && <span className="v-row__sub v-ellipsis">{subText}</span>}
+                    <span className="v-row__title v-ellipsis">{displayConnectionHost(conn)}</span>
+                    {sub && <span className="v-row__sub v-ellipsis">{sub}</span>}
                   </span>
-
                   <span
                     style={{
                       display: 'flex',
@@ -405,24 +297,12 @@ export const ConnectionsPage: React.FC<{
                   >
                     <span
                       className="v-ellipsis"
-                      style={{
-                        maxWidth: '168px',
-                        fontSize: '13px',
-                        fontWeight: 400,
-                        color: outboundColor,
-                      }}
+                      style={{ maxWidth: '168px', fontSize: '13px', fontWeight: 500, color: leafColor }}
                     >
-                      {outboundLabel}
+                      {leaf.label}
                     </span>
-                    <span
-                      className="tnum"
-                      style={{
-                        fontSize: '12px',
-                        fontWeight: 400,
-                        color: 'var(--text-muted)',
-                      }}
-                    >
-                      ↓ {formatBytes(conn.download)} · {durationText}
+                    <span className="tnum" style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
+                      ↓ {formatBytes(conn.download)} · ↑ {formatBytes(conn.upload)}
                     </span>
                   </span>
                 </button>
@@ -432,199 +312,110 @@ export const ConnectionsPage: React.FC<{
         )}
       </div>
 
-      {/* Connection Detail & One-Click Quick-Route SlideSheet */}
-      <SlideSheet
+      {/* Screen 05: ConnectionActionSheet (ConnectionsScreen.kt:322-548) */}
+      <BottomSheet
         open={Boolean(liveSelectedConn)}
-        title={sheetPrimaryHost}
-        subtitle={sheetSubtitle}
+        ariaLabel={liveSelectedConn ? displayConnectionHost(liveSelectedConn) : '连接详情'}
         onClose={() => setSelectedConn(null)}
+        noPadding
       >
         {liveSelectedConn && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          <div className="v-cfg-sheet-body v-cfg-sheet-body--gap14">
             <div>
-              <SectionHeader title="连接详情" />
-              <div className="v-surface">
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <span className="v-row__title">目标地址</span>
-                    {liveSelectedConn.ip && liveSelectedConn.domain && (
-                      <span className="v-row__sub mono">
-                        {liveSelectedConn.ip}:{liveSelectedConn.port}
-                      </span>
-                    )}
-                  </div>
-                  <span
-                    className={`v-row__trail ${isPureAscii(liveSelectedConn.destination) ? 'mono' : ''}`}
-                  >
-                    {liveSelectedConn.destination}
-                  </span>
+              <h3 className="v-sheet-bar__title v-ellipsis">
+                {displayConnectionHost(liveSelectedConn)}
+              </h3>
+              {sheetMeta && (
+                <div
+                  className="tnum v-ellipsis"
+                  style={{ marginTop: '2px', fontSize: '12px', color: 'var(--text-muted)' }}
+                >
+                  {sheetMeta}
                 </div>
+              )}
+            </div>
 
-                <div className="v-hairline" />
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <span className="v-row__title">本地进程</span>
-                    {liveSelectedConn.processPath && (
-                      <span
-                        className={`v-row__sub v-ellipsis ${isPureAscii(liveSelectedConn.processPath) ? 'mono' : ''}`}
-                        title={liveSelectedConn.processPath}
-                      >
-                        {liveSelectedConn.processPath}
-                      </span>
-                    )}
-                  </div>
-                  <span
-                    className={`v-row__trail ${liveSelectedConn.app && isPureAscii(liveSelectedConn.app) ? 'mono' : ''}`}
-                  >
-                    {liveSelectedConn.app || '系统套接字'}
-                  </span>
-                </div>
-
-                <div className="v-hairline" />
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <span className="v-row__title">出站链路</span>
-                  </div>
-                  <span className="v-row__trail">{sheetChainsText}</span>
-                </div>
-
-                <div className="v-hairline" />
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <span className="v-row__title">命中规则</span>
-                  </div>
-                  <span className="v-row__trail">
-                    {cleanConnectionRuleText(liveSelectedConn.rule)} ·{' '}
-                    {(liveSelectedConn.protocol || liveSelectedConn.network || 'tcp').toUpperCase()}
-                  </span>
-                </div>
-
-                <div className="v-hairline" />
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <span className="v-row__title">上下行流量</span>
-                  </div>
-                  <span className="v-row__trail tnum">
-                    ↑ {formatBytes(liveSelectedConn.upload)} · ↓{' '}
-                    {formatBytes(liveSelectedConn.download)}
-                  </span>
-                </div>
-
-                <div className="v-hairline" />
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <span className="v-row__title">持续时长</span>
-                  </div>
-                  <span className="v-row__trail tnum">
-                    {formatDurationSince(
-                      liveSelectedConn.startedAt,
-                      liveSelectedConn.active ? undefined : liveSelectedConn.closedAt,
-                    )}{' '}
-                    · {liveSelectedConn.active ? '活动中' : '已关闭'}
-                  </span>
-                </div>
-
-                {liveSelectedConn.active && (
-                  <>
-                    <div className="v-hairline" />
-                    <button
-                      type="button"
-                      className="v-row v-row--action"
-                      style={{ color: 'var(--danger)' }}
-                      onClick={() => void handleCloseOne(liveSelectedConn.id)}
-                    >
-                      断开此连接
-                    </button>
-                  </>
-                )}
+            <div className="v-cfg-sheet-card">
+              <div className="v-conn-kv-row">
+                <span className="v-conn-kv-label">出站链路</span>
+                <span
+                  className="v-conn-kv-chain"
+                  style={{ color: sheetChainColor }}
+                  title={sheetChainText}
+                >
+                  {sheetChainText}
+                </span>
+              </div>
+              <VaneInsetDivider startIndent={16} endIndent={16} />
+              <div className="v-conn-kv-row">
+                <span className="v-conn-kv-label">流量</span>
+                <span className="v-conn-kv-val v-ellipsis">
+                  ↓ {formatBytes(liveSelectedConn.download)} · ↑ {formatBytes(liveSelectedConn.upload)}
+                </span>
               </div>
             </div>
 
-            <div>
-              <SectionHeader title="一键写入例外分流" />
-              <div className="v-surface">
-                {tokenCandidates.map((cand, idx) => {
-                  const selected = routeToken === cand;
-                  return (
-                    <React.Fragment key={cand}>
-                      {idx > 0 && <div className="v-hairline" />}
-                      <button
-                        type="button"
-                        className="v-row"
-                        onClick={() => setRouteToken(cand)}
-                      >
-                        <span className="v-row__body">
+            {matchOptions.length >= 2 && (
+              <Segmented<string>
+                height={34}
+                fullWidth
+                ariaLabel="分流匹配粒度"
+                value={selectedMatch}
+                onChange={setSelectedMatch}
+                options={matchOptions}
+              />
+            )}
+
+            {selectedMatch && (
+              <div>
+                <div className="v-conn-assign-label v-ellipsis">
+                  将「{humanizeRuleToken(selectedMatch).display}」设为分流指派
+                </div>
+                <div className="v-cfg-sheet-card">
+                  {targetOptions.map((opt, idx) => {
+                    const isBlock = opt.value === 'block';
+                    return (
+                      <React.Fragment key={opt.value}>
+                        {idx > 0 && <VaneInsetDivider startIndent={46} endIndent={16} />}
+                        <button
+                          type="button"
+                          className="v-conn-target-row"
+                          disabled={!connected || savingRule}
+                          onClick={() => void handleAssignRoute(opt.value)}
+                        >
+                          <RegionOrSemanticLead
+                            codeOrId={opt.value}
+                            fallbackName={opt.label}
+                            tint={isBlock ? 'var(--danger)' : 'var(--text-secondary)'}
+                          />
                           <span
-                            className={`v-row__title v-ellipsis ${isPureAscii(cand) ? 'mono' : ''}`}
+                            className={`v-conn-target-title v-ellipsis ${isBlock ? 'is-danger' : ''}`}
                           >
-                            {cand}
+                            {opt.label}
                           </span>
-                          <span className="v-row__sub">{describeCandidateToken(cand)}</span>
-                        </span>
-                        <span className="v-row__trail" style={{ color: 'var(--accent)' }}>
-                          {selected && (
-                            <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                              <path
-                                d="M3.4 8.2L6.6 11.4L12.6 4.8"
-                                stroke="currentColor"
-                                strokeWidth="1.75"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                          )}
-                        </span>
-                      </button>
-                    </React.Fragment>
-                  );
-                })}
-
-                {tokenCandidates.length === 0 && (
-                  <div style={{ padding: '12px 18px' }}>
-                    <div className="v-field">
-                      <span className="v-field__label">匹配条件</span>
-                      <input
-                        type="text"
-                        className="v-slot-input"
-                        placeholder="domain:example.com 或 app:Weixin.exe"
-                        value={routeToken}
-                        onChange={(e) => setRouteToken(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="v-hairline" />
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <span className="v-row__title">指派目标出口</span>
-                    <span className="v-row__sub">保留 vane.yaml 手写注释原位写入</span>
-                  </div>
-                  <Select
-                    size="md"
-                    ariaLabel="选择分流目标"
-                    options={targetOptions}
-                    value={routeTarget}
-                    onChange={setRouteTarget}
-                  />
-                </div>
-
-                <div style={{ padding: '10px 18px 16px' }}>
-                  <button
-                    type="button"
-                    className="v-primary-btn"
-                    style={{ width: '100%' }}
-                    disabled={!connected || !routeToken.trim() || savingRule}
-                    onClick={() => void handleConfirmQuickRule()}
-                  >
-                    {savingRule ? '写入中…' : '写入分流规则'}
-                  </button>
+                          <ChevronRight size={15} />
+                        </button>
+                      </React.Fragment>
+                    );
+                  })}
                 </div>
               </div>
-            </div>
+            )}
+
+            {liveSelectedConn.active && (
+              <div className="v-cfg-sheet-card">
+                <button
+                  type="button"
+                  className="v-sheet-danger-card-btn"
+                  onClick={() => void handleCloseOne(liveSelectedConn.id)}
+                >
+                  断开此连接
+                </button>
+              </div>
+            )}
           </div>
         )}
-      </SlideSheet>
+      </BottomSheet>
     </div>
   );
 };

@@ -1,18 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import type { ConnectionRecord, SnapshotView } from '../types';
 import {
   computeActiveSources,
+  describeExpiry,
+  displayConnectionHost,
   effectiveNodeRegion,
   formatBytes,
   formatExpiryDays,
   formatIpCidrToken,
   formatLatency,
+  formatProviderSubtitle,
   formatRate,
   formatRelativeTimeCn,
+  formatStrategyGroupSubtitle,
   formatUsagePercent,
+  formatWebDavSyncStatus,
+  formatConnectionChain,
   humanizeOutboundName,
   inferMatchTokens,
   isPinnedSingleNodeGroup,
   redactUrlToOrigin,
+  resolveConnectionLeafOutbound,
   resolveRegionIsoCode,
   stripLeadingFlagEmoji,
   summarizeRouteMatch,
@@ -26,8 +34,12 @@ describe('Vane 2.0 formatting, redaction, ISO-3166 region resolution, and route 
 
     expect(formatRate(0)).toBe('0 B/s');
     expect(formatRate(1536)).toBe('1.5 KB/s');
-    expect(formatRate(12_582_912)).toBe('12.0 MB/s');
-    expect(formatBytes(53_687_091_200)).toBe('50.0 GB');
+    expect(formatRate(12_582_912)).toBe('12 MB/s');
+    expect(formatBytes(53_687_091_200)).toBe('50 GB');
+    expect(formatBytes(3287)).toBe('3.21 KB');
+    expect(formatBytes(78_597_365_350)).toBe('73.2 GB');
+    expect(formatBytes(137_438_953_472)).toBe('128 GB');
+    expect(formatBytes(138_727_418_675)).toBe('129.2 GB');
     expect(formatLatency(42.4)).toBe('42 ms');
     expect(formatLatency(0)).toBe('—');
   });
@@ -98,7 +110,7 @@ describe('Vane 2.0 formatting, redaction, ISO-3166 region resolution, and route 
 
   it('summarizes ruleset-anchored routes with +added and 豁免 counts across all 18 rulesets', () => {
     const s = summarizeRouteMatch(['domain:claude.ai', 'suffix:anthropic.com']);
-    expect(s.kindLabel).toBe('域名');
+    expect(s.kindLabel).toBe('域名 +1');
     expect(s.primary).toBe('claude.ai');
     expect(s.extraCount).toBe(1);
     expect(s.isAscii).toBe(true);
@@ -108,8 +120,12 @@ describe('Vane 2.0 formatting, redaction, ISO-3166 region resolution, and route 
       ['domain:copilot.microsoft.com'],
     );
     expect(aiOverride.primary).toBe('AI 服务');
-    expect(aiOverride.kindLabel).toBe('规则集 · +1 · 豁免 1');
+    expect(aiOverride.kindLabel).toBe('规则集 · +1 / 豁免 1');
     expect(aiOverride.extraCount).toBe(0);
+
+    expect(summarizeRouteMatch(['suffix:steamcontent.com', 'suffix:steamserver.net']).primary).toBe(
+      'Steam 下载节点',
+    );
 
     const openai = summarizeRouteMatch(['ruleset:openai']);
     expect(openai.primary).toBe('OpenAI');
@@ -138,6 +154,28 @@ describe('Vane 2.0 formatting, redaction, ISO-3166 region resolution, and route 
         members: ['self-us-lax'],
       }),
     ).toBe(true);
+
+    expect(
+      formatStrategyGroupSubtitle({
+        id: 'ai-grp',
+        name: 'AI优选',
+        type: 'urltest',
+        mode: 'include',
+        configuredNodes: ['a', 'b', 'c'],
+        members: ['a', 'b', 'c'],
+      }),
+    ).toBe('3 个节点 · 自动选择');
+
+    expect(
+      formatStrategyGroupSubtitle({
+        id: 'ex-grp',
+        name: '非港节点',
+        type: 'urltest',
+        mode: 'exclude',
+        configuredNodes: ['hk-1', 'hk-2'],
+        members: ['us-1', 'jp-1', 'sg-1'],
+      }),
+    ).toBe('已排除 2 个节点');
   });
 
   it('computes active sources and triggers >= 2 source filter capsules accurately', () => {
@@ -184,7 +222,53 @@ describe('Vane 2.0 formatting, redaction, ISO-3166 region resolution, and route 
     );
     expect(multiWithInline.map((s) => s.badge)).toEqual(['主力', '自建']);
 
-    expect(formatExpiryDays(0)).toBe('长期有效');
-    expect(formatExpiryDays(1000, 2_000_000)).toBe('已到期');
+    expect(formatExpiryDays(0)).toBe('');
+    expect(formatExpiryDays(1000, 2_000_000)).toBe('已过期');
+    expect(describeExpiry(1000 + 3600, 1000_000)).toEqual({ text: '今日到期', tone: 'warning' });
+    expect(describeExpiry(1000 + 6.5 * 86_400, 1000_000)).toEqual({
+      text: '剩余 6 天',
+      tone: 'warning',
+    });
+    expect(describeExpiry(1000 + 30 * 86_400, 1000_000)).toEqual({ text: '剩余 30 天', tone: 'muted' });
+  });
+
+  it('resolves connection outbound to the real landing leaf node, never a strategy group', () => {
+    const snap = {
+      groups: [
+        { id: 'proxy', name: '主出口', type: 'selector', selected: 'auto', members: ['auto', 'ai'] },
+        { id: 'auto', name: '自动选择', type: 'urltest', selected: '', members: ['main:HK-01'] },
+        { id: 'ai', name: 'AI服务', type: 'urltest', selected: 'main:US-07', members: ['main:US-07'] },
+      ],
+      nodes: [
+        { tag: 'main:HK-01', id: 'HK-01', name: '🇭🇰 香港 01', sourceId: 'main', sourceBadge: '', protocol: 'vless', region: 'HK' },
+        { tag: 'main:US-07', id: 'US-07', name: '🇺🇸 美国-家宽 07', sourceId: 'main', sourceBadge: '', protocol: 'vless', region: 'US' },
+      ],
+    } as unknown as SnapshotView;
+    expect(resolveConnectionLeafOutbound(snap, { outbound: 'auto', chains: [] }).label).toBe('香港 01');
+    expect(resolveConnectionLeafOutbound(snap, { outbound: 'ai', chains: [] }).label).toBe('美国-家宽 07');
+    expect(resolveConnectionLeafOutbound(snap, { outbound: 'proxy', chains: [] }).label).toBe('香港 01');
+    expect(resolveConnectionLeafOutbound(snap, { outbound: '', chains: ['proxy', 'direct'] })).toEqual({
+      label: '直连',
+      tone: 'direct',
+    });
+    expect(resolveConnectionLeafOutbound(snap, { outbound: 'block', chains: [] }).tone).toBe('block');
+    expect(
+      displayConnectionHost({ domain: '', ip: '1.2.3.4', port: 8443, destination: '1.2.3.4:8443' } as ConnectionRecord),
+    ).toBe('1.2.3.4:8443');
+    expect(formatConnectionChain(snap, { outbound: 'us-07', chains: ['proxy', 'ai'] })).toBe(
+      '主出口 → AI服务 → 美国-家宽 07',
+    );
+    expect(formatWebDavSyncStatus(undefined, false, false)).toBe('未配置');
+    expect(
+      formatProviderSubtitle({
+        id: 'p1',
+        name: '主力',
+        badge: '主力',
+        url: 'https://sub.example.com/path?token=123',
+        enabled: false,
+        nodeCount: 12,
+        usage: { upload: 0, download: 0, total: 0, expire: 0 },
+      }),
+    ).toBe('sub.example.com · 已停用');
   });
 });

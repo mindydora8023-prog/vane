@@ -1,154 +1,162 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { backend } from '../bridge';
-import type { SnapshotView, YAMLCheckResult } from '../types';
-import { SlideSheet } from './Primitives';
+import '../pages/sheets.css';
+import type { SnapshotView } from '../types';
+import { BottomSheet, VaneButton } from './Primitives';
 
+function cleanBackendDetail(raw?: string): string {
+  return (raw ?? '').trim().replace(/[。\s]+$/u, '');
+}
+
+/**
+ * 1:1 Android RawYamlEditorSheet (ConfigScreen.kt:1485-1619 & VaneViewModel.kt:898-932):
+ * - 84vh bottom sheet, padding 0 18px 18px, gap 10px
+ * - Header: "vane.yaml 配置文件" (18px/600) + right blue "重新加载" (14px/500 accent)
+ * - Status banner: 10px radius, 12x8 padding, 12px/500 accentSoft/accent or dangerSoft/danger
+ * - Editor card: 16px radius, sheetSurface bg, 14px padding, pure borderless 12px mono textarea (no line gutter)
+ * - Bottom 3 equal VaneButtons: [取消 | 校验 | 保存应用] (保存应用 enabled = loaded && validOk)
+ */
 export const YamlDrawer: React.FC<{
   open: boolean;
   onClose: () => void;
   onSaved: (snap: SnapshotView) => void;
   onToast: (msg: string, isError?: boolean) => void;
 }> = ({ open, onClose, onSaved, onToast }) => {
-  const [content, setContent] = useState('');
-  const [initialContent, setInitialContent] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [yamlText, setYamlText] = useState('');
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [check, setCheck] = useState<YAMLCheckResult>({ valid: true });
-  const gutterRef = useRef<HTMLDivElement | null>(null);
+  const [validOk, setValidOk] = useState(true);
+  const [validMsg, setValidMsg] = useState('正在加载 vane.yaml…');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const reqSeqRef = useRef(0);
 
-  const loadRaw = async () => {
-    setLoading(true);
+  const runValidate = async (raw: string) => {
+    const seq = ++reqSeqRef.current;
+    try {
+      const res = await backend.validateYAML(raw);
+      if (seq !== reqSeqRef.current) return res;
+      if (res.valid) {
+        setValidOk(true);
+        setValidMsg('语法与 sing-box 编译校验通过');
+      } else {
+        setValidOk(false);
+        setValidMsg(cleanBackendDetail(res.error) || '配置校验未通过');
+      }
+      return res;
+    } catch (err) {
+      if (seq === reqSeqRef.current) {
+        setValidOk(false);
+        setValidMsg(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '配置校验未通过');
+      }
+      return { valid: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const loadRaw = async (isInitial = false) => {
+    if (isInitial) {
+      setLoaded(false);
+      setValidOk(true);
+      setValidMsg('正在加载 vane.yaml…');
+    }
     try {
       const raw = await backend.getRawYAML();
-      setContent(raw);
-      setInitialContent(raw);
-      const res = await backend.validateYAML(raw);
-      setCheck(res);
+      setYamlText(raw);
+      if (isInitial) {
+        setLoaded(true);
+        setValidOk(true);
+        setValidMsg('语法就绪（保存时完整保留注释）');
+      } else {
+        setLoaded(true);
+        void runValidate(raw);
+      }
     } catch (err) {
-      onToast(`读取 vane.yaml 失败：${err instanceof Error ? err.message : String(err)}`, true);
-    } finally {
-      setLoading(false);
+      const detail = cleanBackendDetail(err instanceof Error ? err.message : String(err));
+      onToast(detail || '读取 vane.yaml 失败', true);
     }
   };
 
   useEffect(() => {
     if (open) {
-      void loadRaw();
+      void loadRaw(true);
+    } else {
+      reqSeqRef.current += 1;
     }
   }, [open]);
 
-  // Debounced live yaml.validate check
+  // 1:1 ConfigScreen.kt:1506-1513 (320ms debounced live validation)
   useEffect(() => {
-    if (!open || loading) return;
+    if (!open || !loaded) return;
     const timer = window.setTimeout(() => {
-      void backend.validateYAML(content).then(setCheck).catch(() => {});
-    }, 180);
+      void runValidate(yamlText);
+    }, 320);
     return () => window.clearTimeout(timer);
-  }, [content, open, loading]);
-
-  const lineCount = useMemo(() => Math.max(1, content.split('\n').length), [content]);
-  const lineNumbers = useMemo(
-    () => Array.from({ length: lineCount }, (_, idx) => idx + 1).join('\n'),
-    [lineCount],
-  );
-
-  const dirty = content !== initialContent;
+  }, [yamlText, loaded, open]);
 
   const handleSave = async () => {
+    if (!loaded || !validOk || saving) return;
     setSaving(true);
     try {
-      const validation = await backend.validateYAML(content);
-      setCheck(validation);
-      if (!validation.valid) {
-        onToast(validation.error || 'YAML 校验未通过', true);
+      const res = await runValidate(yamlText);
+      if (!res.valid) {
         return;
       }
-      const snap = await backend.saveRawYAML(content);
-      setInitialContent(content);
+      const snap = await backend.saveRawYAML(yamlText);
       onSaved(snap);
-      onToast('已保存 vane.yaml 并完成热重载');
+      onToast('已保存 vane.yaml 并重新编译路由');
       onClose();
     } catch (err) {
-      onToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, true);
+      const detail = cleanBackendDetail(err instanceof Error ? err.message : String(err));
+      onToast(detail || '保存 vane.yaml 失败', true);
     } finally {
       setSaving(false);
     }
   };
 
-  const subtitle = check.valid
-    ? `共 ${lineCount} 行 · 校验通过，保存时完整保留手写注释`
-    : '语法或结构校验未通过';
-
   return (
-    <SlideSheet
+    <BottomSheet
       open={open}
-      title="vane.yaml"
-      subtitle={subtitle}
-      width={520}
-      closeVariant="cancel"
+      ariaLabel="vane.yaml 配置文件"
       onClose={onClose}
-      headerRight={
+      heightMode="84vh"
+      fixedContent
+    >
+      <div className="v-sheet-bar">
+        <h3 className="v-sheet-bar__title v-ellipsis" style={{ flex: 1 }}>
+          vane.yaml 配置文件
+        </h3>
         <button
           type="button"
-          className="v-text-btn v-text-btn--muted"
-          disabled={loading || saving}
-          onClick={() => void loadRaw()}
+          className="v-sheet-bar__action"
+          disabled={saving}
+          onClick={() => void loadRaw(false)}
         >
           重新加载
         </button>
-      }
-      footer={
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
-          <span
-            className="tnum v-ellipsis"
-            style={{
-              fontSize: '12px',
-              color: check.valid ? 'var(--text-muted)' : 'var(--danger)',
-            }}
-          >
-            {check.valid
-              ? dirty
-                ? '已修改 · 保存后自动热重建路由并保留全部注释'
-                : '当前内容与磁盘配置一致'
-              : check.error || '配置校验未通过'}
-          </span>
-          <button
-            type="button"
-            className="v-primary-btn"
-            style={{ width: '100%' }}
-            disabled={loading || saving || !check.valid || !dirty}
-            onClick={() => void handleSave()}
-          >
-            {saving ? '保存中…' : '保存配置（保留注释）'}
-          </button>
-        </div>
-      }
-    >
-      <div className="v-yaml-surface">
-        <div ref={gutterRef} className="v-yaml-gutter mono tnum" aria-hidden="true">
-          <pre style={{ margin: 0 }}>{lineNumbers}</pre>
-        </div>
+      </div>
+
+      <div
+        className={`v-yaml-status-banner ${validOk ? 'is-ok' : 'is-err'}`}
+        role="status"
+      >
+        {validMsg}
+      </div>
+
+      <div className="v-yaml-card">
         <textarea
           ref={textareaRef}
           spellCheck={false}
           aria-label="vane.yaml 源码内容"
-          className="v-yaml-textarea mono"
-          value={content}
-          onChange={(e) => setContent(e.target.value)}
-          onScroll={(e) => {
-            if (gutterRef.current) {
-              gutterRef.current.scrollTop = e.currentTarget.scrollTop;
-            }
-          }}
+          className="v-yaml-editor"
+          value={yamlText}
+          onChange={(e) => setYamlText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Tab') {
               e.preventDefault();
               const el = e.currentTarget;
               const start = el.selectionStart;
               const end = el.selectionEnd;
-              const next = `${content.slice(0, start)}  ${content.slice(end)}`;
-              setContent(next);
+              const next = `${yamlText.slice(0, start)}  ${yamlText.slice(end)}`;
+              setYamlText(next);
               requestAnimationFrame(() => {
                 if (textareaRef.current) {
                   textareaRef.current.selectionStart = start + 2;
@@ -159,6 +167,26 @@ export const YamlDrawer: React.FC<{
           }}
         />
       </div>
-    </SlideSheet>
+
+      <div className="v-cfg-grid-3-gap10">
+        <VaneButton variant="secondary" onClick={onClose}>
+          取消
+        </VaneButton>
+        <VaneButton
+          variant="secondary"
+          disabled={saving}
+          onClick={() => void runValidate(yamlText)}
+        >
+          校验
+        </VaneButton>
+        <VaneButton
+          variant="primary"
+          disabled={!loaded || !validOk || saving}
+          onClick={() => void handleSave()}
+        >
+          保存应用
+        </VaneButton>
+      </div>
+    </BottomSheet>
   );
 };

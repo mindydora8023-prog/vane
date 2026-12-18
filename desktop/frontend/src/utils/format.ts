@@ -1,4 +1,11 @@
-import type { DeclarativeConfig, GroupView, NodeStatusView, ProviderView, SnapshotView } from '../types';
+import type {
+  ConnectionRecord,
+  DeclarativeConfig,
+  GroupView,
+  NodeStatusView,
+  ProviderView,
+  SnapshotView,
+} from '../types';
 
 const ALLOWED_MATCH_KINDS = new Set(['domain', 'suffix', 'keyword', 'cidr', 'ruleset', 'app']);
 
@@ -332,51 +339,33 @@ export function humanizeOutboundName(
   return stripLeadingFlagEmoji(strippedPrefix);
 }
 
-/**
- * Formats bytes/sec into a fixed-precision tabular readout with mandatory space before unit.
- */
-export function formatRate(bps: number): string {
-  const safe = Number.isFinite(bps) && bps > 0 ? bps : 0;
-  if (safe < 1024) {
-    return `${Math.round(safe)} B/s`;
-  }
-  const kb = safe / 1024;
-  if (kb < 1000) {
-    return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB/s`;
-  }
-  const mb = kb / 1024;
-  if (mb < 1000) {
-    return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB/s`;
-  }
-  const gb = mb / 1024;
-  return `${gb.toFixed(2)} GB/s`;
+function trimTrailingZeros(num: string): string {
+  return num.includes('.') ? num.replace(/0+$/, '').replace(/\.$/, '') : num;
+}
+
+function formatUnit(value: number, unit: string): string {
+  return `${trimTrailingZeros(value.toFixed(value >= 10 ? 1 : 2))} ${unit}`;
 }
 
 /**
- * Formats byte totals into human-readable units with explicit fixed decimals.
+ * Formats byte totals (1:1 Android VaneFormatters.formatBytes): `< 10` keeps up to 2 decimals,
+ * `>= 10` keeps 1 decimal, trailing zeros trimmed (`3.21 KB`, `73.2 GB`, `128 GB`).
  */
 export function formatBytes(bytes: number): string {
-  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
-  if (safe === 0) {
-    return '0 B';
-  }
-  if (safe < 1024) {
-    return `${Math.round(safe)} B`;
-  }
+  const safe = Number.isFinite(bytes) && bytes > 0 ? Math.floor(bytes) : 0;
+  if (safe < 1024) return `${safe} B`;
   const kb = safe / 1024;
-  if (kb < 1024) {
-    return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB`;
-  }
+  if (kb < 1024) return formatUnit(kb, 'KB');
   const mb = kb / 1024;
-  if (mb < 1024) {
-    return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB`;
-  }
+  if (mb < 1024) return formatUnit(mb, 'MB');
   const gb = mb / 1024;
-  if (gb < 1024) {
-    return `${gb.toFixed(1)} GB`;
-  }
-  const tb = gb / 1024;
-  return `${tb.toFixed(2)} TB`;
+  if (gb < 1024) return formatUnit(gb, 'GB');
+  return formatUnit(gb / 1024, 'TB');
+}
+
+/** Formats bytes/sec rates as `${formatBytes(bps)}/s`. */
+export function formatRate(bps: number): string {
+  return `${formatBytes(bps)}/s`;
 }
 
 /**
@@ -395,18 +384,25 @@ export function formatUsagePercent(used: number, total: number): { ratio: number
 }
 
 /**
- * Formats subscription Unix expiry seconds into crisp day count ("剩余 24 天" / "已到期" / "长期有效").
+ * Formats subscription expiry (1:1 Android formatExpireRemainingCn): `''` when no expiry,
+ * `已过期`, `今日到期`, or `剩余 N 天` (floored), plus the shared warning/danger tone.
  */
 export function formatExpiryDays(expireUnix: number, nowMs: number = Date.now()): string {
-  if (!Number.isFinite(expireUnix) || expireUnix <= 0) {
-    return '长期有效';
-  }
-  const diffMs = expireUnix * 1000 - nowMs;
-  if (diffMs <= 0) {
-    return '已到期';
-  }
-  const days = Math.ceil(diffMs / 86_400_000);
-  return `剩余 ${days} 天`;
+  return describeExpiry(expireUnix, nowMs).text;
+}
+
+export function describeExpiry(
+  expireUnix: number,
+  nowMs: number = Date.now(),
+): { text: string; tone: 'danger' | 'warning' | 'muted' } {
+  if (!Number.isFinite(expireUnix) || expireUnix <= 0) return { text: '', tone: 'muted' };
+  const diffSec = Math.floor(expireUnix - nowMs / 1000);
+  if (diffSec <= 0) return { text: '已过期', tone: 'danger' };
+  if (diffSec < 86_400) return { text: '今日到期', tone: 'warning' };
+  return {
+    text: `剩余 ${Math.floor(diffSec / 86_400)} 天`,
+    tone: diffSec <= 7 * 86_400 ? 'warning' : 'muted',
+  };
 }
 
 /**
@@ -454,8 +450,8 @@ export function formatLatency(ms?: number): string {
 
 export function latencyTone(ms?: number): 'good' | 'warn' | 'slow' | 'idle' {
   if (!ms || ms <= 0) return 'idle';
-  if (ms < 130) return 'good';
-  if (ms <= 280) return 'warn';
+  if (ms < 200) return 'good';
+  if (ms < 420) return 'warn';
   return 'slow';
 }
 
@@ -641,7 +637,7 @@ export function humanizeRuleToken(rawToken: string): {
     case 'suffix':
     case 'domain_suffix':
       kindLabel = '后缀';
-      display = val.startsWith('.') ? val : `.${val}`;
+      display = val.replace(/^\.+/, '');
       break;
     case 'keyword':
     case 'domain_keyword':
@@ -676,9 +672,17 @@ export function humanizeRuleToken(rawToken: string): {
   };
 }
 
+const STEAM_DOWNLOAD_HINTS = [
+  'steamcontent.com',
+  'steamserver.net',
+  'steamstatic.com',
+  'steamchina.com',
+  'wmsjsteam.com',
+];
+
 /**
- * Summarizes a route's match & exclude token arrays into a concise primary label + kind subtitle,
- * anchoring on built-in rulesets (e.g. "AI 服务" + "规则集 · +1 · 豁免 1") when present.
+ * Summarizes a route's match & exclude token arrays (1:1 Android UiHumanizers.humanizeRouteMatch):
+ * ruleset-anchored routes yield `规则集 · +1 / 豁免 1`; plain routes yield `域名 +1 · 豁免 1`.
  */
 export function summarizeRouteMatch(
   match: string[],
@@ -711,11 +715,11 @@ export function summarizeRouteMatch(
           : `${uniqueNames[0]} · ${uniqueNames[1]} 等`;
     const baseKind = rulesetItems.length > 1 ? `${rulesetItems.length} 个规则集` : '规则集';
     const addedCount = cleaned.length - rulesetItems.length;
-    const parts = [baseKind];
-    if (addedCount > 0) parts.push(`+${addedCount}`);
-    if (exclCount > 0) parts.push(`豁免 ${exclCount}`);
+    const suffix: string[] = [];
+    if (addedCount > 0) suffix.push(`+${addedCount}`);
+    if (exclCount > 0) suffix.push(`豁免 ${exclCount}`);
     return {
-      kindLabel: parts.join(' · '),
+      kindLabel: suffix.length > 0 ? `${baseKind} · ${suffix.join(' / ')}` : baseKind,
       primary,
       extraCount: 0,
       excludeCount: exclCount,
@@ -723,12 +727,22 @@ export function summarizeRouteMatch(
     };
   }
 
+  const withExcl = (base: string) => (exclCount > 0 ? `${base} · 豁免 ${exclCount}` : base);
+  const lowerValues = parsed.map((p) => p.display.toLowerCase());
+  if (lowerValues.some((v) => STEAM_DOWNLOAD_HINTS.some((h) => v.includes(h)))) {
+    return {
+      kindLabel: withExcl(parsed.length > 1 ? `${parsed.length} 项` : parsed[0].kindLabel),
+      primary: 'Steam 下载节点',
+      extraCount: 0,
+      excludeCount: exclCount,
+      isAscii: false,
+    };
+  }
+
   const first = parsed[0];
   const extraCount = Math.max(0, parsed.length - 1);
-  const kindParts = [first.kindLabel];
-  if (exclCount > 0) kindParts.push(`豁免 ${exclCount}`);
   return {
-    kindLabel: kindParts.join(' · '),
+    kindLabel: withExcl(extraCount > 0 ? `${first.kindLabel} +${extraCount}` : first.kindLabel),
     primary: first.display,
     extraCount,
     excludeCount: exclCount,
@@ -775,18 +789,91 @@ export function formatStrategyGroupSubtitle(
   group: GroupView,
   snapshot?: SnapshotView,
 ): string {
+  if ((group.type ?? '').toLowerCase() === 'chain') {
+    const path = (group.members && group.members.length > 0 ? group.members : group.configuredNodes ?? [])
+      .map((tag) => humanizeOutboundName(snapshot, tag))
+      .filter(Boolean);
+    return path.length > 0 ? `链式代理 · ${path.join(' → ')}` : '链式代理';
+  }
   if (isPinnedSingleNodeGroup(group)) {
-    const pinRef = group.members?.[0] || group.configuredNodes?.[0] || '';
+    const pinRef = group.members?.[0]?.trim() || group.configuredNodes?.[0]?.trim() || '';
     const targetName = pinRef ? humanizeOutboundName(snapshot, pinRef) : '';
     return targetName ? `固定单节点 · ${targetName}` : '固定单节点';
   }
-  const strategyLabel = group.type === 'selector' || group.type === 'select' ? '手动选择' : '自动测速';
   if ((group.mode ?? '').toLowerCase() === 'exclude') {
     const excludedCount = group.configuredNodes?.length ?? 0;
-    return `排除 ${excludedCount} 个节点 · ${strategyLabel}`;
+    return `已排除 ${excludedCount} 个节点`;
   }
-  const count = group.members?.length ?? group.configuredNodes?.length ?? 0;
-  return `${count} 个节点 · ${strategyLabel}`;
+  const count =
+    group.members && group.members.length > 0
+      ? group.members.length
+      : (group.configuredNodes?.length ?? 0);
+  return `${count} 个节点 · 自动选择`;
+}
+
+/**
+ * Formats `conn.chains` into a human-readable top-down route path joined by ` → `,
+ * deduplicating adjacent labels and ensuring the final item is the resolved concrete leaf node
+ * (1:1 Android UiHumanizers.formatConnectionChain).
+ */
+export function formatConnectionChain(
+  snapshot: SnapshotView | undefined,
+  conn: Pick<ConnectionRecord, 'outbound' | 'chains'>,
+): string {
+  const parts: string[] = [];
+  for (const raw of conn.chains ?? []) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const label = humanizeOutboundName(snapshot, trimmed);
+    if (label && parts[parts.length - 1] !== label) {
+      parts.push(label);
+    }
+  }
+  const leafLabel = resolveConnectionLeafOutbound(snapshot, conn).label;
+  if (leafLabel && parts[parts.length - 1] !== leafLabel) {
+    parts.push(leafLabel);
+  }
+  return parts.length === 0 ? '直连' : parts.join(' → ');
+}
+
+/**
+ * Unified cross-platform WebDAV row status formula (1:1 Android UiHumanizers.formatWebDavSyncStatus).
+ */
+export function formatWebDavSyncStatus(
+  snapshot: SnapshotView | undefined,
+  syncing: boolean,
+  hasConflict = false,
+  nowMs: number = Date.now(),
+): string {
+  if (syncing) return '同步中…';
+  if (hasConflict) return '待处理冲突';
+  if (!snapshot?.sync?.configured) return '未配置';
+  const lastSync = snapshot.sync.lastSyncAt;
+  const rel = formatRelativeTimeCn(lastSync, nowMs);
+  if (snapshot.local?.webdav?.autoSync) {
+    return rel ? `自动 · ${rel}` : '自动同步';
+  }
+  return rel || '已配置';
+}
+
+/**
+ * Unified cross-platform subscription provider subtitle (1:1 Android UiHumanizers.formatProviderSubtitle).
+ */
+export function formatProviderSubtitle(
+  provider: ProviderView,
+  nowMs: number = Date.now(),
+): string {
+  const origin = redactUrlToOrigin(provider.url, provider.redactedUrl);
+  const compactHost =
+    !origin || origin === '<redacted>'
+      ? ''
+      : origin.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!provider.enabled) {
+    return [compactHost, '已停用'].filter(Boolean).join(' · ');
+  }
+  const nodeCountText = provider.nodeCount > 0 ? `${provider.nodeCount} 节点` : '';
+  const updated = formatRelativeTimeCn(provider.updatedAt, nowMs);
+  return [compactHost, nodeCountText, updated].filter(Boolean).join(' · ');
 }
 
 export interface ActiveSourceItem {
@@ -839,6 +926,43 @@ export function computeActiveSources(
   }
 
   return out;
+}
+
+/** Connection list primary host: domain, else IP (with non-80/443 port), else destination. */
+export function displayConnectionHost(conn: ConnectionRecord): string {
+  const domain = conn.domain?.trim();
+  if (domain) return domain;
+  const ip = conn.ip?.trim();
+  if (ip) return conn.port > 0 && conn.port !== 80 && conn.port !== 443 ? `${ip}:${conn.port}` : ip;
+  return conn.destination?.trim() || '未知目标';
+}
+
+/**
+ * Resolves the real landing leaf node for a connection (never a strategy-group name): walks
+ * matched groups via `node || selected || members[0]` (max 8 hops) down to a concrete node.
+ */
+export function resolveConnectionLeafOutbound(
+  snapshot: SnapshotView | undefined,
+  conn: Pick<ConnectionRecord, 'outbound' | 'chains'>,
+): { label: string; tone: 'direct' | 'block' | 'node' } {
+  let cursor = (conn.outbound || conn.chains?.[conn.chains.length - 1] || 'direct').trim();
+  const visited = new Set<string>();
+  for (let depth = 0; depth < 8; depth++) {
+    const lower = cursor.toLowerCase();
+    if (!lower || lower === 'direct') return { label: '直连', tone: 'direct' };
+    if (lower === 'block' || lower === 'reject') return { label: '拦截', tone: 'block' };
+    const node = snapshot?.nodes.find(
+      (n) => n.tag.toLowerCase() === lower || n.id.toLowerCase() === lower,
+    );
+    if (node) return { label: stripLeadingFlagEmoji(node.name), tone: 'node' };
+    const grp = snapshot?.groups.find((g) => g.id.toLowerCase() === lower);
+    if (!grp || visited.has(lower)) break;
+    visited.add(lower);
+    const next = (grp.node || grp.selected || grp.members?.[0] || '').trim();
+    if (!next) break;
+    cursor = next;
+  }
+  return { label: humanizeOutboundName(snapshot, cursor), tone: 'node' };
 }
 
 export function formatTimestamp(unixSec?: number): string {

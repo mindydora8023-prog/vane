@@ -1,17 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { backend } from '../bridge';
 import {
+  BottomSheet,
   ChevronRight,
   SectionHeader,
   Segmented,
-  Select,
-  SlideSheet,
+  VaneButton,
+  VaneDialog,
+  VaneIcons,
+  VaneInsetDivider,
+  VaneSecretField,
   VaneSwitch,
-  type SelectOption,
+  VaneTextField,
 } from '../components/Primitives';
 import type {
   ConflictError,
-  MigrateV1Result,
   ProviderInput,
   ProviderView,
   SnapshotView,
@@ -20,27 +23,26 @@ import type {
   WindowsServiceStatus,
 } from '../types';
 import {
+  describeExpiry,
   formatBytes,
-  formatExpiryDays,
+  formatProviderSubtitle,
   formatRelativeTimeCn,
-  formatTimestamp,
   formatUsagePercent,
+  formatWebDavSyncStatus,
   isPureAscii,
-  redactUrlToOrigin,
 } from '../utils/format';
+import './sheets.css';
 
-const UPDATE_OPTIONS: SelectOption[] = [
-  { value: '', label: '手动更新' },
-  { value: '6h', label: '每 6 小时' },
-  { value: '12h', label: '每 12 小时' },
-  { value: '24h', label: '每 24 小时' },
-  { value: '72h', label: '每 72 小时' },
+const STANDARD_UPDATE_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: '手动' },
+  { value: '6h', label: '6h' },
+  { value: '12h', label: '12h' },
+  { value: '24h', label: '24h' },
+  { value: '72h', label: '72h' },
 ];
 
-function formatCompactHost(rawUrl?: string, redactedUrl?: string): string {
-  const origin = redactUrlToOrigin(rawUrl, redactedUrl);
-  if (!origin || origin === '<redacted>') return '';
-  return origin.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+function cleanBackendDetail(raw?: string): string {
+  return (raw ?? '').trim().replace(/[。\s]+$/u, '');
 }
 
 export const ConfigPage: React.FC<{
@@ -73,32 +75,34 @@ export const ConfigPage: React.FC<{
   onToast,
 }) => {
   const providers = snapshot?.providers ?? [];
-  const totalInlineNodes = snapshot?.config?.nodes?.length ?? 0;
-  const inlineCount = (snapshot?.config?.nodes ?? []).filter((n) => n.enabled !== false).length;
 
-  // SlideSheet 1: Frictionless Add / Edit Provider
+  // Screen 01 & 02: Frictionless Add / Edit Provider Sheet (ConfigScreen.kt:744-906)
   const [providerSheet, setProviderSheet] = useState<{
     open: boolean;
     editing: boolean;
     saving: boolean;
-    redactedOrigin: string;
+    initialName: string;
+    initialInterval: string;
+    lastError: string;
     form: ProviderInput;
   }>({
     open: false,
     editing: false,
     saving: false,
-    redactedOrigin: '',
+    initialName: '',
+    initialInterval: '24h',
+    lastError: '',
     form: { id: '', name: '', badge: '', url: '', enabled: true, update: '24h' },
   });
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
 
-  // SlideSheet 2: Port & LAN
+  // Screen W1: Port & LAN BottomSheet
   const [portSheetOpen, setPortSheetOpen] = useState<boolean>(false);
   const [portText, setPortText] = useState<string>(String(snapshot?.local.mixedPort ?? 17890));
   const [allowLan, setAllowLan] = useState<boolean>(snapshot?.local.allowLan ?? false);
   const [savingPort, setSavingPort] = useState<boolean>(false);
 
-  // SlideSheet 3: Windows Background Service
+  // Screen W2: Windows Background Service BottomSheet
   const [serviceSheetOpen, setServiceSheetOpen] = useState<boolean>(false);
   const [refreshingSvc, setRefreshingSvc] = useState<boolean>(false);
 
@@ -106,7 +110,7 @@ export const ConfigPage: React.FC<{
   const [flushingDns, setFlushingDns] = useState<boolean>(false);
   const [exemptingUwp, setExemptingUwp] = useState<boolean>(false);
 
-  // SlideSheet 4: WebDAV End-to-End Encrypted Sync
+  // Screen 12 & C1: WebDAV Encrypted Sync BottomSheet & SyncConflictDialog
   const [syncSheetOpen, setSyncSheetOpen] = useState<boolean>(false);
   const [davUrl, setDavUrl] = useState<string>(
     snapshot?.local.webdav.url || snapshot?.sync.baseUrl || '',
@@ -119,33 +123,49 @@ export const ConfigPage: React.FC<{
   );
   const [davPassword, setDavPassword] = useState<string>('');
   const [davPassphrase, setDavPassphrase] = useState<string>('');
+  const [davDeviceName, setDavDeviceName] = useState<string>(
+    snapshot?.sync.deviceName || 'EXAMPLE-PC',
+  );
   const [davAutoSync, setDavAutoSync] = useState<boolean>(
     snapshot?.local.webdav.autoSync ?? false,
   );
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
   const [conflict, setConflict] = useState<ConflictError | null>(null);
 
-  // SlideSheet 5: Migrate from Vane v1
-  const [migrateOpen, setMigrateOpen] = useState<boolean>(false);
-  const [migrateFromDir, setMigrateFromDir] = useState<string>('');
-  const [migratePreview, setMigratePreview] = useState<MigrateV1Result | null>(null);
-  const [migrateBusy, setMigrateBusy] = useState<boolean>(false);
+  const resetSyncFormFromSnapshot = (snap = snapshot) => {
+    setDavUrl(snap?.local.webdav.url || snap?.sync.baseUrl || '');
+    setDavUser(snap?.local.webdav.username || snap?.sync.username || '');
+    setDavRemotePath(snap?.sync.remotePath || 'vane/vane.yaml.enc');
+    setDavDeviceName(snap?.sync.deviceName || 'EXAMPLE-PC');
+    setDavAutoSync(snap?.local.webdav.autoSync ?? false);
+    setDavPassword('');
+    setDavPassphrase('');
+  };
+
+  const openSyncSheet = () => {
+    resetSyncFormFromSnapshot(snapshot);
+    setSyncSheetOpen(true);
+  };
+
+  const closeSyncSheet = () => {
+    setSyncSheetOpen(false);
+    resetSyncFormFromSnapshot(snapshot);
+  };
 
   useEffect(() => {
     if (!snapshot) return;
     setPortText(String(snapshot.local.mixedPort));
     setAllowLan(snapshot.local.allowLan);
-    if (!davUrl && (snapshot.local.webdav.url || snapshot.sync.baseUrl)) {
+    if (!syncSheetOpen) {
       setDavUrl(snapshot.local.webdav.url || snapshot.sync.baseUrl || '');
-    }
-    if (!davUser && (snapshot.local.webdav.username || snapshot.sync.username)) {
       setDavUser(snapshot.local.webdav.username || snapshot.sync.username || '');
+      setDavRemotePath(snapshot.sync.remotePath || 'vane/vane.yaml.enc');
+      setDavDeviceName(snapshot.sync.deviceName || 'EXAMPLE-PC');
+      setDavAutoSync(snapshot.local.webdav.autoSync);
     }
-    if (snapshot.sync.remotePath && davRemotePath === 'vane/vane.yaml.enc') {
-      setDavRemotePath(snapshot.sync.remotePath);
-    }
-    setDavAutoSync(snapshot.local.webdav.autoSync);
   }, [
+    syncSheetOpen,
+    snapshot?.sync.deviceName,
     snapshot?.local.mixedPort,
     snapshot?.local.allowLan,
     snapshot?.local.webdav.autoSync,
@@ -163,27 +183,52 @@ export const ConfigPage: React.FC<{
       open: true,
       editing: false,
       saving: false,
-      redactedOrigin: '',
+      initialName: '',
+      initialInterval: '24h',
+      lastError: '',
       form: { id: '', name: '', badge: '', url: '', enabled: true, update: '24h' },
     });
   };
 
   const openEditProviderSheet = (p: ProviderView) => {
+    const rawUpdate = (p.update ?? '').trim();
+    const initialInterval = rawUpdate === '0' ? '' : rawUpdate;
     setProviderSheet({
       open: true,
       editing: true,
       saving: false,
-      redactedOrigin: formatCompactHost(p.url, p.redactedUrl),
+      initialName: p.name || p.id,
+      initialInterval,
+      lastError: p.lastError || '',
       form: {
         id: p.id,
         name: p.name,
         badge: p.badge,
         url: p.url,
         enabled: p.enabled,
-        update: p.update || '',
+        update: initialInterval,
       },
     });
   };
+
+  const closeProviderSheet = () => {
+    setProviderSheet((prev) => ({ ...prev, open: false, saving: false }));
+  };
+
+  const intervalOptions = useMemo(() => {
+    const init = providerSheet.initialInterval;
+    if (STANDARD_UPDATE_OPTIONS.some((o) => o.value.toLowerCase() === init.toLowerCase())) {
+      return STANDARD_UPDATE_OPTIONS;
+    }
+    return [...STANDARD_UPDATE_OPTIONS, { value: init, label: init }];
+  }, [providerSheet.initialInterval]);
+
+  const selectedInterval = useMemo(() => {
+    const cur = providerSheet.form.update;
+    return (
+      intervalOptions.find((o) => o.value.toLowerCase() === cur.toLowerCase())?.value ?? cur
+    );
+  }, [intervalOptions, providerSheet.form.update]);
 
   const handleToggleProvider = async (p: ProviderView, nextEnabled: boolean) => {
     if (!snapshot || !connected) return;
@@ -198,7 +243,7 @@ export const ConfigPage: React.FC<{
       onSnapshot(updated);
     } catch (err) {
       onSnapshot(prev);
-      onToast(`切换订阅状态失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onToast(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '切换订阅状态失败', true);
     }
   };
 
@@ -206,13 +251,14 @@ export const ConfigPage: React.FC<{
     if (!connected || refreshingId) return;
     const key = ids.length === 1 ? ids[0] : '__all__';
     setRefreshingId(key);
+    onToast('正在刷新订阅节点源…');
     try {
       await backend.refreshProviders(ids);
       const boot = await backend.getBootstrapState();
       if (boot.snapshot) onSnapshot(boot.snapshot);
-      onToast(ids.length === 1 ? '订阅节点已刷新' : '全部启用订阅已刷新');
+      onToast('订阅节点池已更新');
     } catch (err) {
-      onToast(`刷新订阅失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onToast(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '刷新订阅失败', true);
     } finally {
       setRefreshingId(null);
     }
@@ -221,10 +267,7 @@ export const ConfigPage: React.FC<{
   const handleSaveProviderSheet = async (e: React.FormEvent) => {
     e.preventDefault();
     const f = providerSheet.form;
-    if (!f.url.trim()) {
-      onToast('请粘贴订阅链接 URL', true);
-      return;
-    }
+    if (!f.url.trim()) return;
     setProviderSheet((prev) => ({ ...prev, saving: true }));
     try {
       const updated = await backend.upsertProvider({
@@ -235,23 +278,10 @@ export const ConfigPage: React.FC<{
       });
       onSnapshot(updated);
       setProviderSheet((prev) => ({ ...prev, open: false, saving: false }));
-      onToast(
-        providerSheet.editing ? '已保存并更新订阅源' : '已添加订阅源并自动拉取节点池',
-      );
+      onToast('订阅节点池已更新');
     } catch (err) {
       setProviderSheet((prev) => ({ ...prev, saving: false }));
-      onToast(`保存订阅失败：${err instanceof Error ? err.message : String(err)}`, true);
-    }
-  };
-
-  const handleCopyProviderUrlFromSheet = async () => {
-    const f = providerSheet.form;
-    if (!f.id) return;
-    try {
-      await backend.copyProviderURL(f.id, f.url);
-      onToast(`已复制「${f.name || f.id}」订阅链接`);
-    } catch (err) {
-      onToast(`复制失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onToast(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '保存订阅失败', true);
     }
   };
 
@@ -262,9 +292,8 @@ export const ConfigPage: React.FC<{
       const updated = await backend.removeProvider(f.id);
       onSnapshot(updated);
       setProviderSheet((prev) => ({ ...prev, open: false }));
-      onToast(`已移除订阅源「${f.name || f.id}」`);
     } catch (err) {
-      onToast(`删除订阅失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onToast(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '删除订阅失败', true);
     }
   };
 
@@ -348,9 +377,9 @@ export const ConfigPage: React.FC<{
     try {
       const updated = await backend.flushDNSCache();
       onSnapshot(updated);
-      onToast('已清空 DNS / Fake-IP 缓存并热重建实例');
+      onToast('已清空 DNS 与 Fake-IP 缓存并重建核心');
     } catch (err) {
-      onToast(`清空缓存失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onToast(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '清空缓存失败', true);
     } finally {
       setFlushingDns(false);
     }
@@ -358,52 +387,15 @@ export const ConfigPage: React.FC<{
 
   // --- Sync & Config Handlers ---
 
-  const handleToggleAutoSync = async (nextAuto: boolean) => {
-    setDavAutoSync(nextAuto);
-    const effectiveUrl = (
-      davUrl.trim() ||
-      snapshot?.local.webdav.url ||
-      snapshot?.sync.baseUrl ||
-      ''
-    ).trim();
-    if (!connected || !effectiveUrl) {
-      return;
-    }
-    try {
-      const updated = await backend.configureSync({
-        baseUrl: effectiveUrl,
-        remotePath: (davRemotePath.trim() || 'vane/vane.yaml.enc').trim(),
-        username: (
-          davUser.trim() ||
-          snapshot?.local.webdav.username ||
-          snapshot?.sync.username ||
-          ''
-        ).trim(),
-        deviceName: snapshot?.sync.deviceName || 'Windows-11-Desktop',
-        password: '',
-        passphrase: '',
-        autoSync: nextAuto,
-      });
-      onSnapshot(updated);
-      onToast(nextAuto ? '已开启 WebDAV 自动加密同步' : '已关闭 WebDAV 自动同步');
-    } catch (err) {
-      setDavAutoSync(!nextAuto);
-      onToast(`更新自动同步失败：${err instanceof Error ? err.message : String(err)}`, true);
-    }
-  };
-
   const handleSaveSyncConfig = async () => {
-    if (!davUrl.trim()) {
-      onToast('请输入 WebDAV 服务器地址', true);
-      return;
-    }
+    if (!davUrl.trim() || !davUser.trim()) return;
     setSyncBusy('save');
     try {
       const updated = await backend.configureSync({
         baseUrl: davUrl.trim(),
         remotePath: (davRemotePath.trim() || 'vane/vane.yaml.enc').trim(),
         username: davUser.trim(),
-        deviceName: snapshot?.sync.deviceName || 'Windows-11-Desktop',
+        deviceName: davDeviceName.trim() || snapshot?.sync.deviceName || 'EXAMPLE-PC',
         password: davPassword,
         passphrase: davPassphrase,
         autoSync: davAutoSync,
@@ -411,34 +403,23 @@ export const ConfigPage: React.FC<{
       onSnapshot(updated);
       setDavPassword('');
       setDavPassphrase('');
-      onToast('已保存 WebDAV 同步配置与加密凭据');
+      setSyncSheetOpen(false);
+      onToast('WebDAV 凭据已加密保存');
     } catch (err) {
-      onToast(`保存同步配置失败：${err instanceof Error ? err.message : String(err)}`, true);
-    } finally {
-      setSyncBusy(null);
-    }
-  };
-
-  const handleTestSync = async () => {
-    setSyncBusy('test');
-    try {
-      await backend.testSyncConnection();
-      onToast('WebDAV 连接与鉴权测试通过');
-    } catch (err) {
-      onToast(`连接测试失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onToast(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '保存同步配置失败', true);
     } finally {
       setSyncBusy(null);
     }
   };
 
   const handleRunSync = async (action: 'sync' | 'push' | 'pull', force = false) => {
+    if (syncBusy) return;
     setSyncBusy(action);
+    if (force) setConflict(null);
     try {
       const outcome = await backend.runSync(action, force);
       if (outcome.conflict) {
         setConflict(outcome.conflict);
-        setSyncSheetOpen(true);
-        onToast('检测到双端并发修改冲突，请选择保留方向', true);
         return;
       }
       setConflict(null);
@@ -450,14 +431,14 @@ export const ConfigPage: React.FC<{
       } else if (act === 'pulled') {
         onToast(
           outcome.result?.backupWritten
-            ? '已自动备份 vane.yaml.bak 并拉取远端配置'
-            : '已从 WebDAV 解密拉取最新配置',
+            ? '已备份本地 vane.yaml.bak 并应用远端配置'
+            : '已拉取并应用远端 vane.yaml',
         );
       } else {
-        onToast('双端配置已处于最新一致状态');
+        onToast('本地与远端配置已一致');
       }
     } catch (err) {
-      onToast(`同步失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onToast(cleanBackendDetail(err instanceof Error ? err.message : String(err)) || '同步失败', true);
     } finally {
       setSyncBusy(null);
     }
@@ -475,36 +456,6 @@ export const ConfigPage: React.FC<{
     }
   };
 
-  const handlePreviewMigrateV1 = async () => {
-    setMigrateBusy(true);
-    try {
-      const res = await backend.migrateV1(migrateFromDir.trim(), false);
-      setMigratePreview(res);
-    } catch (err) {
-      onToast(`读取 v1 配置失败：${err instanceof Error ? err.message : String(err)}`, true);
-    } finally {
-      setMigrateBusy(false);
-    }
-  };
-
-  const handleApplyMigrateV1 = async () => {
-    setMigrateBusy(true);
-    try {
-      const res = await backend.migrateV1(migrateFromDir.trim(), true);
-      const boot = await backend.getBootstrapState();
-      if (boot.snapshot) onSnapshot(boot.snapshot);
-      setMigrateOpen(false);
-      setMigratePreview(null);
-      onToast(
-        `已完成 v1 导入（订阅 ${res.report.providersMigrated} · 自建 ${res.report.inlineNodesAdded} · 规则 ${res.report.routesMigrated}）`,
-      );
-    } catch (err) {
-      onToast(`应用 v1 迁移失败：${err instanceof Error ? err.message : String(err)}`, true);
-    } finally {
-      setMigrateBusy(false);
-    }
-  };
-
   // --- Derived Readouts ---
 
   const activeMixedPort = snapshot?.local.mixedPort ?? 17890;
@@ -515,706 +466,590 @@ export const ConfigPage: React.FC<{
     : serviceStatus?.installed
       ? '已安装未启动'
       : '未安装';
-  const installCmdPreview =
-    serviceStatus?.installCommand || 'vaned.exe service install';
-  const syncConfigured = Boolean(snapshot?.sync.configured);
-  const syncTrailLabel = conflict
-    ? '待处理冲突'
-    : syncConfigured
-      ? (snapshot?.local.webdav.autoSync ?? davAutoSync)
-        ? '自动同步'
-        : '已配置'
-      : '未配置';
+  const installCmdPreview = serviceStatus?.installCommand || 'vaned.exe install';
+
+  const syncRunning = syncBusy === 'sync' || syncBusy === 'push' || syncBusy === 'pull';
+  const syncTrailLabel = formatWebDavSyncStatus(snapshot, syncRunning, Boolean(conflict));
+  const lastSyncRel = formatRelativeTimeCn(snapshot?.sync.lastSyncAt) || '尚未同步';
+  const lastSyncSubtitle = snapshot?.sync.lastRemoteDevice
+    ? `上次同步：${lastSyncRel} · ${snapshot.sync.lastRemoteDevice}`
+    : `上次同步：${lastSyncRel}`;
   const mcpAllowWrite = snapshot?.local.mcpAllowWrite ?? false;
 
   return (
     <div className="v-page-col">
-      {/* Group 1: 节点源 (1:1 ConfigScreen.kt:344-448 + praised 3px quota bar & remaining days) */}
-      <section className="v-group-block" aria-label="节点源">
-        <SectionHeader
-          title="节点源"
-          actionLabel={
-            providers.length > 0
-              ? refreshingId === '__all__'
-                ? '刷新中…'
-                : '全部刷新'
-              : undefined
-          }
-          actionDisabled={!connected || refreshingId !== null || providers.length === 0}
-          onAction={() => void handleRefreshProviders([])}
-        />
+      <div className="v-split v-split--config">
+        <div className="v-split__col">
+          {/* Group 1: 节点源 (1:1 ConfigScreen.kt:347-527) */}
+          <section className="v-group-block" aria-label="节点源" style={{ order: 1 }}>
+            <SectionHeader
+              title="节点源"
+              actionLabel={providers.length > 0 ? '全部刷新' : undefined}
+              actionDisabled={!connected || refreshingId !== null || providers.length === 0}
+              onAction={() => void handleRefreshProviders([])}
+            />
 
-        <div className="v-surface">
-          {providers.length === 0 && totalInlineNodes === 0 ? (
-            <>
-              <div className="v-empty">尚未添加远程订阅源</div>
-              <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-            </>
-          ) : (
-            providers.map((p, idx) => {
-              const hostOnly = formatCompactHost(p.url, p.redactedUrl);
-              const usedBytes = (p.usage?.upload ?? 0) + (p.usage?.download ?? 0);
-              const totalBytes = p.usage?.total ?? 0;
-              const pct = formatUsagePercent(usedBytes, totalBytes);
-              const expiry = formatExpiryDays(p.usage?.expire ?? 0);
-              const relUpdated = formatRelativeTimeCn(p.updatedAt);
-              const showBadge =
-                Boolean(p.badge) &&
-                p.badge.trim().toLowerCase() !== (p.name || p.id).trim().toLowerCase();
-              const barColor =
-                pct.ratio >= 95
-                  ? 'var(--danger)'
-                  : pct.ratio >= 85
-                    ? 'var(--warning)'
-                    : 'var(--accent-chart)';
+            <div className="v-surface">
+              {providers.map((p) => {
+                const subtitle = formatProviderSubtitle(p);
+                const usedBytes = (p.usage?.upload ?? 0) + (p.usage?.download ?? 0);
+                const totalBytes = p.usage?.total ?? 0;
+                const pct = formatUsagePercent(usedBytes, totalBytes);
+                const expiry = describeExpiry(p.usage?.expire ?? 0);
+                const expiryColor =
+                  expiry.tone === 'danger'
+                    ? 'var(--danger)'
+                    : expiry.tone === 'warning'
+                      ? 'var(--warning)'
+                      : 'var(--text-muted)';
+                const showBadge =
+                  Boolean(p.badge?.trim()) &&
+                  p.badge.trim().toLowerCase() !== (p.name || p.id).trim().toLowerCase();
+                const barColor =
+                  pct.ratio >= 95
+                    ? 'var(--danger)'
+                    : pct.ratio >= 85
+                      ? 'var(--warning)'
+                      : 'var(--accent)';
 
-              return (
-                <React.Fragment key={p.id}>
-                  {idx > 0 && <div className="v-hairline v-hairline--inset16" aria-hidden="true" />}
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`编辑订阅源 ${p.name || p.id}`}
-                    className="v-row v-row--tall"
-                    style={{ cursor: 'pointer', alignItems: 'center' }}
-                    onClick={() => openEditProviderSheet(p)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        openEditProviderSheet(p);
-                      }
-                    }}
-                  >
-                    <div className="v-row__body">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-                        <span className="v-row__title v-row__title--medium v-ellipsis">
-                          {p.name || p.id}
-                        </span>
-                        {showBadge && (
-                          <span
-                            style={{
-                              fontSize: '12px',
-                              color: 'var(--text-muted)',
-                              flexShrink: 0,
-                            }}
+                return (
+                  <React.Fragment key={p.id}>
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`编辑订阅源 ${p.name || p.id}`}
+                      className="v-provider-row"
+                      onClick={() => openEditProviderSheet(p)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openEditProviderSheet(p);
+                        }
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                          <span className="v-row__title v-row__title--medium v-ellipsis">
+                            {p.name || p.id}
+                          </span>
+                          {showBadge && (
+                            <span
+                              className="tnum"
+                              style={{
+                                fontSize: '12px',
+                                color: 'var(--text-muted)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              {p.badge}
+                            </span>
+                          )}
+                        </div>
+
+                        <div
+                          className="tnum v-ellipsis"
+                          style={{
+                            marginTop: '3px',
+                            fontSize: '12px',
+                            color: 'var(--text-secondary)',
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          {subtitle}
+                        </div>
+
+                        {totalBytes > 0 ? (
+                          <>
+                            <div
+                              className="v-provider-usage-track"
+                              style={{ opacity: p.enabled ? 1 : 0.45 }}
+                              aria-hidden="true"
+                            >
+                              {pct.ratio > 0 && (
+                                <div
+                                  className="v-provider-usage-fill"
+                                  style={{ width: `${pct.ratio}%`, background: barColor }}
+                                />
+                              )}
+                            </div>
+                            <div className="v-provider-usage-meta">
+                              <span className="v-ellipsis">
+                                {`${formatBytes(usedBytes)} / ${formatBytes(totalBytes)}`}
+                              </span>
+                              {expiry.text && (
+                                <span style={{ flexShrink: 0, color: expiryColor }}>
+                                  {expiry.text}
+                                </span>
+                              )}
+                            </div>
+                          </>
+                        ) : expiry.text ? (
+                          <div
+                            className="tnum"
+                            style={{ marginTop: '3px', fontSize: '12px', color: expiryColor }}
                           >
-                            {p.badge}
-                          </span>
-                        )}
-                      </div>
-
-                      <div
-                        className="v-row__sub tnum v-ellipsis"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {hostOnly && isPureAscii(hostOnly) ? (
-                          <span className="mono">{hostOnly}</span>
-                        ) : (
-                          <span>{hostOnly || '订阅源'}</span>
-                        )}
-                        <span>{` · ${p.nodeCount} 节点`}</span>
-                        {!p.enabled ? (
-                          <span>{' · 已停用'}</span>
-                        ) : p.lastError ? (
-                          <span style={{ color: 'var(--warning)' }} title={p.lastError}>
-                            {' · 刷新异常，沿用缓存'}
-                          </span>
-                        ) : relUpdated ? (
-                          <span>{` · ${relUpdated}`}</span>
+                            {expiry.text}
+                          </div>
                         ) : null}
                       </div>
 
-                      {totalBytes > 0 && (
-                        <>
-                          <div className="v-usage-bar" style={{ marginTop: '5px' }} aria-hidden="true">
-                            <div
-                              className="v-usage-bar__fill"
-                              style={{ width: `${pct.ratio}%`, background: barColor }}
-                            />
-                          </div>
-                          <div
-                            className="v-row__sub tnum"
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: '8px',
-                              marginTop: '2px',
-                            }}
-                          >
-                            <span className="v-ellipsis">
-                              {`${formatBytes(usedBytes)} / ${formatBytes(totalBytes)}`}
-                            </span>
-                            {expiry && <span style={{ flexShrink: 0 }}>{expiry}</span>}
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    <div
-                      className="v-row__trail"
-                      style={{
-                        alignSelf: 'center',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                      }}
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        className="v-circle-icon-btn"
-                        disabled={!connected || refreshingId !== null}
-                        title={`刷新订阅 ${p.name || p.id}`}
-                        aria-label={`刷新订阅 ${p.name || p.id}`}
-                        onClick={() => void handleRefreshProviders([p.id])}
+                      <div
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          flexShrink: 0,
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
                       >
-                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" className="v-svg">
-                          <path
-                            d="M13.2 8A5.2 5.2 0 1 1 11.7 4.35L13.4 4.4M13.4 2.3V4.5H11.2"
-                            stroke="currentColor"
-                            strokeWidth="1.5"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          />
-                        </svg>
-                      </button>
+                        <button
+                          type="button"
+                          className="v-circle-icon-btn"
+                          disabled={!connected || refreshingId !== null}
+                          title={`刷新订阅 ${p.name || p.id}`}
+                          aria-label={`刷新订阅 ${p.name || p.id}`}
+                          onClick={() => void handleRefreshProviders([p.id])}
+                        >
+                          <VaneIcons.Refresh size={16} />
+                        </button>
 
-                      <VaneSwitch
-                        checked={p.enabled}
-                        disabled={!connected}
-                        ariaLabel={`启用订阅源 ${p.name || p.id}`}
-                        onChange={(next) => void handleToggleProvider(p, next)}
-                      />
+                        <VaneSwitch
+                          checked={p.enabled}
+                          disabled={!connected}
+                          ariaLabel={`启用订阅源 ${p.name || p.id}`}
+                          onChange={(next) => void handleToggleProvider(p, next)}
+                        />
+                      </div>
                     </div>
-                  </div>
-                </React.Fragment>
-              );
-            })
-          )}
+                    <VaneInsetDivider startIndent={16} endIndent={16} />
+                  </React.Fragment>
+                );
+              })}
 
-          {totalInlineNodes > 0 && (
-            <>
-              {providers.length > 0 && (
-                <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-              )}
-              <button type="button" className="v-row" onClick={onOpenYaml}>
-                <span className="v-row__body">
-                  <span className="v-row__title v-ellipsis">自建单节点</span>
-                  <span className="v-row__sub tnum v-ellipsis">
-                    {`${inlineCount} 节点 · 随 `}
-                    <span className="mono">vane.yaml</span>
-                    {' 加密同步'}
-                  </span>
-                </span>
-                <span className="v-row__trail">
-                  <span>
-                    {'编辑 '}
-                    <span className="mono">vane.yaml</span>
-                  </span>
-                  <ChevronRight />
-                </span>
-              </button>
-            </>
-          )}
-
-          {(providers.length > 0 || totalInlineNodes > 0) && (
-            <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-          )}
-          <button
-            type="button"
-            className="v-row v-row--action"
-            disabled={!connected}
-            onClick={openAddProviderSheet}
-          >
-            <span>+ 添加订阅源</span>
-          </button>
-        </div>
-      </section>
-
-      {/* Group 2: 网络与系统 */}
-      <section className="v-group-block" aria-label="网络与系统">
-        <SectionHeader title="网络与系统" />
-
-        <div className="v-surface">
-          <button
-            type="button"
-            className="v-row"
-            onClick={() => {
-              setPortText(String(activeMixedPort));
-              setAllowLan(activeAllowLan);
-              setPortSheetOpen(true);
-            }}
-          >
-            <span className="v-row__body">
-              <span className="v-row__title">本地混合端口</span>
-            </span>
-            <span className="v-row__trail tnum">
-              <span>{`${activeMixedPort} · ${activeAllowLan ? '允许局域网' : '仅本机'}`}</span>
-              <ChevronRight />
-            </span>
-          </button>
-
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <div className="v-row v-row--static">
-            <div className="v-row__body">
-              <div className="v-row__title">开机自动启动</div>
-              <div className="v-row__sub">登录后静默驻留托盘并对齐系统代理</div>
-            </div>
-            <div className="v-row__trail">
-              <VaneSwitch
-                checked={autoStart}
-                ariaLabel="开机自动启动"
-                onChange={onAutoStartChange}
-              />
-            </div>
-          </div>
-
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <button
-            type="button"
-            className="v-row"
-            onClick={() => setServiceSheetOpen(true)}
-          >
-            <span className="v-row__body">
-              <span className="v-row__title">Windows 后台服务</span>
-            </span>
-            <span className="v-row__trail">
-              <span>{serviceStatusLabel}</span>
-              <ChevronRight />
-            </span>
-          </button>
-
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <button
-            type="button"
-            className="v-row"
-            disabled={!connected || exemptingUwp}
-            onClick={() => void handleExemptUwp()}
-          >
-            <span className="v-row__body">
-              <span className="v-row__title">UWP 应用回环豁免</span>
-            </span>
-            <span className="v-row__trail tnum">
-              <span>
-                {exemptingUwp
-                  ? '豁免中…'
-                  : uwp.exempted > 0
-                    ? `已豁免 ${uwp.exempted} 项`
-                    : '一键豁免'}
-              </span>
-              <ChevronRight />
-            </span>
-          </button>
-
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <button
-            type="button"
-            className="v-row v-row--action"
-            disabled={!connected || flushingDns}
-            onClick={() => void handleFlushDns()}
-          >
-            <span>{flushingDns ? '正在清空 DNS 与 Fake-IP 缓存…' : '清空 DNS 与 Fake-IP 缓存'}</span>
-          </button>
-        </div>
-      </section>
-
-      {/* Group 3: 同步与配置 */}
-      <section className="v-group-block" aria-label="同步与配置">
-        <SectionHeader title="同步与配置" />
-
-        <div className="v-surface">
-          <button
-            type="button"
-            className="v-row"
-            onClick={() => setSyncSheetOpen(true)}
-          >
-            <span className="v-row__body">
-              <span className="v-row__title">WebDAV 加密同步</span>
-            </span>
-            <span className="v-row__trail">
-              <span>{syncTrailLabel}</span>
-              <ChevronRight />
-            </span>
-          </button>
-
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <button type="button" className="v-row" onClick={onOpenYaml}>
-            <span className="v-row__body">
-              <span className="v-row__title">
-                <span className="mono">vane.yaml</span> 配置文件
-              </span>
-            </span>
-            <span className="v-row__trail tnum">
-              <span>{`${snapshot?.routes.length ?? 0} 条规则`}</span>
-              <ChevronRight />
-            </span>
-          </button>
-
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <button
-            type="button"
-            className="v-row"
-            disabled={!connected}
-            onClick={() => {
-              setMigratePreview(null);
-              setMigrateOpen(true);
-            }}
-          >
-            <span className="v-row__body">
-              <span className="v-row__title">从 Vane v1 导入配置</span>
-            </span>
-            <span className="v-row__trail">
-              <span>迁移向导</span>
-              <ChevronRight />
-            </span>
-          </button>
-
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <div className="v-row v-row--static">
-            <div className="v-row__body">
-              <div className="v-row__title">MCP 允许写操作</div>
-              <div className="v-row__sub">所有对外输出始终强制脱敏</div>
-            </div>
-            <div className="v-row__trail">
-              <VaneSwitch
-                checked={mcpAllowWrite}
+              <button
+                type="button"
+                className="v-row v-row--add-provider"
                 disabled={!connected}
-                ariaLabel="MCP 允许写操作"
-                onChange={(next) => void handleToggleMcpWrite(next)}
-              />
+                onClick={openAddProviderSheet}
+              >
+                <span>+ 添加订阅源</span>
+              </button>
             </div>
-          </div>
+          </section>
 
-          <div className="v-hairline v-hairline--inset16" aria-hidden="true" />
-
-          <div className="v-row v-row--static">
-            <div className="v-row__body">
-              <div className="v-row__title">外观主题</div>
-            </div>
-            <div style={{ width: '150px', flexShrink: 0 }}>
-              <Segmented<ThemePref>
-                size="sm"
-                inCard
-                fullWidth
-                ariaLabel="外观主题"
-                value={themePref}
-                onChange={onThemeChange}
-                options={[
-                  { value: 'system', label: '自动' },
-                  { value: 'light', label: '浅色' },
-                  { value: 'dark', label: '深色' },
-                ]}
-              />
-            </div>
-          </div>
+          <footer className="v-version-footer" style={{ order: 4 }}>
+            {`Vane ${snapshot?.version || '2.0.0'} · 本地端口 ${activeMixedPort}${
+              snapshot?.hostNet?.tailscaleActive ? ' · Tailscale 已协同旁路' : ''
+            }`}
+          </footer>
         </div>
-      </section>
 
-      <footer className="v-version-footer">
-        {`Vane ${snapshot?.version || '2.0.0'}  ·  本地端口 ${activeMixedPort}${
-          snapshot?.hostNet?.tailscaleActive ? '  ·  Tailscale 已协同旁路' : ''
-        }`}
-      </footer>
+        <div className="v-split__col">
+          {/* Group 2: 网络与系统 */}
+          <section className="v-group-block" aria-label="网络与系统" style={{ order: 2 }}>
+            <SectionHeader title="网络与系统" />
 
-      {/* SlideSheet 1: Add / Edit Provider */}
-      <SlideSheet
-        open={providerSheet.open}
-        title={providerSheet.editing ? '编辑订阅源' : '添加订阅源'}
-        subtitle={
-          providerSheet.editing
-            ? providerSheet.redactedOrigin || '更新订阅链接、名称或刷新周期'
-            : '支持 Clash、分享链接与 sing-box 订阅'
-        }
-        width={420}
-        closeVariant="cancel"
-        onClose={() => setProviderSheet((prev) => ({ ...prev, open: false }))}
-        footer={
-          <button
-            type="submit"
-            form="vane-provider-sheet-form"
-            className="v-primary-btn"
-            style={{ width: '100%' }}
-            disabled={!connected || providerSheet.saving || !providerSheet.form.url.trim()}
-          >
-            {providerSheet.saving ? '正在保存并更新…' : '保存并更新'}
-          </button>
-        }
-      >
-        <form
-          id="vane-provider-sheet-form"
-          onSubmit={(e) => void handleSaveProviderSheet(e)}
-          style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
-        >
-          <label className="v-field">
-            <span className="v-field__label">订阅链接 URL</span>
-            <input
-              type="url"
-              className={`v-slot-input ${isPureAscii(providerSheet.form.url) ? 'mono' : ''}`}
-              style={{ paddingInline: 14, textOverflow: 'ellipsis' }}
-              placeholder="https://sub.example.com/subscribe"
-              value={providerSheet.form.url}
-              onChange={(e) =>
-                setProviderSheet((p) => ({
-                  ...p,
-                  form: { ...p.form, url: e.target.value },
-                }))
-              }
-            />
-          </label>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 120px', gap: 10 }}>
-            <label className="v-field">
-              <span className="v-field__label">显示名称（留空自动命名）</span>
-              <input
-                type="text"
-                className="v-slot-input"
-                placeholder="主力专线"
-                value={providerSheet.form.name}
-                onChange={(e) =>
-                  setProviderSheet((p) => ({
-                    ...p,
-                    form: { ...p.form, name: e.target.value },
-                  }))
-                }
-              />
-            </label>
-            <label className="v-field">
-              <span className="v-field__label">来源短标</span>
-              <input
-                type="text"
-                className="v-slot-input"
-                placeholder="主力"
-                value={providerSheet.form.badge}
-                onChange={(e) =>
-                  setProviderSheet((p) => ({
-                    ...p,
-                    form: { ...p.form, badge: e.target.value },
-                  }))
-                }
-              />
-            </label>
-          </div>
-
-          <div className="v-field">
-            <span className="v-field__label">自动刷新周期</span>
-            <Select
-              size="md"
-              ariaLabel="自动刷新周期"
-              options={UPDATE_OPTIONS}
-              value={providerSheet.form.update}
-              onChange={(val) =>
-                setProviderSheet((p) => ({
-                  ...p,
-                  form: { ...p.form, update: val },
-                }))
-              }
-            />
-          </div>
-
-          {providerSheet.editing && (
             <div className="v-surface">
               <button
                 type="button"
-                className="v-row"
-                disabled={!connected || refreshingId !== null}
-                onClick={() => void handleRefreshProviders([providerSheet.form.id])}
+                className="v-row v-row--nav50"
+                onClick={() => {
+                  setPortText(String(activeMixedPort));
+                  setAllowLan(activeAllowLan);
+                  setPortSheetOpen(true);
+                }}
               >
                 <span className="v-row__body">
-                  <span className="v-row__title">
-                    {refreshingId === providerSheet.form.id
-                      ? '正在刷新此订阅…'
-                      : '立即刷新此订阅'}
-                  </span>
+                  <span className="v-row__title v-ellipsis">本地混合端口</span>
                 </span>
-                <span className="v-row__trail">
-                  <ChevronRight />
+                <span className="v-row__trail tnum">
+                  <span className="v-row__trail-val">
+                    {`${activeMixedPort} · ${activeAllowLan ? '允许局域网' : '仅本机'}`}
+                  </span>
+                  <ChevronRight size={15} />
                 </span>
               </button>
 
-              <div className="v-hairline" aria-hidden="true" />
+              <VaneInsetDivider startIndent={16} endIndent={16} />
+
+              <div className="v-row v-row--nav50 v-row--static">
+                <div className="v-row__body">
+                  <div className="v-row__title v-ellipsis">开机自动启动</div>
+                </div>
+                <div className="v-row__trail">
+                  <VaneSwitch
+                    checked={autoStart}
+                    ariaLabel="开机自动启动"
+                    onChange={onAutoStartChange}
+                  />
+                </div>
+              </div>
+
+              <VaneInsetDivider startIndent={16} endIndent={16} />
 
               <button
                 type="button"
-                className="v-row"
-                onClick={() => void handleCopyProviderUrlFromSheet()}
+                className="v-row v-row--nav50"
+                onClick={() => setServiceSheetOpen(true)}
               >
                 <span className="v-row__body">
-                  <span className="v-row__title">复制订阅链接</span>
+                  <span className="v-row__title v-ellipsis">Windows 后台服务</span>
                 </span>
                 <span className="v-row__trail">
-                  <ChevronRight />
+                  <span className="v-row__trail-val">{serviceStatusLabel}</span>
+                  <ChevronRight size={15} />
                 </span>
               </button>
 
-              <div className="v-hairline" aria-hidden="true" />
+              <VaneInsetDivider startIndent={16} endIndent={16} />
 
               <button
                 type="button"
-                className="v-row"
-                disabled={!connected}
-                onClick={() => void handleDeleteProviderFromSheet()}
+                className="v-row v-row--nav50"
+                disabled={!connected || exemptingUwp}
+                onClick={() => void handleExemptUwp()}
               >
                 <span className="v-row__body">
-                  <span className="v-row__title" style={{ color: 'var(--danger)' }}>
-                    删除此订阅源
-                  </span>
+                  <span className="v-row__title v-ellipsis">UWP 应用回环豁免</span>
                 </span>
+                <span className="v-row__trail tnum">
+                  <span className="v-row__trail-val">
+                    {uwp.exempted > 0 ? `已豁免 ${uwp.exempted} 项` : '一键豁免'}
+                  </span>
+                  <ChevronRight size={15} />
+                </span>
+              </button>
+
+              <VaneInsetDivider startIndent={16} endIndent={16} />
+
+              <button
+                type="button"
+                className="v-row v-row--flush-dns"
+                disabled={!connected || flushingDns}
+                onClick={() => void handleFlushDns()}
+              >
+                <span className="v-ellipsis">清空 DNS 与 Fake-IP 缓存</span>
               </button>
             </div>
-          )}
-        </form>
-      </SlideSheet>
+          </section>
 
-      {/* SlideSheet 2: Port & LAN */}
-      <SlideSheet
-        open={portSheetOpen}
-        title="本地混合端口"
-        subtitle="HTTP / SOCKS5 共用端口 · 自动同步系统代理"
-        width={400}
-        closeVariant="cancel"
-        onClose={() => setPortSheetOpen(false)}
-        footer={
-          <button
-            type="button"
-            className="v-primary-btn"
-            style={{ width: '100%' }}
-            disabled={!connected || savingPort}
-            onClick={() => void handleSavePortSheet()}
-          >
-            {savingPort ? '保存中…' : '保存端口设置'}
-          </button>
-        }
+          {/* Group 3: 同步与配置 */}
+          <section className="v-group-block" aria-label="同步与配置" style={{ order: 3 }}>
+            <SectionHeader title="同步与配置" />
+
+            <div className="v-surface">
+              <button type="button" className="v-row v-row--nav50" onClick={openSyncSheet}>
+                <span className="v-row__body">
+                  <span className="v-row__title v-ellipsis">WebDAV 加密同步</span>
+                </span>
+                <span className="v-row__trail">
+                  <span
+                    className="v-row__trail-val"
+                    style={!syncRunning && conflict ? { color: 'var(--warning)' } : undefined}
+                  >
+                    {syncTrailLabel}
+                  </span>
+                  <ChevronRight size={15} />
+                </span>
+              </button>
+
+              <VaneInsetDivider startIndent={16} endIndent={16} />
+
+              <button type="button" className="v-row v-row--nav50" onClick={onOpenYaml}>
+                <span className="v-row__body">
+                  <span className="v-row__title v-ellipsis">vane.yaml 配置文件</span>
+                </span>
+                <span className="v-row__trail tnum">
+                  <span className="v-row__trail-val">{`${snapshot?.routes.length ?? 0} 条规则`}</span>
+                  <ChevronRight size={15} />
+                </span>
+              </button>
+
+              <VaneInsetDivider startIndent={16} endIndent={16} />
+
+              <div className="v-row v-row--nav50 v-row--static">
+                <div className="v-row__body">
+                  <div className="v-row__title v-ellipsis">MCP 允许写操作</div>
+                </div>
+                <div className="v-row__trail">
+                  <VaneSwitch
+                    checked={mcpAllowWrite}
+                    disabled={!connected}
+                    ariaLabel="MCP 允许写操作"
+                    onChange={(next) => void handleToggleMcpWrite(next)}
+                  />
+                </div>
+              </div>
+
+              <VaneInsetDivider startIndent={16} endIndent={16} />
+
+              <div className="v-row v-row--nav50 v-row--static">
+                <div className="v-row__body">
+                  <div className="v-row__title v-ellipsis">外观主题</div>
+                </div>
+                <div style={{ width: '150px', flexShrink: 0 }}>
+                  <Segmented<ThemePref>
+                    height={30}
+                    inCard
+                    fullWidth
+                    ariaLabel="外观主题"
+                    value={themePref}
+                    onChange={onThemeChange}
+                    options={[
+                      { value: 'system', label: '自动' },
+                      { value: 'light', label: '浅色' },
+                      { value: 'dark', label: '深色' },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      {/* Screen 01 & 02: ProviderDetailSheet (ConfigScreen.kt:744-906) */}
+      <BottomSheet
+        open={providerSheet.open}
+        ariaLabel={providerSheet.editing ? providerSheet.initialName : '添加订阅源'}
+        onClose={closeProviderSheet}
+        noPadding
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <label className="v-field">
-            <span className="v-field__label">混合监听端口（1 - 65535）</span>
-            <input
-              type="text"
-              inputMode="numeric"
-              aria-label="本地混合端口"
-              className={`v-slot-input ${isPureAscii(portText) ? 'mono' : ''} tnum`}
-              placeholder="17890"
-              value={portText}
-              onChange={(e) => setPortText(e.target.value)}
-            />
-          </label>
+        <form
+          className="v-cfg-sheet-body"
+          onSubmit={(e) => void handleSaveProviderSheet(e)}
+        >
+          <div className="v-sheet-bar">
+            <h3 className="v-sheet-bar__title v-ellipsis" style={{ flex: 1 }}>
+              {providerSheet.editing ? providerSheet.initialName : '添加订阅源'}
+            </h3>
+            {providerSheet.editing && (
+              <button
+                type="button"
+                className="v-sheet-bar__action v-sheet-bar__action--danger"
+                disabled={!connected || providerSheet.saving}
+                onClick={() => void handleDeleteProviderFromSheet()}
+              >
+                删除订阅
+              </button>
+            )}
+          </div>
 
-          <div className="v-surface">
-            <div className="v-row v-row--static">
-              <div className="v-row__body">
-                <div className="v-row__title">允许局域网接入</div>
-                <div className="v-row__sub">
+          {providerSheet.editing &&
+            providerSheet.form.enabled &&
+            Boolean(providerSheet.lastError.trim()) && (
+              <div className="v-cfg-warn-box" role="status">
+                {`上次拉取提示：${cleanBackendDetail(providerSheet.lastError)}`}
+              </div>
+            )}
+
+          <VaneTextField
+            label="订阅地址"
+            placeholder="https://..."
+            asciiMono
+            value={providerSheet.form.url}
+            onValueChange={(val) =>
+              setProviderSheet((p) => ({ ...p, form: { ...p.form, url: val } }))
+            }
+          />
+
+          <div className="v-cfg-grid-62-38">
+            <VaneTextField
+              label="名称（选填）"
+              placeholder="例如 主力专线"
+              value={providerSheet.form.name}
+              onValueChange={(val) =>
+                setProviderSheet((p) => ({ ...p, form: { ...p.form, name: val } }))
+              }
+            />
+            <VaneTextField
+              label="短标（选填）"
+              placeholder="主力"
+              value={providerSheet.form.badge}
+              onValueChange={(val) =>
+                setProviderSheet((p) => ({ ...p, form: { ...p.form, badge: val } }))
+              }
+            />
+          </div>
+
+          <div>
+            <div className="v-cfg-seg-label">自动更新周期</div>
+            <Segmented<string>
+              height={34}
+              fullWidth
+              ariaLabel="自动更新周期"
+              options={intervalOptions}
+              value={selectedInterval}
+              onChange={(val) =>
+                setProviderSheet((p) => ({ ...p, form: { ...p.form, update: val } }))
+              }
+            />
+          </div>
+
+          <div className="v-cfg-spacer-4" aria-hidden="true" />
+
+          <div className="v-cfg-grid-2">
+            <VaneButton variant="secondary" onClick={closeProviderSheet}>
+              取消
+            </VaneButton>
+            <VaneButton
+              type="submit"
+              variant="primary"
+              disabled={!connected || providerSheet.saving || !providerSheet.form.url.trim()}
+            >
+              保存并更新
+            </VaneButton>
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Screen W1: 本地混合端口 BottomSheet (PARITY.md W1) */}
+      <BottomSheet
+        open={portSheetOpen}
+        ariaLabel="本地混合端口"
+        onClose={() => setPortSheetOpen(false)}
+        noPadding
+      >
+        <div className="v-cfg-sheet-body">
+          <div className="v-sheet-bar">
+            <h3 className="v-sheet-bar__title v-ellipsis">本地混合端口</h3>
+          </div>
+
+          <VaneTextField
+            label="混合监听端口（1 - 65535）"
+            placeholder="17890"
+            inputMode="numeric"
+            asciiMono
+            value={portText}
+            onValueChange={setPortText}
+          />
+
+          <div className="v-cfg-sheet-card">
+            <div className="v-sheet-switch-card-row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: '15px', color: 'var(--text-primary)' }}>
+                  允许局域网接入
+                </div>
+                <div
+                  style={{
+                    marginTop: '2px',
+                    fontSize: '12px',
+                    color: 'var(--text-muted)',
+                    lineHeight: 1.35,
+                  }}
+                >
                   开启后允许同一局域网内的其他设备连接此代理端口
                 </div>
               </div>
-              <div className="v-row__trail">
-                <VaneSwitch
-                  checked={allowLan}
-                  disabled={!connected}
-                  ariaLabel="允许局域网接入"
-                  onChange={(next) => setAllowLan(next)}
-                />
-              </div>
+              <VaneSwitch
+                checked={allowLan}
+                disabled={!connected}
+                ariaLabel="允许局域网接入"
+                onChange={setAllowLan}
+              />
             </div>
           </div>
 
-          <div className="v-field">
-            <span className="v-field__label">复制终端代理命令</span>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
-              <button
-                type="button"
-                className="v-soft-btn"
+          <div>
+            <div className="v-cfg-seg-label">复制终端代理命令</div>
+            <div className="v-cfg-grid-3-gap8">
+              <VaneButton
+                variant="secondary"
                 onClick={() => void handleCopyTerminalCmd('powershell', 'PowerShell')}
               >
                 PowerShell
-              </button>
-              <button
-                type="button"
-                className="v-soft-btn"
+              </VaneButton>
+              <VaneButton
+                variant="secondary"
                 onClick={() => void handleCopyTerminalCmd('cmd', 'CMD')}
               >
                 CMD
-              </button>
-              <button
-                type="button"
-                className="v-soft-btn"
+              </VaneButton>
+              <VaneButton
+                variant="secondary"
                 onClick={() => void handleCopyTerminalCmd('bash', 'Bash')}
               >
                 Bash
-              </button>
+              </VaneButton>
             </div>
           </div>
-        </div>
-      </SlideSheet>
 
-      {/* SlideSheet 3: Windows Background Service */}
-      <SlideSheet
+          <div className="v-cfg-spacer-4" aria-hidden="true" />
+
+          <div className="v-cfg-grid-2">
+            <VaneButton variant="secondary" onClick={() => setPortSheetOpen(false)}>
+              取消
+            </VaneButton>
+            <VaneButton
+              variant="primary"
+              disabled={!connected || savingPort || !portText.trim()}
+              onClick={() => void handleSavePortSheet()}
+            >
+              保存端口设置
+            </VaneButton>
+          </div>
+        </div>
+      </BottomSheet>
+
+      {/* Screen W2: Windows 后台服务 BottomSheet (PARITY.md W2) */}
+      <BottomSheet
         open={serviceSheetOpen}
-        title="Windows 后台服务"
-        subtitle="免 UAC 切换 TUN 虚拟网卡与 UWP 回环豁免"
-        width={420}
-        headerRight={
-          <button
-            type="button"
-            className="v-text-btn"
-            disabled={refreshingSvc}
-            onClick={() => void handleRefreshServiceStatus()}
-          >
-            {refreshingSvc ? '刷新中…' : '刷新状态'}
-          </button>
-        }
+        ariaLabel="Windows 后台服务"
         onClose={() => setServiceSheetOpen(false)}
-        footer={
-          <button
-            type="button"
-            className="v-primary-btn"
-            style={{ width: '100%' }}
-            onClick={() => void handleCopyServiceInstall()}
-          >
-            复制管理员安装命令
-          </button>
-        }
+        noPadding
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div className="v-surface">
-            <div className="v-row v-row--static">
-              <div className="v-row__body">
-                <div className="v-row__title">服务标识</div>
-              </div>
-              <div className="v-row__trail">
-                <span className={isPureAscii(svcName) ? 'mono' : ''}>{svcName}</span>
-              </div>
+        <div className="v-cfg-sheet-body">
+          <div className="v-sheet-bar">
+            <h3 className="v-sheet-bar__title v-ellipsis" style={{ flex: 1 }}>
+              Windows 后台服务
+            </h3>
+            <button
+              type="button"
+              className="v-sheet-bar__action"
+              disabled={refreshingSvc}
+              onClick={() => void handleRefreshServiceStatus()}
+            >
+              {refreshingSvc ? '刷新中…' : '刷新状态'}
+            </button>
+          </div>
+
+          <div className="v-cfg-sheet-card">
+            <div className="v-conn-kv-row">
+              <span className="v-conn-kv-label">服务标识</span>
+              <span
+                className={`v-conn-kv-val v-ellipsis ${isPureAscii(svcName) ? 'mono' : ''}`}
+                style={{ fontWeight: 500 }}
+              >
+                {svcName}
+              </span>
             </div>
 
-            <div className="v-hairline" aria-hidden="true" />
+            <VaneInsetDivider startIndent={16} endIndent={16} />
 
-            <div className="v-row v-row--static">
-              <div className="v-row__body">
-                <div className="v-row__title">运行状态</div>
-              </div>
-              <div className="v-row__trail">
-                <span>{serviceStatusLabel}</span>
-              </div>
+            <div className="v-conn-kv-row">
+              <span className="v-conn-kv-label">运行状态</span>
+              <span className="v-conn-kv-val v-ellipsis" style={{ fontWeight: 500 }}>
+                {serviceStatusLabel}
+              </span>
             </div>
 
             {serviceStatus?.legacyV1Running && (
               <>
-                <div className="v-hairline" aria-hidden="true" />
-                <div className="v-row v-row--static">
-                  <div className="v-row__body">
-                    <div className="v-row__title" style={{ color: 'var(--warning)' }}>
+                <VaneInsetDivider startIndent={16} endIndent={16} />
+                <div className="v-sheet-switch-card-row">
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: '14px', fontWeight: 500, color: 'var(--warning)' }}>
                       检测到旧版 VaneService 仍在运行
                     </div>
-                    <div className="v-row__sub">
+                    <div
+                      style={{
+                        marginTop: '2px',
+                        fontSize: '12px',
+                        color: 'var(--text-muted)',
+                        lineHeight: 1.35,
+                      }}
+                    >
                       执行下方管理员安装命令时将自动平滑停用并接管旧版服务
                     </div>
                   </div>
@@ -1223,290 +1058,186 @@ export const ConfigPage: React.FC<{
             )}
           </div>
 
-          <label className="v-field">
-            <span className="v-field__label">管理员终端安装命令</span>
-            <input
-              type="text"
-              readOnly
-              aria-label="管理员终端安装命令"
-              className={`v-slot-input ${isPureAscii(installCmdPreview) ? 'mono' : ''}`}
-              style={{ paddingInline: 14, textOverflow: 'ellipsis' }}
-              value={installCmdPreview}
-            />
-          </label>
-        </div>
-      </SlideSheet>
+          <VaneTextField
+            label="管理员终端安装命令"
+            asciiMono
+            value={installCmdPreview}
+            onValueChange={() => {}}
+          />
 
-      {/* SlideSheet 4: WebDAV End-to-End Encrypted Sync */}
-      <SlideSheet
+          <div className="v-cfg-spacer-4" aria-hidden="true" />
+
+          <div className="v-cfg-grid-2">
+            <VaneButton variant="secondary" onClick={() => setServiceSheetOpen(false)}>
+              关闭
+            </VaneButton>
+            <VaneButton variant="primary" onClick={() => void handleCopyServiceInstall()}>
+              复制安装命令
+            </VaneButton>
+          </div>
+        </div>
+      </BottomSheet>
+
+      {/* Screen 12: WebDavSyncSheet (ConfigScreen.kt:1054-1233) */}
+      <BottomSheet
         open={syncSheetOpen}
-        title="WebDAV 端到端加密同步"
-        subtitle="仅加密同步 vane.yaml · 本地端口与缓存不同步"
-        width={440}
-        closeVariant="cancel"
-        onClose={() => setSyncSheetOpen(false)}
-        footer={
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
-            <button
-              type="button"
-              className="v-primary-btn"
-              style={{ width: '100%' }}
-              disabled={!connected || syncBusy !== null}
-              onClick={() => void handleSaveSyncConfig()}
-            >
-              {syncBusy === 'save' ? '保存中…' : '保存配置'}
-            </button>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
-              <button
-                type="button"
-                className="v-soft-btn"
-                disabled={!connected || syncBusy !== null}
-                onClick={() => void handleTestSync()}
-              >
-                {syncBusy === 'test' ? '测试中…' : '连接测试'}
-              </button>
-              <button
-                type="button"
-                className="v-soft-btn"
-                disabled={!connected || syncBusy !== null}
+        ariaLabel="WebDAV 加密同步"
+        onClose={closeSyncSheet}
+        noPadding
+      >
+        <div className="v-cfg-sheet-body">
+          <div className="v-sheet-bar">
+            <h3 className="v-sheet-bar__title v-ellipsis">WebDAV 加密同步</h3>
+          </div>
+
+          {Boolean(snapshot?.sync.configured) && (
+            <div className="v-cfg-grid-3-gap8">
+              <VaneButton
+                variant="primary"
+                disabled={!connected || syncRunning}
                 onClick={() => void handleRunSync('sync', false)}
               >
-                {syncBusy === 'sync' ? '同步中…' : '同步'}
-              </button>
-              <button
-                type="button"
-                className="v-soft-btn"
-                disabled={!connected || syncBusy !== null}
+                {syncRunning ? '同步中…' : '智能同步'}
+              </VaneButton>
+              <VaneButton
+                variant="secondary"
+                disabled={!connected || syncRunning}
                 onClick={() => void handleRunSync('push', false)}
               >
-                {syncBusy === 'push' ? '推送中…' : '推送'}
-              </button>
-              <button
-                type="button"
-                className="v-soft-btn"
-                disabled={!connected || syncBusy !== null}
+                推送
+              </VaneButton>
+              <VaneButton
+                variant="secondary"
+                disabled={!connected || syncRunning}
                 onClick={() => void handleRunSync('pull', false)}
               >
-                {syncBusy === 'pull' ? '拉取中…' : '拉取'}
-              </button>
-            </div>
-          </div>
-        }
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {conflict && (
-            <div
-              role="alert"
-              style={{
-                background: 'var(--warning-soft)',
-                borderRadius: 14,
-                padding: '12px 14px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-              }}
-            >
-              <div style={{ fontSize: '13.5px', color: 'var(--warning)' }}>
-                检测到双端并发修改冲突
-              </div>
-              <div
-                className="tnum"
-                style={{
-                  fontSize: '12px',
-                  color: 'var(--text-secondary)',
-                  lineHeight: 1.5,
-                }}
-              >
-                <div>
-                  {`远端设备：${conflict.remoteDevice || '未知设备'} · ${formatTimestamp(
-                    conflict.remoteUpdatedAt,
-                  )}`}
-                </div>
-                <div>
-                  本地摘要{' '}
-                  <span className="mono">{conflict.localSha256.slice(0, 10)}</span>
-                  {' · 远端摘要 '}
-                  <span className="mono">{conflict.remoteSha256.slice(0, 10)}</span>
-                </div>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                <button
-                  type="button"
-                  className="v-soft-btn"
-                  disabled={syncBusy !== null}
-                  onClick={() => void handleRunSync('push', true)}
-                >
-                  保留本地推送
-                </button>
-                <button
-                  type="button"
-                  className="v-primary-btn"
-                  disabled={syncBusy !== null}
-                  onClick={() => void handleRunSync('pull', true)}
-                >
-                  备份 .bak 后拉取
-                </button>
-              </div>
+                拉取
+              </VaneButton>
             </div>
           )}
 
-          <div className="v-surface">
-            <div className="v-row v-row--static">
-              <div className="v-row__body">
-                <div className="v-row__title">自动同步</div>
-                <div className="v-row__sub tnum v-ellipsis">
-                  {`上次同步：${formatTimestamp(snapshot?.sync.lastSyncAt)}${
-                    snapshot?.sync.lastRemoteDevice
-                      ? ` · ${snapshot.sync.lastRemoteDevice}`
-                      : ''
-                  }`}
-                </div>
-              </div>
-              <div className="v-row__trail">
-                <VaneSwitch
-                  checked={davAutoSync}
-                  disabled={!connected}
-                  ariaLabel="开启 WebDAV 自动同步"
-                  onChange={(next) => void handleToggleAutoSync(next)}
-                />
-              </div>
-            </div>
-          </div>
+          <VaneTextField
+            label="服务器地址"
+            placeholder="https://dav.example.com/dav"
+            asciiMono
+            value={davUrl}
+            onValueChange={setDavUrl}
+          />
 
-          <label className="v-field">
-            <span className="v-field__label">WebDAV 服务器地址</span>
-            <input
-              type="url"
-              className={`v-slot-input ${isPureAscii(davUrl) ? 'mono' : ''}`}
-              style={{ paddingInline: 14, textOverflow: 'ellipsis' }}
-              placeholder="https://dav.example.com/dav/"
-              value={davUrl}
-              onChange={(e) => setDavUrl(e.target.value)}
+          <div className="v-cfg-grid-2">
+            <VaneTextField
+              label="用户名"
+              placeholder="user"
+              asciiMono
+              value={davUser}
+              onValueChange={setDavUser}
             />
-          </label>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            <label className="v-field">
-              <span className="v-field__label">用户名</span>
-              <input
-                type="text"
-                className="v-slot-input"
-                placeholder="用户名"
-                value={davUser}
-                onChange={(e) => setDavUser(e.target.value)}
-              />
-            </label>
-            <label className="v-field">
-              <span className="v-field__label">远端相对路径</span>
-              <input
-                type="text"
-                className={`v-slot-input ${isPureAscii(davRemotePath) ? 'mono' : ''}`}
-                style={{ paddingInline: 14, textOverflow: 'ellipsis' }}
-                placeholder="vane/vane.yaml.enc"
-                value={davRemotePath}
-                onChange={(e) => setDavRemotePath(e.target.value)}
-              />
-            </label>
+            <VaneTextField
+              label="远端路径"
+              placeholder="vane/vane.yaml.enc"
+              asciiMono
+              value={davRemotePath}
+              onValueChange={setDavRemotePath}
+            />
           </div>
 
-          <label className="v-field">
-            <span className="v-field__label">WebDAV 应用密码（DPAPI 本机密封）</span>
-            <input
-              type="password"
-              className="v-slot-input"
-              placeholder={
-                snapshot?.sync.hasSecrets ? '已加密保存，留空保持不变' : '输入应用密码'
-              }
+          <div className="v-cfg-grid-2">
+            <VaneSecretField
+              label="WebDAV 密码"
+              placeholder={snapshot?.sync.hasSecrets ? '已保存' : '应用专用密码'}
               value={davPassword}
-              onChange={(e) => setDavPassword(e.target.value)}
+              onValueChange={setDavPassword}
             />
-          </label>
-
-          <label className="v-field">
-            <span className="v-field__label">端到端同步主口令（双端一致）</span>
-            <input
-              type="password"
-              className="v-slot-input"
-              placeholder={
-                snapshot?.sync.hasSecrets
-                  ? '已加密保存，留空保持不变'
-                  : '输入双端一致的加密主口令'
-              }
+            <VaneSecretField
+              label="端到端加密口令"
+              placeholder={snapshot?.sync.hasSecrets ? '已保存' : '双端一致口令'}
               value={davPassphrase}
-              onChange={(e) => setDavPassphrase(e.target.value)}
+              onValueChange={setDavPassphrase}
             />
-          </label>
-        </div>
-      </SlideSheet>
+          </div>
 
-      {/* SlideSheet 5: Migrate from Vane v1 */}
-      <SlideSheet
-        open={migrateOpen}
-        title="从 Vane v1 导入配置"
-        subtitle="转换旧版订阅与分流规则 · 自动生成 .bak 备份"
-        width={440}
-        closeVariant="cancel"
-        onClose={() => setMigrateOpen(false)}
-        footer={
-          <button
-            type="button"
-            className="v-primary-btn"
-            style={{ width: '100%' }}
-            disabled={!connected || !migratePreview || migrateBusy}
-            onClick={() => void handleApplyMigrateV1()}
-          >
-            {migrateBusy && migratePreview ? '正在导入并应用…' : '确认导入并应用'}
-          </button>
+          <VaneTextField
+            label="设备标识"
+            placeholder="EXAMPLE-PC"
+            asciiMono
+            value={davDeviceName}
+            onValueChange={setDavDeviceName}
+          />
+
+          <div className="v-cfg-sheet-card">
+            <div className="v-sheet-switch-card-row">
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: '15px', color: 'var(--text-primary)' }}>
+                  配置变更后自动同步
+                </div>
+                <div
+                  className="tnum v-ellipsis"
+                  style={{
+                    marginTop: '2px',
+                    fontSize: '12px',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  {lastSyncSubtitle}
+                </div>
+              </div>
+              <VaneSwitch
+                checked={davAutoSync}
+                ariaLabel="配置变更后自动同步"
+                onChange={setDavAutoSync}
+              />
+            </div>
+          </div>
+
+          <div className="v-cfg-grid-2">
+            <VaneButton variant="secondary" onClick={closeSyncSheet}>
+              关闭
+            </VaneButton>
+            <VaneButton
+              variant="primary"
+              disabled={!connected || syncBusy !== null || !davUrl.trim() || !davUser.trim()}
+              onClick={() => void handleSaveSyncConfig()}
+            >
+              保存凭据
+            </VaneButton>
+          </div>
+        </div>
+      </BottomSheet>
+
+      {/* Modal C1: SyncConflictDialog (ConfigScreen.kt:1236-1272) */}
+      <VaneDialog
+        open={Boolean(conflict)}
+        title="同步冲突保护"
+        onClose={() => setConflict(null)}
+        actions={
+          <>
+            <VaneButton variant="secondary" onClick={() => setConflict(null)}>
+              取消
+            </VaneButton>
+            <VaneButton
+              variant="secondary"
+              disabled={syncRunning}
+              onClick={() => void handleRunSync('push', true)}
+            >
+              推送本机
+            </VaneButton>
+            <VaneButton
+              variant="primary"
+              disabled={syncRunning}
+              onClick={() => void handleRunSync('pull', true)}
+            >
+              备份并拉取
+            </VaneButton>
+          </>
         }
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <label className="v-field">
-            <span className="v-field__label">
-              v1 数据目录（留空默认 %LOCALAPPDATA%\Vane）
-            </span>
-            <input
-              type="text"
-              className={`v-slot-input ${isPureAscii(migrateFromDir) ? 'mono' : ''}`}
-              style={{ paddingInline: 14, textOverflow: 'ellipsis' }}
-              placeholder="%LOCALAPPDATA%\Vane"
-              value={migrateFromDir}
-              onChange={(e) => setMigrateFromDir(e.target.value)}
-            />
-          </label>
-
-          <button
-            type="button"
-            className="v-soft-btn"
-            disabled={!connected || migrateBusy}
-            onClick={() => void handlePreviewMigrateV1()}
-          >
-            {migrateBusy && !migratePreview ? '正在解析预览…' : '预览迁移'}
-          </button>
-
-          {migratePreview && (
-            <>
-              <div
-                className="tnum"
-                style={{ fontSize: '12px', color: 'var(--text-secondary)', padding: '0 2px' }}
-              >
-                {`已识别 ${migratePreview.report.providersMigrated} 个订阅源 · ${migratePreview.report.inlineNodesAdded} 个自建节点 · ${migratePreview.report.routesMigrated} 条分流规则`}
-              </div>
-              <textarea
-                readOnly
-                aria-label="迁移 YAML 预览"
-                className={`v-slot-input ${isPureAscii(migratePreview.yaml) ? 'mono' : ''}`}
-                style={{
-                  height: 220,
-                  padding: '10px 12px',
-                  resize: 'none',
-                  lineHeight: 1.5,
-                }}
-                value={migratePreview.yaml}
-              />
-            </>
-          )}
+        <div>
+          {`本机配置与远端设备（${conflict?.remoteDevice || '未知设备'}）均存在未合并改动。`}
         </div>
-      </SlideSheet>
+        <div style={{ fontSize: '13px', color: 'var(--accent)' }}>
+          选择拉取远端时，系统会自动将本机配置备份为 vane.yaml.bak，确保手写规则零丢失。
+        </div>
+      </VaneDialog>
     </div>
   );
 };

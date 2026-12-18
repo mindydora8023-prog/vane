@@ -7,6 +7,7 @@ import {
   VALID_ISO_REGION_CODES,
   formatBytes,
   formatRate,
+  isPureAscii,
   resolveRegionIsoCode,
 } from '../utils/format';
 
@@ -29,26 +30,391 @@ export const VaneLogo: React.FC<{ active?: boolean; size?: number }> = ({ size =
 /**
  * Crisp SVG Right Chevron for inset-grouped disclosure rows (15px default, 16px on Hero OutboundSummaryRow).
  */
-export const ChevronRight: React.FC<{ className?: string; size?: number }> = ({
+export const ChevronRight: React.FC<{ className?: string; size?: number; color?: string }> = ({
   className = '',
   size = 15,
+  color = 'var(--chevron)',
 }) => (
   <svg
     width={size}
     height={size}
-    viewBox="0 0 16 16"
+    viewBox="0 0 24 24"
     fill="none"
     className={`v-svg ${className}`}
+    style={{ color }}
     aria-hidden="true"
   >
     <path
-      d="M6 3.75L10.25 8L6 12.25"
-      stroke="var(--chevron)"
-      strokeWidth="1.65"
+      d="M9.5 6.5L15 12L9.5 17.5"
+      stroke="currentColor"
+      strokeWidth="2.1"
       strokeLinecap="round"
       strokeLinejoin="round"
     />
   </svg>
+);
+
+export interface VaneIconProps {
+  size?: number;
+  color?: string;
+  className?: string;
+}
+
+/**
+ * 1:1 Android VaneIcons.kt (exact 24x24 coordinates & stroke widths from VaneIcons.kt:55-184).
+ */
+export const VaneIcons = {
+  Proxy: ({ size = 15, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9.5" stroke="currentColor" strokeWidth="1.85" />
+      <path d="M2.8 12H21.2" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" />
+      <path
+        d="M12 2.5Q16.6 12 12 21.5M12 2.5Q7.4 12 12 21.5"
+        stroke="currentColor"
+        strokeWidth="1.85"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Bolt: ({ size = 15, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M13 2.5L4.5 13.8H12L11 21.5L19.5 10.2H12L13 2.5Z"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Direct: ({ size = 15, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M7 17L17 7M8.5 7H17V15.5"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Block: ({ size = 15, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.9" />
+      <path d="M5.7 5.7L18.3 18.3" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+    </svg>
+  ),
+  Pin: ({ size = 15, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="10" r="6.5" stroke="currentColor" strokeWidth="1.9" />
+      <circle cx="12" cy="10" r="2" stroke="currentColor" strokeWidth="1.9" />
+      <path d="M12 16.5V21" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+    </svg>
+  ),
+  Search: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <circle cx="11" cy="11" r="6.5" stroke="currentColor" strokeWidth="2" />
+      <path d="M16 16L20.5 20.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  ),
+  Refresh: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M18.55 16.59A8 8 0 0 1 4 12A8 8 0 0 1 19.16 8.43"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M19.16 3.8V8.43H14.53"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Check: ({ size = 16, color = 'var(--accent)', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M19.5 6.5L9.2 17L4.5 12.3"
+        stroke="currentColor"
+        strokeWidth="2.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  ChevronRight: ({ size = 15, color = 'var(--chevron)', className = '' }: VaneIconProps) => (
+    <ChevronRight size={size} color={color} className={className} />
+  ),
+  Plus: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path d="M12 5V19M5 12H19" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  ),
+  Close: ({ size = 14, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M17.5 6.5L6.5 17.5M6.5 6.5L17.5 17.5"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+    </svg>
+  ),
+  Eye: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M2 12Q12 4 22 12Q12 20 2 12Z"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.9" />
+    </svg>
+  ),
+  EyeOff: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M2 12Q12 4 22 12Q12 20 2 12Z"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="M3 3L21 21" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+    </svg>
+  ),
+  Edit: ({ size = 15, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M16.5 3.8L20.2 7.5L8.3 19.4L4.2 20.2L5 16.1L16.5 3.8Z"
+        stroke="currentColor"
+        strokeWidth="1.85"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="M14.3 6L18 9.7" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" />
+    </svg>
+  ),
+  MinusCircle: ({ size = 16, color = 'var(--danger)', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2" />
+      <path d="M8 12H16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  ),
+  Sync: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M4.5 10A7.5 7.5 0 0 1 18.3 7.3M19.5 14A7.5 7.5 0 0 1 5.7 16.7"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+      />
+      <path
+        d="M18.6 3.8V7.6H14.8M5.4 20.2V16.4H9.2"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Upload: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M12 15.5V4.8M7.8 9L12 4.8L16.2 9M4.8 16.8V18.2C4.8 19 5.5 19.6 6.3 19.6H17.7C18.5 19.6 19.2 19 19.2 18.2V16.8"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Download: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M12 4.8V15.5M7.8 11.3L12 15.5L16.2 11.3M4.8 16.8V18.2C4.8 19 5.5 19.6 6.3 19.6H17.7C18.5 19.6 19.2 19 19.2 18.2V16.8"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+  Trash: ({ size = 16, color = 'currentColor', className = '' }: VaneIconProps) => (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      className={`v-svg ${className}`}
+      style={{ color }}
+      aria-hidden="true"
+    >
+      <path
+        d="M5.5 7H18.5M9.5 7V5.4C9.5 4.9 9.9 4.5 10.4 4.5H13.6C14.1 4.5 14.5 4.9 14.5 5.4V7M7.2 7L7.9 18.3C8 19.1 8.6 19.7 9.4 19.7H14.6C15.4 19.7 16 19.1 16.1 18.3L16.8 7"
+        stroke="currentColor"
+        strokeWidth="1.85"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  ),
+};
+
+/**
+ * 1:1 Android VaneInsetDivider (0.5dp hairline with customizable start/end indents).
+ */
+export const VaneInsetDivider: React.FC<{ startIndent?: number; endIndent?: number }> = ({
+  startIndent = 16,
+  endIndent = 16,
+}) => (
+  <div
+    className="v-hairline"
+    style={{ marginLeft: `${startIndent}px`, marginRight: `${endIndent}px` }}
+    aria-hidden="true"
+  />
 );
 
 /**
@@ -70,68 +436,52 @@ export const SectionHeader: React.FC<{
   actionDisabled = false,
   secondaryActionLabel,
   onSecondaryAction,
-}) => (
-  <div className="v-sec-head">
-    <div className="v-sec-head__left">
-      <h2 className="v-sec-head__title">{title}</h2>
-      {meta && <span className="v-sec-head__meta tnum">{meta}</span>}
-    </div>
-    {(actionLabel || secondaryActionLabel) && (
-      <div className="v-sec-head__right">
-        {secondaryActionLabel && onSecondaryAction && (
-          <button
-            type="button"
-            className="v-text-btn v-text-btn--muted"
-            onClick={onSecondaryAction}
-          >
-            {secondaryActionLabel}
-          </button>
-        )}
-        {actionLabel && onAction && (
-          <button
-            type="button"
-            className="v-text-btn"
-            disabled={actionDisabled}
-            onClick={onAction}
-          >
-            {actionLabel}
-          </button>
-        )}
-      </div>
-    )}
-  </div>
-);
-
-/**
- * Centered Rounded-Top ModalBottomSheet with 36×4px VaneSheetDragHandle (matching Android ModalBottomSheet 1:1).
- */
-export const SlideSheet: React.FC<{
-  open: boolean;
-  title: string;
-  subtitle?: string;
-  width?: number;
-  closeVariant?: 'cancel' | 'done';
-  headerRight?: React.ReactNode;
-  footer?: React.ReactNode;
-  onClose: () => void;
-  children: React.ReactNode;
-}> = ({
-  open,
-  title,
-  subtitle,
-  closeVariant = 'done',
-  headerRight,
-  footer,
-  onClose,
-  children,
 }) => {
+  const hasActions = Boolean((actionLabel && onAction) || (secondaryActionLabel && onSecondaryAction));
+  return (
+    <div className={`v-sec-head ${hasActions ? 'v-sec-head--has-action' : ''}`}>
+      <div className="v-sec-head__left">
+        <h2 className="v-sec-head__title v-ellipsis">{title}</h2>
+        {meta && <span className="v-sec-head__meta tnum">{meta}</span>}
+      </div>
+      {hasActions && (
+        <div className="v-sec-head__right">
+          {secondaryActionLabel && onSecondaryAction && (
+            <button
+              type="button"
+              className="v-text-btn v-text-btn--muted"
+              onClick={onSecondaryAction}
+            >
+              {secondaryActionLabel}
+            </button>
+          )}
+          {actionLabel && onAction && (
+            <button
+              type="button"
+              className="v-text-btn"
+              disabled={actionDisabled}
+              onClick={onAction}
+            >
+              {actionLabel}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+function useModalSheetLifecycle(open: boolean, onClose: () => void) {
   const [rendered, setRendered] = useState(open);
   const [closing, setClosing] = useState(false);
+  const [dragOffsetY, setDragOffsetY] = useState(0);
+  const dragStartYRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (open) {
       setRendered(true);
       setClosing(false);
+      setDragOffsetY(0);
       return;
     }
     if (!rendered) return;
@@ -139,6 +489,7 @@ export const SlideSheet: React.FC<{
     const t = window.setTimeout(() => {
       setRendered(false);
       setClosing(false);
+      setDragOffsetY(0);
     }, 170);
     return () => window.clearTimeout(t);
   }, [open, rendered]);
@@ -152,6 +503,157 @@ export const SlideSheet: React.FC<{
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const handleDragPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragStartYRef.current = e.clientY;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleDragPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStartYRef.current === null) return;
+    const dy = Math.max(0, e.clientY - dragStartYRef.current);
+    setDragOffsetY(dy);
+  };
+
+  const handleDragPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStartYRef.current === null) return;
+    const dy = e.clientY - dragStartYRef.current;
+    dragStartYRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (dy > 56) {
+      setDragOffsetY(0);
+      onClose();
+    } else {
+      setDragOffsetY(0);
+    }
+  };
+
+  return {
+    rendered,
+    closing,
+    dragOffsetY,
+    handleDragPointerDown,
+    handleDragPointerMove,
+    handleDragPointerUp,
+  };
+}
+
+/**
+ * 1:1 Compose ModalBottomSheet without forced header/close chrome:
+ * - 24px top corners, var(--bg-sheet), 640px max-width centered on wide windows, full-width at 608px
+ * - Top VaneSheetDragHandle (padding 10px 0 6px, 36x4px pill, chevron @ 0.55 alpha) with drag-down dismiss
+ * - Scrim click & Escape dismiss
+ */
+export const BottomSheet: React.FC<{
+  open: boolean;
+  ariaLabel: string;
+  onClose: () => void;
+  heightMode?: 'auto' | '84vh' | '86vh' | 'inspector';
+  fixedContent?: boolean;
+  noPadding?: boolean;
+  className?: string;
+  children: React.ReactNode;
+}> = ({
+  open,
+  ariaLabel,
+  onClose,
+  heightMode = 'auto',
+  fixedContent = false,
+  noPadding = false,
+  className = '',
+  children,
+}) => {
+  const {
+    rendered,
+    closing,
+    dragOffsetY,
+    handleDragPointerDown,
+    handleDragPointerMove,
+    handleDragPointerUp,
+  } = useModalSheetLifecycle(open, onClose);
+
+  if (!rendered) return null;
+
+  const heightCls =
+    heightMode === '84vh'
+      ? 'v-sheet--h84'
+      : heightMode === '86vh'
+        ? 'v-sheet--h86'
+        : heightMode === 'inspector'
+          ? 'v-sheet--inspector'
+          : '';
+
+  return createPortal(
+    <div
+      className={`v-sheet-scrim ${closing ? 'is-closing' : ''}`}
+      onMouseDown={onClose}
+    >
+      <aside
+        className={`v-sheet ${heightCls} ${closing ? 'is-closing' : ''} ${className}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ariaLabel}
+        style={dragOffsetY > 0 ? { transform: `translateY(${Math.round(dragOffsetY)}px)` } : undefined}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div
+          className="v-sheet-handle-wrap"
+          aria-hidden="true"
+          onPointerDown={handleDragPointerDown}
+          onPointerMove={handleDragPointerMove}
+          onPointerUp={handleDragPointerUp}
+          onPointerCancel={handleDragPointerUp}
+        >
+          <span className="v-sheet-handle" />
+        </div>
+        <div
+          className={`v-bottom-sheet__content ${fixedContent ? 'v-bottom-sheet__content--fixed' : ''} ${
+            noPadding ? 'v-bottom-sheet__content--nopad' : ''
+          }`}
+        >
+          {children}
+        </div>
+      </aside>
+    </div>,
+    document.body,
+  );
+};
+
+/**
+ * Backward-compatible SlideSheet wrapper over ModalBottomSheet geometry.
+ */
+export const SlideSheet: React.FC<{
+  open: boolean;
+  title: string;
+  subtitle?: string;
+  width?: number;
+  closeVariant?: 'cancel' | 'done';
+  hideCloseButton?: boolean;
+  headerRight?: React.ReactNode;
+  footer?: React.ReactNode;
+  onClose: () => void;
+  children: React.ReactNode;
+}> = ({
+  open,
+  title,
+  subtitle,
+  closeVariant = 'done',
+  hideCloseButton = false,
+  headerRight,
+  footer,
+  onClose,
+  children,
+}) => {
+  const {
+    rendered,
+    closing,
+    dragOffsetY,
+    handleDragPointerDown,
+    handleDragPointerMove,
+    handleDragPointerUp,
+  } = useModalSheetLifecycle(open, onClose);
+
   if (!rendered) return null;
 
   return createPortal(
@@ -164,9 +666,17 @@ export const SlideSheet: React.FC<{
         role="dialog"
         aria-modal="true"
         aria-label={title}
+        style={dragOffsetY > 0 ? { transform: `translateY(${Math.round(dragOffsetY)}px)` } : undefined}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="v-sheet-handle-wrap" aria-hidden="true">
+        <div
+          className="v-sheet-handle-wrap"
+          aria-hidden="true"
+          onPointerDown={handleDragPointerDown}
+          onPointerMove={handleDragPointerMove}
+          onPointerUp={handleDragPointerUp}
+          onPointerCancel={handleDragPointerUp}
+        >
           <span className="v-sheet-handle" />
         </div>
         <div className="v-sheet__head">
@@ -174,16 +684,20 @@ export const SlideSheet: React.FC<{
             <h3 className="v-sheet__title v-ellipsis">{title}</h3>
             {subtitle && <div className="v-sheet__sub v-ellipsis">{subtitle}</div>}
           </div>
-          <div className="v-sheet__head-actions">
-            {headerRight}
-            <button
-              type="button"
-              className={`v-text-btn ${closeVariant === 'cancel' ? 'v-text-btn--muted' : ''}`}
-              onClick={onClose}
-            >
-              {closeVariant === 'cancel' ? '取消' : '完成'}
-            </button>
-          </div>
+          {(headerRight || !hideCloseButton) && (
+            <div className="v-sheet__head-actions">
+              {headerRight}
+              {!hideCloseButton && (
+                <button
+                  type="button"
+                  className={`v-text-btn ${closeVariant === 'cancel' ? 'v-text-btn--muted' : ''}`}
+                  onClick={onClose}
+                >
+                  {closeVariant === 'cancel' ? '取消' : '完成'}
+                </button>
+              )}
+            </div>
+          )}
         </div>
         <div className="v-sheet__body">{children}</div>
         {footer && <div className="v-sheet__foot">{footer}</div>}
@@ -658,7 +1172,61 @@ export const RegionFlag: React.FC<{ region?: string; fallbackName?: string }> = 
 };
 
 /**
- * Apple-green zero-border tactile Switch (`40x22px` md | `46x26px` hero).
+ * 1:1 Android RegionOrSemanticLead (ProxyScreen.kt:1906-1940):
+ * 18x18px slot rendering a crisp 17x12px SVG RegionFlag when ISO country resolves,
+ * else a 15x15px semantic stroke vector (auto->Bolt, pin->Pin, direct->Direct, block/reject->Block, default->Proxy).
+ */
+export const RegionOrSemanticLead: React.FC<{
+  codeOrId?: string;
+  fallbackName?: string;
+  tint?: string;
+}> = ({ codeOrId = '', fallbackName = '', tint }) => {
+  const iso = resolveRegionIsoCode(codeOrId, fallbackName);
+  if (iso !== 'OTHER') {
+    return (
+      <span className="v-lead-slot">
+        <RegionFlag region={iso} fallbackName={fallbackName} />
+      </span>
+    );
+  }
+  const lower = codeOrId.trim().toLowerCase();
+  if (lower === 'auto') {
+    return (
+      <span className="v-lead-slot">
+        <VaneIcons.Bolt size={15} color={tint ?? 'var(--text-secondary)'} />
+      </span>
+    );
+  }
+  if (lower === 'pin') {
+    return (
+      <span className="v-lead-slot">
+        <VaneIcons.Pin size={15} color={tint ?? 'var(--text-secondary)'} />
+      </span>
+    );
+  }
+  if (lower === 'direct') {
+    return (
+      <span className="v-lead-slot">
+        <VaneIcons.Direct size={15} color={tint ?? 'var(--text-secondary)'} />
+      </span>
+    );
+  }
+  if (lower === 'block' || lower === 'reject') {
+    return (
+      <span className="v-lead-slot">
+        <VaneIcons.Block size={15} color={tint ?? 'var(--danger)'} />
+      </span>
+    );
+  }
+  return (
+    <span className="v-lead-slot">
+      <VaneIcons.Proxy size={15} color={tint ?? 'var(--text-secondary)'} />
+    </span>
+  );
+};
+
+/**
+ * Apple-green zero-border tactile Switch (`44x26px` md | `48x28px` hero).
  */
 export const VaneSwitch: React.FC<{
   checked: boolean;
@@ -690,13 +1258,14 @@ export interface SegmentOption<T extends string> {
 }
 
 /**
- * Zero-border recessed Segmented groove (`34px` md | `30px` sm) with sliding active thumb.
+ * Zero-border recessed Segmented groove (`30px` sm | `34px` md | `36px` lg) with sliding active thumb.
  */
 export function Segmented<T extends string>({
   options,
   value,
   onChange,
   size = 'sm',
+  height,
   inCard = false,
   fullWidth = false,
   ariaLabel = '分段切换',
@@ -705,7 +1274,8 @@ export function Segmented<T extends string>({
   options: Array<SegmentOption<T>>;
   value: T;
   onChange: (next: T) => void;
-  size?: 'sm' | 'md';
+  size?: 'sm' | '32' | 'md' | 'lg';
+  height?: 30 | 32 | 34 | 36;
   inCard?: boolean;
   fullWidth?: boolean;
   ariaLabel?: string;
@@ -752,10 +1322,19 @@ export function Segmented<T extends string>({
     return () => cancelAnimationFrame(id);
   }, []);
 
+  const effectiveSizeClass =
+    height === 36 || size === 'lg'
+      ? 'v-seg--md v-seg--36'
+      : height === 34 || size === 'md'
+        ? 'v-seg--md'
+        : height === 32 || size === '32'
+          ? 'v-seg--32'
+          : 'v-seg--sm';
+
   return (
     <div
       ref={trackRef}
-      className={`v-seg ${size === 'md' ? 'v-seg--md' : 'v-seg--sm'} ${inCard ? 'v-seg--in-card' : ''} ${fullWidth ? 'v-seg--full' : ''}`}
+      className={`v-seg ${effectiveSizeClass} ${inCard ? 'v-seg--in-card' : ''} ${fullWidth ? 'v-seg--full' : ''}`}
       role="tablist"
       aria-label={ariaLabel}
     >
@@ -802,10 +1381,11 @@ export function Segmented<T extends string>({
 }
 
 /**
- * Isolated 1Hz leaf badge for TopBar "连接 <N>" nav tab count.
+ * Isolated 1Hz leaf badge for TopBar "连接 <N>" nav tab count (hidden when 0).
  */
-export const ActiveConnCountLeaf: React.FC<{ initialCount?: number }> = ({
+export const ActiveConnCountLeaf: React.FC<{ initialCount?: number; active?: boolean }> = ({
   initialCount = 0,
+  active = false,
 }) => {
   const [count, setCount] = useState<number>(() => {
     const cur = getLatestTick();
@@ -818,7 +1398,8 @@ export const ActiveConnCountLeaf: React.FC<{ initialCount?: number }> = ({
     });
   }, []);
 
-  return <span className="v-seg__count tnum">{count}</span>;
+  if (count <= 0) return null;
+  return <span className={`v-nav-count${active ? ' is-active' : ''}`}>{count}</span>;
 };
 
 /**
@@ -865,7 +1446,7 @@ export const HeroTrafficSubtitleLeaf: React.FC<{
   }
 
   return (
-    <div className="v-hero-sub tnum">
+    <div className="v-hero-sub v-hero-sub--speed tnum">
       ↓ {formatRate(rates.down)}&nbsp;&nbsp;·&nbsp;&nbsp;↑ {formatRate(rates.up)}
     </div>
   );
@@ -880,18 +1461,22 @@ const SEED_SPARKLINE_RATIOS = [
 const SPARKLINE_CAPACITY = 300;
 const SPARKLINE_MAX_BEZIER_POINTS = 60;
 
+/** Peak-preserving downsample (1:1 Android TelemetryLeaves): each bucket = (avg * 7 + max * 3) / 10. */
 function downsampleSparkline(samples: number[], maxPoints = SPARKLINE_MAX_BEZIER_POINTS): number[] {
   if (samples.length <= maxPoints) return samples;
   const out: number[] = [];
   const step = samples.length / maxPoints;
   for (let i = 0; i < maxPoints; i++) {
     const start = Math.floor(i * step);
-    const end = Math.max(start + 1, Math.floor((i + 1) * step));
+    const end = Math.min(samples.length, Math.max(start + 1, Math.floor((i + 1) * step)));
     let sum = 0;
-    for (let j = start; j < end && j < samples.length; j++) {
+    let max = 0;
+    for (let j = start; j < end; j++) {
       sum += samples[j];
+      if (samples[j] > max) max = samples[j];
     }
-    out.push(sum / Math.max(1, Math.min(end, samples.length) - start));
+    const avg = sum / Math.max(1, end - start);
+    out.push((avg * 7 + max * 3) / 10);
   }
   return out;
 }
@@ -1021,7 +1606,7 @@ export const TrafficSparklineCard: React.FC<{
   const peakDown = useMemo(() => Math.max(0, ...state.samples), [state.samples]);
   const bezierSamples = useMemo(() => downsampleSparkline(state.samples), [state.samples]);
   const { linePath, areaPath } = useMemo(
-    () => buildSmoothSparklinePaths(bezierSamples, 500, 64),
+    () => buildSmoothSparklinePaths(bezierSamples, 500, 56),
     [bezierSamples],
   );
 
@@ -1036,7 +1621,7 @@ export const TrafficSparklineCard: React.FC<{
 
       <svg
         className="v-pulse-chart"
-        viewBox="0 0 500 64"
+        viewBox="0 0 500 56"
         preserveAspectRatio="none"
         aria-label="近 5 分钟实时吞吐曲线"
       >
@@ -1047,24 +1632,15 @@ export const TrafficSparklineCard: React.FC<{
             x1="0"
             y1="4"
             x2="0"
-            y2="54"
+            y2="48"
           >
             <stop offset="0%" stopColor="var(--accent-chart)" stopOpacity="0.16" />
             <stop offset="50%" stopColor="var(--accent-chart)" stopOpacity="0.045" />
             <stop offset="88%" stopColor="var(--accent-chart)" stopOpacity="0" />
             <stop offset="100%" stopColor="var(--accent-chart)" stopOpacity="0" />
           </linearGradient>
-          <linearGradient id="vanePulseEdgeFade" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
-            <stop offset="3.5%" stopColor="#ffffff" stopOpacity="1" />
-            <stop offset="96.5%" stopColor="#ffffff" stopOpacity="1" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
-          <mask id="vanePulseAreaMask">
-            <rect x="0" y="0" width="500" height="64" fill="url(#vanePulseEdgeFade)" />
-          </mask>
         </defs>
-        <path d={areaPath} fill="url(#vanePulseFill)" mask="url(#vanePulseAreaMask)" />
+        <path d={areaPath} fill="url(#vanePulseFill)" />
         <path
           d={linePath}
           fill="none"
@@ -1422,6 +1998,261 @@ export const SessionTrafficLeaf: React.FC<{
     </span>
   );
 };
+
+/**
+ * 1:1 Android VaneSearchBar (38px default height, 10px radius, groove bg, 16px Search icon, 34px circular Close button).
+ */
+export const VaneSearchBar: React.FC<{
+  query: string;
+  onQueryChange: (next: string) => void;
+  placeholder: string;
+  height?: number;
+  ariaLabel?: string;
+  className?: string;
+}> = ({
+  query,
+  onQueryChange,
+  placeholder,
+  height = 38,
+  ariaLabel,
+  className = '',
+}) => (
+  <div
+    className={`v-search-bar ${query.length > 0 ? 'has-clear' : ''} ${className}`}
+    style={height !== 38 ? { height: `${height}px`, minHeight: `${height}px` } : undefined}
+  >
+    <VaneIcons.Search size={16} color="var(--text-muted)" />
+    <input
+      type="text"
+      aria-label={ariaLabel ?? placeholder}
+      className="v-search-bar__input"
+      placeholder={placeholder}
+      value={query}
+      onChange={(e) => onQueryChange(e.target.value)}
+    />
+    {query.length > 0 && (
+      <button
+        type="button"
+        className="v-search-bar__clear"
+        aria-label="清除搜索"
+        title="清除搜索"
+        onClick={() => onQueryChange('')}
+      >
+        <VaneIcons.Close size={14} color="var(--text-secondary)" />
+      </button>
+    )}
+  </div>
+);
+
+/**
+ * 1:1 Android VaneButton (42px height, 12px radius, 14px SemiBold, groove disabled state without faded opacity).
+ */
+export const VaneButton: React.FC<{
+  text?: string;
+  children?: React.ReactNode;
+  onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  type?: 'button' | 'submit';
+  variant?: 'primary' | 'secondary' | 'danger';
+  disabled?: boolean;
+  icon?: React.ReactNode;
+  fullWidth?: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+}> = ({
+  text,
+  children,
+  onClick,
+  type = 'button',
+  variant = 'secondary',
+  disabled = false,
+  icon,
+  fullWidth = false,
+  className = '',
+  style,
+}) => (
+  <button
+    type={type}
+    disabled={disabled}
+    className={`v-btn v-btn--${variant} ${fullWidth ? 'v-btn--full' : ''} ${className}`}
+    style={style}
+    onClick={onClick}
+  >
+    {icon}
+    {text ?? children}
+  </button>
+);
+
+/**
+ * 1:1 Android VaneTextField (40px default height, sheetSurface bg, 12px Medium label, strict non-ASCII placeholder font guard).
+ */
+export const VaneTextField: React.FC<{
+  value: string;
+  onValueChange: (next: string) => void;
+  label?: string;
+  placeholder?: string;
+  asciiMono?: boolean;
+  height?: number;
+  horizontalPadding?: number;
+  borderless?: boolean;
+  type?: 'text' | 'number' | 'url';
+  inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
+  id?: string;
+  disabled?: boolean;
+  readOnly?: boolean;
+  autoFocus?: boolean;
+  className?: string;
+  onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
+}> = ({
+  value,
+  onValueChange,
+  label,
+  placeholder = '',
+  asciiMono = false,
+  height = 40,
+  horizontalPadding = 12,
+  borderless = false,
+  type = 'text',
+  inputMode,
+  id,
+  disabled = false,
+  readOnly = false,
+  autoFocus = false,
+  className = '',
+  onKeyDown,
+}) => {
+  const useMonoPlaceholder = asciiMono && placeholder.length > 0 && isPureAscii(placeholder);
+  const useMonoInput =
+    asciiMono && (value.length > 0 ? isPureAscii(value) : placeholder.length === 0 || useMonoPlaceholder);
+  return (
+    <div className={`v-text-field ${className}`}>
+      {label && (
+        <label className="v-text-field__label" htmlFor={id}>
+          {label}
+        </label>
+      )}
+      <div
+        className={`v-text-field__box ${borderless ? 'is-borderless' : ''}`}
+        style={
+          height !== 40 || horizontalPadding !== 12
+            ? {
+                height: `${height}px`,
+                minHeight: `${height}px`,
+                paddingLeft: `${horizontalPadding}px`,
+                paddingRight: `${horizontalPadding}px`,
+              }
+            : undefined
+        }
+      >
+        <input
+          id={id}
+          type={type}
+          inputMode={inputMode}
+          disabled={disabled}
+          readOnly={readOnly}
+          autoFocus={autoFocus}
+          className={`v-text-field__input ${useMonoInput ? 'is-mono' : ''} ${
+            useMonoPlaceholder ? 'is-mono-placeholder' : 'is-sans-placeholder'
+          }`}
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onValueChange(e.target.value)}
+          onKeyDown={onKeyDown}
+        />
+      </div>
+    </div>
+  );
+};
+
+/**
+ * 1:1 Android VaneSecretField (40px height, sheetSurface bg, 36px circular Eye/EyeOff toggle).
+ */
+export const VaneSecretField: React.FC<{
+  value: string;
+  onValueChange: (next: string) => void;
+  label?: string;
+  placeholder?: string;
+  id?: string;
+  disabled?: boolean;
+  className?: string;
+}> = ({ value, onValueChange, label, placeholder = '', id, disabled = false, className = '' }) => {
+  const [visible, setVisible] = useState(false);
+  const useMonoPlaceholder = placeholder.length > 0 && isPureAscii(placeholder);
+  return (
+    <div className={`v-text-field ${className}`}>
+      {label && (
+        <label className="v-text-field__label" htmlFor={id}>
+          {label}
+        </label>
+      )}
+      <div className="v-text-field__box is-secret">
+        <input
+          id={id}
+          type={visible ? 'text' : 'password'}
+          disabled={disabled}
+          className={`v-text-field__input ${value.length > 0 ? 'is-mono' : ''} ${
+            useMonoPlaceholder ? 'is-mono-placeholder' : 'is-sans-placeholder'
+          }`}
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onValueChange(e.target.value)}
+        />
+        <button
+          type="button"
+          className="v-secret-field__toggle"
+          aria-label={visible ? '隐藏密钥' : '显示密钥'}
+          title={visible ? '隐藏密钥' : '显示密钥'}
+          onClick={() => setVisible((v) => !v)}
+        >
+          {visible ? <VaneIcons.EyeOff size={16} /> : <VaneIcons.Eye size={16} />}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * 1:1 Android AlertDialog (e.g. SyncConflictDialog: surface bg, 17px SemiBold title, 14px body, right-aligned VaneButtons).
+ */
+export const VaneDialog: React.FC<{
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  actions?: React.ReactNode;
+  children: React.ReactNode;
+}> = ({ open, title, onClose, actions, children }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+  return createPortal(
+    <div className="v-dialog-scrim" onMouseDown={onClose}>
+      <div
+        className="v-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={title}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <h3 className="v-dialog__title">{title}</h3>
+        <div className="v-dialog__body">{children}</div>
+        {actions && <div className="v-dialog__actions">{actions}</div>}
+      </div>
+    </div>,
+    document.body,
+  );
+};
+
+export const VaneAlertDialog = VaneDialog;
+export const EditIcon = VaneIcons.Edit;
+export const MinusCircleIcon = VaneIcons.MinusCircle;
+export const BoltIcon = VaneIcons.Bolt;
+export const CheckIcon = VaneIcons.Check;
 
 export const Modal: React.FC<{
   open: boolean;

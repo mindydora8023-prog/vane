@@ -51,7 +51,7 @@ export interface NodeStatusView {
 export interface GroupView {
   id: string;
   name: string;
-  type: 'selector' | 'urltest' | 'detour' | string;
+  type: 'selector' | 'urltest' | 'detour' | 'chain' | string;
   builtin?: boolean;
   mode?: 'include' | 'exclude' | string;
   configuredNodes?: string[];
@@ -63,6 +63,8 @@ export interface GroupView {
 
 export interface RouteView {
   index: number;
+  group?: string;
+  ruleCount?: number;
   match: string[];
   exclude?: string[];
   configuredTarget: string;
@@ -130,7 +132,7 @@ export interface OutboundGroupConfig {
 export interface OutboundGroupInput {
   id: string;
   name?: string;
-  type: 'auto' | 'select' | 'detour' | string;
+  type: 'auto' | 'select' | 'detour' | 'chain' | string;
   mode?: 'include' | 'exclude' | string;
   nodes?: string[];
   providers?: string[];
@@ -327,18 +329,6 @@ export interface SyncResult {
 export interface SyncOutcome {
   result?: SyncResult;
   conflict?: ConflictError;
-}
-
-export interface MigrateReport {
-  providersMigrated: number;
-  inlineNodesAdded: number;
-  routesMigrated: number;
-  skippedItems?: string[];
-}
-
-export interface MigrateV1Result {
-  report: MigrateReport;
-  yaml: string;
 }
 
 export interface YAMLCheckResult {

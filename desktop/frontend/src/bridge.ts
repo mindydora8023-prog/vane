@@ -5,7 +5,6 @@ import type {
   DaemonStatePayload,
   EffectiveTheme,
   ExitInfo,
-  MigrateV1Result,
   OutboundGroupInput,
   ProviderInput,
   ProviderView,
@@ -62,17 +61,18 @@ interface WailsDesktopAPI {
   ExemptAllUWP(): Promise<number>;
   GetWindowsServiceStatus(): Promise<WindowsServiceStatus>;
   CopyServiceInstallCommand(): Promise<string>;
-  MigrateV1(fromDir: string, apply: boolean): Promise<MigrateV1Result>;
   GetRawYAML(): Promise<string>;
   ValidateYAML(raw: string): Promise<YAMLCheckResult>;
   SaveRawYAML(raw: string): Promise<SnapshotView>;
   WindowMinimise(): Promise<void>;
   WindowToggleMaximise(): Promise<void>;
+  WindowIsMaximised(): Promise<boolean>;
   WindowClose(): Promise<void>;
 }
 
 interface WailsRuntime {
   EventsOn(eventName: string, callback: (...data: unknown[]) => void): () => void;
+  WindowIsMaximised?(): Promise<boolean>;
 }
 
 declare global {
@@ -339,7 +339,7 @@ function createPreviewState(): {
   const allTags = allNodes.map((n) => n.tag);
 
   const snap: SnapshotView = {
-    version: '2.0.0-alpha.1',
+    version: '2.0.0',
     platform: 'windows',
     dev: true,
     noSystemProxy: true,
@@ -638,7 +638,7 @@ function createPreviewState(): {
 
   return {
     boot: {
-      version: '2.0.0-alpha.1',
+      version: '2.0.0',
       dev: true,
       pipeName: '\\\\.\\pipe\\vane-dev',
       connected: true,
@@ -655,6 +655,7 @@ function createPreviewState(): {
 }
 
 let previewStore: ReturnType<typeof createPreviewState> | null = null;
+let previewMaximised = false;
 function ensurePreview() {
   if (!previewStore) {
     previewStore = createPreviewState();
@@ -785,6 +786,9 @@ export const backend = {
     const p = ensurePreview();
     const snap = p.boot.snapshot!;
     snap.local.selected = { ...(snap.local.selected ?? {}), [groupID]: targetID };
+    if (groupID.toLowerCase() === 'proxy') {
+      snap.local.mainOutbound = targetID;
+    }
     const grp = snap.groups.find((g) => g.id === groupID);
     if (grp) grp.selected = targetID;
     return structuredClone(snap);
@@ -804,6 +808,43 @@ export const backend = {
     const cleanName = (input.name || id).trim();
     const mode = input.mode === 'exclude' ? 'exclude' : 'include';
     const cfgNodes = input.nodes ?? [];
+    if ((input.type ?? '').toLowerCase() === 'chain') {
+      const ordered = cfgNodes
+        .map((ref) => snap.nodes.find((n) => n.tag === ref || n.id === ref))
+        .filter((n): n is NonNullable<typeof n> => Boolean(n));
+      if (ordered.length < 2 || ordered.length !== cfgNodes.length) {
+        throw new Error('chain requires at least two distinct active nodes');
+      }
+      const memberTags = ordered.map((n) => n.tag);
+      const nextChain = {
+        id,
+        name: cleanName,
+        type: 'chain',
+        builtin: false,
+        configuredNodes: cfgNodes,
+        members: memberTags,
+        selected: memberTags[memberTags.length - 1],
+        node: memberTags[memberTags.length - 1],
+        via: memberTags[memberTags.length - 2],
+      };
+      const chainIdx = snap.groups.findIndex((g) => g.id === id);
+      if (chainIdx >= 0) {
+        snap.groups[chainIdx] = { ...snap.groups[chainIdx], ...nextChain };
+      } else {
+        snap.groups.push(nextChain);
+        const proxyGrp = snap.groups.find((g) => g.id === 'proxy');
+        if (proxyGrp && proxyGrp.members && !proxyGrp.members.includes(id)) {
+          proxyGrp.members.splice(1, 0, id);
+        }
+      }
+      const list = snap.config.outbounds ?? [];
+      const chainCfgIdx = list.findIndex((o) => o.id === id);
+      const nextChainCfg = { id, name: cleanName, type: 'chain', nodes: cfgNodes };
+      if (chainCfgIdx >= 0) list[chainCfgIdx] = nextChainCfg;
+      else list.push(nextChainCfg);
+      snap.config.outbounds = list;
+      return structuredClone(snap);
+    }
     const cfgSet = new Set(cfgNodes);
     const members =
       mode === 'exclude'
@@ -1270,19 +1311,6 @@ export const backend = {
     return cmd;
   },
 
-  async migrateV1(fromDir: string, apply: boolean): Promise<MigrateV1Result> {
-    const app = getWailsApp();
-    if (app) return app.MigrateV1(fromDir, apply);
-    return {
-      report: {
-        providersMigrated: 2,
-        inlineNodesAdded: 1,
-        routesMigrated: 6,
-      },
-      yaml: PREVIEW_YAML,
-    };
-  },
-
   async getRawYAML(): Promise<string> {
     const app = getWailsApp();
     if (app) return app.GetRawYAML();
@@ -1315,7 +1343,20 @@ export const backend = {
     const app = getWailsApp();
     if (app?.WindowToggleMaximise) {
       await app.WindowToggleMaximise();
+      return;
     }
+    previewMaximised = !previewMaximised;
+  },
+
+  async windowIsMaximised(): Promise<boolean> {
+    if (window.runtime?.WindowIsMaximised) {
+      return Boolean(await window.runtime.WindowIsMaximised());
+    }
+    const app = getWailsApp();
+    if (app?.WindowIsMaximised) {
+      return Boolean(await app.WindowIsMaximised());
+    }
+    return previewMaximised;
   },
 
   async windowClose(): Promise<void> {

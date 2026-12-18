@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { backend, onBackendEvent, type DaemonStatePayload } from './bridge';
-import { ActiveConnCountLeaf, Segmented, VaneLogo } from './components/Primitives';
+import { ActiveConnCountLeaf, Segmented, VaneIcons, VaneLogo } from './components/Primitives';
 import { YamlDrawer } from './components/YamlDrawer';
 import { ConfigPage } from './pages/ConfigPage';
 import { ConnectionsPage } from './pages/ConnectionsPage';
@@ -54,21 +54,69 @@ export const App: React.FC = () => {
     new URLSearchParams(window.location.search).get('drawer') === 'yaml',
   );
   const [windowFocused, setWindowFocused] = useState<boolean>(true);
+  const [windowMaximised, setWindowMaximised] = useState<boolean>(false);
+  const [takeoverTransitioning, setTakeoverTransitioning] = useState<boolean>(false);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
 
   useEffect(() => {
-    const onFocus = () => setWindowFocused(true);
+    let mounted = true;
+    let rafId = 0;
+    let settleTimer = 0;
+
+    const syncMaximised = () => {
+      void backend
+        .windowIsMaximised()
+        .then((max) => {
+          if (mounted) setWindowMaximised(max);
+        })
+        .catch(() => {});
+    };
+
+    const onFocus = () => {
+      setWindowFocused(true);
+      syncMaximised();
+    };
     const onBlur = () => setWindowFocused(false);
+    const onResize = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(syncMaximised);
+      if (settleTimer) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(syncMaximised, 80);
+    };
+
+    syncMaximised();
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
+    window.addEventListener('resize', onResize);
     return () => {
+      mounted = false;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (settleTimer) window.clearTimeout(settleTimer);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
+      window.removeEventListener('resize', onResize);
     };
   }, []);
 
+  const handleToggleMaximise = async () => {
+    await backend.windowToggleMaximise();
+    try {
+      setWindowMaximised(await backend.windowIsMaximised());
+    } catch {
+      // Ignore query errors during window teardown
+    }
+    window.setTimeout(() => {
+      void backend
+        .windowIsMaximised()
+        .then(setWindowMaximised)
+        .catch(() => {});
+    }, 60);
+  };
+
   const showToast = (msg: string, isError = false) => {
-    setToast({ msg, isError });
+    const cleaned = msg.trim().replace(/。+$/, '');
+    if (!cleaned) return;
+    setToast({ msg: cleaned, isError });
   };
 
   useEffect(() => {
@@ -162,18 +210,15 @@ export const App: React.FC = () => {
   const takeoverEnabled = snapshot?.local.takeoverEnabled ?? false;
 
   const handleToggleTakeover = async (nextEnabled: boolean) => {
-    if (!connected || !snapshot) return;
-    const prev = structuredClone(snapshot);
-    const optimistic = structuredClone(snapshot);
-    optimistic.local.takeoverEnabled = nextEnabled;
-    setSnapshot(optimistic);
-
+    if (!connected || !snapshot || takeoverTransitioning) return;
+    setTakeoverTransitioning(true);
     try {
       const updated = await backend.setTakeover(nextEnabled, '');
       setSnapshot(updated);
     } catch (err) {
-      setSnapshot(prev);
-      showToast(`切换总开关失败：${err instanceof Error ? err.message : String(err)}`, true);
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setTakeoverTransitioning(false);
     }
   };
 
@@ -244,63 +289,78 @@ export const App: React.FC = () => {
     }
   };
 
-  const warnings = snapshot?.warnings ?? [];
-
   return (
     <div className="v-shell">
-      {/* Seamless Frameless Apple Window Controls & Drag Strip (continuous Mica canvas, zero border) */}
+      {/* Frameless Windows 11 Mica Drag Strip & Native Fluent Caption Controls */}
       <div
         className="v-winbar"
-        onDoubleClick={() => void backend.windowToggleMaximise()}
+        onDoubleClick={() => void handleToggleMaximise()}
       >
         <div
-          className={`v-traffic-lights ${windowFocused ? '' : 'is-unfocused'}`}
+          className={`v-win-controls${windowFocused ? '' : ' is-unfocused'}${windowMaximised ? ' is-maximised' : ''}`}
           onDoubleClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
-            className="v-tl-btn v-tl-btn--close"
+            className="v-win-btn v-win-btn--min"
+            title="最小化"
+            aria-label="最小化"
+            onClick={() => void backend.windowMinimise()}
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+              <path d="M0 5H10" stroke="currentColor" strokeWidth="1" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="v-win-btn v-win-btn--max"
+            title={windowMaximised ? '向下还原' : '最大化'}
+            aria-label={windowMaximised ? '向下还原' : '最大化'}
+            onClick={() => void handleToggleMaximise()}
+          >
+            {windowMaximised ? (
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                <rect
+                  x="0.5"
+                  y="2.5"
+                  width="7"
+                  height="7"
+                  rx="0.75"
+                  stroke="currentColor"
+                  strokeWidth="1"
+                />
+                <path
+                  d="M2.5 2.5V1.25C2.5 0.836 2.836 0.5 3.25 0.5H8.75C9.164 0.5 9.5 0.836 9.5 1.25V6.75C9.5 7.164 9.164 7.5 8.75 7.5H7.5"
+                  stroke="currentColor"
+                  strokeWidth="1"
+                />
+              </svg>
+            ) : (
+              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                <rect
+                  x="0.5"
+                  y="0.5"
+                  width="9"
+                  height="9"
+                  rx="0.75"
+                  stroke="currentColor"
+                  strokeWidth="1"
+                />
+              </svg>
+            )}
+          </button>
+          <button
+            type="button"
+            className="v-win-btn v-win-btn--close"
             title="隐藏至系统托盘"
             aria-label="隐藏至系统托盘"
             onClick={() => void backend.windowClose()}
           >
-            <svg width="7" height="7" viewBox="0 0 8 8" fill="none" aria-hidden="true">
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true">
               <path
-                d="M1.6 1.6L6.4 6.4M6.4 1.6L1.6 6.4"
+                d="M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5"
                 stroke="currentColor"
-                strokeWidth="1.3"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="v-tl-btn v-tl-btn--min"
-            title="最小化窗口"
-            aria-label="最小化窗口"
-            onClick={() => void backend.windowMinimise()}
-          >
-            <svg width="7" height="7" viewBox="0 0 8 8" fill="none" aria-hidden="true">
-              <path
-                d="M1.4 4H6.6"
-                stroke="currentColor"
-                strokeWidth="1.3"
-                strokeLinecap="round"
-              />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="v-tl-btn v-tl-btn--max"
-            title="最大化或还原窗口"
-            aria-label="最大化或还原窗口"
-            onClick={() => void backend.windowToggleMaximise()}
-          >
-            <svg width="7" height="7" viewBox="0 0 8 8" fill="none" aria-hidden="true">
-              <path
-                d="M4 1.5V6.5M1.5 4H6.5"
-                stroke="currentColor"
-                strokeWidth="1.3"
+                strokeWidth="1"
                 strokeLinecap="round"
               />
             </svg>
@@ -328,7 +388,12 @@ export const App: React.FC = () => {
                 {
                   value: 'connections',
                   label: '连接',
-                  badge: <ActiveConnCountLeaf initialCount={snapshot?.traffic.activeConns ?? 0} />,
+                  badge: (
+                    <ActiveConnCountLeaf
+                      initialCount={snapshot?.traffic.activeConns ?? 0}
+                      active={activeTab === 'connections'}
+                    />
+                  ),
                 },
                 { value: 'config', label: '配置' },
               ]}
@@ -337,7 +402,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Soft borderless status banner only on daemon disconnect or active degradation warning */}
+      {/* Soft borderless status banner only on daemon disconnect */}
       {!connected && (
         <div className="v-banner-wrap">
           <div className="v-banner" role="status">
@@ -359,14 +424,19 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {connected && warnings.length > 0 && (
-        <div className="v-banner-wrap">
-          <div className="v-banner" role="status">
-            <div className="v-banner__main">
-              <span className="v-ellipsis" title={warnings.join('；')}>
-                容错提示 · {warnings[0]}
-              </span>
-            </div>
+      {/* 1:1 Android BannerToastStrip (MainActivity.kt:276-281 & 504-552) */}
+      {toast && (
+        <div className="v-banner-wrap" style={{ position: 'relative', zIndex: 960 }}>
+          <div
+            className={`v-banner ${toast.isError ? 'v-banner--toast-error' : 'v-banner--toast'}`}
+            role="status"
+            onClick={() => setToast(null)}
+          >
+            <span className="v-banner__text">{toast.msg}</span>
+            <VaneIcons.Close
+              size={14}
+              color={toast.isError ? 'var(--danger)' : 'var(--accent)'}
+            />
           </div>
         </div>
       )}
@@ -377,6 +447,7 @@ export const App: React.FC = () => {
           <ProxyPage
             snapshot={snapshot}
             connected={connected}
+            takeoverTransitioning={takeoverTransitioning}
             onSnapshot={setSnapshot}
             onToggleTakeover={(next) => void handleToggleTakeover(next)}
             onChangeMethod={(m) => void handleChangeMethod(m)}
@@ -418,12 +489,6 @@ export const App: React.FC = () => {
         onSaved={setSnapshot}
         onToast={showToast}
       />
-
-      {toast && (
-        <div className={`v-toast ${toast.isError ? 'v-toast--error' : ''}`} role="status">
-          <span>{toast.msg}</span>
-        </div>
-      )}
     </div>
   );
 };
