@@ -548,12 +548,21 @@ func (s *Service) SelectOutbound(_ context.Context, groupID, targetID string) er
 		}
 	}
 
+	isProxySelection := strings.EqualFold(groupID, "proxy")
+	if isProxySelection {
+		if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+			return config.SetMainOutbound(raw, targetID)
+		}); err != nil {
+			return err
+		}
+	}
+
 	if err := s.localStore.Update(func(c *config.LocalConfig) error {
 		if c.Selected == nil {
 			c.Selected = make(map[string]string)
 		}
 		c.Selected[groupID] = targetID
-		if strings.EqualFold(groupID, "proxy") {
+		if isProxySelection {
 			c.MainOutbound = targetID
 		}
 		return nil
@@ -576,6 +585,9 @@ func (s *Service) SelectOutbound(_ context.Context, groupID, targetID string) er
 	}
 	s.planMu.Unlock()
 
+	if isProxySelection {
+		s.scheduleAutoSync()
+	}
 	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
 	return nil
 }
@@ -748,6 +760,18 @@ func (s *Service) RemoveOutboundGroup(ctx context.Context, id string) error {
 		}
 	}
 	if needLocalReset {
+		if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+			cfg, err := config.ParseAndValidate(raw)
+			if err != nil {
+				return nil, err
+			}
+			if strings.EqualFold(strings.TrimSpace(cfg.MainOutbound), targetID) {
+				return config.SetMainOutbound(raw, config.DefaultMainOutbound)
+			}
+			return raw, nil
+		}); err != nil {
+			return err
+		}
 		_ = s.localStore.Update(func(c *config.LocalConfig) error {
 			if strings.EqualFold(c.MainOutbound, targetID) {
 				c.MainOutbound = config.DefaultMainOutbound
@@ -1486,6 +1510,29 @@ func (s *Service) compileAndApplyLocked(ctx context.Context) error {
 	plan, err := compiler.Compile(ctx, s.buildCompileInput(cfg, local, hostNet))
 	if err != nil {
 		return err
+	}
+
+	// A synced vane.yaml main_outbound selects the effective proxy member at
+	// compile time. Mirror that canonical selection into device-local state so
+	// UI/snapshot readers and future compiles agree after a sync pull or start.
+	if strings.TrimSpace(cfg.MainOutbound) != "" {
+		if selected, ok := plan.Selections["proxy"]; ok && selected != "" && !strings.EqualFold(local.MainOutbound, selected) {
+			if err := s.localStore.Update(func(c *config.LocalConfig) error {
+				c.MainOutbound = selected
+				if c.Selected == nil {
+					c.Selected = map[string]string{}
+				}
+				c.Selected["proxy"] = selected
+				return nil
+			}); err != nil {
+				return err
+			}
+			local.MainOutbound = selected
+			if local.Selected == nil {
+				local.Selected = map[string]string{}
+			}
+			local.Selected["proxy"] = selected
+		}
 	}
 
 	s.planMu.Lock()

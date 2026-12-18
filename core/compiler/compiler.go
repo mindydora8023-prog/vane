@@ -944,7 +944,28 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			addProxyMember(nt)
 		}
 
-		proxySelected := pickSelectedMember(local.Selected["proxy"], local.MainOutbound, proxyMembers)
+		// A synced main_outbound in vane.yaml is authoritative across devices;
+		// local.json remains the backwards-compatible fallback for configs that
+		// have not recorded a synced preference yet.
+		syncedMain := strings.TrimSpace(cfg.MainOutbound)
+		proxySelected := ""
+		if syncedMain != "" {
+			for _, m := range proxyMembers {
+				if strings.EqualFold(m, syncedMain) {
+					proxySelected = m
+					break
+				}
+			}
+			if proxySelected == "" {
+				warnings = append(warnings, fmt.Sprintf(
+					"main_outbound %q is unavailable in the active proxy selector; using device-local main outbound instead",
+					syncedMain,
+				))
+			}
+		}
+		if proxySelected == "" {
+			proxySelected = pickSelectedMember(local.Selected["proxy"], local.MainOutbound, proxyMembers)
+		}
 		selections["proxy"] = proxySelected
 		proxyRaw, _ := json.Marshal(map[string]any{
 			"type":                        "selector",
@@ -1271,6 +1292,46 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		dnsServers = append(dnsServers, providerPSNSServers...)
 	}
 
+	// Route-target DNS alignment: a route that sends matching domains through a
+	// non-default outbound (for example a fixed residential node or a custom
+	// group) gets its own DoH server whose detour is that same outbound. This
+	// keeps DNS resolution on the same exit as the TCP/UDP flow instead of
+	// resolving everything through the main "proxy" selector.
+	var routeDNSServers []map[string]any
+	routeDNSServerTags := make(map[string]string)
+	getRouteDNSServer := func(target string) string {
+		target = strings.TrimSpace(target)
+		if target == "" {
+			return ""
+		}
+		if strings.EqualFold(target, "proxy") {
+			return RemoteDNSTag
+		}
+		key := strings.ToLower(target)
+		if tag, ok := routeDNSServerTags[key]; ok {
+			return tag
+		}
+		base := "dns-route-" + sanitizeDNSTagToken(target)
+		candidate := base
+		for seq := 1; ; seq++ {
+			lower := strings.ToLower(candidate)
+			if _, taken := usedDNSTags[lower]; !taken {
+				usedDNSTags[lower] = struct{}{}
+				break
+			}
+			candidate = fmt.Sprintf("%s-%d", base, seq)
+		}
+		routeDNSServerTags[key] = candidate
+		routeDNSServers = append(routeDNSServers, map[string]any{
+			"type":        "https",
+			"tag":         candidate,
+			"server":      "1.1.1.1",
+			"server_port": 443,
+			"detour":      target,
+		})
+		return candidate
+	}
+
 	if winTailscale {
 		if iface := strings.TrimSpace(in.HostNet.TailscaleInterface); iface != "" {
 			dnsServers = append(dnsServers, map[string]any{
@@ -1380,6 +1441,15 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				if dnsRule, ok := buildDNSRuleMap(cr.cond, cr.excludeCond, "route", TailscaleDNSTag); ok {
 					dnsRules = append(dnsRules, dnsRule)
 				}
+			} else if cr.view.Action == "route" && strings.TrimSpace(cr.view.EffectiveTarget) != "" {
+				// Custom nodes/groups (and explicit "proxy") resolve through the same
+				// outbound that carries their traffic. Domain-only rules whose
+				// destination is an IP/CIDR still fall through to the final DNS server.
+				if server := getRouteDNSServer(cr.view.EffectiveTarget); server != "" {
+					if dnsRule, ok := buildDNSRuleMap(cr.cond, cr.excludeCond, "route", server); ok {
+						dnsRules = append(dnsRules, dnsRule)
+					}
+				}
 			}
 		}
 		if mainOutbound == "proxy" {
@@ -1431,6 +1501,10 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		} else {
 			dnsFinal = DirectDNSTag
 		}
+	}
+
+	if len(routeDNSServers) > 0 {
+		dnsServers = append(dnsServers, routeDNSServers...)
 	}
 
 	// 10. Assemble Native Route Rules & Rule Sets (zero legacy outbounds).

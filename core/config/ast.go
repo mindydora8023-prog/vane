@@ -231,6 +231,21 @@ func SetRouteTarget(raw []byte, index int, to string) ([]byte, error) {
 	return encodeAndValidateAST(doc)
 }
 
+// SetMainOutbound updates the synced top-level main_outbound preference while
+// preserving all existing comments and unrelated YAML sections.
+func SetMainOutbound(raw []byte, target string) ([]byte, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil, fmt.Errorf("config: main_outbound cannot be empty")
+	}
+	doc, root, err := parseYAMLRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+	upsertMappingScalar(root, "main_outbound", "!!str", target)
+	return encodeAndValidateAST(doc)
+}
+
 // UpsertRoute updates an existing route's target if an identical normalized
 // MatchList already exists, or appends a new route rule to the end of routes:.
 func UpsertRoute(raw []byte, match MatchList, to string) ([]byte, error) {

@@ -2171,12 +2171,14 @@ export const ProxyPage: React.FC<{
         <div className="v-split__col">
           {/* Card 3: RouteAssignmentsSection (1:1 ProxyScreen.kt:615-735) */}
           <section className="v-group-block" aria-label="分流指派">
-            <SectionHeader
-              title="分流指派"
-              actionLabel="+ 添加"
-              actionDisabled={!connected}
-              onAction={openAddRouteSheet}
-            />
+            {routes.length > 0 && routes.every((r) => !r.group) ? null : (
+              <SectionHeader
+                title="分流指派"
+                actionLabel="+ 添加"
+                actionDisabled={!connected}
+                onAction={openAddRouteSheet}
+              />
+            )}
 
             <div className="v-surface">
               {routes.length === 0 ? (
@@ -2186,7 +2188,7 @@ export const ProxyPage: React.FC<{
               ) : (
                 routes.map((route, idx) => {
                   const summary = summarizeRouteMatch(route.match, route.exclude);
-                  const isTwoExitAggregate = routes.length === 2 && routes.every((r) => !r.group);
+                  const isCompactPolicyView = routes.length > 0 && routes.every((r) => !r.group);
                   const displayTargetId =
                     route.action.toLowerCase() === 'reject'
                       ? 'block'
@@ -2216,17 +2218,17 @@ export const ProxyPage: React.FC<{
                               className="v-route-inline__title"
                               style={route.skipped ? { color: 'var(--text-muted)' } : undefined}
                             >
-                              {isTwoExitAggregate
+                              {isCompactPolicyView
                                 ? targetLower === 'block' || targetLower === 'reject'
                                   ? '拦截'
                                   : targetLower === 'direct'
                                     ? '直连'
-                                    : summary.primary
+                                    : '住宅专属'
                                 : summary.primary}
                             </span>
-                            {(isTwoExitAggregate ? `${route.ruleCount ?? 0} 条规则` : summary.kindLabel) && (
+                            {(isCompactPolicyView ? `${route.ruleCount ?? 0} 条规则` : summary.kindLabel) && (
                               <span className="v-route-inline__kind tnum">
-                                {isTwoExitAggregate ? `${route.ruleCount ?? 0} 条规则` : summary.kindLabel}
+                                {isCompactPolicyView ? `${route.ruleCount ?? 0} 条规则` : summary.kindLabel}
                               </span>
                             )}
                             {route.degraded && (
@@ -2244,7 +2246,7 @@ export const ProxyPage: React.FC<{
                           type="button"
                           className="v-split-row__target"
                           disabled={!connected}
-                          onClick={() => (isTwoExitAggregate ? openRuleInspector(route) : openPickerForRoute(route))}
+                          onClick={() => (isCompactPolicyView ? openRuleInspector(route) : openPickerForRoute(route))}
                         >
                           <span className="v-route-target-label" style={{ color: targetColor }}>
                             {targetLabel}
@@ -2580,7 +2582,7 @@ export const ProxyPage: React.FC<{
           const sources = inspectView?.sources ?? [];
           const showSourceSub = sources.length >= 2;
           const canSubmitManual = connected && manualInput.trim().length > 0;
-          const isAggregateInspector = routes.length === 2 && routes.every((r) => !r.group);
+          const isCompactPolicyView = routes.length > 0 && routes.every((r) => !r.group);
 
           return (
             <>
@@ -2592,7 +2594,9 @@ export const ProxyPage: React.FC<{
                 ? '拦截'
                 : targetLower === 'direct'
                   ? '直连'
-                  : inspectingSummary.primary}
+                  : isCompactPolicyView
+                    ? '住宅专属'
+                    : inspectingSummary.primary}
             </h3>
                     {inspectorHeaderSubtitle && (
                       <div
@@ -2604,7 +2608,7 @@ export const ProxyPage: React.FC<{
                     )}
                   </div>
 
-                  {!isAggregateInspector && <button
+                  <button
                     type="button"
                     disabled={!connected}
                     style={{
@@ -2632,7 +2636,7 @@ export const ProxyPage: React.FC<{
                       {targetLabel}
                     </span>
                     <ChevronRight size={13} />
-                  </button>}
+                  </button>
                 </div>
 
                 <div style={{ height: '10px' }} aria-hidden="true" />
@@ -2663,33 +2667,35 @@ export const ProxyPage: React.FC<{
 
                 {(isQueryBlank || combinedOverrides.length > 0 || showManualAdd) && (
                   <>
-                    <div
-                      style={{
-                        padding: '0 10px 6px 16px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexShrink: 0,
-                      }}
-                    >
-                      <span
-                        className="tnum"
+                    {(customTotal > 0 || showManualAdd || builtinTotal === 0) && (
+                      <div
                         style={{
-                          fontSize: '12px',
-                          fontWeight: 500,
-                          color: 'var(--text-secondary)',
+                          padding: '0 10px 6px 16px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexShrink: 0,
                         }}
                       >
-            {customTotal > 0 ? `我添加的规则 (${customTotal})` : ''}
-                      </span>
-                      <button
-                        type="button"
-                        className="v-sheet-sec-head__action"
-                        onClick={() => setShowManualAdd((v) => !v)}
-                      >
-            {showManualAdd ? '收起' : '+ 添加规则'}
-                      </button>
-                    </div>
+                        <span
+                          className="tnum"
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 500,
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {customTotal > 0 ? `我添加的规则 (${customTotal})` : '自定义规则'}
+                        </span>
+                        <button
+                          type="button"
+                          className="v-sheet-sec-head__action"
+                          onClick={() => setShowManualAdd((v) => !v)}
+                        >
+                          {showManualAdd ? '收起' : '+ 添加规则'}
+                        </button>
+                      </div>
+                    )}
 
                     {showManualAdd && (
                       <>
@@ -2851,59 +2857,61 @@ export const ProxyPage: React.FC<{
                         </div>
                         <div style={{ height: '14px', flexShrink: 0 }} aria-hidden="true" />
                       </>
-                    ) : (
-                      !showManualAdd &&
-                      isQueryBlank && (
-                        <>
-                          <div className="v-surface">
-                            <div
-                              style={{
-                                padding: '13px 16px',
-                                fontSize: '12px',
-                                color: 'var(--text-muted)',
-                                lineHeight: 1.4,
-                              }}
-                            >
-          上方搜任意域名可测试命中并添加，或在下方明细点「删除」移除不需要的规则
-                            </div>
-                          </div>
-                          <div style={{ height: '14px', flexShrink: 0 }} aria-hidden="true" />
-                        </>
-                      )
-                    )}
+                    ) : null}
                   </>
                 )}
 
                 {builtinTotal > 0 && inspectView && (
                   <>
-                    <div style={{ padding: '0 16px 6px', flexShrink: 0 }}>
-                      <div
-                        className="tnum"
-                        style={{
-                          fontSize: '12px',
-                          fontWeight: 500,
-                          color: 'var(--text-secondary)',
-                        }}
-                      >
-                        {isQueryBlank
-            ? `规则明细 (${countDesc})`
-            : `匹配的规则 (${countDesc})`}
-                      </div>
-                      {showSourceSub && isQueryBlank && (
+                    <div
+                      style={{
+                        padding: '0 10px 6px 16px',
+                        flexShrink: 0,
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        justifyContent: 'space-between',
+                        gap: '10px',
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 0 }}>
                         <div
                           className="tnum"
                           style={{
-                            marginTop: '2px',
-                            fontSize: '11px',
-                            color: 'var(--text-muted)',
-                            display: '-webkit-box',
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: 'vertical',
-                            overflow: 'hidden',
+                            fontSize: '12px',
+                            fontWeight: 500,
+                            color: 'var(--text-secondary)',
                           }}
                         >
-                          {sources.map((s) => `${s.name} ${s.count}`).join(' · ')}
+                          {isQueryBlank
+                ? `规则明细 (${countDesc})`
+                : `匹配的规则 (${countDesc})`}
                         </div>
+                        {showSourceSub && isQueryBlank && (
+                          <div
+                            className="tnum"
+                            style={{
+                              marginTop: '2px',
+                              fontSize: '11px',
+                              color: 'var(--text-muted)',
+                              display: '-webkit-box',
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: 'vertical',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            {sources.map((s) => `${s.name} ${s.count}`).join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                      {isQueryBlank && customTotal === 0 && !showManualAdd && (
+                        <button
+                          type="button"
+                          className="v-sheet-sec-head__action"
+                          style={{ flexShrink: 0 }}
+                          onClick={() => setShowManualAdd(true)}
+                        >
+                          + 添加规则
+                        </button>
                       )}
                     </div>
 

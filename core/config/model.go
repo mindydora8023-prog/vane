@@ -58,10 +58,14 @@ func BoolPtr(b bool) *bool {
 type Config struct {
 	// ExplicitRouting removes every implicit destination policy. Only routes
 	// written in this file are installed; absent or false keeps legacy configs.
-	ExplicitRouting bool                  `yaml:"explicit_routing,omitempty" json:"explicitRouting,omitempty"`
-	Providers       []ProviderConfig      `yaml:"providers,omitempty" json:"providers,omitempty"`
-	Nodes           []InlineNodeConfig    `yaml:"nodes,omitempty" json:"nodes,omitempty"`
-	Outbounds       []OutboundGroupConfig `yaml:"outbounds,omitempty" json:"outbounds,omitempty"`
+	ExplicitRouting bool `yaml:"explicit_routing,omitempty" json:"explicitRouting,omitempty"`
+	// MainOutbound is the synced preferred member of the built-in "proxy"
+	// selector. When set it takes precedence over device-local local.json
+	// selections and is refreshed across devices through vane.yaml sync.
+	MainOutbound string                `yaml:"main_outbound,omitempty" json:"mainOutbound,omitempty"`
+	Providers    []ProviderConfig      `yaml:"providers,omitempty" json:"providers,omitempty"`
+	Nodes        []InlineNodeConfig    `yaml:"nodes,omitempty" json:"nodes,omitempty"`
+	Outbounds    []OutboundGroupConfig `yaml:"outbounds,omitempty" json:"outbounds,omitempty"`
 	// Routing assigns every installed rule to exactly one of three exits.
 	// It is mutually exclusive with the legacy flat routes list.
 	Routing *RoutingGroupsConfig `yaml:"routing,omitempty" json:"routing,omitempty"`
@@ -409,6 +413,7 @@ func ParseAndValidate(raw []byte) (*Config, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("config: parse vane.yaml: %w", err)
 	}
+	cfg.MainOutbound = strings.TrimSpace(cfg.MainOutbound)
 
 	seenProviders := make(map[string]struct{}, len(cfg.Providers))
 	for i := range cfg.Providers {
@@ -648,10 +653,12 @@ func ParseUpdateDuration(s string) (time.Duration, error) {
 // credentials scrubbed via core/redact for safe MCP and diagnostic output.
 func (c Config) Redacted() Config {
 	out := Config{
-		Providers: make([]ProviderConfig, len(c.Providers)),
-		Nodes:     make([]InlineNodeConfig, len(c.Nodes)),
-		Outbounds: make([]OutboundGroupConfig, len(c.Outbounds)),
-		Routes:    make([]RouteRuleConfig, len(c.Routes)),
+		ExplicitRouting: c.ExplicitRouting,
+		MainOutbound:    c.MainOutbound,
+		Providers:       make([]ProviderConfig, len(c.Providers)),
+		Nodes:           make([]InlineNodeConfig, len(c.Nodes)),
+		Outbounds:       make([]OutboundGroupConfig, len(c.Outbounds)),
+		Routes:          make([]RouteRuleConfig, len(c.Routes)),
 	}
 	for i, p := range c.Providers {
 		if p.Enabled != nil {

@@ -624,13 +624,16 @@ private fun RouteAssignmentsSection(
     onOpenAddRoute: (String) -> Unit,
 ) {
     val colors = VaneTheme.colors
+    val isCompactPolicyView = snapshot.routes.isNotEmpty() && snapshot.routes.all { it.group.isEmpty() }
 
     Column(modifier = Modifier.fillMaxWidth()) {
-        VaneSectionHeader(
-            title = "分流指派",
-            actionText = "+ 添加",
-            onAction = { onOpenAddRoute("block") },
-        )
+        if (!isCompactPolicyView) {
+            VaneSectionHeader(
+                title = "分流指派",
+                actionText = "+ 添加",
+                onAction = { onOpenAddRoute("block") },
+            )
+        }
 
         val displayGroups = remember(snapshot.routes) {
             val grouped = snapshot.routes.filter { it.group.isNotEmpty() }
@@ -742,7 +745,6 @@ private fun RouteAssignmentsSection(
                     val targetLabel = remember(snapshot, displayTargetId) {
                         UiHumanizers.displayOutboundName(snapshot, displayTargetId)
                     }
-                    val isTwoExitAggregate = snapshot.routes.size == 2 && snapshot.routes.all { it.group.isEmpty() }
                     val targetColor = when (displayTargetId.lowercase()) {
                         "block", "reject" -> colors.danger
                         "direct" -> colors.textSecondary
@@ -765,8 +767,8 @@ private fun RouteAssignmentsSection(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (isTwoExitAggregate) {
-                                    when (displayTargetId.lowercase()) { "block", "reject" -> "拦截"; "direct" -> "直连"; else -> groupTitle }
+                                text = if (isCompactPolicyView) {
+                                    when (displayTargetId.lowercase()) { "block", "reject" -> "拦截"; "direct" -> "直连"; else -> "住宅专属" }
                                 } else groupTitle,
                                 style = VaneTypo.tabular(
                                     size = 15.sp,
@@ -777,7 +779,7 @@ private fun RouteAssignmentsSection(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            val kindLabel = if (isTwoExitAggregate) "${route.ruleCount} 条规则" else if (group.isNotEmpty()) "${groupRoutes.size} 条规则" else humanized.kindLabel
+                            val kindLabel = if (isCompactPolicyView) "${route.ruleCount} 条规则" else if (group.isNotEmpty()) "${groupRoutes.size} 条规则" else humanized.kindLabel
                             if (kindLabel.isNotEmpty()) {
                                 Spacer(Modifier.width(6.dp))
                                 Text(
@@ -800,7 +802,7 @@ private fun RouteAssignmentsSection(
                         Row(
                             modifier = Modifier
                                 .heightIn(min = 50.dp)
-                                .clickable(role = Role.Button) { if (isTwoExitAggregate) onInspectRoute(route) else onPickRouteTarget(route) }
+                                .clickable(role = Role.Button) { if (isCompactPolicyView) onInspectRoute(route) else onPickRouteTarget(route) }
                                 .padding(start = 10.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -2184,6 +2186,7 @@ private fun RuleInspectorSheet(
     onDeleteRoute: (routeIndex: Int) -> Unit,
 ) {
     val colors = VaneTheme.colors
+    val isCompactPolicyView = snapshot.routes.isNotEmpty() && snapshot.routes.all { it.group.isEmpty() }
     val screenHeightDp = LocalConfiguration.current.screenHeightDp.dp
     val maxSheetHeight = (screenHeightDp * 0.86f).coerceAtLeast(380.dp)
 
@@ -2326,9 +2329,10 @@ private fun RuleInspectorSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                    text = when (route.configuredTarget.lowercase()) {
-                        "block", "reject" -> "拦截"
-                        "direct" -> "直连"
+                    text = when {
+                        route.configuredTarget.lowercase() in listOf("block", "reject") -> "拦截"
+                        route.configuredTarget.equals("direct", ignoreCase = true) -> "直连"
+                        isCompactPolicyView -> "住宅专属"
                         else -> humanized.title
                     },
                             style = VaneTypo.tabular(
@@ -2352,7 +2356,7 @@ private fun RuleInspectorSheet(
 
                     Spacer(Modifier.width(10.dp))
 
-                    if (displayTargetId.lowercase() !in listOf("block", "reject", "direct")) Row(
+                    Row(
                         modifier = Modifier
                             .height(30.dp)
                             .clip(RoundedCornerShape(8.dp))
@@ -2419,7 +2423,10 @@ private fun RuleInspectorSheet(
                     }
                 }
 
-                if (searchQuery.isBlank() || addedRules.isNotEmpty() || showManualAdd) {
+                val builtinTotal = inspect?.builtinTotal ?: 0
+                val showCustomSection = (searchQuery.isBlank() || addedRules.isNotEmpty() || showManualAdd) &&
+                    (addedRules.isNotEmpty() || showManualAdd || builtinTotal == 0)
+                if (showCustomSection) {
                     item(key = "custom_overrides_header", contentType = "header") {
                         val customTotal = addedRules.size
                         Row(
@@ -2429,7 +2436,7 @@ private fun RuleInspectorSheet(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = if (customTotal > 0) "我添加的规则 ($customTotal)" else "",
+                                text = if (customTotal > 0) "我添加的规则 ($customTotal)" else "自定义规则",
                                 style = VaneTypo.tabular(
                                     size = 12.sp,
                                     weight = FontWeight.Medium,
@@ -2562,26 +2569,9 @@ private fun RuleInspectorSheet(
                             }
                             Spacer(Modifier.height(14.dp))
                         }
-                    } else if (!showManualAdd && searchQuery.isBlank()) {
-                        item(key = "custom_overrides_hint", contentType = "hint") {
-                            VaneGroupedCard(inSheet = true) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                                ) {
-                                    Text(
-                            text = "上方搜任意域名可测试命中并添加，或在下方明细点「删除」移除不需要的规则",
-                                        style = VaneTypo.tabular(size = 12.sp, color = colors.textMuted),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(14.dp))
-                        }
                     }
                 }
 
-                val builtinTotal = inspect?.builtinTotal ?: 0
                 if (builtinTotal > 0 && inspect != null) {
                     item(key = "builtin_header", contentType = "header") {
                         val shown = inspect.builtinItems.count { !it.excluded }
@@ -2592,27 +2582,45 @@ private fun RuleInspectorSheet(
                         } else {
                             if (matchedCount > shown) "前 $shown / 匹配 $matchedCount 条" else "匹配 $matchedCount 条"
                         }
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp)
                                 .padding(bottom = 6.dp),
+                            verticalAlignment = Alignment.Top,
                         ) {
-                            Text(
-                                text = if (searchQuery.isBlank()) "规则明细 ($countDesc)" else "匹配的规则 ($countDesc)",
-                                style = VaneTypo.tabular(
-                                    size = 12.sp,
-                                    weight = FontWeight.Medium,
-                                    color = colors.textSecondary,
-                                ),
-                            )
-                            if (inspect.sources.size >= 2 && searchQuery.isBlank()) {
-                                Spacer(Modifier.height(2.dp))
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = inspect.sources.joinToString(" · ") { "${it.name} ${it.count}" },
-                                    style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = if (searchQuery.isBlank()) "规则明细 ($countDesc)" else "匹配的规则 ($countDesc)",
+                                    style = VaneTypo.tabular(
+                                        size = 12.sp,
+                                        weight = FontWeight.Medium,
+                                        color = colors.textSecondary,
+                                    ),
+                                )
+                                if (inspect.sources.size >= 2 && searchQuery.isBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = inspect.sources.joinToString(" · ") { "${it.name} ${it.count}" },
+                                        style = VaneTypo.tabular(size = 11.sp, color = colors.textMuted),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (searchQuery.isBlank() && addedRules.isEmpty() && !showManualAdd) {
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = "+ 添加规则",
+                                    style = VaneTypo.tabular(
+                                        size = 13.sp,
+                                        weight = FontWeight.Medium,
+                                        color = colors.accent,
+                                    ),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable(role = Role.Button) { showManualAdd = true }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
                                 )
                             }
                         }
