@@ -91,7 +91,21 @@ func StartStandbyService(
 			})
 		}
 	}
-	return StartServiceWithOptions(cleanDir, assetsDir, dev, mixedPort, bridge != nil, bridge)
+	return startServiceWithOptions(cleanDir, assetsDir, dev, mixedPort, bridge != nil, bridge, false)
+}
+
+// StartEngineStandbyService boots the Android restartable proxy-engine process.
+// Unlike the legacy :vpn standby path it preserves the persisted takeover state,
+// so an engine process restarted while the resident guard still owns TUN
+// immediately republishes a guard plan and resumes serving proxy flows.
+func StartEngineStandbyService(
+	dataDir string,
+	assetsDir string,
+	dev bool,
+	mixedPort int32,
+	bridge PlatformBridge,
+) error {
+	return startServiceWithOptions(strings.TrimSpace(dataDir), assetsDir, dev, mixedPort, bridge != nil, bridge, true)
 }
 
 // SetTickForwarding controls whether 1Hz "tick" events cross the JNI/Binder
@@ -106,10 +120,10 @@ func IsTunnelActive() bool {
 	svcMu.Lock()
 	svc := activeSvc
 	svcMu.Unlock()
-	if svc == nil || !svc.Engine().Running() {
-		return false
+	if svc != nil {
+		return svc.Engine().Running() && svc.Snapshot().TUNEnabled
 	}
-	return svc.Snapshot().TUNEnabled
+	return isGuardRunning()
 }
 
 // StartServiceWithOptions starts the singleton Vane 2.0 core service with
@@ -121,6 +135,18 @@ func StartServiceWithOptions(
 	mixedPort int32,
 	enableTUN bool,
 	bridge PlatformBridge,
+) error {
+	return startServiceWithOptions(dataDir, assetsDir, dev, mixedPort, enableTUN, bridge, false)
+}
+
+func startServiceWithOptions(
+	dataDir string,
+	assetsDir string,
+	dev bool,
+	mixedPort int32,
+	enableTUN bool,
+	bridge PlatformBridge,
+	splitProxyEngine bool,
 ) error {
 	svcMu.Lock()
 	defer svcMu.Unlock()
@@ -158,14 +184,15 @@ func StartServiceWithOptions(
 	migrateLegacyV1TailscaleIfNeeded(cleanDataDir, secretBox, bridge != nil, profile.MixedPort)
 
 	opts := app.Options{
-		Profile:         profile,
-		DataDir:         cleanDataDir,
-		AssetsDir:       strings.TrimSpace(assetsDir),
-		Platform:        compiler.PlatformAndroid,
-		NoSystemProxy:   true,
-		SecretBox:       secretBox,
-		ForceAndroidTUN: enableTUN && bridge != nil,
-		ListenAddr:      "127.0.0.1",
+		Profile:          profile,
+		DataDir:          cleanDataDir,
+		AssetsDir:        strings.TrimSpace(assetsDir),
+		Platform:         compiler.PlatformAndroid,
+		NoSystemProxy:    true,
+		SecretBox:        secretBox,
+		ForceAndroidTUN:  enableTUN && bridge != nil,
+		ListenAddr:       "127.0.0.1",
+		SplitProxyEngine: splitProxyEngine,
 	}
 	if adapter != nil {
 		// Note: sing-box v1.14.9 forces needClashAPI=true whenever box.Options.PlatformLogWriter
@@ -422,7 +449,10 @@ func IsRunning() bool {
 	svcMu.Lock()
 	svc := activeSvc
 	svcMu.Unlock()
-	return svc != nil && svc.Engine().Running()
+	if svc != nil {
+		return svc.Engine().Running()
+	}
+	return isGuardRunning()
 }
 
 // SnapshotJSON returns the current SnapshotView (or RedactedSnapshot when redacted is true)
@@ -456,6 +486,13 @@ func UpdateDefaultInterface(name string, index int32, isExpensive bool, isConstr
 	adp := activeAdapter
 	svc := activeSvc
 	svcMu.Unlock()
+	guardMu.Lock()
+	gadp := activeGuardAdapter
+	gmgr := activeGuard
+	guardMu.Unlock()
+	if adp == nil {
+		adp = gadp
+	}
 
 	changed := true
 	if adp != nil {
@@ -464,6 +501,9 @@ func UpdateDefaultInterface(name string, index int32, isExpensive bool, isConstr
 	if changed && svc != nil {
 		svc.Engine().ResetNetwork()
 	}
+	if changed && gmgr != nil {
+		gmgr.ResetNetwork()
+	}
 }
 
 // ResetNetwork resets active sing-box network sockets and DNS cache on network transitions.
@@ -471,8 +511,15 @@ func ResetNetwork() {
 	svcMu.Lock()
 	svc := activeSvc
 	svcMu.Unlock()
+
+	guardMu.Lock()
+	gmgr := activeGuard
+	guardMu.Unlock()
 	if svc != nil {
 		svc.Engine().ResetNetwork()
+	}
+	if gmgr != nil {
+		gmgr.ResetNetwork()
 	}
 }
 

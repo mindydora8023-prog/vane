@@ -55,6 +55,10 @@ type Options struct {
 	ListenAddr            string
 	DisableEngineStart    bool
 	ForceAndroidTUN       bool
+	// SplitProxyEngine runs this service as the Android restartable proxy
+	// engine: it serves a private loopback mixed inbound and publishes a
+	// guard plan for the resident VpnService process instead of opening TUN.
+	SplitProxyEngine bool
 }
 
 // Service is the thread-safe core orchestrator shared by Windows vaned and
@@ -69,6 +73,10 @@ type Service struct {
 	listenAddr    string
 	disableEngine bool
 	forceAndTUN   bool
+	splitEngine   bool
+	// splitEnginePort is the deterministic loopback mixed port owned by the
+	// restartable Android engine process (0 outside split mode).
+	splitEnginePort atomic.Uint32
 
 	yamlFile    *config.YAMLFile
 	localStore  *config.LocalStore
@@ -202,6 +210,7 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 		listenAddr:      strings.TrimSpace(opts.ListenAddr),
 		disableEngine:   opts.DisableEngineStart,
 		forceAndTUN:     opts.ForceAndroidTUN,
+		splitEngine:     opts.SplitProxyEngine,
 		yamlFile:        yamlFile,
 		localStore:      localStore,
 		cacheStore:      cacheStore,
@@ -1552,11 +1561,62 @@ func (s *Service) compileAndApplyLocked(ctx context.Context) error {
 
 	if !s.disableEngine {
 		isWinTUN := s.platform == compiler.PlatformWindows && plan.TUNEnabled
-		if err := s.engineMgr.Rebuild(ctx, plan.Options, plan.Selections, isWinTUN); err != nil {
+		runOpts := plan.Options
+		var guardRaw []byte
+		if s.splitEngine && s.platform == compiler.PlatformAndroid {
+			enginePort, perr := pickSplitEnginePort(local.MixedPort)
+			if perr != nil {
+				return perr
+			}
+			s.splitEnginePort.Store(uint32(enginePort))
+			var engineRaw []byte
+			guardRaw, engineRaw, perr = compiler.BuildAndroidSplitConfigs(plan.RawJSON, enginePort)
+			if perr != nil {
+				return perr
+			}
+			parsedEngine, perr := engine.UnmarshalOptions(ctx, engineRaw)
+			if perr != nil {
+				return fmt.Errorf("app: validate split proxy engine options: %w", perr)
+			}
+			runOpts = parsedEngine
+		}
+		if err := s.engineMgr.Rebuild(ctx, runOpts, plan.Selections, isWinTUN); err != nil {
 			return err
+		}
+		if guardRaw != nil {
+			guardPath := filepath.Join(s.dataDir, compiler.GuardPlanFileName)
+			if err := writeFileAtomic(guardPath, guardRaw, 0o600); err != nil {
+				return fmt.Errorf("app: publish guard plan: %w", err)
+			}
 		}
 	}
 	if err := s.alignSystemProxyLocked(local); err != nil {
+		return err
+	}
+	return nil
+}
+
+func pickSplitEnginePort(appMixedPort uint16) (uint16, error) {
+	// Deterministic across engine process restarts so the resident guard's
+	// existing SOCKS outbound keeps pointing at the restarted engine without
+	// having to rebuild/reopen TUN. The engine binds loopback only.
+	if appMixedPort == 0 || appMixedPort >= 65535 {
+		return 17892, nil
+	}
+	port := appMixedPort + 1
+	if port == 0 {
+		port = 17892
+	}
+	return port, nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
@@ -1692,6 +1752,11 @@ func (s *Service) activeLocalProxyURL() string {
 		return ""
 	}
 	port := s.localStore.Get().MixedPort
+	if s.splitEngine {
+		if enginePort := uint16(s.splitEnginePort.Load()); enginePort != 0 {
+			port = enginePort
+		}
+	}
 	if port == 0 {
 		return ""
 	}

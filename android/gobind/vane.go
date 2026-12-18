@@ -55,6 +55,32 @@ func StartStandbyService(
 	return androidbind.StartStandbyService(dataDir, assetsDir, dev, mixedPort, bridge)
 }
 
+func StartEngineStandbyService(
+	dataDir string,
+	assetsDir string,
+	dev bool,
+	mixedPort int32,
+	bridge PlatformBridge,
+) error {
+	return androidbind.StartEngineStandbyService(dataDir, assetsDir, dev, mixedPort, bridge)
+}
+
+func StartGuardService(dataDir string, bridge PlatformBridge) error {
+	return androidbind.StartGuardService(dataDir, bridge)
+}
+
+func ReloadGuardService(dataDir string) error {
+	return androidbind.ReloadGuardService(dataDir)
+}
+
+func StopGuardService() error {
+	return androidbind.StopGuardService()
+}
+
+func IsGuardRunning() bool {
+	return androidbind.IsGuardRunning()
+}
+
 func StopService() error {
 	return androidbind.StopService()
 }

@@ -6,9 +6,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import androidx.core.app.NotificationCompat
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -18,7 +20,9 @@ import android.net.NetworkRequest
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.RemoteCallbackList
 import android.util.Log
@@ -45,7 +49,9 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -80,12 +86,7 @@ class VaneVpnService : VpnService() {
                     syncTickForwarding()
                     if (tunnelUpFlag.get()) {
                         lifecycleExecutor.execute {
-                            runCatching {
-                                val tickRaw = if (Vane.isRunning()) Vane.tickJSON() else ""
-                                if (tickRaw.isNotBlank()) {
-                                    updateNotificationFromTick(tickRaw)
-                                }
-                            }
+                            runCatching { refreshStatusFromSnapshot() }
                         }
                     }
                 }
@@ -123,6 +124,70 @@ class VaneVpnService : VpnService() {
     private var lastPushedConstrained: Boolean = false
     @Volatile
     private var lastUnderlyingNetHandle: Long = -1L
+
+    @Volatile
+    private var engine: IVaneEngineService? = null
+    @Volatile
+    private var engineReady = CountDownLatch(1)
+    private var engineBound = false
+    private val engineLock = Any()
+    private val engineDeathRecipient = IBinder.DeathRecipient {
+        engine = null
+        engineReady = CountDownLatch(1)
+        lifecycleExecutor.execute { runCatching { refreshStatusFromSnapshot() } }
+    }
+    private val engineConnection: ServiceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val stub = IVaneEngineService.Stub.asInterface(service) ?: return
+            runCatching { service?.linkToDeath(engineDeathRecipient, 0) }
+            engine = stub
+            engineReady.countDown()
+            runCatching { stub.registerListener(engineEventListener) }
+            fanOutEvent("snapshot", "{\"type\":\"snapshot\"}")
+            lifecycleExecutor.execute {
+                runCatching { reloadGuardIfActiveBlocking() }
+                runCatching { refreshStatusFromSnapshot() }
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            engine = null
+            engineReady = CountDownLatch(1)
+            // Drop the dead binding and ask the system to recreate the
+            // restartable :engine process. The guard keeps TUN online and
+            // rejects proxy-intended flows in the meantime.
+            Handler(Looper.getMainLooper()).post {
+                if (engine == null && engineBound) {
+                    runCatching { unbindService(engineConnection) }
+                    engineBound = false
+                }
+                if (engine == null) {
+                    runCatching { ensureEngineBound() }
+                }
+            }
+            lifecycleExecutor.execute {
+                runCatching { refreshStatusFromSnapshot() }
+            }
+        }
+    }
+    private val engineEventListener: IVaneEventListener = object : IVaneEventListener.Stub() {
+        override fun onVaneEvent(eventType: String?, payloadJson: String?) {
+            val type = eventType.orEmpty()
+            val payload = payloadJson.orEmpty()
+            if (type == "snapshot") {
+                lifecycleExecutor.execute {
+                    runCatching { reloadGuardIfActiveBlocking() }
+                    runCatching { refreshStatusFromSnapshot() }
+                }
+            }
+            if (type == "tick") {
+                if (tunnelUpFlag.get() && screenInteractive.get()) {
+                    updateNotificationFromTick(payload)
+                }
+            }
+            fanOutEvent(type, payload)
+        }
+    }
 
     private val physicalNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -317,33 +382,35 @@ class VaneVpnService : VpnService() {
         }
 
         override fun rebuildTunnel(): String = runOnLifecycle {
-            ensureCoreStandbyReady()
-            val out = Vane.invokeJSON("rebuildTunnel", "{}")
-            refreshStatusFromSnapshot()
-            RpcEnvelope.success(out)
+            val eng = ensureEngineBound() ?: return@runOnLifecycle RpcEnvelope.failure("代理引擎暂不可用")
+            val env = RpcEnvelope.parse(eng.rebuildTunnel())
+            if (env.ok) {
+                runCatching { reloadGuardIfActiveBlocking() }
+                refreshStatusFromSnapshot()
+            }
+            env
         }
 
-        override fun isVpnRunning(): Boolean = Vane.isTunnelActive()
+        override fun isVpnRunning(): Boolean = tunnelUpFlag.get() || Vane.isTunnelActive()
 
         override fun getSnapshotJson(): String {
             return runCatching {
-                ensureCoreStandbyReadyOnLifecycle()
-                injectAndroidPrefsIntoSnapshot(Vane.snapshotJSON(false))
+                val eng = ensureEngineBound() ?: return@runCatching "{}"
+                injectAndroidPrefsIntoSnapshot(eng.getSnapshotJson())
             }.onFailure { e ->
                 Log.e(TAG, "getSnapshotJson failed", e)
             }.getOrElse { "{}" }
         }
 
         override fun getTickJson(): String {
-            if (!Vane.isRunning()) return "{}"
-            return runCatching { Vane.tickJSON() }.getOrElse { "{}" }
+            val eng = engine ?: return "{}"
+            return runCatching { eng.getTickJson() }.getOrElse { "{}" }
         }
 
         override fun invokeJson(method: String?, payloadJson: String?): String {
             val m = method?.trim().orEmpty()
             val p = payloadJson?.trim().orEmpty().ifEmpty { "{}" }
             return try {
-                ensureCoreStandbyReadyOnLifecycle()
                 when (m) {
                     "setAutoStart" -> {
                         val enabled = VaneJson.parseObj(p).bool("enabled", false)
@@ -356,14 +423,19 @@ class VaneVpnService : VpnService() {
                         RpcEnvelope.success(buildJsonObj { put("enabled", enabled) }).toJson()
                     }
                     else -> {
-                        val result = Vane.invokeJSON(m, p)
+                        val eng = ensureEngineBound() ?: return RpcEnvelope.failure("代理引擎暂不可用").toJson()
+                        val raw = eng.invokeJson(m, p)
+                        val env = RpcEnvelope.parse(raw)
+                        if (env.ok && Vane.isGuardRunning()) {
+                            runCatching { reloadGuardIfActiveBlocking() }
+                        }
                         if (m == "selectOutbound" || m == "setMode" || m == "setTakeover" ||
                             m == "setLocalPortAndLan" ||
                             m == "outbound.upsert" || m == "outbound.remove"
                         ) {
                             refreshStatusFromSnapshot()
                         }
-                        RpcEnvelope.success(result).toJson()
+                        raw
                     }
                 }
             } catch (e: Exception) {
@@ -392,6 +464,9 @@ class VaneVpnService : VpnService() {
         ensureNotificationChannel()
         registerScreenMonitor()
         registerPhysicalNetworkMonitor()
+        // Start binding the restartable engine process early so standby UI
+        // requests and VPN startup do not wait on a cold bind.
+        runCatching { ensureEngineBound() }
     }
 
     override fun onBind(intent: Intent?): IBinder? {
@@ -399,7 +474,7 @@ class VaneVpnService : VpnService() {
             return super.onBind(intent)
         }
         lifecycleExecutor.execute {
-            runCatching { ensureCoreStandbyReady() }
+            runCatching { ensureEngineBound() }
         }
         return binder
     }
@@ -428,8 +503,11 @@ class VaneVpnService : VpnService() {
             ACTION_REBUILD_VPN -> {
                 lifecycleExecutor.execute {
                     runCatching {
-                        ensureCoreStandbyReady()
-                        Vane.invokeJSON("rebuildTunnel", "{}")
+                        val eng = ensureEngineBound()
+                        if (eng != null) {
+                            eng.rebuildTunnel()
+                            reloadGuardIfActiveBlocking()
+                        }
                         refreshStatusFromSnapshot()
                     }
                 }
@@ -455,33 +533,53 @@ class VaneVpnService : VpnService() {
         tunnelUpFlag.set(false)
         lastUnderlyingNetHandle = -1L
         Vane.setTickForwarding(false)
-        runCatching { Vane.stopService() }
+        runCatching { Vane.stopGuardService() }
+        if (engineBound) {
+            runCatching { unbindService(engineConnection) }
+            engineBound = false
+        }
+        engine = null
         lifecycleExecutor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun ensureCoreStandbyReady() {
-        if (Vane.isRunning()) return
-        val assetsRoot = AssetSync.syncIfNeeded(applicationContext)
-        val dataDir = File(filesDir, "core").apply { mkdirs() }
-        val coreYaml = File(dataDir, "vane.yaml")
-        val rootSeedYaml = File(filesDir, "vane.yaml")
-        if (!coreYaml.exists() && rootSeedYaml.isFile && rootSeedYaml.length() > 0L) {
-            runCatching { rootSeedYaml.copyTo(coreYaml, overwrite = false) }
+    private fun ensureEngineBound(): IVaneEngineService? {
+        engine?.let { return it }
+        synchronized(engineLock) {
+            engine?.let { return it }
+            if (!engineBound) {
+                val intent = Intent(this, VaneEngineService::class.java).apply {
+                    action = ACTION_BIND_ENGINE
+                }
+                engineBound = runCatching {
+                    bindService(intent, engineConnection, Context.BIND_AUTO_CREATE)
+                }.getOrDefault(false)
+            }
         }
-        Vane.startStandbyService(
-            dataDir.absolutePath,
-            assetsRoot.absolutePath,
-            BuildConfig.VANE_DEV_PROFILE,
-            0,
-            platformBridge,
-        )
-        seedCurrentPhysicalNetwork()
+        if (engineBound && Looper.myLooper() != Looper.getMainLooper()) {
+            runCatching { engineReady.await(8, TimeUnit.SECONDS) }
+        }
+        return engine
     }
 
-    private fun ensureCoreStandbyReadyOnLifecycle() {
-        if (Vane.isRunning()) return
-        lifecycleExecutor.submit(Callable { ensureCoreStandbyReady() }).get()
+    private fun reloadGuardIfActiveBlocking() {
+        if (!Vane.isGuardRunning()) return
+        val dataDir = File(filesDir, "core").apply { mkdirs() }
+        Vane.reloadGuardService(dataDir.absolutePath)
+        forceReseedPhysicalNetwork()
+    }
+
+    private fun forceReseedPhysicalNetwork() {
+        // Vane.updateDefaultInterface is a no-op before the guard adapter is
+        // created; reset dedup state so the freshly started/reloaded guard
+        // immediately receives the physical interface currently in use.
+        lastPushedNetHandle = -1L
+        lastPushedIfName = ""
+        lastPushedIfAddrs = ""
+        lastPushedIfIndex = -1
+        lastPushedExpensive = false
+        lastPushedConstrained = false
+        seedCurrentPhysicalNetwork(allowStandbyBind = false)
     }
 
     private fun runOnLifecycle(block: () -> RpcEnvelope): String {
@@ -499,35 +597,45 @@ class VaneVpnService : VpnService() {
         }
         transitioningFlag.set(true)
         VaneTileService.requestRefresh(this)
+        val guardWasRunning = Vane.isGuardRunning()
         return try {
-            val coreWasRunning = Vane.isRunning()
-            if (flushDnsCache && !coreWasRunning) {
-                val coreDir = File(filesDir, "core")
-                runCatching { File(coreDir, "cache.db").delete() }
-                runCatching { File(coreDir, "cache.db.lock").delete() }
-            }
-            ensureCoreStandbyReady()
+            val eng = ensureEngineBound() ?: throw IllegalStateException("代理引擎暂不可用")
             promoteToForeground("Vane 正在连接…", "正在建立 16KB 原生隧道")
             getSystemService(ConnectivityManager::class.java)?.let { cm ->
                 unbindStandbyProcessNetwork(cm)
             }
             seedCurrentPhysicalNetwork(allowStandbyBind = false)
-            Vane.invokeJSON("setTakeover", "{\"enabled\":true,\"method\":\"tun\"}")
-            if (flushDnsCache && coreWasRunning) {
-                runCatching { Vane.invokeJSON("flushDNSCache", "{}") }
+            // The engine compiles the full TUN-aware plan, publishes
+            // guard-plan.json and runs only its private loopback proxy inbound.
+            val takeover = RpcEnvelope.parse(eng.invokeJson("setTakeover", "{\"enabled\":true,\"method\":\"tun\"}"))
+            if (!takeover.ok) {
+                throw IllegalStateException(takeover.error.ifBlank { "代理引擎启动失败" })
             }
+            if (flushDnsCache) {
+                runCatching { eng.invokeJson("flushDNSCache", "{}") }
+            }
+            val coreDir = File(filesDir, "core").apply { mkdirs() }
+            if (Vane.isGuardRunning()) {
+                Vane.reloadGuardService(coreDir.absolutePath)
+            } else {
+                Vane.startGuardService(coreDir.absolutePath, platformBridge)
+            }
+            forceReseedPhysicalNetwork()
             BootPrefs.setWasVpnActive(this, true)
             refreshStatusFromSnapshot()
             RpcEnvelope.success("{\"running\":true}")
         } catch (e: Exception) {
-            runCatching { Vane.invokeJSON("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}") }
-            BootPrefs.setWasVpnActive(this, false)
-            tunnelUpFlag.set(false)
-            lastUnderlyingNetHandle = -1L
-            getSystemService(ConnectivityManager::class.java)?.let { cm ->
-                syncStandbyProcessNetworkBinding(cm)
+            if (!guardWasRunning) {
+                runCatching { Vane.stopGuardService() }
+                runCatching { engine?.invokeJson("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}") }
+                BootPrefs.setWasVpnActive(this, false)
+                tunnelUpFlag.set(false)
+                lastUnderlyingNetHandle = -1L
+                getSystemService(ConnectivityManager::class.java)?.let { cm ->
+                    syncStandbyProcessNetworkBinding(cm)
+                }
+                stopForeground(STOP_FOREGROUND_REMOVE)
             }
-            stopForeground(STOP_FOREGROUND_REMOVE)
             RpcEnvelope.failure(e.message ?: "启动 VPN 失败")
         } finally {
             transitioningFlag.set(false)
@@ -541,11 +649,8 @@ class VaneVpnService : VpnService() {
         transitioningFlag.set(true)
         VaneTileService.requestRefresh(this)
         return try {
-            if (Vane.isRunning()) {
-                runCatching {
-                    Vane.invokeJSON("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}")
-                }
-            }
+            runCatching { Vane.stopGuardService() }
+            runCatching { engine?.invokeJson("setTakeover", "{\"enabled\":false,\"method\":\"tun\"}") }
             BootPrefs.setWasVpnActive(this, false)
             tunnelUpFlag.set(false)
             lastUnderlyingNetHandle = -1L
@@ -567,12 +672,12 @@ class VaneVpnService : VpnService() {
     }
 
     private fun refreshStatusFromSnapshot() {
-        val active = Vane.isTunnelActive()
+        val active = tunnelUpFlag.get() || Vane.isTunnelActive()
         tunnelUpFlag.set(active)
         syncTickForwarding()
         if (active) {
-            val snapRaw = runCatching { Vane.snapshotJSON(false) }.getOrNull()
-            if (!snapRaw.isNullOrBlank()) {
+            val snapRaw = runCatching { engine?.getSnapshotJson() }.getOrNull()
+            if (!snapRaw.isNullOrBlank() && snapRaw != "{}") {
                 val snap = runCatching { SnapshotDto.parse(snapRaw) }.getOrNull()
                 if (snap != null) {
                     val targetLabel = UiHumanizers.displayOutboundName(snap, snap.activeProxyTarget())
@@ -589,6 +694,12 @@ class VaneVpnService : VpnService() {
                     )
                     promoteToForeground(title, subtitle)
                 }
+            } else if (engine == null) {
+                outboundSummaryText = "代理引擎不可用"
+                promoteToForeground(
+                    "Vane 已连接 · 代理流量已拦截",
+                    "直连仍可用 · 等待代理引擎恢复",
+                )
             }
         }
         VaneTileService.requestRefresh(this)
@@ -930,6 +1041,7 @@ class VaneVpnService : VpnService() {
         private const val NOTIFICATION_ID = 20010
 
         const val ACTION_BIND_CONTROL = "dev.vane.action.BIND_CONTROL"
+        const val ACTION_BIND_ENGINE = "dev.vane.action.BIND_ENGINE"
         const val ACTION_START_VPN = "dev.vane.action.START_VPN"
         const val ACTION_STOP_VPN = "dev.vane.action.STOP_VPN"
         const val ACTION_REBUILD_VPN = "dev.vane.action.REBUILD_VPN"
