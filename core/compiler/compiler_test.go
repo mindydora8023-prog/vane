@@ -216,9 +216,10 @@ func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
 		}
 	}
 
-	// Verify dangling route[5] degraded to "proxy".
-	if !plan.Routes[5].Degraded || plan.Routes[5].EffectiveTarget != "proxy" {
-		t.Fatalf("expected dangling route[5] to degrade to proxy, got %+v", plan.Routes[5])
+	// Verify dangling route[5] is rejected under fail-closed instead of
+	// silently falling back to another outbound.
+	if !plan.Routes[5].Degraded || plan.Routes[5].Action != "reject" || plan.Routes[5].EffectiveTarget != "block" {
+		t.Fatalf("expected dangling route[5] to reject under proxy_fail_closed, got %+v", plan.Routes[5])
 	}
 
 	// Verify engine.NewBox succeeds cleanly on the compiled Options!
@@ -242,8 +243,8 @@ func TestCompileMultiSourcePoolDetourAndPlatformAppFilter(t *testing.T) {
 	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "open.spotify.com", App: "com.spotify.music"}); got.Action == "reject" {
 		t.Errorf("Explain(com.spotify.music on Windows) unexpectedly hit skipped Android block rule: %+v", got)
 	}
-	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "dangling.example.com"}); !got.Degraded || got.EffectiveTarget != "proxy" {
-		t.Errorf("Explain(dangling.example.com) = %+v, want degraded -> proxy", got)
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "dangling.example.com"}); !got.Degraded || got.Action != "reject" || got.EffectiveTarget != "block" {
+		t.Errorf("Explain(dangling.example.com) = %+v, want degraded reject", got)
 	}
 	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "www.baidu.com"}); got.Source != "cn-default" || got.EffectiveTarget != "direct" {
 		t.Errorf("Explain(www.baidu.com) = %+v, want cn-default -> direct", got)
@@ -285,6 +286,7 @@ func TestCompileZeroNodePoolAndMissingSRSNeverCrashNewBox(t *testing.T) {
 		Routes: []config.RouteRuleConfig{
 			{Match: config.MatchList{"ruleset:ads"}, To: "block"},
 			{Match: config.MatchList{"ruleset:ai"}, To: "us-only"},
+			{Match: config.MatchList{"domain:direct.example.com"}, To: "direct"},
 			{Match: config.MatchList{"domain:github.com"}, To: "proxy"},
 		},
 	}
@@ -303,8 +305,11 @@ func TestCompileZeroNodePoolAndMissingSRSNeverCrashNewBox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile with 0 nodes and missing .srs failed: %v", err)
 	}
-	if plan.MainOutbound != "direct" {
-		t.Fatalf("expected MainOutbound=direct for 0-node pool, got %q", plan.MainOutbound)
+	if !plan.ProxyFailClosed {
+		t.Fatal("expected proxy_fail_closed default true")
+	}
+	if plan.MainOutbound != "block" {
+		t.Fatalf("expected MainOutbound=block for strict 0-node pool, got %q", plan.MainOutbound)
 	}
 	if len(plan.Groups) != 0 {
 		t.Fatalf("expected 0 selector/urltest groups when pool is empty, got %+v", plan.Groups)
@@ -313,7 +318,7 @@ func TestCompileZeroNodePoolAndMissingSRSNeverCrashNewBox(t *testing.T) {
 		t.Fatal("expected degradation warnings for empty pool and missing .srs files")
 	}
 
-	// Critical iron rule: engine.NewBox MUST succeed on a 0-node degraded plan!
+	// Critical iron rule: engine.NewBox MUST succeed on a 0-node fail-closed plan!
 	boxInst, err := engine.NewBox(ctx, plan.Options)
 	if err != nil {
 		t.Fatalf("engine.NewBox failed on 0-node degraded plan: %v\nJSON:\n%s", err, string(plan.RawJSON))
@@ -322,8 +327,37 @@ func TestCompileZeroNodePoolAndMissingSRSNeverCrashNewBox(t *testing.T) {
 		t.Fatalf("Close failed: %v", err)
 	}
 
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "github.com"}); !got.Degraded || got.Action != "reject" || got.EffectiveTarget != "block" {
+		t.Fatalf("Explain(github.com on strict 0-node pool) = %+v, want degraded reject", got)
+	}
+	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "direct.example.com"}); got.Action != "route" || got.EffectiveTarget != "direct" {
+		t.Fatalf("Explain(direct.example.com on strict 0-node pool) = %+v, want explicit direct unaffected", got)
+	}
+}
+
+func TestCompileZeroNodePoolLegacyOptOutDegradesToDirect(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{
+		ProxyFailClosed: config.BoolPtr(false),
+		Routes: []config.RouteRuleConfig{
+			{Match: config.MatchList{"domain:github.com"}, To: "proxy"},
+		},
+	}
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               config.DefaultLocalConfig(27893),
+		Platform:            compiler.PlatformWindows,
+		AssetsDir:           t.TempDir(),
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile legacy opt-out failed: %v", err)
+	}
+	if plan.ProxyFailClosed || plan.MainOutbound != "direct" {
+		t.Fatalf("legacy opt-out = failClosed:%v main:%q, want false/direct", plan.ProxyFailClosed, plan.MainOutbound)
+	}
 	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "github.com"}); !got.Degraded || got.EffectiveTarget != "direct" {
-		t.Fatalf("Explain(github.com on 0-node pool) = %+v, want degraded -> direct", got)
+		t.Fatalf("Explain(github.com legacy) = %+v, want degraded -> direct", got)
 	}
 }
 

@@ -28,6 +28,9 @@ func formatTakeoverLabel(snap app.SnapshotView) string {
 
 func formatMainSelection(snap app.SnapshotView) string {
 	selected := snap.MainOutbound
+	if strings.EqualFold(strings.TrimSpace(selected), "block") {
+		return "拦截（代理不可用）"
+	}
 	for _, g := range snap.Groups {
 		if g.ID == "proxy" && g.Selected != "" {
 			selected = g.Selected

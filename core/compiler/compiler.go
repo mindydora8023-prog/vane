@@ -194,7 +194,8 @@ type CompilePlan struct {
 	TUNEnabled      bool              `json:"tunEnabled"`
 	FakeIPEnabled   bool              `json:"fakeIpEnabled"`
 	TailscaleMode   string            `json:"tailscaleMode,omitempty"` // "" | "windows-host" | "android-endpoint"
-	MainOutbound    string            `json:"mainOutbound"`            // "proxy" or "direct" when pool is empty
+	ProxyFailClosed bool              `json:"proxyFailClosed"`
+	MainOutbound    string            `json:"mainOutbound"` // "proxy" | "direct" (legacy/empty or mode direct) | "block" (strict empty pool)
 	RawJSON         []byte            `json:"-"`
 	Options         option.Options    `json:"-"`
 	Nodes           []NodeView        `json:"nodes"`
@@ -218,7 +219,9 @@ type CompilePlan struct {
 // Compile builds and validates a fault-tolerant sing-box v1.14.9 configuration
 // from CompileInput. Single-source failures, malformed inline nodes, empty
 // filtered groups, missing .srs files, and dangling route targets never fail
-// Compile; they degrade gracefully and append human-readable entries to Warnings.
+// Compile; they append human-readable entries to Warnings. Proxy-intended routes
+// reject when no proxy outbound exists (default proxy_fail_closed); explicit
+// proxy_fail_closed=false preserves the legacy degrade-to-direct behavior.
 func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -229,6 +232,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	}
 	local := in.Local
 	local.Normalize(local.MixedPort)
+	failClosed := cfg.ProxyFailClosedEnabled()
 
 	platform := strings.ToLower(strings.TrimSpace(in.Platform))
 	if platform == "" {
@@ -920,7 +924,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	}
 
 	// 4. Main "proxy" selector (omitted when pool has 0 nodes so sing-box never
-	// receives an empty selector; all proxy routes degrade to "direct").
+	// receives an empty selector). Under proxy_fail_closed (default) an empty
+	// pool renders proxy-intended routes/DNS as reject; legacy opt-out degrades
+	// them to direct.
 	mainOutbound := "direct"
 	if len(allNodeTags) > 0 {
 		proxyMembers := make([]string, 0, 2+len(customGroupTags)+len(allNodeTags))
@@ -939,7 +945,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		for _, ct := range customGroupTags {
 			addProxyMember(ct)
 		}
-		addProxyMember("direct")
+		if !failClosed {
+			addProxyMember("direct")
+		}
 		for _, nt := range allNodeTags {
 			addProxyMember(nt)
 		}
@@ -992,6 +1000,13 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		)
 		validOutbounds["proxy"] = "proxy"
 		mainOutbound = "proxy"
+	} else if failClosed {
+		if local.Mode == config.ModeDirect {
+			mainOutbound = "direct"
+		} else {
+			mainOutbound = "block"
+			warnings = append(warnings, "active node pool is empty (0 nodes); proxy-intended routes and DNS are blocked (proxy_fail_closed)")
+		}
 	} else {
 		warnings = append(warnings, "active node pool is empty (0 nodes); omitted proxy selector and degraded proxy routes to direct")
 	}
@@ -1100,10 +1115,20 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			if mainOutbound == "proxy" {
 				return "route", "proxy", false
 			}
+			if failClosed {
+				return "reject", "block", true
+			}
 			return "route", "direct", true
 		default:
 			if canonical, ok := resolveExistingOutbound(trimmed); ok {
 				return "route", canonical, false
+			}
+			if failClosed {
+				warnings = append(warnings, fmt.Sprintf(
+					"routes[%d] target %q is unavailable or empty; rejected (proxy_fail_closed)",
+					ruleIdx, trimmed,
+				))
+				return "reject", "block", true
 			}
 			warnings = append(warnings, fmt.Sprintf(
 				"routes[%d] target %q is unavailable or empty; degraded to %q",
@@ -1266,17 +1291,19 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	// 9. Assemble Native DNS Servers & DNS Rules.
 	var dnsServers []map[string]any
-	remoteDNS := map[string]any{
-		"type":        "https",
-		"tag":         RemoteDNSTag,
-		"server":      "1.1.1.1",
-		"server_port": 443,
-	}
-	if mainOutbound == "proxy" {
-		remoteDNS["detour"] = "proxy"
+	if mainOutbound == "proxy" || !failClosed {
+		remoteDNS := map[string]any{
+			"type":        "https",
+			"tag":         RemoteDNSTag,
+			"server":      "1.1.1.1",
+			"server_port": 443,
+		}
+		if mainOutbound == "proxy" {
+			remoteDNS["detour"] = "proxy"
+		}
+		dnsServers = append(dnsServers, remoteDNS)
 	}
 	dnsServers = append(dnsServers,
-		remoteDNS,
 		map[string]any{
 			"type":        "https",
 			"tag":         DirectDNSTag,
@@ -1355,6 +1382,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		})
 	}
 
+	proxyBlocked := failClosed && mainOutbound != "proxy" && local.Mode != config.ModeDirect
 	fakeIPEnabled := isTUN && local.Mode != config.ModeDirect
 	if isTUN {
 		dnsServers = append(dnsServers, map[string]any{
@@ -1405,7 +1433,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		dnsFinal = DirectDNSTag
 
 	case config.ModeGlobal:
-		if fakeIPEnabled {
+		if fakeIPEnabled && !proxyBlocked {
 			dnsRules = append(dnsRules,
 				map[string]any{
 					"query_type": []string{"HTTPS", "SVCB"},
@@ -1474,6 +1502,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				"action":        "route",
 				"server":        RemoteDNSTag,
 			})
+		} else if proxyBlocked {
+			// These CN delivery domains are proxy-intended by the built-in
+			// legacy policy. Reject them before the CN direct fallback below
+			// instead of letting an empty proxy pool expose them directly.
+			dnsRules = append(dnsRules, map[string]any{
+				"domain_suffix": googlePlayCNDomainSuffixes,
+				"action":        "reject",
+			})
 		}
 		if len(cnDNSRuleSets) > 0 {
 			dnsRules = append(dnsRules, map[string]any{
@@ -1482,7 +1518,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				"server":   DirectDNSTag,
 			})
 		}
-		if fakeIPEnabled {
+		if fakeIPEnabled && !proxyBlocked {
 			dnsRules = append(dnsRules,
 				map[string]any{
 					"query_type": []string{"HTTPS", "SVCB"},
@@ -1501,6 +1537,12 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		} else {
 			dnsFinal = DirectDNSTag
 		}
+	}
+	if proxyBlocked {
+		// Catch-all only after every direct/Tailscale/private rule has been
+		// emitted: direct-classified DNS keeps resolving directly, while any
+		// proxy-intended query is rejected instead of leaking to dns-direct.
+		dnsRules = append(dnsRules, map[string]any{"action": "reject"})
 	}
 
 	if len(routeDNSServers) > 0 {
@@ -1590,6 +1632,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				"action":        "route",
 				"outbound":      mainOutbound,
 			})
+		} else if proxyBlocked && !cfg.ExplicitRouting {
+			// Keep the built-in China-ROM Play delivery domains proxy-intended
+			// even when the proxy pool is empty; reject them before the CN
+			// direct rules below so they cannot silently fall through.
+			routeRules = append(routeRules, map[string]any{
+				"domain_suffix": googlePlayCNDomainSuffixes,
+				"action":        "reject",
+			})
 		}
 		if len(cnRuleSets) > 0 && !cfg.ExplicitRouting {
 			routeRules = append(routeRules, map[string]any{
@@ -1599,6 +1649,15 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			})
 		}
 		routeFinal = mainOutbound
+	}
+	if routeFinal == "block" {
+		// sing-box requires route.final to name a real outbound. The catch-all
+		// reject rule below is evaluated before final and makes the placeholder
+		// unreachable, while direct rules above keep working normally.
+		routeFinal = "direct"
+	}
+	if proxyBlocked {
+		routeRules = append(routeRules, map[string]any{"action": "reject"})
 	}
 
 	if isTUN && local.Mode != config.ModeDirect && mainOutbound == "proxy" && allPoolEntriesDisableUDP(pool) {
@@ -1688,6 +1747,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		Platform:        platform,
 		Mode:            local.Mode,
 		ExplicitRouting: cfg.ExplicitRouting,
+		ProxyFailClosed: failClosed,
 		TUNEnabled:      isTUN,
 		FakeIPEnabled:   fakeIPEnabled,
 		TailscaleMode:   tailscaleMode,

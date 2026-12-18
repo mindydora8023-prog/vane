@@ -59,6 +59,10 @@ type Config struct {
 	// ExplicitRouting removes every implicit destination policy. Only routes
 	// written in this file are installed; absent or false keeps legacy configs.
 	ExplicitRouting bool `yaml:"explicit_routing,omitempty" json:"explicitRouting,omitempty"`
+	// ProxyFailClosed rejects proxy-intended traffic (and proxy DNS) when no
+	// proxy outbound exists instead of degrading those routes to direct.
+	// Nil defaults to true; explicit false restores the legacy direct fallback.
+	ProxyFailClosed *bool `yaml:"proxy_fail_closed,omitempty" json:"proxyFailClosed,omitempty"`
 	// MainOutbound is the synced preferred member of the built-in "proxy"
 	// selector. When set it takes precedence over device-local local.json
 	// selections and is refreshed across devices through vane.yaml sync.
@@ -70,6 +74,13 @@ type Config struct {
 	// It is mutually exclusive with the legacy flat routes list.
 	Routing *RoutingGroupsConfig `yaml:"routing,omitempty" json:"routing,omitempty"`
 	Routes  []RouteRuleConfig    `yaml:"routes,omitempty" json:"routes,omitempty"`
+}
+
+// ProxyFailClosedEnabled reports whether proxy-intended traffic must be
+// rejected rather than degraded to direct when no proxy outbound exists.
+// Omitted config keeps fail-closed behavior; only explicit false opts out.
+func (c Config) ProxyFailClosedEnabled() bool {
+	return c.ProxyFailClosed == nil || *c.ProxyFailClosed
 }
 
 // RoutingGroupsConfig is the policy-neutral rule model: three exit groups only.
@@ -394,6 +405,9 @@ outbounds: []
 #    explicit_routing: true 时，编译器不会自动附加广告、国内直连或 Google Play 例外。
 #    每个出口只执行本文件明确写出的规则；自上而下首条命中，未命中走主出口。
 explicit_routing: true
+# 代理失败策略：代理不可用时，只拒绝原本走代理的流量和代理 DNS，绝不降级直连；
+# 原本走直连的规则继续直连。设为 false 可恢复旧的"空节点池把代理路由降级为直连"行为。
+proxy_fail_closed: true
 routes: []
 #  - match: ruleset:ads
 #    to: block
@@ -659,6 +673,10 @@ func (c Config) Redacted() Config {
 		Nodes:           make([]InlineNodeConfig, len(c.Nodes)),
 		Outbounds:       make([]OutboundGroupConfig, len(c.Outbounds)),
 		Routes:          make([]RouteRuleConfig, len(c.Routes)),
+	}
+	if c.ProxyFailClosed != nil {
+		v := *c.ProxyFailClosed
+		out.ProxyFailClosed = &v
 	}
 	for i, p := range c.Providers {
 		if p.Enabled != nil {

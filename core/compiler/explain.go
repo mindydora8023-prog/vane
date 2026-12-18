@@ -37,7 +37,7 @@ type ExplainResult struct {
 	Action           string   `json:"action"`                 // "route" | "reject"
 	ConfiguredTarget string   `json:"configuredTarget"`       // user-configured target before degradation
 	EffectiveTarget  string   `json:"effectiveTarget"`        // actual sing-box outbound tag or "block"
-	Degraded         bool     `json:"degraded,omitempty"`     // true if ConfiguredTarget fell back due to empty group/pool
+	Degraded         bool     `json:"degraded,omitempty"`     // true if ConfiguredTarget fell back due to empty group/pool (may now be a reject fallback)
 	SelectedNode     string   `json:"selectedNode,omitempty"` // resolved leaf node tag (or "direct" / "block" / "ep-tailnet")
 	Chain            []string `json:"chain,omitempty"`        // full outbound resolution chain (e.g. ["proxy", "auto", "main:HK-01"])
 }
@@ -142,6 +142,9 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 		return resolveResult("mode:direct", -1, "mode=direct", "route", "direct", "direct", false)
 
 	case config.ModeGlobal:
+		if plan.ProxyFailClosed && plan.MainOutbound != "proxy" {
+			return resolveResult("mode:global", -1, "mode=global", "reject", "proxy", "block", true)
+		}
 		degraded := plan.MainOutbound != "proxy"
 		return resolveResult("mode:global", -1, "mode=global", "route", "proxy", plan.MainOutbound, degraded)
 	}
@@ -168,8 +171,13 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 
 	// 4b. Keep China-ROM GMS Google Play delivery domains (.googleapis.cn / .gstatic.cn)
 	// aligned with proxy before built-in geosite-cn direct fallback unless overridden above.
-	if !plan.ExplicitRouting && plan.MainOutbound == "proxy" && matchesGooglePlayCNDomain(domain) {
-		return resolveResult("google-play-cn", -1, "suffix:googleapis.cn/gstatic.cn", "route", "proxy", plan.MainOutbound, false)
+	if !plan.ExplicitRouting && matchesGooglePlayCNDomain(domain) {
+		if plan.MainOutbound == "proxy" {
+			return resolveResult("google-play-cn", -1, "suffix:googleapis.cn/gstatic.cn", "route", "proxy", plan.MainOutbound, false)
+		}
+		if plan.ProxyFailClosed {
+			return resolveResult("google-play-cn", -1, "suffix:googleapis.cn/gstatic.cn", "reject", "proxy", "block", true)
+		}
 	}
 
 	// 5. Built-in CN direct fallback.
@@ -178,6 +186,9 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 	}
 
 	// 6. Final fallback.
+	if plan.ProxyFailClosed && plan.MainOutbound != "proxy" {
+		return resolveResult("final", -1, "final", "reject", "proxy", "block", true)
+	}
 	degraded := plan.MainOutbound != "proxy"
 	return resolveResult("final", -1, "final", "route", "proxy", plan.MainOutbound, degraded)
 }

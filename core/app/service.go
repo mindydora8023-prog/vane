@@ -534,9 +534,20 @@ func (s *Service) SelectOutbound(_ context.Context, groupID, targetID string) er
 	if targetID == "" {
 		return errors.New("app: target outbound ID is required")
 	}
+	isProxySelection := strings.EqualFold(groupID, "proxy")
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+
+	if isProxySelection && strings.EqualFold(targetID, "direct") {
+		cfg, err := s.yamlFile.Load()
+		if err != nil {
+			return err
+		}
+		if cfg.ProxyFailClosedEnabled() {
+			return errors.New("app: proxy_fail_closed forbids selecting direct as the main outbound; use mode direct to leave proxy routing deliberately")
+		}
+	}
 
 	if s.engineMgr.Running() {
 		if err := s.engineMgr.SelectOutbound(groupID, targetID); err != nil {
@@ -548,7 +559,6 @@ func (s *Service) SelectOutbound(_ context.Context, groupID, targetID string) er
 		}
 	}
 
-	isProxySelection := strings.EqualFold(groupID, "proxy")
 	if isProxySelection {
 		if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
 			return config.SetMainOutbound(raw, targetID)
