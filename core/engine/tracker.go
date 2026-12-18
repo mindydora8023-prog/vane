@@ -17,6 +17,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -557,6 +558,102 @@ func (it *instanceConnectionTracker) RoutedPacketConnection(
 	return wrapped
 }
 
+// RoutedFlow tracks sing-tun flow-based forwarding (for example auto-redirect
+// flows) with the same active-connection records, live byte counters, and
+// close semantics as routed TCP/UDP connections.
+func (it *instanceConnectionTracker) RoutedFlow(
+	_ context.Context,
+	metadata adapter.InboundContext,
+	matchedRule adapter.Rule,
+	matchOutbound adapter.Outbound,
+) tun.FlowTracker {
+	chains, leaf, leafType := resolveRuntimeChain(it.outboundMgr, matchOutbound)
+	if leafType == C.TypeDNS {
+		return nil
+	}
+	network := strings.TrimSpace(metadata.Network)
+	if network == "" {
+		network = N.NetworkTCP
+	}
+	rec := it.buildBaseRecord(network, metadata, matchedRule, chains, leaf)
+	up := new(atomic.Int64)
+	down := new(atomic.Int64)
+	closer := &flowHandleCloser{}
+	handle := &activeConnHandle{
+		base:   rec,
+		up:     up,
+		down:   down,
+		closer: closer,
+	}
+	it.parent.join(handle)
+	return &flowConnectionTracker{
+		parent: it.parent,
+		handle: handle,
+		closer: closer,
+	}
+}
+
+type flowHandleCloser struct {
+	mu     sync.Mutex
+	handle tun.FlowHandle
+	closed bool
+}
+
+func (c *flowHandleCloser) attach(handle tun.FlowHandle) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		handle.CloseFlow()
+		return
+	}
+	c.handle = handle
+	c.mu.Unlock()
+}
+
+func (c *flowHandleCloser) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	handle := c.handle
+	c.handle = nil
+	c.mu.Unlock()
+	if handle != nil {
+		handle.CloseFlow()
+	}
+	return nil
+}
+
+type flowConnectionTracker struct {
+	parent *Tracker
+	handle *activeConnHandle
+	closer *flowHandleCloser
+}
+
+func (f *flowConnectionTracker) AttachFlow(handle tun.FlowHandle) {
+	f.closer.attach(handle)
+}
+
+func (f *flowConnectionTracker) CountForward(n int) {
+	if n <= 0 {
+		return
+	}
+	f.handle.up.Add(int64(n))
+	f.parent.addUploaded(int64(n))
+}
+
+func (f *flowConnectionTracker) CountReverse(n int) {
+	if n <= 0 {
+		return
+	}
+	f.handle.down.Add(int64(n))
+	f.parent.addDownloaded(int64(n))
+}
+
+func (f *flowConnectionTracker) FlowEstablished() {}
+
+func (f *flowConnectionTracker) CloseFlow(_ tun.FlowCloseReason) {
+	f.parent.leave(f.handle)
+}
+
 func (it *instanceConnectionTracker) buildBaseRecord(
 	network string,
 	metadata adapter.InboundContext,
@@ -594,9 +691,19 @@ func (it *instanceConnectionTracker) buildBaseRecord(
 		if metadata.ProcessInfo.ProcessPath != "" {
 			procPath = metadata.ProcessInfo.ProcessPath
 			app = filepath.Base(procPath)
-		} else if metadata.ProcessInfo.PackageName != "" {
-			app = metadata.ProcessInfo.PackageName
-			procPath = app
+		}
+		for _, packageName := range metadata.ProcessInfo.AndroidPackageNames {
+			packageName = strings.TrimSpace(packageName)
+			if packageName == "" {
+				continue
+			}
+			if app == "" {
+				app = packageName
+			}
+			if procPath == "" {
+				procPath = packageName
+			}
+			break
 		}
 	}
 
@@ -673,7 +780,7 @@ func resolveRuntimeChain(outboundMgr adapter.OutboundManager, matchOutbound adap
 		if !isGroup {
 			break
 		}
-		next = grp.Now()
+		next = selectedGroupTag(grp)
 		if next == "" {
 			for _, candidate := range grp.All() {
 				if candidate != "" {
@@ -684,6 +791,23 @@ func resolveRuntimeChain(outboundMgr adapter.OutboundManager, matchOutbound adap
 		}
 	}
 	return chains, leaf, leafType
+}
+
+// selectedGroupTag returns the current member chosen for new flows. URLTest
+// groups may select independently for TCP and UDP; Selector groups ignore the
+// network argument.
+func selectedGroupTag(grp adapter.OutboundGroup) string {
+	if grp == nil {
+		return ""
+	}
+	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
+		if selected := grp.Selected(network); selected != nil {
+			if tag := strings.TrimSpace(selected.Tag()); tag != "" {
+				return tag
+			}
+		}
+	}
+	return ""
 }
 
 type trackedTCPConn struct {

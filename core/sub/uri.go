@@ -94,7 +94,8 @@ func parseURIList(ctx context.Context, text, sourceID, sourceBadge string) Parse
 			})
 			continue
 		}
-		if err := ValidateOutboundJSON(ctx, outBytes); err != nil {
+		endpoint := strings.EqualFold(proto, "wireguard")
+		if err := ValidateNodeJSON(ctx, outBytes, endpoint); err != nil {
 			res.Skipped = append(res.Skipped, SkippedItem{
 				Name:     name,
 				Protocol: proto,
@@ -110,6 +111,7 @@ func parseURIList(ctx context.Context, text, sourceID, sourceBadge string) Parse
 			SourceBadge:  badge,
 			Protocol:     proto,
 			Region:       DetectRegion(name),
+			Endpoint:     endpoint,
 			OutboundJSON: json.RawMessage(outBytes),
 		})
 	}
@@ -451,30 +453,22 @@ func convertSingleURI(ctx context.Context, rawURI string, echRes *echResolver) (
 			}
 			localAddrs = append(localAddrs, pfx)
 		}
-		out := map[string]any{
-			"type":            "wireguard",
-			"server":          host,
-			"server_port":     port,
-			"local_address":   localAddrs,
-			"private_key":     privKey,
-			"peer_public_key": pubKey,
-		}
-		if psk := firstQuery(q, "presharedkey", "presharedKey", "pre_shared_key", "psk"); psk != "" {
-			out["pre_shared_key"] = psk
-		}
+		var reserved []int
 		if resStr := q.Get("reserved"); resStr != "" {
 			resBytes, rerr := parseWGReserved(resStr)
 			if rerr != nil {
 				return name, "wireguard", nil, rerr
 			}
 			if len(resBytes) > 0 {
-				out["reserved"] = resBytes
+				reserved = resBytes
 			}
 		}
-		if mtu, merr := strconv.Atoi(q.Get("mtu")); merr == nil && mtu > 0 {
-			out["mtu"] = uint32(mtu)
+		var mtu uint32
+		if parsedMTU, merr := strconv.Atoi(q.Get("mtu")); merr == nil && parsedMTU > 0 {
+			mtu = uint32(parsedMTU)
 		}
-		return defaultNodeName(name, host, port), "wireguard", out, nil
+		psk := firstQuery(q, "presharedkey", "presharedKey", "pre_shared_key", "psk")
+		return defaultNodeName(name, host, port), "wireguard", buildWireGuardEndpoint(host, port, localAddrs, privKey, pubKey, psk, reserved, mtu), nil
 
 	case "socks", "socks5", "socks5h":
 		if port == 0 {

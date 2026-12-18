@@ -127,7 +127,7 @@ func encodeECHConfigPEM(configList []byte) string {
 
 // normalizeECHConfigPEM accepts either an "ECH CONFIGS" PEM string or a Base64
 // (standard or URL-safe, padded or unpadded) ECHConfigList and returns the
-// canonical PEM block expected by sing-box v1.12.25.
+// canonical PEM block expected by sing-box v1.14.9.
 func normalizeECHConfigPEM(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {

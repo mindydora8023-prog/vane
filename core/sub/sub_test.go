@@ -469,14 +469,19 @@ func assertAllOutboundsInstantiateInSingBox(t *testing.T, ctx context.Context, n
 	t.Helper()
 	outbounds := make([]json.RawMessage, 0, len(nodes)+1)
 	outbounds = append(outbounds, json.RawMessage(`{"type":"direct","tag":"direct"}`))
+	var endpoints []json.RawMessage
 	for _, n := range nodes {
-		if err := sub.ValidateOutboundJSON(ctx, n.OutboundJSON); err != nil {
-			t.Fatalf("node %q (%s) failed ValidateOutboundJSON: %v\njson=%s", n.ID, n.Protocol, err, string(n.OutboundJSON))
+		if err := sub.ValidateNodeJSON(ctx, n.OutboundJSON, n.Endpoint); err != nil {
+			t.Fatalf("node %q (%s, endpoint=%v) failed ValidateNodeJSON: %v\njson=%s", n.ID, n.Protocol, n.Endpoint, err, string(n.OutboundJSON))
+		}
+		if n.Endpoint {
+			endpoints = append(endpoints, n.OutboundJSON)
+			continue
 		}
 		outbounds = append(outbounds, n.OutboundJSON)
 	}
 
-	fullDoc, err := json.Marshal(map[string]any{
+	doc := map[string]any{
 		"log": map[string]any{"disabled": true},
 		"dns": map[string]any{
 			"servers": []map[string]any{
@@ -489,7 +494,11 @@ func assertAllOutboundsInstantiateInSingBox(t *testing.T, ctx context.Context, n
 			"final":                   "direct",
 			"default_domain_resolver": "dns-local",
 		},
-	})
+	}
+	if len(endpoints) > 0 {
+		doc["endpoints"] = endpoints
+	}
+	fullDoc, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatalf("marshal full sing-box options: %v", err)
 	}

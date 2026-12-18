@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/sing-box/experimental/libbox/platform"
+	"github.com/sagernet/sing-box/adapter"
 	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/vane-proxy/vane/core/buildinfo"
 	"github.com/vane-proxy/vane/core/compiler"
@@ -44,7 +44,7 @@ type Options struct {
 	NoSystemProxy         bool   // combined with Profile.NoSystemProxy
 	SecretBox             sync.SecretBox
 	TailscaleAuthKeyStore TailscaleAuthKeyStore
-	PlatformInterface     platform.Interface
+	PlatformInterface     adapter.PlatformInterface
 	PlatformLogWriter     boxlog.PlatformWriter
 	SysProxyBackend       sysproxy.RegistryBackend
 	UWPBackend            sysproxy.UWPBackend
@@ -909,7 +909,7 @@ func (s *Service) GetRawYAML() ([]byte, error) {
 }
 
 // ValidateYAML validates raw vane.yaml syntax, schema constraints, and dry-run
-// sing-box v1.12.25 compilation without mutating disk or restarting the engine.
+// sing-box v1.14.9 compilation without mutating disk or restarting the engine.
 func (s *Service) ValidateYAML(raw []byte) error {
 	cfg, err := config.ParseAndValidate(raw)
 	if err != nil {

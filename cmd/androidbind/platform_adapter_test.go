@@ -38,10 +38,10 @@ func TestDeriveTunDNSServers(t *testing.T) {
 		t.Fatalf("deriveTunDNSServers() = %v, want %v", got, want)
 	}
 
-	// 2. Explicit DNSServers take precedence when populated.
+	// 2. Explicit DNSAddress entries take precedence when populated.
 	explicit := &tun.Options{
 		Inet4Address: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")},
-		DNSServers:   []netip.Addr{netip.MustParseAddr("1.1.1.1")},
+		DNSAddress:   []netip.Addr{netip.MustParseAddr("1.1.1.1")},
 	}
 	if gotExplicit := deriveTunDNSServers(explicit); !slices.Equal(gotExplicit, []string{"1.1.1.1"}) {
 		t.Fatalf("deriveTunDNSServers(explicit) = %v, want [1.1.1.1]", gotExplicit)
@@ -373,7 +373,7 @@ func TestMigrateLegacyV1TailscaleFromFilesDataDir(t *testing.T) {
 
 func TestAndroidPlatformAdapterPopulatesInterfaceAddressesForTsnet(t *testing.T) {
 	adp := newAndroidPlatformAdapter(&noopBridge{})
-	initIfs, err := adp.Interfaces()
+	initIfs, err := adp.NetworkInterfaces()
 	if err != nil || len(initIfs) != 1 || len(initIfs[0].Addresses) == 0 {
 		t.Fatalf("initial default interface must carry non-empty fallback addresses for tsnet netmon, got: %+v (err=%v)", initIfs, err)
 	}
@@ -382,7 +382,7 @@ func TestAndroidPlatformAdapterPopulatesInterfaceAddressesForTsnet(t *testing.T)
 	if !changed {
 		t.Fatal("expected updateDefaultInterface with real LinkProperties CIDRs to report changed=true")
 	}
-	ifs, err := adp.Interfaces()
+	ifs, err := adp.NetworkInterfaces()
 	if err != nil || len(ifs) != 1 {
 		t.Fatalf("Interfaces() = %+v, err=%v", ifs, err)
 	}

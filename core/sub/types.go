@@ -41,7 +41,8 @@ type NodeSpec struct {
 	Region       string          `json:"region"`                // HK, JP, US, SG, TW, KR, DE, GB, OTHER
 	UDPDisabled  bool            `json:"udpDisabled,omitempty"` // true when outbound explicitly disables UDP (e.g. Clash udp: false)
 	DialerProxy  string          `json:"dialerProxy,omitempty"` // Clash dialer-proxy target name within the same provider
-	OutboundJSON json.RawMessage `json:"outbound"`              // sing-box v1.12.25 outbound JSON verified via engine.UnmarshalOptions
+	Endpoint     bool            `json:"endpoint,omitempty"`    // true when OutboundJSON is an endpoint (WireGuard) instead of an outbound
+	OutboundJSON json.RawMessage `json:"outbound"`              // sing-box v1.14.9 outbound/endpoint JSON verified via engine.UnmarshalOptions
 }
 
 // SkippedItem records a single unsupported or malformed node skipped without
@@ -68,25 +69,47 @@ type ParseResult struct {
 	ProxyServerNameservers []string      `json:"proxyServerNameservers,omitempty"`
 }
 
-// ValidateOutboundJSON verifies that rawOutbound is a syntactically and
-// structurally valid sing-box v1.12.25 outbound definition via engine.UnmarshalOptions.
-func ValidateOutboundJSON(ctx context.Context, rawOutbound []byte) error {
-	var wrapper struct {
-		Outbounds []json.RawMessage `json:"outbounds"`
+// ValidateNodeJSON verifies that rawNode is a syntactically and structurally
+// valid sing-box v1.14.9 outbound or endpoint definition.
+func ValidateNodeJSON(ctx context.Context, rawNode []byte, endpoint bool) error {
+	key := "outbounds"
+	if endpoint {
+		key = "endpoints"
 	}
-	wrapper.Outbounds = []json.RawMessage{json.RawMessage(rawOutbound)}
-	doc, err := json.Marshal(wrapper)
+	doc, err := json.Marshal(map[string][]json.RawMessage{
+		key: {json.RawMessage(rawNode)},
+	})
 	if err != nil {
-		return fmt.Errorf("sub: wrap outbound json: %w", err)
+		return fmt.Errorf("sub: wrap node json: %w", err)
 	}
 	opts, err := engine.UnmarshalOptions(ctx, doc)
 	if err != nil {
 		return err
 	}
-	if len(opts.Outbounds) != 1 {
-		return fmt.Errorf("sub: expected 1 decoded outbound, got %d", len(opts.Outbounds))
+	count := len(opts.Outbounds)
+	if endpoint {
+		count = len(opts.Endpoints)
+	}
+	if count != 1 {
+		kind := "outbound"
+		if endpoint {
+			kind = "endpoint"
+		}
+		return fmt.Errorf("sub: expected 1 decoded %s, got %d", kind, count)
 	}
 	return nil
+}
+
+// ValidateOutboundJSON verifies that rawOutbound is a valid sing-box v1.14.9
+// outbound definition via engine.UnmarshalOptions.
+func ValidateOutboundJSON(ctx context.Context, rawOutbound []byte) error {
+	return ValidateNodeJSON(ctx, rawOutbound, false)
+}
+
+// ValidateEndpointJSON verifies that rawEndpoint is a valid sing-box v1.14.9
+// endpoint definition via engine.UnmarshalOptions.
+func ValidateEndpointJSON(ctx context.Context, rawEndpoint []byte) error {
+	return ValidateNodeJSON(ctx, rawEndpoint, true)
 }
 
 // ParseSubscription auto-detects native sing-box JSON, Clash Meta YAML,
@@ -197,13 +220,25 @@ func ConvertInlineNode(ctx context.Context, id, name, badge, uri string, rawOutb
 	if displayName == "" {
 		displayName = id
 	}
+	endpoint := proto == "wireguard"
+	if endpoint {
+		normalized, nerr := normalizeWireGuardEndpointMap(outMap)
+		if nerr != nil {
+			return NodeSpec{}, fmt.Errorf("sub: invalid inline endpoint %q: %w", id, nerr)
+		}
+		outMap = normalized
+	}
 	outMap["tag"] = id
 	rawJSON, err := json.Marshal(outMap)
 	if err != nil {
 		return NodeSpec{}, fmt.Errorf("sub: encode inline outbound %q: %w", id, err)
 	}
-	if err := ValidateOutboundJSON(ctx, rawJSON); err != nil {
-		return NodeSpec{}, fmt.Errorf("sub: invalid inline outbound %q: %w", id, err)
+	if err := ValidateNodeJSON(ctx, rawJSON, endpoint); err != nil {
+		kind := "outbound"
+		if endpoint {
+			kind = "endpoint"
+		}
+		return NodeSpec{}, fmt.Errorf("sub: invalid inline %s %q: %w", kind, id, err)
 	}
 	return NodeSpec{
 		ID:           id,
@@ -213,6 +248,7 @@ func ConvertInlineNode(ctx context.Context, id, name, badge, uri string, rawOutb
 		Protocol:     proto,
 		Region:       DetectRegion(displayName),
 		UDPDisabled:  outboundMapDisablesUDP(outMap),
+		Endpoint:     endpoint,
 		OutboundJSON: json.RawMessage(rawJSON),
 	}, nil
 }
@@ -548,13 +584,30 @@ func tryParseSingBoxJSON(ctx context.Context, raw []byte, sourceID, sourceBadge 
 		if err := json.Unmarshal(raw, &top); err != nil {
 			return ParseResult{}, false, nil
 		}
-		if rawOutbounds, ok := top["outbounds"]; ok {
-			arr, err := json.Marshal(rawOutbounds)
-			if err != nil {
-				return ParseResult{}, true, fmt.Errorf("sub: invalid sing-box outbounds field: %w", err)
+		rawOutbounds, hasOutbounds := top["outbounds"]
+		rawEndpoints, hasEndpoints := top["endpoints"]
+		if hasOutbounds || hasEndpoints {
+			appendItems := func(field string, value any) error {
+				arr, err := json.Marshal(value)
+				if err != nil {
+					return fmt.Errorf("sub: invalid sing-box %s field: %w", field, err)
+				}
+				var items []map[string]any
+				if err := json.Unmarshal(arr, &items); err != nil {
+					return fmt.Errorf("sub: %s must be a JSON array: %w", field, err)
+				}
+				list = append(list, items...)
+				return nil
 			}
-			if err := json.Unmarshal(arr, &list); err != nil {
-				return ParseResult{}, true, fmt.Errorf("sub: outbounds must be a JSON array: %w", err)
+			if hasOutbounds {
+				if err := appendItems("outbounds", rawOutbounds); err != nil {
+					return ParseResult{}, true, err
+				}
+			}
+			if hasEndpoints {
+				if err := appendItems("endpoints", rawEndpoints); err != nil {
+					return ParseResult{}, true, err
+				}
 			}
 		} else if _, hasProxies := top["proxies"]; hasProxies {
 			// JSON-formatted Clash configuration: delegate to Clash parser.
@@ -572,7 +625,7 @@ func tryParseSingBoxJSON(ctx context.Context, raw []byte, sourceID, sourceBadge 
 	for i, item := range list {
 		typ, _ := item["type"].(string)
 		typ = strings.ToLower(strings.TrimSpace(typ))
-		if _, isStructural := structuralOutboundTypes[typ]; isStructural {
+		if _, isStructural := structuralOutboundTypes[typ]; isStructural || typ == "tailscale" {
 			continue
 		}
 		rawTag, _ := item["tag"].(string)
@@ -593,6 +646,16 @@ func tryParseSingBoxJSON(ctx context.Context, raw []byte, sourceID, sourceBadge 
 			continue
 		}
 
+		endpoint := typ == "wireguard"
+		if endpoint {
+			normalized, nerr := normalizeWireGuardEndpointMap(item)
+			if nerr != nil {
+				res.Skipped = append(res.Skipped, SkippedItem{Name: name, Protocol: typ, Reason: nerr.Error()})
+				continue
+			}
+			item = normalized
+		}
+
 		nodeID := namer.nextID(name)
 		cloned := make(map[string]any, len(item)+1)
 		for k, v := range item {
@@ -604,7 +667,7 @@ func tryParseSingBoxJSON(ctx context.Context, raw []byte, sourceID, sourceBadge 
 			res.Skipped = append(res.Skipped, SkippedItem{Name: name, Protocol: typ, Reason: err.Error()})
 			continue
 		}
-		if err := ValidateOutboundJSON(ctx, outBytes); err != nil {
+		if err := ValidateNodeJSON(ctx, outBytes, endpoint); err != nil {
 			res.Skipped = append(res.Skipped, SkippedItem{Name: name, Protocol: typ, Reason: err.Error()})
 			continue
 		}
@@ -617,6 +680,7 @@ func tryParseSingBoxJSON(ctx context.Context, raw []byte, sourceID, sourceBadge 
 			Protocol:     typ,
 			Region:       DetectRegion(name),
 			UDPDisabled:  outboundMapDisablesUDP(cloned),
+			Endpoint:     endpoint,
 			OutboundJSON: json.RawMessage(outBytes),
 		})
 	}

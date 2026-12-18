@@ -204,8 +204,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'go mod tidy in android/gobind failed' }
     }
     $xnetVer = (& go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' golang.org/x/net).Trim()
-    if ($xnetVer -ne 'v0.43.0') {
-        throw "golang.org/x/net in android/gobind drifted to '$xnetVer' (must stay v0.43.0 for sing-box v1.12.25)"
+    if ($xnetVer -ne 'v0.63.0') {
+        throw "golang.org/x/net in android/gobind drifted to '$xnetVer' (must stay v0.63.0 for sing-box v1.14.9)"
     }
 
     $env:CGO_LDFLAGS = '-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384'

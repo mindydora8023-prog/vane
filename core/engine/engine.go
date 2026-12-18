@@ -1,4 +1,4 @@
-// Package engine wraps the embedded sing-box v1.12+ instance registry and
+// Package engine wraps the embedded sing-box v1.14+ instance registry and
 // lifecycle primitives shared by Windows vaned and Android gomobile bind.
 package engine
 
@@ -20,7 +20,7 @@ func NewContext(ctx context.Context) context.Context {
 	return include.Context(ctx)
 }
 
-// UnmarshalOptions parses sing-box v1.12+ JSON options with all compiled
+// UnmarshalOptions parses sing-box v1.14+ JSON options with all compiled
 // protocol, endpoint, rule-action, and DNS transport registries attached.
 func UnmarshalOptions(ctx context.Context, rawJSON []byte) (option.Options, error) {
 	var opts option.Options
@@ -28,7 +28,7 @@ func UnmarshalOptions(ctx context.Context, rawJSON []byte) (option.Options, erro
 	return opts, err
 }
 
-// NewBox constructs an unstarted embedded sing-box instance from v1.12+ Options.
+// NewBox constructs an unstarted embedded sing-box instance from v1.14+ Options.
 func NewBox(ctx context.Context, opts option.Options) (*box.Box, error) {
 	return box.New(box.Options{
 		Context: NewContext(ctx),

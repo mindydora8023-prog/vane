@@ -194,7 +194,7 @@ func ParseProxyServerNameserver(raw string) (ParsedNameserver, bool) {
 }
 
 // BuildSingBoxDNSServerMap converts a validated ParsedNameserver into a native
-// sing-box v1.12.25 DNS server JSON object map.
+// sing-box v1.14.9 DNS server JSON object map.
 func BuildSingBoxDNSServerMap(ns ParsedNameserver, tag string, bootstrapResolverTag string) map[string]any {
 	srv := map[string]any{
 		"type":        ns.Type,

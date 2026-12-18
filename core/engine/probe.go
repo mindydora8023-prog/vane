@@ -17,6 +17,7 @@ import (
 
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/ntp"
@@ -104,7 +105,7 @@ func (m *Manager) ProbeLatencyWithProgress(
 	instCtx := m.boxCtx
 	m.mu.Unlock()
 
-	targets, urlTestGroups, err := collectLatencyTargets(inst.Outbound(), strings.TrimSpace(groupOrNodeTag))
+	targets, urlTestGroups, err := collectLatencyTargets(inst.Outbound(), inst.Endpoint(), strings.TrimSpace(groupOrNodeTag))
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +240,7 @@ func probeHTTPDelay(ctx context.Context, link string, detour adapter.Outbound) (
 	return uint16(time.Since(start) / time.Millisecond), nil
 }
 
-func collectLatencyTargets(outboundMgr adapter.OutboundManager, targetTag string) ([]adapter.Outbound, []*group.URLTest, error) {
+func collectLatencyTargets(outboundMgr adapter.OutboundManager, endpointMgr adapter.EndpointManager, targetTag string) ([]adapter.Outbound, []*group.URLTest, error) {
 	var (
 		targets []adapter.Outbound
 		utList  []*group.URLTest
@@ -290,6 +291,18 @@ func collectLatencyTargets(outboundMgr adapter.OutboundManager, targetTag string
 			if _, dup := seen[ob.Tag()]; !dup {
 				seen[ob.Tag()] = struct{}{}
 				targets = append(targets, ob)
+			}
+		}
+		if endpointMgr != nil {
+			for _, ep := range endpointMgr.Endpoints() {
+				if ep == nil || !strings.EqualFold(ep.Type(), C.TypeWireGuard) {
+					continue
+				}
+				if _, dup := seen[ep.Tag()]; dup {
+					continue
+				}
+				seen[ep.Tag()] = struct{}{}
+				targets = append(targets, ep)
 			}
 		}
 		return targets, utList, nil
@@ -434,9 +447,10 @@ func ParseCloudflareTrace(body string) ExitInfo {
 // QueryDNS resolves domain (A and AAAA) through the active sing-box DNSRouter,
 // preserving full DNS rule routing (including Fake-IP when enabled).
 //
-// Queries are serialized under dnsQueryMu because upstream sing-box v1.12.25
-// fakeip.Store.Create and CacheFile.FakeIPSaveMetadataAsync mutate internal
-// state without an internal mutex.
+// Queries are serialized under dnsQueryMu because upstream sing-box fakeip
+// allocation and cache-file metadata writes have historically mutated state
+// without an internal mutex. The manager lifecycle mutex is held for the whole
+// exchange so a concurrent Rebuild cannot close in-flight DNS transports.
 func (m *Manager) QueryDNS(ctx context.Context, domain string) (DNSQueryResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -450,16 +464,17 @@ func (m *Manager) QueryDNS(ctx context.Context, domain string) (DNSQueryResult, 
 	defer m.dnsQueryMu.Unlock()
 
 	m.mu.Lock()
+	// Keep the lifecycle mutex held for the whole exchange so a concurrent
+	// Rebuild/Close cannot stop the instance and close its DNS transports while
+	// this query is still in flight.
+	defer m.mu.Unlock()
 	if m.closed {
-		m.mu.Unlock()
 		return DNSQueryResult{}, ErrManagerClosed
 	}
 	if m.box == nil || m.dnsRouter == nil {
-		m.mu.Unlock()
 		return DNSQueryResult{}, ErrNotRunning
 	}
 	dnsRouter := m.dnsRouter
-	m.mu.Unlock()
 
 	qCtx, cancel := context.WithTimeout(ctx, DefaultProbeTimeout)
 	defer cancel()

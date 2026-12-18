@@ -98,7 +98,8 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 			})
 			continue
 		}
-		if err := ValidateOutboundJSON(ctx, outBytes); err != nil {
+		endpoint := strings.EqualFold(proto, "wireguard")
+		if err := ValidateNodeJSON(ctx, outBytes, endpoint); err != nil {
 			res.Skipped = append(res.Skipped, SkippedItem{
 				Name:     name,
 				Protocol: proto,
@@ -122,6 +123,7 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 			Region:       DetectRegion(name),
 			UDPDisabled:  udpDisabled,
 			DialerProxy:  dialerProxy,
+			Endpoint:     endpoint,
 			OutboundJSON: json.RawMessage(outBytes),
 		})
 	}
@@ -426,7 +428,7 @@ func convertClashProxy(ctx context.Context, echRes *echResolver, m map[string]an
 		if tlsObj != nil {
 			out["tls"] = tlsObj
 		}
-		// Note: sing-box v1.12.25 AnyTLSOutboundOptions has no "network" field, and
+		// Note: sing-box v1.14.9 AnyTLSOutboundOptions has no "network" field, and
 		// anytls.NewOutbound explicitly forbids tcp_fast_open.
 		return "anytls", out, nil
 
@@ -491,24 +493,11 @@ func convertClashProxy(ctx context.Context, echRes *echResolver, m map[string]an
 			return "wireguard", nil, fmt.Errorf("wireguard requires public-key")
 		}
 
-		out := map[string]any{
-			"type":            "wireguard",
-			"server":          server,
-			"server_port":     port,
-			"local_address":   localAddrs,
-			"private_key":     privKey,
-			"peer_public_key": pubKey,
+		var mtu uint32
+		if mtuVal := intVal(m, "mtu"); mtuVal > 0 {
+			mtu = uint32(mtuVal)
 		}
-		if psk != "" {
-			out["pre_shared_key"] = psk
-		}
-		if len(reserved) > 0 {
-			out["reserved"] = reserved
-		}
-		if mtu := intVal(m, "mtu"); mtu > 0 {
-			out["mtu"] = uint32(mtu)
-		}
-		return "wireguard", out, nil
+		return "wireguard", buildWireGuardEndpoint(server, port, localAddrs, privKey, pubKey, psk, reserved, mtu), nil
 
 	case "socks5", "socks":
 		if port == 0 {

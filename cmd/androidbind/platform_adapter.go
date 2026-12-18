@@ -10,23 +10,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/process"
-	"github.com/sagernet/sing-box/experimental/libbox/platform"
 	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
-	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
 )
 
 var (
-	_ platform.Interface    = (*androidPlatformAdapter)(nil)
-	_ boxlog.PlatformWriter = (*androidPlatformAdapter)(nil)
+	_ adapter.PlatformInterface = (*androidPlatformAdapter)(nil)
+	_ boxlog.PlatformWriter     = (*androidPlatformAdapter)(nil)
 )
 
 type tunOpenPayload struct {
@@ -95,7 +91,15 @@ func (a *androidPlatformAdapter) AutoDetectInterfaceControl(fd int) error {
 	return a.bridge.ProtectSocket(int32(fd))
 }
 
-func (a *androidPlatformAdapter) OpenTun(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
+func (a *androidPlatformAdapter) UsePlatformInterface() bool {
+	return true
+}
+
+func (a *androidPlatformAdapter) ProcessPlatformOptions(_ option.TunPlatformOptions) error {
+	return nil
+}
+
+func (a *androidPlatformAdapter) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
 	if a.bridge == nil {
 		return nil, errors.New("androidbind: PlatformBridge is nil; cannot open Android VpnService TUN")
 	}
@@ -157,6 +161,10 @@ func (a *androidPlatformAdapter) OpenTun(options *tun.Options, platformOptions o
 	return tun.New(*options)
 }
 
+func (a *androidPlatformAdapter) UsePlatformDefaultInterfaceMonitor() bool {
+	return true
+}
+
 func (a *androidPlatformAdapter) CreateDefaultInterfaceMonitor(_ logger.Logger) tun.DefaultInterfaceMonitor {
 	mon := &androidInterfaceMonitor{parent: a}
 	a.mu.Lock()
@@ -165,7 +173,11 @@ func (a *androidPlatformAdapter) CreateDefaultInterfaceMonitor(_ logger.Logger) 
 	return mon
 }
 
-func (a *androidPlatformAdapter) Interfaces() ([]adapter.NetworkInterface, error) {
+func (a *androidPlatformAdapter) UsePlatformNetworkInterfaces() bool {
+	return true
+}
+
+func (a *androidPlatformAdapter) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
 	a.mu.Lock()
 	def := a.defaultInterface
 	exp := a.isExpensive
@@ -186,61 +198,71 @@ func (a *androidPlatformAdapter) Interfaces() ([]adapter.NetworkInterface, error
 
 func (a *androidPlatformAdapter) UnderNetworkExtension() bool { return false }
 
-func (a *androidPlatformAdapter) IncludeAllNetworks() bool { return false }
+func (a *androidPlatformAdapter) UnderAppStore() bool { return false }
+
+func (a *androidPlatformAdapter) NetworkExtensionIncludeAllNetworks() bool { return false }
 
 func (a *androidPlatformAdapter) ClearDNSCache() {}
 
-func (a *androidPlatformAdapter) ReadWIFIState() adapter.WIFIState {
+func (a *androidPlatformAdapter) RequestPermissionForWIFIState() error { return nil }
+
+func (a *androidPlatformAdapter) ReadWIFIState(_ context.Context) adapter.WIFIState {
 	return adapter.WIFIState{}
 }
 
-func (a *androidPlatformAdapter) SystemCertificates() []string {
-	return nil
+func (a *androidPlatformAdapter) UsePlatformWIFIMonitor() bool { return false }
+
+func (a *androidPlatformAdapter) UsePlatformConnectionOwnerFinder() bool {
+	return true
 }
 
-func (a *androidPlatformAdapter) FindProcessInfo(
-	_ context.Context,
-	network string,
-	source netip.AddrPort,
-	destination netip.AddrPort,
-) (*process.Info, error) {
+func (a *androidPlatformAdapter) FindConnectionOwner(request *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
 	if a.bridge == nil {
-		return nil, os.ErrUnsupportedProcess
+		return nil, errors.New("androidbind: process owner lookup unavailable")
 	}
-	var proto int32
-	switch N.NetworkName(network) {
-	case N.NetworkTCP:
-		proto = syscall.IPPROTO_TCP
-	case N.NetworkUDP:
-		proto = syscall.IPPROTO_UDP
-	default:
-		return nil, fmt.Errorf("androidbind: unknown network %q", network)
+	if request == nil {
+		return nil, errors.New("androidbind: nil connection owner request")
 	}
 	uid, err := a.bridge.FindConnectionOwner(
-		proto,
-		source.Addr().Unmap().String(),
-		int32(source.Port()),
-		destination.Addr().Unmap().String(),
-		int32(destination.Port()),
+		request.IpProtocol,
+		request.SourceAddress,
+		request.SourcePort,
+		request.DestinationAddress,
+		request.DestinationPort,
 	)
 	if err != nil {
 		return nil, err
 	}
-	var pkg string
+	owner := &adapter.ConnectionOwner{UserId: uid}
 	if uid >= 0 {
-		pkg, _ = a.bridge.PackageNameByUID(uid)
+		if pkg, perr := a.bridge.PackageNameByUID(uid); perr == nil {
+			if pkg = strings.TrimSpace(pkg); pkg != "" {
+				owner.AndroidPackageNames = []string{pkg}
+			}
+		}
 	}
-	return &process.Info{
-		UserId:      uid,
-		PackageName: strings.TrimSpace(pkg),
-	}, nil
+	return owner, nil
 }
 
-var os = struct{ ErrUnsupportedProcess error }{
-	ErrUnsupportedProcess: errors.New("androidbind: process owner lookup unavailable"),
+func (a *androidPlatformAdapter) MyInterfaceAddress() []netip.Addr {
+	a.mu.Lock()
+	def := a.defaultInterface
+	a.mu.Unlock()
+	if def == nil {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(def.Addresses))
+	for _, prefix := range def.Addresses {
+		out = append(out, prefix.Addr())
+	}
+	return out
 }
 
-func (a *androidPlatformAdapter) SendNotification(n *platform.Notification) error {
+func (a *androidPlatformAdapter) TailscaleHostname() string { return "" }
+
+func (a *androidPlatformAdapter) UsePlatformNotification() bool { return true }
+
+func (a *androidPlatformAdapter) SendNotification(n *adapter.Notification) error {
 	if n == nil || a.bridge == nil {
 		return nil
 	}
@@ -252,6 +274,46 @@ func (a *androidPlatformAdapter) SendNotification(n *platform.Notification) erro
 	}
 	a.bridge.OnEvent("tailscale.notification", string(payload))
 	return nil
+}
+
+func (a *androidPlatformAdapter) CancelNotification(_ string, _ int32) error { return nil }
+
+func (a *androidPlatformAdapter) UsePlatformNeighborResolver() bool { return false }
+
+func (a *androidPlatformAdapter) StartNeighborMonitor(_ adapter.NeighborUpdateListener) error {
+	return errors.New("androidbind: neighbor monitor unavailable")
+}
+
+func (a *androidPlatformAdapter) CloseNeighborMonitor(_ adapter.NeighborUpdateListener) error {
+	return nil
+}
+
+func (a *androidPlatformAdapter) UsePlatformShell() bool { return false }
+
+func (a *androidPlatformAdapter) CheckPlatformShell() error {
+	return errors.New("androidbind: platform shell unavailable")
+}
+
+func (a *androidPlatformAdapter) OpenShellSession(_ *adapter.PlatformUser, _ string, _ []string, _ string, _ int32, _ int32) (adapter.ShellSession, error) {
+	return nil, errors.New("androidbind: platform shell unavailable")
+}
+
+func (a *androidPlatformAdapter) LookupUser(_ string) (*adapter.PlatformUser, error) {
+	return nil, errors.New("androidbind: platform user lookup unavailable")
+}
+
+func (a *androidPlatformAdapter) LookupSFTPServer() (string, error) {
+	return "", errors.New("androidbind: sftp server unavailable")
+}
+
+func (a *androidPlatformAdapter) ReadSystemSSHHostKey() ([]byte, error) {
+	return nil, errors.New("androidbind: system ssh host key unavailable")
+}
+
+func (a *androidPlatformAdapter) UsePlatformBridge() bool { return false }
+
+func (a *androidPlatformAdapter) CreateBridge(_ adapter.BridgeOptions) (adapter.BridgeSession, error) {
+	return nil, errors.New("androidbind: platform bridge unavailable")
 }
 
 func (a *androidPlatformAdapter) DisableColors() bool {
@@ -365,10 +427,13 @@ func (m *androidInterfaceMonitor) RegisterMyInterface(name string) {
 	m.myInterface = name
 }
 
-func (m *androidInterfaceMonitor) MyInterface() string {
+func (m *androidInterfaceMonitor) MyInterfaces() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.myInterface
+	if m.myInterface == "" {
+		return nil
+	}
+	return []string{m.myInterface}
 }
 
 func (m *androidInterfaceMonitor) notify(ifc *control.Interface) {
@@ -410,8 +475,8 @@ func deriveTunDNSServers(options *tun.Options) []string {
 	if options == nil {
 		return nil
 	}
-	if len(options.DNSServers) > 0 {
-		return addrsToStrings(options.DNSServers)
+	if addrs, err := options.DNSServerAddress(); err == nil && len(addrs) > 0 {
+		return addrsToStrings(addrs)
 	}
 	var dns []string
 	for _, pfx := range options.Inet4Address {

@@ -12,7 +12,6 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/urltest"
-	"github.com/sagernet/sing-box/experimental/libbox/platform"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -37,7 +36,7 @@ var defaultWindowsTUNBackoffs = []time.Duration{
 // ManagerOptions configures an embedded sing-box lifecycle Manager.
 type ManagerOptions struct {
 	DataDir           string
-	PlatformInterface platform.Interface
+	PlatformInterface adapter.PlatformInterface
 	PlatformLogWriter log.PlatformWriter
 	TUNRetryBackoffs  []time.Duration
 }
@@ -52,7 +51,7 @@ type Manager struct {
 
 	mu                sync.Mutex
 	closed            bool
-	platformInterface platform.Interface
+	platformInterface adapter.PlatformInterface
 	platformLogWriter log.PlatformWriter
 
 	box       *box.Box
@@ -89,7 +88,7 @@ func (m *Manager) Tracker() *Tracker {
 
 // SetPlatformInterface updates the optional sing-box platform.Interface (used
 // on Android :vpn before starting or rebuilding).
-func (m *Manager) SetPlatformInterface(pi platform.Interface, lw log.PlatformWriter) {
+func (m *Manager) SetPlatformInterface(pi adapter.PlatformInterface, lw log.PlatformWriter) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.platformInterface = pi
@@ -157,8 +156,8 @@ func (m *Manager) GroupStates() map[string]string {
 	}
 	for _, ob := range m.box.Outbound().Outbounds() {
 		if grp, ok := ob.(adapter.OutboundGroup); ok {
-			if now := grp.Now(); now != "" {
-				out[ob.Tag()] = now
+			if selected := selectedGroupTag(grp); selected != "" {
+				out[ob.Tag()] = selected
 			}
 		}
 	}
@@ -250,7 +249,7 @@ func (m *Manager) ResetNetwork() {
 	}
 	if inst != nil {
 		inst.Router().ResetNetwork()
-		inst.Network().ResetNetwork()
+		inst.Network().ResetNetwork(context.Background())
 	}
 }
 
@@ -322,7 +321,7 @@ func (m *Manager) startNewLocked(
 		instCtx := include.Context(instBaseCtx)
 		instCtx = service.ContextWithPtr(instCtx, m.history)
 		if m.platformInterface != nil {
-			service.MustRegister[platform.Interface](instCtx, m.platformInterface)
+			service.MustRegister[adapter.PlatformInterface](instCtx, m.platformInterface)
 		}
 
 		inst, err := box.New(box.Options{

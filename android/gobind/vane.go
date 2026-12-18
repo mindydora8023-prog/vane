@@ -1,8 +1,8 @@
 // Package vane is the isolated gomobile bind wrapper submodule for Android :vpn.
 //
 // Keeping gomobile's golang.org/x/mobile dependency inside android/gobind leaves
-// the root E:\vane\go.mod 100% untouched and explicitly locks golang.org/x/net
-// to v0.43.0 as required by sing-box v1.12.25.
+// the root E:\vane\go.mod 100% untouched. This module tracks the x/net version
+// required by sing-box v1.14.9 and its gRPC/HTTP2 dependencies.
 package vane
 
 import (

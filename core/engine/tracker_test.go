@@ -32,7 +32,13 @@ type stubOutboundGroup struct {
 	all []string
 }
 
-func (g *stubOutboundGroup) Now() string   { return g.now }
+func (g *stubOutboundGroup) Selected(string) adapter.Outbound {
+	if g.now == "" {
+		return nil
+	}
+	return &stubOutbound{tag: g.now}
+}
+func (g *stubOutboundGroup) AttachConnection(io.Closer) func() { return func() {} }
 func (g *stubOutboundGroup) All() []string { return g.all }
 
 type stubOutboundManager struct {

@@ -1,6 +1,6 @@
 // Package compiler translates declarative vane.yaml, device-local local.json,
 // cached subscription nodes, and host/platform network state into engine-verified
-// sing-box v1.12.25 Options with fault-tolerant empty-group degradation and a
+// sing-box v1.14.9 Options with fault-tolerant empty-group degradation and a
 // pure-Go Explain route simulator.
 package compiler
 

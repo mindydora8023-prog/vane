@@ -50,7 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Isolated `:vpn` process hosting the embedded `sing-box v1.12.25` Go core via
+ * Isolated `:vpn` process hosting the embedded `sing-box v1.14.9` Go core via
  * `gomobile bind` (16 KB ELF page-aligned AAR) and communicating with `MainActivity`
  * strictly over AIDL Binder + `RemoteCallbackList` (zero local TCP HTTP/WS servers).
  */

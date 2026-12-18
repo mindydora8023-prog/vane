@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/process"
 	"github.com/sagernet/sing-box/common/srs"
 	R "github.com/sagernet/sing-box/route/rule"
 	M "github.com/sagernet/sing/common/metadata"
@@ -289,9 +288,9 @@ func buildExplainInboundContext(platform, domain string, ip netip.Addr, hasIP bo
 		field, norm, ok := ClassifyAppForPlatform(appRaw, platform)
 		if ok {
 			if field == "package_name" {
-				meta.ProcessInfo = &process.Info{PackageName: norm}
+				meta.ProcessInfo = &adapter.ConnectionOwner{AndroidPackageNames: []string{norm}}
 			} else {
-				meta.ProcessInfo = &process.Info{ProcessPath: norm}
+				meta.ProcessInfo = &adapter.ConnectionOwner{ProcessPath: norm}
 			}
 		}
 	}

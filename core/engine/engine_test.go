@@ -15,7 +15,7 @@ func TestPlatformTailscaleGate(t *testing.T) {
 }
 
 func TestNewBoxV112NativeRuleActionsAndDNSTransport(t *testing.T) {
-	// Validates sing-box v1.12+ native DNS transport schema ("type": "local" / "https")
+	// Validates sing-box v1.14+ native DNS transport schema ("type": "local" / "https")
 	// and native route actions ("sniff", "hijack-dns", "reject", "resolve", "route")
 	// without binding any host port or mutating host network state.
 	const configJSON = `{

@@ -92,7 +92,7 @@ type AndroidTailscaleInput struct {
 	Upstream               string
 }
 
-// CompileInput bundles all inputs required to compile a sing-box v1.12.25 plan.
+// CompileInput bundles all inputs required to compile a sing-box v1.14.9 plan.
 type CompileInput struct {
 	Config              *config.Config
 	Local               config.LocalConfig
@@ -214,7 +214,7 @@ type CompilePlan struct {
 	srsLoadedRuleSets map[string][]adapter.HeadlessRule
 }
 
-// Compile builds and validates a fault-tolerant sing-box v1.12.25 configuration
+// Compile builds and validates a fault-tolerant sing-box v1.14.9 configuration
 // from CompileInput. Single-source failures, malformed inline nodes, empty
 // filtered groups, missing .srs files, and dangling route targets never fail
 // Compile; they degrade gracefully and append human-readable entries to Warnings.
@@ -366,6 +366,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				},
 				udpDisabled:  spec.UDPDisabled || rawOutboundDisablesUDP(outBytes),
 				dialerProxy:  strings.TrimSpace(spec.DialerProxy),
+				endpoint:     spec.Endpoint,
 				outboundJSON: outBytes,
 			})
 		}
@@ -401,6 +402,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				Region:      inlineRegion,
 			},
 			udpDisabled:  spec.UDPDisabled || rawOutboundDisablesUDP(outBytes),
+			endpoint:     spec.Endpoint,
 			outboundJSON: outBytes,
 		})
 	}
@@ -539,6 +541,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	var (
 		outboundsJSON []json.RawMessage
+		endpointsJSON []json.RawMessage
 		groupViews    []GroupView
 		selections    = make(map[string]string)
 	)
@@ -577,8 +580,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	// 3. Custom outbounds: auto (urltest) and select (selector) first, then detour
 	// and multi-hop chain groups.
 	type customCompiled struct {
-		raws []json.RawMessage
-		view GroupView
+		raws         []json.RawMessage
+		endpointRaws []json.RawMessage
+		view         GroupView
 	}
 	compiledCustoms := make(map[int]customCompiled, len(cfg.Outbounds))
 
@@ -671,6 +675,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			// node gets a cloned outbound whose detour points at the previous hop;
 			// only the last clone is exposed under the group ID.
 			raws := make([]json.RawMessage, 0, len(entries)-1)
+			endpointRaws := make([]json.RawMessage, 0, len(entries)-1)
 			previousTag := entries[0].view.Tag
 			buildFailed := false
 			for hop := 1; hop < len(entries); hop++ {
@@ -684,7 +689,11 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 					buildFailed = true
 					break
 				}
-				raws = append(raws, rewritten)
+				if entries[hop].endpoint {
+					endpointRaws = append(endpointRaws, rewritten)
+				} else {
+					raws = append(raws, rewritten)
+				}
 				previousTag = hopTag
 			}
 			if buildFailed {
@@ -696,7 +705,8 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				displayName = g.ID
 			}
 			compiledCustoms[idx] = customCompiled{
-				raws: raws,
+				raws:         raws,
+				endpointRaws: endpointRaws,
 				view: GroupView{
 					ID:              g.ID,
 					Name:            displayName,
@@ -853,7 +863,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				continue
 			}
 
-			// Note: sing-box v1.12 DetourDialer forbids `"detour": "direct"` on an
+			// Note: sing-box DetourDialer forbids `"detour": "direct"` on an
 			// empty direct outbound ("detour to an empty direct outbound makes no sense");
 			// omitting detour dials directly as intended.
 			injectDetour := viaCanonical
@@ -873,7 +883,8 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				displayName = g.ID
 			}
 			compiledCustoms[item.idx] = customCompiled{
-				raws: []json.RawMessage{clonedJSON},
+				raws:         optionalRaw(!targetNode.endpoint, clonedJSON),
+				endpointRaws: optionalRaw(targetNode.endpoint, clonedJSON),
 				view: GroupView{
 					ID:       g.ID,
 					Name:     displayName,
@@ -901,6 +912,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	for idx := range cfg.Outbounds {
 		if cc, ok := compiledCustoms[idx]; ok {
 			outboundsJSON = append(outboundsJSON, cc.raws...)
+			endpointsJSON = append(endpointsJSON, cc.endpointRaws...)
 			groupViews = append(groupViews, cc.view)
 			customGroupTags = append(customGroupTags, cc.view.ID)
 		}
@@ -964,7 +976,11 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	// Append all pool node outbounds.
 	for _, entry := range pool {
-		outboundsJSON = append(outboundsJSON, entry.outboundJSON)
+		if entry.endpoint {
+			endpointsJSON = append(endpointsJSON, entry.outboundJSON)
+		} else {
+			outboundsJSON = append(outboundsJSON, entry.outboundJSON)
+		}
 	}
 
 	// 5. Tailscale & TUN state detection.
@@ -979,7 +995,6 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	tailscaleMode := ""
 	magicSuffix := ""
-	var endpointsJSON []json.RawMessage
 	if winTailscale {
 		tailscaleMode = "windows-host"
 		magicSuffix = normalizeDomainSuffix(in.HostNet.MagicDNSSuffix)
@@ -1214,7 +1229,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		inboundsJSON = append(inboundsJSON, tunMap)
 	}
 
-	// 9. Assemble v1.12+ Native DNS Servers & DNS Rules.
+	// 9. Assemble Native DNS Servers & DNS Rules.
 	var dnsServers []map[string]any
 	remoteDNS := map[string]any{
 		"type":        "https",
@@ -1404,7 +1419,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		}
 	}
 
-	// 10. Assemble v1.12+ Native Route Rules & Rule Sets (zero legacy outbounds).
+	// 10. Assemble Native Route Rules & Rule Sets (zero legacy outbounds).
 	// Hijack port 53 immediately before sniff so both UDP and TCP DNS hit Fake-IP in 0ms;
 	// on TUN, fast-reject DoT (:853) probes to virtual TUN peer DNS IPs so Android
 	// opportunistic Private DNS falls back immediately to port 53 instead of timing out.
@@ -1569,7 +1584,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	parsedOpts, err := engine.UnmarshalOptions(ctx, rawJSON)
 	if err != nil {
-		return nil, fmt.Errorf("compiler: validate sing-box v1.12.25 options: %w", err)
+		return nil, fmt.Errorf("compiler: validate sing-box v1.14.9 options: %w", err)
 	}
 
 	groupMap := make(map[string]GroupView, len(groupViews))
@@ -1635,8 +1650,25 @@ func rewriteOutboundTagDetourAndResolver(raw json.RawMessage, tag string, detour
 	} else {
 		delete(m, "detour")
 		if domainResolver != "" && m["domain_resolver"] == nil {
+			serverHost := ""
 			if srvStr, _ := m["server"].(string); srvStr != "" {
-				cleanSrv := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(srvStr), "]"), "[")
+				serverHost = srvStr
+			} else if peers, ok := m["peers"].([]any); ok {
+				for _, rawPeer := range peers {
+					peer, _ := rawPeer.(map[string]any)
+					addr, _ := peer["address"].(string)
+					addr = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(addr), "]"), "[")
+					if addr == "" {
+						continue
+					}
+					if _, ipErr := netip.ParseAddr(addr); ipErr != nil {
+						serverHost = addr
+						break
+					}
+				}
+			}
+			if serverHost != "" {
+				cleanSrv := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(serverHost), "]"), "[")
 				if _, ipErr := netip.ParseAddr(cleanSrv); ipErr != nil {
 					m["domain_resolver"] = domainResolver
 				}
@@ -1693,7 +1725,15 @@ type poolEntry struct {
 	view         NodeView
 	udpDisabled  bool
 	dialerProxy  string
+	endpoint     bool
 	outboundJSON json.RawMessage
+}
+
+func optionalRaw(include bool, raw json.RawMessage) []json.RawMessage {
+	if !include {
+		return nil
+	}
+	return []json.RawMessage{raw}
 }
 
 func allPoolEntriesDisableUDP(pool []poolEntry) bool {
