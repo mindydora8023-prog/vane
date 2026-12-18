@@ -667,9 +667,6 @@ func (m *Manager) prepareClientLocked() (*WebDAVClient, persistedState, Secrets,
 
 	secrets, err := m.loadSecretsLocked()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, persistedState{}, Secrets{}, ErrNotConfigured
-		}
 		return nil, persistedState{}, Secrets{}, err
 	}
 
@@ -715,6 +712,9 @@ func (m *Manager) loadSecretsLocked() (Secrets, error) {
 	var sec Secrets
 	sealed, err := os.ReadFile(m.secretsPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return sec, ErrNotConfigured
+		}
 		return sec, err
 	}
 	plain, err := m.secretBox.Open(sealed)
@@ -726,6 +726,17 @@ func (m *Manager) loadSecretsLocked() (Secrets, error) {
 	}
 	if strings.TrimSpace(sec.Passphrase) == "" {
 		return sec, ErrNotConfigured
+	}
+	// Transparently upgrade legacy user-scoped DPAPI blobs after a successful
+	// decrypt in a user process so the LocalSystem service can open them too.
+	if reporter, ok := m.secretBox.(LegacyScopeReporter); ok && reporter.UsesLegacyScope(sealed) {
+		upgraded, serr := m.secretBox.Seal(plain)
+		if serr != nil {
+			return sec, fmt.Errorf("sync: reseal %s: %w", secretsFileName, serr)
+		}
+		if werr := writeFileAtomic(m.secretsPath, upgraded, 0o600); werr != nil {
+			return sec, fmt.Errorf("sync: write migrated %s: %w", secretsFileName, werr)
+		}
 	}
 	return sec, nil
 }

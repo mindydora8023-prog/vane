@@ -55,6 +55,11 @@ func (s *SecretBoxTailscaleStore) LoadAuthKey() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Legacy user-scoped DPAPI blobs are upgraded in place once a user process
+	// can decrypt them, so the LocalSystem service can read the key as well.
+	if err := sync.MigrateLegacySealedFile(s.box, s.path); err != nil {
+		return "", err
+	}
 	return strings.TrimSpace(string(plain)), nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/vane-proxy/vane/core/buildinfo"
+	coresync "github.com/vane-proxy/vane/core/sync"
 	"github.com/vane-proxy/vane/desktop/internal/win32shell"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -29,6 +30,11 @@ func main() {
 		fmt.Printf("vane-desktop %s\n", buildinfo.Version)
 		return
 	}
+
+	// The desktop runs as the interactive user and can decrypt legacy
+	// user-scoped DPAPI blobs. Upgrade them before connecting so the
+	// LocalSystem VaneServiceV2 can read the same device-local credentials.
+	migrateLegacyDeviceSecrets(prof.DataDir)
 
 	app := NewDesktopApp(DesktopAppOptions{
 		Flags:   flags,
@@ -84,5 +90,17 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vane-desktop: %v\n", err)
 		os.Exit(1)
+	}
+}
+
+func migrateLegacyDeviceSecrets(dataDir string) {
+	if dataDir == "" {
+		return
+	}
+	box := coresync.NewPlatformSecretBox()
+	for _, name := range []string{"sync-secrets.bin", "tailscale-authkey.bin"} {
+		if err := coresync.MigrateLegacySealedFile(box, filepath.Join(dataDir, name)); err != nil {
+			fmt.Fprintf(os.Stderr, "vane-desktop: migrate %s: %v\n", name, err)
+		}
 	}
 }

@@ -3,6 +3,7 @@
 package sync
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -10,8 +11,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// cryptProtectUIForbidden guarantees headless services/CLIs never block on a UI prompt.
-const cryptProtectUIForbidden = 0x1
+const (
+	// cryptProtectUIForbidden guarantees headless services/CLIs never block on a UI prompt.
+	cryptProtectUIForbidden = 0x1
+	// cryptProtectLocalMachine seals with the computer's DPAPI master key instead
+	// of the calling user's key. VaneServiceV2 runs as LocalSystem while the
+	// desktop and user-mode daemon run as the interactive user; both must be able
+	// to open the same device-local credentials.
+	cryptProtectLocalMachine = 0x4
+)
+
+// dpapiMachinePrefix identifies blobs sealed with the machine-scoped key.
+// Legacy blobs are bare user-scoped DPAPI ciphertext and remain readable so
+// they can be transparently re-sealed on first successful open.
+var dpapiMachinePrefix = []byte("VNDPAPI2\x00")
 
 var (
 	crypt32DLL             = windows.NewLazySystemDLL("crypt32.dll")
@@ -44,17 +57,37 @@ func (dpapiSecretBox) Seal(plain []byte) ([]byte, error) {
 	if len(plain) == 0 {
 		return nil, errors.New("sync: cannot seal empty secret")
 	}
-	return callDPAPI(procCryptProtectData, plain)
+	blob, err := callDPAPI(procCryptProtectData, plain, cryptProtectUIForbidden|cryptProtectLocalMachine)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(dpapiMachinePrefix)+len(blob))
+	out = append(out, dpapiMachinePrefix...)
+	out = append(out, blob...)
+	return out, nil
 }
 
 func (dpapiSecretBox) Open(sealed []byte) ([]byte, error) {
 	if len(sealed) == 0 {
 		return nil, errors.New("sync: cannot open empty secret")
 	}
-	return callDPAPI(procCryptUnprotectData, sealed)
+	if bytes.HasPrefix(sealed, dpapiMachinePrefix) {
+		payload := sealed[len(dpapiMachinePrefix):]
+		if len(payload) == 0 {
+			return nil, errors.New("sync: empty machine-scoped DPAPI ciphertext")
+		}
+		return callDPAPI(procCryptUnprotectData, payload, cryptProtectUIForbidden|cryptProtectLocalMachine)
+	}
+	// Legacy format: sealed under the current interactive user's DPAPI key.
+	return callDPAPI(procCryptUnprotectData, sealed, cryptProtectUIForbidden)
 }
 
-func callDPAPI(proc *windows.LazyProc, input []byte) ([]byte, error) {
+// UsesLegacyScope reports whether sealed predates machine-scoped sealing.
+func (dpapiSecretBox) UsesLegacyScope(sealed []byte) bool {
+	return len(sealed) > 0 && !bytes.HasPrefix(sealed, dpapiMachinePrefix)
+}
+
+func callDPAPI(proc *windows.LazyProc, input []byte, flags uintptr) ([]byte, error) {
 	in := dpapiBlob{
 		Size: uint32(len(input)),
 		Data: &input[0],
@@ -67,7 +100,7 @@ func callDPAPI(proc *windows.LazyProc, input []byte) ([]byte, error) {
 		0, // pOptionalEntropy
 		0, // pvReserved
 		0, // pPromptStruct
-		cryptProtectUIForbidden,
+		flags,
 		uintptr(unsafe.Pointer(&out)),
 	)
 	if ret == 0 {
