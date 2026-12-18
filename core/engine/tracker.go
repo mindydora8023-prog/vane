@@ -674,6 +674,14 @@ func resolveRuntimeChain(outboundMgr adapter.OutboundManager, matchOutbound adap
 			break
 		}
 		next = grp.Now()
+		if next == "" {
+			for _, candidate := range grp.All() {
+				if candidate != "" {
+					next = candidate
+					break
+				}
+			}
+		}
 	}
 	return chains, leaf, leafType
 }

@@ -252,7 +252,7 @@ func TestInProcessLifecycleSelectRebuildFlushAndProbes(t *testing.T) {
 		t.Fatalf("expected connection routed via node-b, got %+v", conns.Closed[0])
 	}
 
-	// 3. ProbeLatency (including 1-shot transient retry + progress callback), ProbeExitURL, and QueryDNS (Fake-IP).
+	// 3. ProbeLatency uses FlClash's single-attempt manual-test semantics.
 	delays, err := mgr.ProbeLatency(ctx, "proxy", targetSrv.URL+"/generate_204")
 	if err != nil {
 		t.Fatalf("ProbeLatency failed: %v", err)
@@ -264,8 +264,8 @@ func TestInProcessLifecycleSelectRebuildFlushAndProbes(t *testing.T) {
 	flakyDelays, err := mgr.ProbeLatencyWithProgress(ctx, "node-a", targetSrv.URL+"/flaky_204", func(_ string, _ uint16, _ error) {
 		progressCount.Add(1)
 	})
-	if err != nil || flakyDelays["node-a"] == 0 || flakyHits.Load() < 2 || progressCount.Load() != 1 {
-		t.Fatalf("expected 1-shot retry on flaky_204 to succeed: err=%v delays=%v hits=%d progress=%d", err, flakyDelays, flakyHits.Load(), progressCount.Load())
+	if err != nil || flakyDelays["node-a"] != 0 || flakyHits.Load() != 1 || progressCount.Load() != 1 {
+		t.Fatalf("expected one failed attempt on flaky_204 without retry: err=%v delays=%v hits=%d progress=%d", err, flakyDelays, flakyHits.Load(), progressCount.Load())
 	}
 
 	exitInfo, err := mgr.ProbeExitURL(ctx, "node-b", targetSrv.URL+"/cdn-cgi/trace")

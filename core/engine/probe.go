@@ -17,19 +17,18 @@ import (
 
 	mDNS "github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/urltest"
 	"github.com/sagernet/sing-box/protocol/group"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/ntp"
 )
 
 const (
-	DefaultLatencyTestURL = "http://www.gstatic.com/generate_204"
+	// Match FlClash's default manual latency probe (HTTPS gstatic 204).
+	DefaultLatencyTestURL = "https://www.gstatic.com/generate_204"
 	DefaultExitTraceURL   = "https://www.cloudflare.com/cdn-cgi/trace"
-	DefaultProbeTimeout   = 6 * time.Second
-	ProbeRetryTimeout     = 4 * time.Second
-	ProbeRetryDelay       = 120 * time.Millisecond
-	MaxProbeConcurrency   = 6
+	// FlClash defaults: one probe, 8 s timeout, up to 32 in flight.
+	DefaultProbeTimeout = 8 * time.Second
+	MaxProbeConcurrency = 32
 )
 
 var (
@@ -142,19 +141,10 @@ func (m *Manager) ProbeLatencyWithProgress(
 						_ = pool
 					}
 				}
-				return urltest.URLTest(probeCtx, testURL, target)
+				return probeHTTPDelay(probeCtx, testURL, target)
 			}
 
 			delay, err := probeOnce(DefaultProbeTimeout)
-			if err != nil && ctx.Err() == nil {
-				timer := time.NewTimer(ProbeRetryDelay)
-				select {
-				case <-timer.C:
-					delay, err = probeOnce(ProbeRetryTimeout)
-				case <-ctx.Done():
-					timer.Stop()
-				}
-			}
 
 			if err != nil {
 				m.history.DeleteURLTestHistory(tag)
@@ -194,6 +184,59 @@ func (m *Manager) ProbeLatencyWithProgress(
 	}
 
 	return result, nil
+}
+
+// probeHTTPDelay mirrors mihomo's manual delay probe: one real GET through the
+// target outbound, stopping at response headers. sing-box's stock URLTest uses
+// HEAD, which some CDNs and proxy chains service noticeably slower and which
+// made Vane's numbers incomparable with FlClash/Clash Verge.
+func probeHTTPDelay(ctx context.Context, link string, detour adapter.Outbound) (uint16, error) {
+	u, err := url.Parse(link)
+	if err != nil {
+		return 0, err
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	conn, err := detour.DialContext(ctx, "tcp", M.ParseSocksaddrHostPortStr(u.Hostname(), port))
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return 0, err
+	}
+	client := &http.Client{Transport: &http.Transport{
+		DialContext:     func(context.Context, string, string) (net.Conn, error) { return conn, nil },
+		TLSClientConfig: &tls.Config{Time: ntp.TimeFuncFromContext(ctx)},
+	}}
+	defer client.CloseIdleConnections()
+	// Prime the transport like mihomo's persistent proxy connections do. A
+	// cold DNS/TCP/TLS setup is paid once; the reported card value is the
+	// warmed request latency users see when browsing reuses the connection.
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	start := time.Now()
+	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp2, err := client.Do(req2)
+	if err != nil {
+		return 0, err
+	}
+	resp2.Body.Close()
+	return uint16(time.Since(start) / time.Millisecond), nil
 }
 
 func collectLatencyTargets(outboundMgr adapter.OutboundManager, targetTag string) ([]adapter.Outbound, []*group.URLTest, error) {
