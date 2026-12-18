@@ -193,24 +193,24 @@ func NewService(ctx context.Context, opts Options) (*Service, error) {
 	})
 
 	s := &Service{
-		profile:       profile,
-		dataDir:       dataDir,
-		assetsDir:     strings.TrimSpace(opts.AssetsDir),
-		cacheDBPath:   filepath.Join(dataDir, cacheDBFileName),
-		platform:      platformName,
-		noSystemProxy: noSysProxy,
-		listenAddr:    strings.TrimSpace(opts.ListenAddr),
-		disableEngine: opts.DisableEngineStart,
-		forceAndTUN:   opts.ForceAndroidTUN,
-		yamlFile:      yamlFile,
-		localStore:    localStore,
-		cacheStore:    cacheStore,
-		fetcher:       fetcher,
-		sysProxy:      sysProxyMgr,
-		uwpBackend:    opts.UWPBackend,
-		tsStore:       tsStore,
-		engineMgr:     engineMgr,
-		hostNetFunc:   opts.HostNetworkFunc,
+		profile:         profile,
+		dataDir:         dataDir,
+		assetsDir:       strings.TrimSpace(opts.AssetsDir),
+		cacheDBPath:     filepath.Join(dataDir, cacheDBFileName),
+		platform:        platformName,
+		noSystemProxy:   noSysProxy,
+		listenAddr:      strings.TrimSpace(opts.ListenAddr),
+		disableEngine:   opts.DisableEngineStart,
+		forceAndTUN:     opts.ForceAndroidTUN,
+		yamlFile:        yamlFile,
+		localStore:      localStore,
+		cacheStore:      cacheStore,
+		fetcher:         fetcher,
+		sysProxy:        sysProxyMgr,
+		uwpBackend:      opts.UWPBackend,
+		tsStore:         tsStore,
+		engineMgr:       engineMgr,
+		hostNetFunc:     opts.HostNetworkFunc,
 		exitCache:       loadPersistedExitCache(dataDir),
 		subscribers:     make(map[uint64]chan Event),
 		autoSyncTrigger: make(chan struct{}, 1),
@@ -781,6 +781,13 @@ func (s *Service) SetRouteTarget(ctx context.Context, index int, to string) erro
 	defer s.opMu.Unlock()
 
 	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		cfg, err := config.ParseAndValidate(raw)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Routing != nil {
+			return nil, fmt.Errorf("app: rules in block/direct groups have a fixed exit; proxy is the default and cannot own rules")
+		}
 		return config.SetRouteTarget(raw, index, to)
 	}); err != nil {
 		return err
@@ -800,6 +807,17 @@ func (s *Service) UpsertRoute(ctx context.Context, match config.MatchList, to st
 	defer s.opMu.Unlock()
 
 	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		cfg, err := config.ParseAndValidate(raw)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Routing != nil {
+			group := strings.ToLower(strings.TrimSpace(to))
+			if group != "block" && group != "direct" {
+				return nil, fmt.Errorf("app: grouped routing accepts only exit group block or direct; proxy is the default exit")
+			}
+			return config.AddGroupRule(raw, group, config.GroupRuleConfig{Match: match})
+		}
 		return config.UpsertRoute(raw, match, to)
 	}); err != nil {
 		return err
@@ -819,6 +837,13 @@ func (s *Service) UpdateRouteRules(ctx context.Context, index int, match, exclud
 	defer s.opMu.Unlock()
 
 	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		cfg, err := config.ParseAndValidate(raw)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Routing != nil {
+			return config.ReplaceGroupRule(raw, index, config.GroupRuleConfig{Match: match, Exclude: exclude})
+		}
 		return config.UpdateRouteRules(raw, index, match, exclude)
 	}); err != nil {
 		return err
@@ -858,6 +883,13 @@ func (s *Service) RemoveRoute(ctx context.Context, index int) error {
 	defer s.opMu.Unlock()
 
 	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		cfg, err := config.ParseAndValidate(raw)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Routing != nil {
+			return config.RemoveGroupRule(raw, index)
+		}
 		return config.RemoveRoute(raw, index)
 	}); err != nil {
 		return err
@@ -978,6 +1010,33 @@ func (s *Service) ConfigureTailscale(ctx context.Context, enabled bool, hostname
 		}
 		c.Tailscale.MagicDNSSuffix = magicDNSSuffix
 		c.Tailscale.CredentialStored = hasCred
+		return nil
+	}); err != nil {
+		return err
+	}
+	if s.platform == compiler.PlatformAndroid {
+		if err := s.compileAndApplyLocked(ctx); err != nil {
+			return err
+		}
+	}
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// ConfigureTailscaleOptions stores the FlClash-style embedded endpoint options
+// that do not contain secrets. Keystore authKey handling stays in
+// ConfigureTailscale.
+func (s *Service) ConfigureTailscaleOptions(ctx context.Context, ephemeral, acceptRoutes bool, exitNode string, allowLAN bool, controlURL, upstream string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.localStore.Update(func(c *config.LocalConfig) error {
+		c.Tailscale.Ephemeral = ephemeral
+		v := acceptRoutes
+		c.Tailscale.AcceptRoutes = &v
+		c.Tailscale.ExitNode = strings.TrimSpace(exitNode)
+		c.Tailscale.ExitNodeAllowLANAccess = allowLAN
+		c.Tailscale.ControlURL = strings.TrimSpace(controlURL)
+		c.Tailscale.Upstream = strings.TrimSpace(upstream)
 		return nil
 	}); err != nil {
 		return err
@@ -1459,18 +1518,26 @@ func (s *Service) buildCompileInput(cfg *config.Config, local config.LocalConfig
 		authKey, _ := s.tsStore.LoadAuthKey()
 		cleanKey := strings.TrimSpace(authKey)
 		enrolledState, stateMagic := InspectTailscaleState(s.dataDir)
-		if cleanKey != "" || enrolledState {
+		// Start tsnet even without a key or saved identity so it can enter
+		// interactive browser login (AuthURL arrives via SendNotification).
+		{
 			magic := local.Tailscale.MagicDNSSuffix
 			if strings.TrimSpace(magic) == "" {
 				magic = stateMagic
 			}
 			tsInput = compiler.AndroidTailscaleInput{
-				Armed:          true,
-				HasState:       enrolledState,
-				AuthKey:        cleanKey,
-				StateDirectory: filepath.Join(s.dataDir, "tailscale"),
-				Hostname:       local.Tailscale.Hostname,
-				MagicDNSSuffix: magic,
+				Armed:                  true,
+				HasState:               enrolledState,
+				AuthKey:                cleanKey,
+				StateDirectory:         filepath.Join(s.dataDir, "tailscale"),
+				Hostname:               local.Tailscale.Hostname,
+				MagicDNSSuffix:         magic,
+				Ephemeral:              local.Tailscale.Ephemeral,
+				AcceptRoutes:           local.Tailscale.AcceptRoutes != nil && *local.Tailscale.AcceptRoutes,
+				ExitNode:               strings.TrimSpace(local.Tailscale.ExitNode),
+				ExitNodeAllowLANAccess: local.Tailscale.ExitNodeAllowLANAccess,
+				ControlURL:             strings.TrimSpace(local.Tailscale.ControlURL),
+				Upstream:               strings.TrimSpace(local.Tailscale.Upstream),
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package compiler_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -323,6 +324,71 @@ func TestCompileZeroNodePoolAndMissingSRSNeverCrashNewBox(t *testing.T) {
 
 	if got := compiler.Explain(plan, compiler.ExplainQuery{Domain: "github.com"}); !got.Degraded || got.EffectiveTarget != "direct" {
 		t.Fatalf("Explain(github.com on 0-node pool) = %+v, want degraded -> direct", got)
+	}
+}
+
+func TestCompileGroupsInterruptStaleConnectionsOnSwitch(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{
+		Nodes: []config.InlineNodeConfig{
+			{ID: "node-a", Name: "Node A", URI: "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#Node-A"},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{ID: "residential-auto", Name: "Auto Exit", Type: config.OutboundTypeAuto, Nodes: []string{"node-a"}},
+			{ID: "manual-exit", Name: "Manual Exit", Type: config.OutboundTypeSelect, Nodes: []string{"node-a"}},
+		},
+	}
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               config.DefaultLocalConfig(27894),
+		Platform:            compiler.PlatformWindows,
+		AssetsDir:           t.TempDir(),
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	boxInst, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("sing-box rejected compiled failover options: %v\nJSON:\n%s", err, string(plan.RawJSON))
+	}
+	if err := boxInst.Close(); err != nil {
+		t.Fatalf("close parsed sing-box box: %v", err)
+	}
+
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(plan.RawJSON, &doc); err != nil {
+		t.Fatalf("unmarshal raw JSON: %v", err)
+	}
+	want := map[string]bool{"auto": false, "residential-auto": false, "manual-exit": false, "proxy": false}
+	for _, ob := range doc.Outbounds {
+		tag, _ := ob["tag"].(string)
+		if _, tracked := want[tag]; !tracked {
+			continue
+		}
+		if ob["type"] != "urltest" && ob["type"] != "selector" {
+			t.Fatalf("outbound %q has unexpected type %v", tag, ob["type"])
+		}
+		interrupt, _ := ob["interrupt_exist_connections"].(bool)
+		if !interrupt {
+			t.Errorf("%s group %q must interrupt existing connections when its selection changes: %v", ob["type"], tag, ob)
+		}
+		if ob["type"] == "urltest" {
+			if ob["interval"] != compiler.DefaultURLTestInterval {
+				t.Errorf("urltest group %q interval = %v, want %s", tag, ob["interval"], compiler.DefaultURLTestInterval)
+			}
+			if ob["idle_timeout"] != compiler.DefaultURLTestIdleTimeout {
+				t.Errorf("urltest group %q idle_timeout = %v, want %s", tag, ob["idle_timeout"], compiler.DefaultURLTestIdleTimeout)
+			}
+		}
+		want[tag] = true
+	}
+	for tag, seen := range want {
+		if !seen {
+			t.Errorf("expected compiled outbound group %q was not found", tag)
+		}
 	}
 }
 
@@ -1116,67 +1182,177 @@ proxies:
 	_ = instance.Close()
 }
 
-func TestCompileGroupsInterruptStaleConnectionsOnSwitch(t *testing.T) {
+func TestCompileClashDialerProxyChainsFailClosed(t *testing.T) {
 	ctx := context.Background()
+	proxyYAML := func(name, server, authUser, dialer string) string {
+		block := fmt.Sprintf(`  - name: %q
+    type: http
+    server: %s
+    port: 8080
+    username: %s
+    password: pass
+`, name, server, authUser)
+		if dialer != "" {
+			block += fmt.Sprintf("    dialer-proxy: %q\n", dialer)
+		}
+		return block
+	}
+
+	mainYAML := "proxies:\n" +
+		// Intentionally put dependents before their targets to exercise forward references.
+		proxyYAML("ISP-A", "198.51.100.10", "isp-a", "VPS-A") +
+		proxyYAML("VPS-A", "203.0.113.10", "vps-a", "") +
+		proxyYAML("VPS-B", "203.0.113.11", "vps-b", "") +
+		proxyYAML("ISP-B", "198.51.100.11", "isp-b", "VPS-B") +
+		proxyYAML("Exit-Multi", "198.51.100.12", "exit-multi", "Mid-C") +
+		proxyYAML("Mid-C", "203.0.113.12", "mid-c", "VPS-A") +
+		proxyYAML("Missing-Target", "198.51.100.13", "missing", "Ghost") +
+		proxyYAML("Depends-Missing", "198.51.100.14", "dep-missing", "Missing-Target") +
+		proxyYAML("Self-Loop", "198.51.100.15", "self", "Self-Loop") +
+		proxyYAML("Cycle-A", "198.51.100.16", "cycle-a", "Cycle-B") +
+		proxyYAML("Cycle-B", "198.51.100.17", "cycle-b", "Cycle-A") +
+		proxyYAML("Depends-Cycle", "198.51.100.18", "dep-cycle", "Cycle-A")
+	backupYAML := "proxies:\n" +
+		proxyYAML("VPS-A", "203.0.113.40", "backup-vps-a", "") +
+		proxyYAML("ISP-Backup", "198.51.100.40", "backup-isp", "VPS-A")
+
+	mainCache := mustParseNodes(t, "main", "主力", mainYAML)
+	backupCache := mustParseNodes(t, "backup", "备用", backupYAML)
+	if len(mainCache.Nodes) != 12 || len(backupCache.Nodes) != 2 {
+		t.Fatalf("unexpected parsed cache sizes main=%d backup=%d", len(mainCache.Nodes), len(backupCache.Nodes))
+	}
+
 	cfg := &config.Config{
-		Nodes: []config.InlineNodeConfig{
-			{ID: "node-a", Name: "Node A", URI: "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#Node-A"},
-		},
-		Outbounds: []config.OutboundGroupConfig{
-			{ID: "residential-auto", Name: "Auto Exit", Type: config.OutboundTypeAuto, Nodes: []string{"node-a"}},
-			{ID: "manual-exit", Name: "Manual Exit", Type: config.OutboundTypeSelect, Nodes: []string{"node-a"}},
+		Providers: []config.ProviderConfig{
+			{ID: "main", Name: "主力", Badge: "主力", URL: "https://main.example/sub"},
+			{ID: "backup", Name: "备用", Badge: "备用", URL: "https://backup.example/sub"},
 		},
 	}
+	local := config.DefaultLocalConfig(0)
+	local.MixedPort = 27891
 	plan, err := compiler.Compile(ctx, compiler.CompileInput{
 		Config:              cfg,
-		Local:               config.DefaultLocalConfig(27894),
+		Local:               local,
+		Providers:           map[string]*sub.ProviderCache{"main": mainCache, "backup": backupCache},
 		Platform:            compiler.PlatformWindows,
-		AssetsDir:           t.TempDir(),
+		AssetsDir:           repoResourcesDir(t),
 		DisableMixedInbound: true,
 	})
 	if err != nil {
 		t.Fatalf("Compile failed: %v", err)
 	}
-	boxInst, err := engine.NewBox(ctx, plan.Options)
-	if err != nil {
-		t.Fatalf("sing-box rejected compiled failover options: %v\nJSON:\n%s", err, string(plan.RawJSON))
+
+	validNames := map[string]string{
+		"main:ISP-A":        "main:VPS-A",
+		"main:VPS-A":        "",
+		"main:VPS-B":        "",
+		"main:ISP-B":        "main:VPS-B",
+		"main:Exit-Multi":   "main:Mid-C",
+		"main:Mid-C":        "main:VPS-A",
+		"backup:VPS-A":      "",
+		"backup:ISP-Backup": "backup:VPS-A",
 	}
-	if err := boxInst.Close(); err != nil {
-		t.Fatalf("close parsed sing-box box: %v", err)
+	if len(plan.Nodes) != len(validNames) {
+		t.Fatalf("expected %d valid nodes, got %d: %+v", len(validNames), len(plan.Nodes), plan.Nodes)
+	}
+	tagByID := make(map[string]string, len(plan.Nodes))
+	for _, node := range plan.Nodes {
+		tagByID[node.ID] = node.Tag
+		if _, ok := validNames[node.ID]; !ok {
+			t.Errorf("invalid or cross-provider node unexpectedly entered active pool: %+v", node)
+		}
+	}
+	invalid := []string{
+		"Missing-Target", "Depends-Missing", "Self-Loop", "Cycle-A", "Cycle-B", "Depends-Cycle",
+	}
+	for _, name := range invalid {
+		if _, ok := tagByID["main:"+name]; ok {
+			t.Errorf("invalid dialer-proxy node %q must not enter the active pool or auto group", name)
+		}
+	}
+	warnings := strings.Join(plan.Warnings, "\n")
+	for _, want := range []string{
+		`node "Missing-Target" skipped: dialer-proxy target "Ghost" not found in the same provider`,
+		`node "Depends-Missing" skipped: dialer-proxy target "Missing-Target" was skipped`,
+		`node "Self-Loop" skipped: self-loop on dialer-proxy "Self-Loop"`,
+		`node "Cycle-A" skipped: circular dialer-proxy chain`,
+		`node "Cycle-B" skipped: circular dialer-proxy chain`,
+		`node "Depends-Cycle" skipped: circular dialer-proxy chain`,
+	} {
+		if !strings.Contains(warnings, want) {
+			t.Errorf("missing warning %q in:\n%s", want, warnings)
+		}
 	}
 
 	var doc struct {
 		Outbounds []map[string]any `json:"outbounds"`
 	}
 	if err := json.Unmarshal(plan.RawJSON, &doc); err != nil {
-		t.Fatalf("unmarshal raw JSON: %v", err)
+		t.Fatalf("unmarshal compiled raw JSON: %v", err)
 	}
-	want := map[string]bool{"auto": false, "residential-auto": false, "manual-exit": false, "proxy": false}
+	outbounds := make(map[string]map[string]any, len(doc.Outbounds))
 	for _, ob := range doc.Outbounds {
 		tag, _ := ob["tag"].(string)
-		if _, tracked := want[tag]; !tracked {
+		outbounds[tag] = ob
+	}
+	for name, wantViaName := range validNames {
+		tag := tagByID[name]
+		if tag == "" {
+			t.Fatalf("missing active node for %q", name)
+		}
+		ob, ok := outbounds[tag]
+		if !ok {
+			t.Fatalf("compiled outbound for %q (tag %q) not found", name, tag)
+		}
+		if wantViaName == "" {
+			if _, exists := ob["detour"]; exists {
+				t.Errorf("root node %q unexpectedly has detour: %+v", name, ob)
+			}
 			continue
 		}
-		if ob["type"] != "urltest" && ob["type"] != "selector" {
-			t.Fatalf("outbound %q has unexpected type %v", tag, ob["type"])
+		viaTag := tagByID[wantViaName]
+		if viaTag == "" {
+			t.Fatalf("missing target node for %q -> %q", name, wantViaName)
 		}
-		interrupt, _ := ob["interrupt_exist_connections"].(bool)
-		if !interrupt {
-			t.Errorf("%s group %q must interrupt existing connections when its selection changes: %v", ob["type"], tag, ob)
-		}
-		if ob["type"] == "urltest" {
-			if ob["interval"] != compiler.DefaultURLTestInterval {
-				t.Errorf("urltest group %q interval = %v, want %s", tag, ob["interval"], compiler.DefaultURLTestInterval)
-			}
-			if ob["idle_timeout"] != compiler.DefaultURLTestIdleTimeout {
-				t.Errorf("urltest group %q idle_timeout = %v, want %s", tag, ob["idle_timeout"], compiler.DefaultURLTestIdleTimeout)
-			}
-		}
-		want[tag] = true
-	}
-	for tag, seen := range want {
-		if !seen {
-			t.Errorf("expected compiled outbound group %q was not found", tag)
+		if ob["detour"] != viaTag {
+			t.Errorf("node %q detour = %v, want %q", name, ob["detour"], viaTag)
 		}
 	}
+	// Both providers own a node named VPS-A. Backup's chain must bind to the
+	// backup node's final tag, never to main's identically named node.
+	backupRootTag := tagByID["backup:VPS-A"]
+	backupISPTag := tagByID["backup:ISP-Backup"]
+	if backupRootTag == "" || backupISPTag == "" {
+		t.Fatalf("backup tags not found: root=%q isp=%q", backupRootTag, backupISPTag)
+	}
+	if backupISPTag == tagByID["main:VPS-A"] || backupRootTag == tagByID["main:VPS-A"] {
+		t.Errorf("backup tags collided with main: backup root=%q backup isp=%q main root=%q", backupRootTag, backupISPTag, tagByID["main:VPS-A"])
+	}
+	if got := outbounds[backupISPTag]["detour"]; got != backupRootTag {
+		t.Errorf("backup chain detour = %v, want backup root %q (must not bind to main)", got, backupRootTag)
+	}
+	if got := outbounds[backupRootTag]["detour"]; got != nil {
+		t.Errorf("backup root unexpectedly chained: %v", got)
+	}
+
+	// The built-in auto group must advertise only nodes that survived validation.
+	foundAuto := false
+	for _, group := range plan.Groups {
+		if group.ID != "auto" {
+			continue
+		}
+		foundAuto = true
+		if len(group.Members) != len(validNames) {
+			t.Errorf("auto group members = %d, want %d: %v", len(group.Members), len(validNames), group.Members)
+		}
+	}
+	if !foundAuto {
+		t.Fatal("built-in auto group missing")
+	}
+
+	instance, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("engine.NewBox rejected compiled dialer-proxy chains: %v\n%s", err, plan.RawJSON)
+	}
+	_ = instance.Close()
 }

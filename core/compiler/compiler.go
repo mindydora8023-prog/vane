@@ -78,12 +78,18 @@ var (
 // local preference Enabled is set and either a Keystore-unsealed AuthKey or an
 // already-enrolled tsnet state file (HasState) is present.
 type AndroidTailscaleInput struct {
-	Armed          bool
-	HasState       bool
-	AuthKey        string
-	StateDirectory string
-	Hostname       string
-	MagicDNSSuffix string
+	Armed                  bool
+	HasState               bool
+	AuthKey                string
+	StateDirectory         string
+	Hostname               string
+	MagicDNSSuffix         string
+	Ephemeral              bool
+	AcceptRoutes           bool
+	ExitNode               string
+	ExitNodeAllowLANAccess bool
+	ControlURL             string
+	Upstream               string
 }
 
 // CompileInput bundles all inputs required to compile a sing-box v1.12.25 plan.
@@ -130,6 +136,8 @@ type GroupView struct {
 // RouteView exposes the compiled status of a user route rule in vane.yaml.
 type RouteView struct {
 	Index            int              `json:"index"`
+	Group            string           `json:"group,omitempty"`     // "block" | "direct" | "proxy" for grouped policies
+	RuleCount        int              `json:"ruleCount,omitempty"` // effective entries when the source can be expanded
 	Match            config.MatchList `json:"match"`
 	Exclude          config.MatchList `json:"exclude,omitempty"`
 	ConfiguredTarget string           `json:"configuredTarget"`
@@ -179,20 +187,21 @@ type compiledUserRoute struct {
 // CompilePlan holds the engine-verified sing-box Options, raw JSON, structured
 // pool/group/route metadata, degradation warnings, and Explain simulator state.
 type CompilePlan struct {
-	Platform      string            `json:"platform"`
-	Mode          string            `json:"mode"`
-	TUNEnabled    bool              `json:"tunEnabled"`
-	FakeIPEnabled bool              `json:"fakeIpEnabled"`
-	TailscaleMode string            `json:"tailscaleMode,omitempty"` // "" | "windows-host" | "android-endpoint"
-	MainOutbound  string            `json:"mainOutbound"`            // "proxy" or "direct" when pool is empty
-	RawJSON       []byte            `json:"-"`
-	Options       option.Options    `json:"-"`
-	Nodes         []NodeView        `json:"nodes"`
-	Groups        []GroupView       `json:"groups"`
-	Routes        []RouteView       `json:"routes"`
-	RuleSets      []RuleSetView     `json:"ruleSets,omitempty"`
-	Selections    map[string]string `json:"selections,omitempty"`
-	Warnings      []string          `json:"warnings,omitempty"`
+	Platform        string            `json:"platform"`
+	Mode            string            `json:"mode"`
+	ExplicitRouting bool              `json:"explicitRouting,omitempty"`
+	TUNEnabled      bool              `json:"tunEnabled"`
+	FakeIPEnabled   bool              `json:"fakeIpEnabled"`
+	TailscaleMode   string            `json:"tailscaleMode,omitempty"` // "" | "windows-host" | "android-endpoint"
+	MainOutbound    string            `json:"mainOutbound"`            // "proxy" or "direct" when pool is empty
+	RawJSON         []byte            `json:"-"`
+	Options         option.Options    `json:"-"`
+	Nodes           []NodeView        `json:"nodes"`
+	Groups          []GroupView       `json:"groups"`
+	Routes          []RouteView       `json:"routes"`
+	RuleSets        []RuleSetView     `json:"ruleSets,omitempty"`
+	Selections      map[string]string `json:"selections,omitempty"`
+	Warnings        []string          `json:"warnings,omitempty"`
 
 	// Internal simulator metadata for Explain().
 	compiledRoutes    []compiledUserRoute
@@ -356,6 +365,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 					Region:      region,
 				},
 				udpDisabled:  spec.UDPDisabled || rawOutboundDisablesUDP(outBytes),
+				dialerProxy:  strings.TrimSpace(spec.DialerProxy),
 				outboundJSON: outBytes,
 			})
 		}
@@ -393,6 +403,117 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			udpDisabled:  spec.UDPDisabled || rawOutboundDisablesUDP(outBytes),
 			outboundJSON: outBytes,
 		})
+	}
+
+	// Resolve Clash dialer-proxy declarations against active nodes from the same
+	// provider. A reference is intentionally never matched across providers:
+	// two subscriptions may reuse a node name for unrelated endpoints. Invalid
+	// links fail closed by omitting the dependent node so the global auto group
+	// can never silently select it without its required upstream chain.
+	if len(pool) > 0 {
+		const (
+			dialerUnknown = iota
+			dialerValid
+			dialerInvalid
+		)
+		providerNames := make(map[string]map[string]int)
+		for i := range pool {
+			entry := pool[i]
+			names := providerNames[entry.view.SourceID]
+			if names == nil {
+				names = make(map[string]int)
+				providerNames[entry.view.SourceID] = names
+			}
+			if _, exists := names[entry.view.Name]; !exists {
+				names[entry.view.Name] = i
+			}
+		}
+
+		state := make([]int, len(pool))
+		var pending []int
+		for i := range pool {
+			if strings.TrimSpace(pool[i].dialerProxy) == "" {
+				state[i] = dialerValid
+			} else {
+				pending = append(pending, i)
+			}
+		}
+
+		// Resolve iteratively so a chain may reference a node declared later in
+		// the subscription. Progress is guaranteed: each pass either validates a
+		// node, rejects one, or proves every remaining node is stuck in a cycle.
+		for len(pending) > 0 {
+			progressed := false
+			nextPending := make([]int, 0, len(pending))
+			for _, i := range pending {
+				entry := &pool[i]
+				ref := strings.TrimSpace(entry.dialerProxy)
+				targetIndex, ok := providerNames[entry.view.SourceID][ref]
+				if !ok {
+					warnings = append(warnings, fmt.Sprintf(
+						"provider %q node %q skipped: dialer-proxy target %q not found in the same provider",
+						entry.view.SourceID, entry.view.Name, ref,
+					))
+					state[i] = dialerInvalid
+					progressed = true
+					continue
+				}
+				if targetIndex == i {
+					warnings = append(warnings, fmt.Sprintf(
+						"provider %q node %q skipped: self-loop on dialer-proxy %q",
+						entry.view.SourceID, entry.view.Name, ref,
+					))
+					state[i] = dialerInvalid
+					progressed = true
+					continue
+				}
+				switch state[targetIndex] {
+				case dialerValid:
+					viaTag := pool[targetIndex].view.Tag
+					rewritten, err := rewriteOutboundTagDetourAndResolver(entry.outboundJSON, entry.view.Tag, viaTag, "")
+					if err != nil {
+						warnings = append(warnings, fmt.Sprintf(
+							"provider %q node %q skipped: apply dialer-proxy via %q: %v",
+							entry.view.SourceID, entry.view.Name, viaTag, err,
+						))
+						state[i] = dialerInvalid
+					} else {
+						entry.outboundJSON = rewritten
+						state[i] = dialerValid
+					}
+					progressed = true
+				case dialerInvalid:
+					warnings = append(warnings, fmt.Sprintf(
+						"provider %q node %q skipped: dialer-proxy target %q was skipped",
+						entry.view.SourceID, entry.view.Name, ref,
+					))
+					state[i] = dialerInvalid
+					progressed = true
+				default:
+					nextPending = append(nextPending, i)
+				}
+			}
+			if !progressed {
+				for _, i := range nextPending {
+					entry := &pool[i]
+					warnings = append(warnings, fmt.Sprintf(
+						"provider %q node %q skipped: circular dialer-proxy chain via %q",
+						entry.view.SourceID, entry.view.Name, entry.dialerProxy,
+					))
+					state[i] = dialerInvalid
+				}
+				break
+			}
+			pending = nextPending
+		}
+
+		validPool := make([]poolEntry, 0, len(pool))
+		for i := range pool {
+			if state[i] == dialerValid {
+				validPool = append(validPool, pool[i])
+			}
+		}
+		pool = validPool
 	}
 
 	allNodeTags := make([]string, 0, len(pool))
@@ -454,17 +575,140 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	}
 
 	// 3. Custom outbounds: auto (urltest) and select (selector) first, then detour
-	// with topological & cycle validation.
+	// and multi-hop chain groups.
 	type customCompiled struct {
-		raw  json.RawMessage
+		raws []json.RawMessage
 		view GroupView
 	}
 	compiledCustoms := make(map[int]customCompiled, len(cfg.Outbounds))
+
+	// Resolve lookup helper for node or outbound reference (by Tag, ID, or unique exact Name).
+	findPoolNode := func(ref string) (poolEntry, bool) {
+		trimmed := strings.TrimSpace(ref)
+		if trimmed == "" {
+			return poolEntry{}, false
+		}
+		lower := strings.ToLower(trimmed)
+		if e, ok := nodeByTagLower[lower]; ok {
+			return e, true
+		}
+		if e, ok := nodeByIDLower[lower]; ok {
+			return e, true
+		}
+		if list := nodeByExactName[trimmed]; len(list) > 0 {
+			return list[0], true
+		}
+		return poolEntry{}, false
+	}
+
+	// Chain groups may need internal sing-box outbounds for intermediate hops.
+	// Keep those tags private, deterministic, and collision-free against every
+	// configured group and pool tag.
+	occupiedOutboundTags := make(map[string]struct{}, len(validOutbounds)+len(cfg.Outbounds)+3)
+	for tag := range validOutbounds {
+		occupiedOutboundTags[tag] = struct{}{}
+	}
+	for _, reserved := range []string{"proxy", "block", "reject"} {
+		occupiedOutboundTags[reserved] = struct{}{}
+	}
+	for _, og := range cfg.Outbounds {
+		if id := strings.ToLower(strings.TrimSpace(og.ID)); id != "" {
+			occupiedOutboundTags[id] = struct{}{}
+		}
+	}
+	allocChainHopTag := func(groupID string, hop int) string {
+		base := fmt.Sprintf("%s::hop-%d", groupID, hop)
+		candidate := base
+		for seq := 2; ; seq++ {
+			key := strings.ToLower(candidate)
+			if _, taken := occupiedOutboundTags[key]; !taken {
+				occupiedOutboundTags[key] = struct{}{}
+				return candidate
+			}
+			candidate = fmt.Sprintf("%s-%d", base, seq)
+		}
+	}
 
 	for idx, g := range cfg.Outbounds {
 		typ := strings.ToLower(strings.TrimSpace(g.Type))
 		if typ == "" {
 			typ = config.OutboundTypeAuto
+		}
+		if typ == config.OutboundTypeChain {
+			refs := trimGroupNodeRefs(g.Nodes)
+			if len(refs) < 2 {
+				warnings = append(warnings, fmt.Sprintf("chain outbound %q skipped: at least two nodes are required", g.ID))
+				continue
+			}
+			entries := make([]poolEntry, 0, len(refs))
+			orderedTags := make([]string, 0, len(refs))
+			invalid := false
+			for _, ref := range refs {
+				entry, ok := findPoolNode(ref)
+				if !ok {
+					warnings = append(warnings, fmt.Sprintf("chain outbound %q skipped: node %q not found in active pool", g.ID, ref))
+					invalid = true
+					break
+				}
+				for _, existing := range orderedTags {
+					if strings.EqualFold(existing, entry.view.Tag) {
+						warnings = append(warnings, fmt.Sprintf("chain outbound %q skipped: node %q resolves to the same endpoint as %q", g.ID, ref, existing))
+						invalid = true
+						break
+					}
+				}
+				if invalid {
+					break
+				}
+				entries = append(entries, entry)
+				orderedTags = append(orderedTags, entry.view.Tag)
+			}
+			if invalid {
+				continue
+			}
+
+			// The first selected node is the entry and dials directly. Each later
+			// node gets a cloned outbound whose detour points at the previous hop;
+			// only the last clone is exposed under the group ID.
+			raws := make([]json.RawMessage, 0, len(entries)-1)
+			previousTag := entries[0].view.Tag
+			buildFailed := false
+			for hop := 1; hop < len(entries); hop++ {
+				hopTag := g.ID
+				if hop < len(entries)-1 {
+					hopTag = allocChainHopTag(g.ID, hop+1)
+				}
+				rewritten, err := rewriteOutboundTagDetourAndResolver(entries[hop].outboundJSON, hopTag, previousTag, "")
+				if err != nil {
+					warnings = append(warnings, fmt.Sprintf("chain outbound %q skipped: apply hop %d via %q: %v", g.ID, hop+1, previousTag, err))
+					buildFailed = true
+					break
+				}
+				raws = append(raws, rewritten)
+				previousTag = hopTag
+			}
+			if buildFailed {
+				continue
+			}
+			validOutbounds[strings.ToLower(g.ID)] = g.ID
+			displayName := strings.TrimSpace(g.Name)
+			if displayName == "" {
+				displayName = g.ID
+			}
+			compiledCustoms[idx] = customCompiled{
+				raws: raws,
+				view: GroupView{
+					ID:              g.ID,
+					Name:            displayName,
+					Type:            "chain",
+					ConfiguredNodes: trimGroupNodeRefs(g.Nodes),
+					Members:         append([]string(nil), orderedTags...),
+					Selected:        orderedTags[len(orderedTags)-1],
+					Node:            orderedTags[len(orderedTags)-1],
+					Via:             orderedTags[len(orderedTags)-2],
+				},
+			}
+			continue
 		}
 		if typ != config.OutboundTypeAuto && typ != config.OutboundTypeSelect {
 			continue
@@ -494,7 +738,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				"interrupt_exist_connections": true,
 			})
 			compiledCustoms[idx] = customCompiled{
-				raw: raw,
+				raws: []json.RawMessage{raw},
 				view: GroupView{
 					ID:              g.ID,
 					Name:            displayName,
@@ -517,7 +761,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			}
 			raw, _ := json.Marshal(obj)
 			compiledCustoms[idx] = customCompiled{
-				raw: raw,
+				raws: []json.RawMessage{raw},
 				view: GroupView{
 					ID:              g.ID,
 					Name:            displayName,
@@ -529,25 +773,6 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				},
 			}
 		}
-	}
-
-	// Resolve lookup helper for node or outbound reference (by Tag, ID, or unique exact Name).
-	findPoolNode := func(ref string) (poolEntry, bool) {
-		trimmed := strings.TrimSpace(ref)
-		if trimmed == "" {
-			return poolEntry{}, false
-		}
-		lower := strings.ToLower(trimmed)
-		if e, ok := nodeByTagLower[lower]; ok {
-			return e, true
-		}
-		if e, ok := nodeByIDLower[lower]; ok {
-			return e, true
-		}
-		if list := nodeByExactName[trimmed]; len(list) > 0 {
-			return list[0], true
-		}
-		return poolEntry{}, false
 	}
 
 	resolveExistingOutbound := func(ref string) (string, bool) {
@@ -648,7 +873,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 				displayName = g.ID
 			}
 			compiledCustoms[item.idx] = customCompiled{
-				raw: clonedJSON,
+				raws: []json.RawMessage{clonedJSON},
 				view: GroupView{
 					ID:       g.ID,
 					Name:     displayName,
@@ -675,7 +900,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	var customGroupTags []string
 	for idx := range cfg.Outbounds {
 		if cc, ok := compiledCustoms[idx]; ok {
-			outboundsJSON = append(outboundsJSON, cc.raw)
+			outboundsJSON = append(outboundsJSON, cc.raws...)
 			groupViews = append(groupViews, cc.view)
 			customGroupTags = append(customGroupTags, cc.view.ID)
 		}
@@ -748,8 +973,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	isTUN := winTUN || andTUN
 
 	winTailscale := platform == PlatformWindows && in.HostNet.TailscaleActive
-	andTailscale := platform == PlatformAndroid && in.AndroidTailscale.Armed &&
-		(strings.TrimSpace(in.AndroidTailscale.AuthKey) != "" || in.AndroidTailscale.HasState)
+	// With neither an auth key nor saved state tsnet enters interactive login;
+	// its AuthURL is delivered through PlatformInterface.SendNotification.
+	andTailscale := platform == PlatformAndroid && in.AndroidTailscale.Armed
 
 	tailscaleMode := ""
 	magicSuffix := ""
@@ -779,7 +1005,22 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			"tag":             TailscaleEndpointTag,
 			"state_directory": stateDir,
 			"hostname":        hostname,
-			"accept_routes":   true,
+			"accept_routes":   in.AndroidTailscale.AcceptRoutes,
+		}
+		if in.AndroidTailscale.Ephemeral {
+			epObj["ephemeral"] = true
+		}
+		if node := strings.TrimSpace(in.AndroidTailscale.ExitNode); node != "" {
+			epObj["exit_node"] = node
+		}
+		if in.AndroidTailscale.ExitNodeAllowLANAccess {
+			epObj["exit_node_allow_lan_access"] = true
+		}
+		if control := strings.TrimSpace(in.AndroidTailscale.ControlURL); control != "" && control != "https://controlplane.tailscale.com" {
+			epObj["control_url"] = control
+		}
+		if upstream := strings.TrimSpace(in.AndroidTailscale.Upstream); upstream != "" && upstream != "direct" {
+			epObj["detour"] = upstream
 		}
 		if authKey := strings.TrimSpace(in.AndroidTailscale.AuthKey); authKey != "" {
 			epObj["auth_key"] = authKey
@@ -791,7 +1032,11 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	// 6. Compile user routes (platform-filtered app:, verified .srs rulesets,
 	// empty-condition skip safeguard, and dangling target fallback).
-	routeViews := make([]RouteView, 0, len(cfg.Routes))
+	effectiveRoutes := cfg.Routes
+	if cfg.Routing != nil {
+		effectiveRoutes = cfg.Routing.Flatten()
+	}
+	routeViews := make([]RouteView, 0, len(effectiveRoutes))
 	var compiledUserRoutes []compiledUserRoute
 
 	resolveRouteTarget := func(rawTo string, ruleIdx int) (action string, effective string, degraded bool) {
@@ -818,11 +1063,12 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		}
 	}
 
-	for idx, r := range cfg.Routes {
+	for idx, r := range effectiveRoutes {
 		exclCopy := append(config.MatchList(nil), r.Exclude...)
 		if r.Disabled {
 			routeViews = append(routeViews, RouteView{
 				Index:            idx,
+				Group:            r.Group,
 				Match:            append(config.MatchList(nil), r.Match...),
 				Exclude:          exclCopy,
 				ConfiguredTarget: r.To,
@@ -843,6 +1089,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			}
 			routeViews = append(routeViews, RouteView{
 				Index:            idx,
+				Group:            r.Group,
 				Match:            append(config.MatchList(nil), r.Match...),
 				Exclude:          exclCopy,
 				ConfiguredTarget: r.To,
@@ -862,6 +1109,7 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		act, eff, deg := resolveRouteTarget(r.To, idx)
 		rv := RouteView{
 			Index:            idx,
+			Group:            r.Group,
 			Match:            append(config.MatchList(nil), r.Match...),
 			Exclude:          exclCopy,
 			ConfiguredTarget: r.To,
@@ -880,11 +1128,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	// 7. Built-in private & cn rulesets (optional if AssetsDir has them; missing
 	// built-in rulesets in minimal unit tests without AssetsDir do not crash).
 	warnBuiltinSRS := strings.TrimSpace(in.AssetsDir) != ""
-	privateRuleSets := rsReg.resolve("private", warnBuiltinSRS)
-	privateDNSRuleSets := rsReg.resolveDomainOnly("private", false)
+	var privateRuleSets, privateDNSRuleSets []string
+	if !cfg.ExplicitRouting {
+		privateRuleSets = rsReg.resolve("private", warnBuiltinSRS)
+		privateDNSRuleSets = rsReg.resolveDomainOnly("private", false)
+	}
 
 	var cnRuleSets, cnDNSRuleSets []string
-	if local.Mode == config.ModeRule {
+	if local.Mode == config.ModeRule && !cfg.ExplicitRouting {
 		cnRuleSets = rsReg.resolve("cn", warnBuiltinSRS)
 		cnDNSRuleSets = rsReg.resolveDomainOnly("cn", false)
 	}
@@ -1201,18 +1452,21 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		)
 	}
 
-	// Private LAN & loopback always route direct regardless of mode.
-	routeRules = append(routeRules, map[string]any{
-		"ip_is_private": true,
-		"action":        "route",
-		"outbound":      "direct",
-	})
-	if len(privateRuleSets) > 0 {
+	// Legacy configs receive an implicit LAN/loopback bypass. Explicit configs
+	// install only the routes they declare, including any private-network pack.
+	if !cfg.ExplicitRouting {
 		routeRules = append(routeRules, map[string]any{
-			"rule_set": privateRuleSets,
-			"action":   "route",
-			"outbound": "direct",
+			"ip_is_private": true,
+			"action":        "route",
+			"outbound":      "direct",
 		})
+		if len(privateRuleSets) > 0 {
+			routeRules = append(routeRules, map[string]any{
+				"rule_set": privateRuleSets,
+				"action":   "route",
+				"outbound": "direct",
+			})
+		}
 	}
 
 	routeFinal := mainOutbound
@@ -1227,14 +1481,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		for _, cr := range compiledUserRoutes {
 			routeRules = append(routeRules, buildRouteRuleMap(cr.cond, cr.excludeCond, cr.view.Action, cr.view.EffectiveTarget))
 		}
-		if mainOutbound == "proxy" {
+		if mainOutbound == "proxy" && !cfg.ExplicitRouting {
 			routeRules = append(routeRules, map[string]any{
 				"domain_suffix": googlePlayCNDomainSuffixes,
 				"action":        "route",
 				"outbound":      mainOutbound,
 			})
 		}
-		if len(cnRuleSets) > 0 {
+		if len(cnRuleSets) > 0 && !cfg.ExplicitRouting {
 			routeRules = append(routeRules, map[string]any{
 				"rule_set": cnRuleSets,
 				"action":   "route",
@@ -1327,9 +1581,10 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		nodeTagMap[strings.ToLower(nv.Tag)] = nv
 	}
 
-	return &CompilePlan{
+	plan := &CompilePlan{
 		Platform:        platform,
 		Mode:            local.Mode,
+		ExplicitRouting: cfg.ExplicitRouting,
 		TUNEnabled:      isTUN,
 		FakeIPEnabled:   fakeIPEnabled,
 		TailscaleMode:   tailscaleMode,
@@ -1348,7 +1603,22 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		magicDNSSuffix:  magicSuffix,
 		groupMap:        groupMap,
 		nodeTags:        nodeTagMap,
-	}, nil
+	}
+	// Publish the same effective counts the white-box inspector shows, so an
+	// exit row never counts configuration containers instead of real rules.
+	for i, rv := range plan.Routes {
+		if rv.Disabled || rv.Skipped {
+			continue
+		}
+		if inspected, ierr := InspectRoute(plan, i, "", 1); ierr == nil {
+			count := inspected.BuiltinTotal + len(inspected.AddedRules) - len(inspected.ExcludedRules)
+			if count < 0 {
+				count = 0
+			}
+			plan.Routes[i].RuleCount = count
+		}
+	}
+	return plan, nil
 }
 
 func rewriteOutboundTagDetourAndResolver(raw json.RawMessage, tag string, detour string, domainResolver string) (json.RawMessage, error) {
@@ -1422,6 +1692,7 @@ func validateProviderDNSServer(ctx context.Context, srvMap map[string]any) error
 type poolEntry struct {
 	view         NodeView
 	udpDisabled  bool
+	dialerProxy  string
 	outboundJSON json.RawMessage
 }
 

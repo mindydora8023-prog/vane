@@ -111,6 +111,7 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 		if rawUDP, exists := m["udp"]; exists && !toBool(rawUDP) {
 			udpDisabled = true
 		}
+		dialerProxy := strings.TrimSpace(strVal(m, "dialer-proxy"))
 
 		res.Nodes = append(res.Nodes, NodeSpec{
 			ID:           nodeID,
@@ -120,6 +121,7 @@ func parseClashYAML(ctx context.Context, raw []byte, sourceID, sourceBadge strin
 			Protocol:     proto,
 			Region:       DetectRegion(name),
 			UDPDisabled:  udpDisabled,
+			DialerProxy:  dialerProxy,
 			OutboundJSON: json.RawMessage(outBytes),
 		})
 	}

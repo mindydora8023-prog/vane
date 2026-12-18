@@ -240,7 +240,17 @@ var os = struct{ ErrUnsupportedProcess error }{
 	ErrUnsupportedProcess: errors.New("androidbind: process owner lookup unavailable"),
 }
 
-func (a *androidPlatformAdapter) SendNotification(_ *platform.Notification) error {
+func (a *androidPlatformAdapter) SendNotification(n *platform.Notification) error {
+	if n == nil || a.bridge == nil {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]string{
+		"identifier": n.Identifier, "title": n.Title, "body": n.Body, "openUrl": n.OpenURL,
+	})
+	if err != nil {
+		return err
+	}
+	a.bridge.OnEvent("tailscale.notification", string(payload))
 	return nil
 }
 

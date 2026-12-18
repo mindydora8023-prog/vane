@@ -447,10 +447,10 @@ func TestServiceDebouncedAutoSyncAndNonFatalError(t *testing.T) {
 	dataDir := t.TempDir()
 
 	var (
-		davMu     gosync.Mutex
-		davFiles  = make(map[string][]byte)
-		putCalls  atomic.Int32
-		failPuts  atomic.Bool
+		davMu    gosync.Mutex
+		davFiles = make(map[string][]byte)
+		putCalls atomic.Int32
+		failPuts atomic.Bool
 	)
 	davSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
@@ -539,7 +539,7 @@ func TestServiceDebouncedAutoSyncAndNonFatalError(t *testing.T) {
 	if err := svc.UpsertRoute(ctx, config.MatchList{"domain:claude.ai"}, "proxy"); err != nil {
 		t.Fatalf("UpsertRoute 1: %v", err)
 	}
-	if err := svc.SetRouteTarget(ctx, 1, "direct"); err != nil {
+	if err := svc.SetRouteTarget(ctx, 0, "direct"); err != nil {
 		t.Fatalf("SetRouteTarget: %v", err)
 	}
 	if err := svc.UpsertRoute(ctx, config.MatchList{"suffix:openai.com"}, "proxy"); err != nil {
@@ -568,7 +568,7 @@ func TestServiceDebouncedAutoSyncAndNonFatalError(t *testing.T) {
 
 	// Simulate WebDAV server outage: local YAML mutation must still succeed, and non-fatal redacted LastError must be recorded.
 	failPuts.Store(true)
-	if err := svc.SetRouteTarget(ctx, 1, "proxy"); err != nil {
+	if err := svc.SetRouteTarget(ctx, 1, "direct"); err != nil {
 		t.Fatalf("local SetRouteTarget must not fail when WebDAV is down: %v", err)
 	}
 	deadline = time.Now().Add(3 * time.Second)

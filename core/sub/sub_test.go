@@ -715,3 +715,70 @@ proxies:
 
 	assertAllOutboundsInstantiateInSingBox(t, ctx, append(res.Nodes, uriRes.Nodes...))
 }
+
+func TestClashYAMLRetainsDialerProxyReferences(t *testing.T) {
+	ctx := context.Background()
+	clashYAML := `
+proxies:
+  - name: "ISP-Exit-A"
+    type: http
+    server: 198.51.100.20
+    port: 8080
+    username: isp-user
+    password: isp-pass
+    dialer-proxy: "VPS-Relay-A"
+  - name: "VPS-Relay-A"
+    type: http
+    server: 203.0.113.10
+    port: 8080
+    username: relay-user
+    password: relay-pass
+  - name: "Plain-Exit"
+    type: http
+    server: 192.0.2.30
+    port: 8080
+`
+	res, err := sub.ParseSubscription(ctx, []byte(clashYAML), "private", "自用")
+	if err != nil {
+		t.Fatalf("ParseSubscription: %v", err)
+	}
+	if len(res.Skipped) != 0 || len(res.Nodes) != 3 {
+		t.Fatalf("expected 3 valid nodes and no skips, got nodes=%d skipped=%+v", len(res.Nodes), res.Skipped)
+	}
+	wantDialer := map[string]string{
+		"ISP-Exit-A":  "VPS-Relay-A",
+		"VPS-Relay-A": "",
+		"Plain-Exit":  "",
+	}
+	for _, node := range res.Nodes {
+		want, ok := wantDialer[node.Name]
+		if !ok {
+			t.Fatalf("unexpected parsed node %q", node.Name)
+		}
+		if node.DialerProxy != want {
+			t.Errorf("node %q DialerProxy = %q, want %q", node.Name, node.DialerProxy, want)
+		}
+		if strings.Contains(string(node.OutboundJSON), "dialer-proxy") {
+			t.Errorf("node %q leaked Clash dialer-proxy into sing-box outbound: %s", node.Name, node.OutboundJSON)
+		}
+	}
+	cacheBytes, err := json.Marshal(sub.ProviderCache{
+		SchemaVersion: sub.CurrentCacheSchemaVersion,
+		ProviderID:    "private",
+		Nodes:         res.Nodes,
+	})
+	if err != nil {
+		t.Fatalf("marshal provider cache: %v", err)
+	}
+	if !strings.Contains(string(cacheBytes), `"dialerProxy":"VPS-Relay-A"`) {
+		t.Fatalf("provider cache lost dialer-proxy reference: %s", cacheBytes)
+	}
+	var restored sub.ProviderCache
+	if err := json.Unmarshal(cacheBytes, &restored); err != nil {
+		t.Fatalf("unmarshal provider cache: %v", err)
+	}
+	if len(restored.Nodes) != 3 || restored.Nodes[0].DialerProxy != "VPS-Relay-A" {
+		t.Fatalf("provider cache round-trip lost dialer-proxy: %+v", restored.Nodes)
+	}
+	assertAllOutboundsInstantiateInSingBox(t, ctx, res.Nodes)
+}

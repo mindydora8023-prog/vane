@@ -56,6 +56,14 @@ type TailscaleLocal struct {
 	Hostname         string `json:"hostname"`
 	MagicDNSSuffix   string `json:"magicDnsSuffix,omitempty"`
 	CredentialStored bool   `json:"credentialStored"`
+	// FlClash-style embedded Tailscale options. Existing configs keep the
+	// historical AcceptRoutes behavior until explicitly saved otherwise.
+	Ephemeral              bool   `json:"ephemeral,omitempty"`
+	AcceptRoutes           *bool  `json:"acceptRoutes,omitempty"`
+	ExitNode               string `json:"exitNode,omitempty"`
+	ExitNodeAllowLANAccess bool   `json:"exitNodeAllowLANAccess,omitempty"`
+	ControlURL             string `json:"controlUrl,omitempty"`
+	Upstream               string `json:"upstream,omitempty"`
 }
 
 // WebDAVLocal stores device-local WebDAV endpoint and sync baseline metadata.

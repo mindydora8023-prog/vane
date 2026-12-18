@@ -40,6 +40,7 @@ type NodeSpec struct {
 	Protocol     string          `json:"protocol"`
 	Region       string          `json:"region"`                // HK, JP, US, SG, TW, KR, DE, GB, OTHER
 	UDPDisabled  bool            `json:"udpDisabled,omitempty"` // true when outbound explicitly disables UDP (e.g. Clash udp: false)
+	DialerProxy  string          `json:"dialerProxy,omitempty"` // Clash dialer-proxy target name within the same provider
 	OutboundJSON json.RawMessage `json:"outbound"`              // sing-box v1.12.25 outbound JSON verified via engine.UnmarshalOptions
 }
 

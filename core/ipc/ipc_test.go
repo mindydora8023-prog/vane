@@ -267,6 +267,9 @@ func TestNamedPipeEndToEndRPCSDDLAntiSquatAnd1HzStream(t *testing.T) {
 	}
 
 	// Verify UpdateRouteRules & InspectRoute typed client wrappers over Named Pipe IPC.
+	if _, err := client.UpsertRoute(ctx, config.MatchList{"ruleset:ads"}, "block"); err != nil {
+		t.Fatalf("UpsertRoute for explicit-routing fixture: %v", err)
+	}
 	afterRouteUpdate, err := client.UpdateRouteRules(
 		ctx,
 		0,

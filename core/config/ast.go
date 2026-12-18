@@ -934,3 +934,88 @@ func writeBytesAtomic(path string, body []byte) error {
 	}
 	return nil
 }
+
+// groupedRuleLocation resolves a flattened compiler route index back to the
+// editable exit list and its position in YAML. Order: block, then direct.
+func groupedRuleLocation(raw []byte, index int) (*yaml.Node, int, *yaml.Node, *yaml.Node, error) {
+	cfg, err := ParseAndValidate(raw)
+	if err != nil {
+		return nil, 0, nil, nil, err
+	}
+	if cfg.Routing == nil {
+		return nil, 0, nil, nil, fmt.Errorf("config: routing groups are not enabled")
+	}
+	group := "block"
+	local := index
+	if local >= len(cfg.Routing.Block) {
+		group = "direct"
+		local -= len(cfg.Routing.Block)
+	}
+	if local < 0 || (group == "direct" && local >= len(cfg.Routing.Direct)) {
+		return nil, 0, nil, nil, fmt.Errorf("config: route index %d out of range", index)
+	}
+	doc, root, err := parseYAMLRoot(raw)
+	if err != nil {
+		return nil, 0, nil, nil, err
+	}
+	routing := findMappingValue(root, "routing")
+	if routing == nil {
+		return nil, 0, nil, nil, fmt.Errorf("config: routing mapping missing")
+	}
+	seq := findMappingValue(routing, group)
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return nil, 0, nil, nil, fmt.Errorf("config: routing.%s list missing", group)
+	}
+	return seq, local, doc, root, nil
+}
+
+// AddGroupRule appends one atomic matcher to routing.block or routing.direct.
+// Proxy is intentionally absent: it is the default exit and has no rule list.
+func AddGroupRule(raw []byte, group string, rule GroupRuleConfig) ([]byte, error) {
+	if group != "block" && group != "direct" {
+		return nil, fmt.Errorf("config: only block and direct accept rules; proxy is the default exit")
+	}
+	if _, err := ParseAndValidate(raw); err != nil {
+		return nil, err
+	}
+	doc, root, err := parseYAMLRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+	routing := findMappingValue(root, "routing")
+	if routing == nil {
+		return nil, fmt.Errorf("config: routing groups are not enabled")
+	}
+	seq := findMappingValue(routing, group)
+	if seq == nil || seq.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("config: routing.%s list missing", group)
+	}
+	node := &yaml.Node{}
+	if err := node.Encode(rule); err != nil {
+		return nil, err
+	}
+	appendSequenceItemPreservingFootComment(seq, node)
+	return encodeAndValidateAST(doc)
+}
+
+func ReplaceGroupRule(raw []byte, index int, rule GroupRuleConfig) ([]byte, error) {
+	seq, local, doc, _, err := groupedRuleLocation(raw, index)
+	if err != nil {
+		return nil, err
+	}
+	node := &yaml.Node{}
+	if err := node.Encode(rule); err != nil {
+		return nil, err
+	}
+	seq.Content[local] = node
+	return encodeAndValidateAST(doc)
+}
+
+func RemoveGroupRule(raw []byte, index int) ([]byte, error) {
+	seq, local, doc, _, err := groupedRuleLocation(raw, index)
+	if err != nil {
+		return nil, err
+	}
+	removeSequenceIndexPreservingFootComment(seq, local)
+	return encodeAndValidateAST(doc)
+}

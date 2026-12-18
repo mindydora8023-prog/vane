@@ -136,7 +136,7 @@ func TestCLIEndToEndCommandsAndMigrateV1(t *testing.T) {
 	execCLI("switch", "off")
 	execCLI("select", "auto", "--group", "proxy")
 
-	// 4. route add / set / list / explain / rm (appended after DefaultYAML Golden 3 at index 3)
+	// 4. route add / set / list / explain / rm (DefaultYAML starts with explicit_routing and no routes)
 	execCLI("route", "add", "domain:internal.mycorp.dev", "suffix:mycorp.dev", "--to", "auto")
 	explainOut, _ := execCLI("explain", "api.mycorp.dev", "--json")
 	var expRes compiler.ExplainResult
@@ -147,16 +147,17 @@ func TestCLIEndToEndCommandsAndMigrateV1(t *testing.T) {
 		t.Fatalf("explain effectiveTarget = %q, want auto", expRes.EffectiveTarget)
 	}
 
-	execCLI("route", "set", "3", "main:HK-01")
+	execCLI("route", "set", "0", "main:HK-01")
 	explainOut2, _ := execCLI("explain", "internal.mycorp.dev", "--json")
 	_ = json.Unmarshal([]byte(explainOut2), &expRes)
 	if expRes.EffectiveTarget != "main:HK-01" {
 		t.Fatalf("after route set, effectiveTarget = %q, want main:HK-01", expRes.EffectiveTarget)
 	}
-	execCLI("route", "rm", "3")
+	execCLI("route", "rm", "0")
 
 	// 4b. route list with exclude & `vane route inspect <index> [query]`
 	ipcCli := ipc.NewClient(pipeName)
+	execCLI("route", "add", "ruleset:ads", "--to", "block")
 	if _, err := ipcCli.UpdateRouteRules(ctx, 0, []string{"ruleset:ads"}, []string{"domain:addata.jd.com"}); err != nil {
 		t.Fatalf("UpdateRouteRules via IPC: %v", err)
 	}

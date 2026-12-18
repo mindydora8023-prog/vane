@@ -22,6 +22,7 @@ const (
 	OutboundTypeAuto   = "auto"
 	OutboundTypeSelect = "select"
 	OutboundTypeDetour = "detour"
+	OutboundTypeChain  = "chain"
 
 	OutboundModeInclude = "include"
 	OutboundModeExclude = "exclude"
@@ -55,10 +56,91 @@ func BoolPtr(b bool) *bool {
 
 // Config represents the declarative synced vane.yaml schema.
 type Config struct {
-	Providers []ProviderConfig      `yaml:"providers,omitempty" json:"providers,omitempty"`
-	Nodes     []InlineNodeConfig    `yaml:"nodes,omitempty" json:"nodes,omitempty"`
-	Outbounds []OutboundGroupConfig `yaml:"outbounds,omitempty" json:"outbounds,omitempty"`
-	Routes    []RouteRuleConfig     `yaml:"routes,omitempty" json:"routes,omitempty"`
+	// ExplicitRouting removes every implicit destination policy. Only routes
+	// written in this file are installed; absent or false keeps legacy configs.
+	ExplicitRouting bool                  `yaml:"explicit_routing,omitempty" json:"explicitRouting,omitempty"`
+	Providers       []ProviderConfig      `yaml:"providers,omitempty" json:"providers,omitempty"`
+	Nodes           []InlineNodeConfig    `yaml:"nodes,omitempty" json:"nodes,omitempty"`
+	Outbounds       []OutboundGroupConfig `yaml:"outbounds,omitempty" json:"outbounds,omitempty"`
+	// Routing assigns every installed rule to exactly one of three exits.
+	// It is mutually exclusive with the legacy flat routes list.
+	Routing *RoutingGroupsConfig `yaml:"routing,omitempty" json:"routing,omitempty"`
+	Routes  []RouteRuleConfig    `yaml:"routes,omitempty" json:"routes,omitempty"`
+}
+
+// RoutingGroupsConfig is the policy-neutral rule model: three exit groups only.
+// Precedence is block, then proxy overrides, then direct exceptions; unmatched
+// traffic follows the selected main outbound.
+type RoutingGroupsConfig struct {
+	Block  []GroupRuleConfig `yaml:"block,omitempty" json:"block,omitempty"`
+	Direct []GroupRuleConfig `yaml:"direct,omitempty" json:"direct,omitempty"`
+}
+
+// UnmarshalYAML rejects a proxy rule list: proxy is the default exit and must
+// never compete with the two explicit exception lists.
+func (r *RoutingGroupsConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("config: routing must be a mapping with block and direct lists")
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		if key != "block" && key != "direct" {
+			return fmt.Errorf("config: routing.%s is not allowed; only block and direct are rule lists, proxy is the default exit", key)
+		}
+	}
+	type plain RoutingGroupsConfig
+	var p plain
+	if err := value.Decode(&p); err != nil {
+		return err
+	}
+	*r = RoutingGroupsConfig(p)
+	return nil
+}
+
+// GroupRuleConfig is one matcher assigned to the enclosing exit group.
+type GroupRuleConfig struct {
+	Match   MatchList `yaml:"match,omitempty" json:"match,omitempty"`
+	Exclude MatchList `yaml:"exclude,omitempty" json:"exclude,omitempty"`
+}
+
+// UnmarshalYAML accepts either a single token, a token list, or a mapping with
+// match/exclude, so simple assignments stay one line.
+func (g *GroupRuleConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		return fmt.Errorf("config: routing rule cannot be empty")
+	}
+	if value.Kind == yaml.MappingNode {
+		type plain GroupRuleConfig
+		var p plain
+		if err := value.Decode(&p); err != nil {
+			return err
+		}
+		*g = GroupRuleConfig(p)
+		return nil
+	}
+	var m MatchList
+	if err := m.UnmarshalYAML(value); err != nil {
+		return err
+	}
+	g.Match = m
+	return nil
+}
+
+// Flatten converts the two exception lists into compiler order: block first,
+// then direct. Anything unmatched follows the default proxy main outbound.
+func (r *RoutingGroupsConfig) Flatten() []RouteRuleConfig {
+	if r == nil {
+		return nil
+	}
+	out := make([]RouteRuleConfig, 0, len(r.Block)+len(r.Direct))
+	appendGroup := func(group string, rules []GroupRuleConfig) {
+		for _, rule := range rules {
+			out = append(out, RouteRuleConfig{Group: group, Match: append(MatchList(nil), rule.Match...), Exclude: append(MatchList(nil), rule.Exclude...), To: group})
+		}
+	}
+	appendGroup("block", r.Block)
+	appendGroup("direct", r.Direct)
+	return out
 }
 
 // ProviderConfig describes a remote subscription node provider in vane.yaml.
@@ -121,7 +203,7 @@ func (n InlineNodeConfig) EffectiveBadge() string {
 type OutboundGroupConfig struct {
 	ID        string   `yaml:"id" json:"id"`
 	Name      string   `yaml:"name,omitempty" json:"name,omitempty"`
-	Type      string   `yaml:"type" json:"type"`                       // "auto" | "select" | "detour"
+	Type      string   `yaml:"type" json:"type"`                       // "auto" | "select" | "detour" | "chain"
 	Mode      string   `yaml:"mode,omitempty" json:"mode,omitempty"`   // "" / "include" (仅选定节点) | "exclude" (排除选定节点)
 	Nodes     []string `yaml:"nodes,omitempty" json:"nodes,omitempty"` // 选定的节点 ID / Tag / Name 列表
 	Providers []string `yaml:"providers,omitempty" json:"providers,omitempty"`
@@ -134,6 +216,7 @@ type OutboundGroupConfig struct {
 
 // RouteRuleConfig defines an ordered routing exception rule in vane.yaml.
 type RouteRuleConfig struct {
+	Group    string    `yaml:"-" json:"group,omitempty"`
 	Match    MatchList `yaml:"match" json:"match"`
 	Exclude  MatchList `yaml:"exclude,omitempty" json:"exclude,omitempty"`
 	To       string    `yaml:"to" json:"to"`
@@ -300,17 +383,21 @@ nodes: []
 #    name: 自建落地
 #    uri: vless://uuid@1.2.3.4:443?security=reality&sni=example.com&pbk=...#Self
 
-# 3. 自定义出站组与链式代理（type 支持 auto | select | detour）
+# 3. 自定义出站组与链式代理（type 支持 auto | select | detour | chain）
 outbounds: []
 
-# 4. 例外分流指派（自上而下首条命中；match 支持 domain/suffix/keyword/cidr/ruleset/app）
-routes:
-  - match: ruleset:ads
-    to: block
-  - match: ruleset:ai
-    to: proxy
-  - match: ruleset:steam-cn
-    to: direct
+# 4. 显式分流策略（默认没有任何内置策略；下面列出的是可选模板，按需取消注释）
+#    explicit_routing: true 时，编译器不会自动附加广告、国内直连或 Google Play 例外。
+#    每个出口只执行本文件明确写出的规则；自上而下首条命中，未命中走主出口。
+explicit_routing: true
+routes: []
+#  - match: ruleset:ads
+#    to: block
+#  - match: ruleset:steam-cn
+#    to: direct
+#  - match: ruleset:cn
+#    exclude: [suffix:workbuddy.ai, suffix:codebuddy.ai]
+#    to: direct
 `)
 }
 
@@ -454,8 +541,20 @@ func ParseAndValidate(raw []byte) (*Config, error) {
 			if strings.EqualFold(g.Via, g.ID) || strings.EqualFold(g.Node, g.ID) {
 				return nil, fmt.Errorf("config: detour outbound %q cannot reference itself", g.ID)
 			}
+		case OutboundTypeChain:
+			if len(g.Nodes) < 2 {
+				return nil, fmt.Errorf("config: chain outbound %q requires at least two nodes (entry first, exit last)", g.ID)
+			}
+			chainNodes := make(map[string]struct{}, len(g.Nodes))
+			for _, nodeRef := range g.Nodes {
+				key := strings.ToLower(strings.TrimSpace(nodeRef))
+				if _, dup := chainNodes[key]; dup {
+					return nil, fmt.Errorf("config: chain outbound %q repeats node %q", g.ID, nodeRef)
+				}
+				chainNodes[key] = struct{}{}
+			}
 		default:
-			return nil, fmt.Errorf("config: outbound %q has unsupported type %q (expected auto, select, or detour)", g.ID, g.Type)
+			return nil, fmt.Errorf("config: outbound %q has unsupported type %q (expected auto, select, detour, or chain)", g.ID, g.Type)
 		}
 
 		for j := range g.Regions {
@@ -480,6 +579,42 @@ func ParseAndValidate(raw []byte) (*Config, error) {
 		}
 		if r.To == "" {
 			return nil, fmt.Errorf("config: routes[%d].to cannot be empty", i)
+		}
+	}
+
+	if cfg.Routing != nil {
+		if len(cfg.Routes) > 0 {
+			return nil, fmt.Errorf("config: routing groups and legacy routes cannot be used together")
+		}
+		cfg.ExplicitRouting = true
+		groups := []struct {
+			name  string
+			rules []GroupRuleConfig
+		}{{"block", cfg.Routing.Block}, {"direct", cfg.Routing.Direct}}
+		for _, group := range groups {
+			for i := range group.rules {
+				r := &group.rules[i]
+				norm, err := NormalizeMatchList(r.Match)
+				if err != nil {
+					return nil, fmt.Errorf("config: routing.%s[%d]: %w", group.name, i, err)
+				}
+				if len(norm) == 0 {
+					return nil, fmt.Errorf("config: routing.%s[%d].match cannot be empty", group.name, i)
+				}
+				r.Match = norm
+				for _, token := range norm {
+					if strings.HasPrefix(strings.ToLower(strings.TrimSpace(token)), "ruleset:") {
+						return nil, fmt.Errorf("config: routing.%s[%d] uses template reference %q; explicit routing accepts atomic rules only", group.name, i, token)
+					}
+				}
+				if len(r.Exclude) > 0 {
+					ex, err := NormalizeMatchList(r.Exclude)
+					if err != nil {
+						return nil, fmt.Errorf("config: routing.%s[%d].exclude: %w", group.name, i, err)
+					}
+					r.Exclude = ex
+				}
+			}
 		}
 	}
 

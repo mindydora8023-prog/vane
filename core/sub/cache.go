@@ -19,7 +19,9 @@ import (
 )
 
 const (
-	CurrentCacheSchemaVersion = 2
+	// v3 adds NodeSpec.DialerProxy so cached Clash nodes retain their upstream chain.
+	// Older caches are treated as legacy and refreshed on service startup.
+	CurrentCacheSchemaVersion = 3
 	MaxSubscriptionBytes      = 32 << 20 // 32 MiB cap per subscription HTTP body
 	DefaultFetchTimeout       = 20 * time.Second
 	DefaultUserAgent          = "Vane/2.0 (sing-box; clash.meta)"

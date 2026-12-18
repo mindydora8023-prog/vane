@@ -718,15 +718,24 @@ func InvokeJSON(method, payloadJSON string) (string, error) {
 
 	case "configureTailscale":
 		var req struct {
-			Enabled        bool   `json:"enabled"`
-			Hostname       string `json:"hostname"`
-			MagicDNSSuffix string `json:"magicDnsSuffix"`
-			AuthKey        string `json:"authKey"`
+			Enabled                bool   `json:"enabled"`
+			Hostname               string `json:"hostname"`
+			MagicDNSSuffix         string `json:"magicDnsSuffix"`
+			AuthKey                string `json:"authKey"`
+			Ephemeral              bool   `json:"ephemeral"`
+			AcceptRoutes           bool   `json:"acceptRoutes"`
+			ExitNode               string `json:"exitNode"`
+			ExitNodeAllowLANAccess bool   `json:"exitNodeAllowLanAccess"`
+			ControlURL             string `json:"controlUrl"`
+			Upstream               string `json:"upstream"`
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return "", err
 		}
 		if err := svc.ConfigureTailscale(ctx, req.Enabled, req.Hostname, req.MagicDNSSuffix, req.AuthKey); err != nil {
+			return "", err
+		}
+		if err := svc.ConfigureTailscaleOptions(ctx, req.Ephemeral, req.AcceptRoutes, req.ExitNode, req.ExitNodeAllowLANAccess, req.ControlURL, req.Upstream); err != nil {
 			return "", err
 		}
 		return `{"ok":true}`, nil

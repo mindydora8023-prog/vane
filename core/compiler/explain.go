@@ -131,8 +131,9 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 		}
 	}
 
-	// 2. Private LAN & loopback protection (always direct in all modes).
-	if (hasIP && isPrivateOrLoopbackAddr(ip)) || matchesAnySRS(plan.privateRuleSets, srsMap, &inboundCtx) {
+	// 2. Legacy configs get the implicit private-network bypass. Explicit
+	// configs evaluate only their declared routes for this classification.
+	if !plan.ExplicitRouting && ((hasIP && isPrivateOrLoopbackAddr(ip)) || matchesAnySRS(plan.privateRuleSets, srsMap, &inboundCtx)) {
 		return resolveResult("private", -1, "private/loopback", "route", "direct", "direct", false)
 	}
 
@@ -168,12 +169,12 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 
 	// 4b. Keep China-ROM GMS Google Play delivery domains (.googleapis.cn / .gstatic.cn)
 	// aligned with proxy before built-in geosite-cn direct fallback unless overridden above.
-	if plan.MainOutbound == "proxy" && matchesGooglePlayCNDomain(domain) {
+	if !plan.ExplicitRouting && plan.MainOutbound == "proxy" && matchesGooglePlayCNDomain(domain) {
 		return resolveResult("google-play-cn", -1, "suffix:googleapis.cn/gstatic.cn", "route", "proxy", plan.MainOutbound, false)
 	}
 
 	// 5. Built-in CN direct fallback.
-	if matchesAnySRS(plan.cnRuleSets, srsMap, &inboundCtx) {
+	if !plan.ExplicitRouting && matchesAnySRS(plan.cnRuleSets, srsMap, &inboundCtx) {
 		return resolveResult("cn-default", -1, "ruleset:cn", "route", "direct", "direct", false)
 	}
 

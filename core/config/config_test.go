@@ -18,11 +18,8 @@ func TestDefaultYAMLAndMatchTokens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultYAML failed ParseAndValidate: %v", err)
 	}
-	if len(cfg.Routes) != 3 ||
-		cfg.Routes[0].To != "block" || !slices.Equal([]string(cfg.Routes[0].Match), []string{"ruleset:ads"}) ||
-		cfg.Routes[1].To != "proxy" || !slices.Equal([]string(cfg.Routes[1].Match), []string{"ruleset:ai"}) ||
-		cfg.Routes[2].To != "direct" || !slices.Equal([]string(cfg.Routes[2].Match), []string{"ruleset:steam-cn"}) {
-		t.Fatalf("unexpected DefaultYAML Golden 3 routes: %+v", cfg.Routes)
+	if !cfg.ExplicitRouting || len(cfg.Routes) != 0 {
+		t.Fatalf("DefaultYAML must be policy-neutral (explicit_routing=true, no installed routes): explicit=%v routes=%+v", cfg.ExplicitRouting, cfg.Routes)
 	}
 
 	validTokens := []struct {
