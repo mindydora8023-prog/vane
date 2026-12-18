@@ -14,7 +14,7 @@ import (
 // Version is overridden at release build time via:
 //
 //	-ldflags "-X github.com/vane-proxy/vane/core/buildinfo.Version=<semver>"
-var Version = "2.0.0-alpha.1"
+var Version = "2.0.0"
 
 const (
 	// Production profile defaults (cutover target; never used under --dev).
