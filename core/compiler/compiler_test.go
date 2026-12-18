@@ -1115,3 +1115,68 @@ proxies:
 	}
 	_ = instance.Close()
 }
+
+func TestCompileGroupsInterruptStaleConnectionsOnSwitch(t *testing.T) {
+	ctx := context.Background()
+	cfg := &config.Config{
+		Nodes: []config.InlineNodeConfig{
+			{ID: "node-a", Name: "Node A", URI: "ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@1.1.1.1:8388#Node-A"},
+		},
+		Outbounds: []config.OutboundGroupConfig{
+			{ID: "residential-auto", Name: "Auto Exit", Type: config.OutboundTypeAuto, Nodes: []string{"node-a"}},
+			{ID: "manual-exit", Name: "Manual Exit", Type: config.OutboundTypeSelect, Nodes: []string{"node-a"}},
+		},
+	}
+	plan, err := compiler.Compile(ctx, compiler.CompileInput{
+		Config:              cfg,
+		Local:               config.DefaultLocalConfig(27894),
+		Platform:            compiler.PlatformWindows,
+		AssetsDir:           t.TempDir(),
+		DisableMixedInbound: true,
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	boxInst, err := engine.NewBox(ctx, plan.Options)
+	if err != nil {
+		t.Fatalf("sing-box rejected compiled failover options: %v\nJSON:\n%s", err, string(plan.RawJSON))
+	}
+	if err := boxInst.Close(); err != nil {
+		t.Fatalf("close parsed sing-box box: %v", err)
+	}
+
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(plan.RawJSON, &doc); err != nil {
+		t.Fatalf("unmarshal raw JSON: %v", err)
+	}
+	want := map[string]bool{"auto": false, "residential-auto": false, "manual-exit": false, "proxy": false}
+	for _, ob := range doc.Outbounds {
+		tag, _ := ob["tag"].(string)
+		if _, tracked := want[tag]; !tracked {
+			continue
+		}
+		if ob["type"] != "urltest" && ob["type"] != "selector" {
+			t.Fatalf("outbound %q has unexpected type %v", tag, ob["type"])
+		}
+		interrupt, _ := ob["interrupt_exist_connections"].(bool)
+		if !interrupt {
+			t.Errorf("%s group %q must interrupt existing connections when its selection changes: %v", ob["type"], tag, ob)
+		}
+		if ob["type"] == "urltest" {
+			if ob["interval"] != compiler.DefaultURLTestInterval {
+				t.Errorf("urltest group %q interval = %v, want %s", tag, ob["interval"], compiler.DefaultURLTestInterval)
+			}
+			if ob["idle_timeout"] != compiler.DefaultURLTestIdleTimeout {
+				t.Errorf("urltest group %q idle_timeout = %v, want %s", tag, ob["idle_timeout"], compiler.DefaultURLTestIdleTimeout)
+			}
+		}
+		want[tag] = true
+	}
+	for tag, seen := range want {
+		if !seen {
+			t.Errorf("expected compiled outbound group %q was not found", tag)
+		}
+	}
+}

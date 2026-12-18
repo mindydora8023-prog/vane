@@ -24,10 +24,14 @@ const (
 	PlatformWindows = "windows"
 	PlatformAndroid = "android"
 
-	DefaultURLTestURL       = "http://www.gstatic.com/generate_204"
-	DefaultURLTestInterval  = "5m"
-	DefaultURLTestTolerance = 50
-	DefaultTUNMTU           = 1400
+	DefaultURLTestURL      = "http://www.gstatic.com/generate_204"
+	DefaultURLTestInterval = "2m"
+	// Keep URLTest health checks alive for the VPN's lifetime. sing-box stops
+	// its probe ticker after idle_timeout, which leaves long-lived connections
+	// pinned to a dead node because no new dial restarts the check loop.
+	DefaultURLTestIdleTimeout = "8760h"
+	DefaultURLTestTolerance   = 50
+	DefaultTUNMTU             = 1400
 
 	TUNIPv4PeerDNS = "172.19.0.2"
 	TUNIPv6PeerDNS = "fdfe:dcba:9876::2"
@@ -428,12 +432,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	// 2. Global built-in "auto" urltest group (no automatic regional groups).
 	if len(allNodeTags) > 0 {
 		autoRaw, _ := json.Marshal(map[string]any{
-			"type":      "urltest",
-			"tag":       "auto",
-			"outbounds": allNodeTags,
-			"url":       DefaultURLTestURL,
-			"interval":  DefaultURLTestInterval,
-			"tolerance": DefaultURLTestTolerance,
+			"type":                        "urltest",
+			"tag":                         "auto",
+			"outbounds":                   allNodeTags,
+			"url":                         DefaultURLTestURL,
+			"interval":                    DefaultURLTestInterval,
+			"idle_timeout":                DefaultURLTestIdleTimeout,
+			"tolerance":                   DefaultURLTestTolerance,
+			"interrupt_exist_connections": true,
 		})
 		outboundsJSON = append(outboundsJSON, autoRaw)
 		validOutbounds["auto"] = "auto"
@@ -478,12 +484,14 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 		if typ == config.OutboundTypeAuto {
 			raw, _ := json.Marshal(map[string]any{
-				"type":      "urltest",
-				"tag":       g.ID,
-				"outbounds": members,
-				"url":       DefaultURLTestURL,
-				"interval":  DefaultURLTestInterval,
-				"tolerance": DefaultURLTestTolerance,
+				"type":                        "urltest",
+				"tag":                         g.ID,
+				"outbounds":                   members,
+				"url":                         DefaultURLTestURL,
+				"interval":                    DefaultURLTestInterval,
+				"idle_timeout":                DefaultURLTestIdleTimeout,
+				"tolerance":                   DefaultURLTestTolerance,
+				"interrupt_exist_connections": true,
 			})
 			compiledCustoms[idx] = customCompiled{
 				raw: raw,
@@ -501,10 +509,11 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			selTarget := pickSelectedMember(local.Selected[g.ID], "", members)
 			selections[g.ID] = selTarget
 			obj := map[string]any{
-				"type":      "selector",
-				"tag":       g.ID,
-				"outbounds": members,
-				"default":   selTarget,
+				"type":                        "selector",
+				"tag":                         g.ID,
+				"outbounds":                   members,
+				"default":                     selTarget,
+				"interrupt_exist_connections": true,
 			}
 			raw, _ := json.Marshal(obj)
 			compiledCustoms[idx] = customCompiled{
@@ -700,10 +709,11 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		proxySelected := pickSelectedMember(local.Selected["proxy"], local.MainOutbound, proxyMembers)
 		selections["proxy"] = proxySelected
 		proxyRaw, _ := json.Marshal(map[string]any{
-			"type":      "selector",
-			"tag":       "proxy",
-			"outbounds": proxyMembers,
-			"default":   proxySelected,
+			"type":                        "selector",
+			"tag":                         "proxy",
+			"outbounds":                   proxyMembers,
+			"default":                     proxySelected,
+			"interrupt_exist_connections": true,
 		})
 		// Insert "proxy" right after "direct" for clean outbound ordering.
 		outboundsJSON = append(
