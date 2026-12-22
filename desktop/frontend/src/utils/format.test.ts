@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ConnectionRecord, SnapshotView } from '../types';
 import {
+  adaptiveRulePageSize,
   computeActiveSources,
   describeExpiry,
   displayConnectionHost,
@@ -270,5 +271,18 @@ describe('Vane 2.0 formatting, redaction, ISO-3166 region resolution, and route 
         usage: { upload: 0, download: 0, total: 0, expire: 0 },
       }),
     ).toBe('sub.example.com · 已停用');
+  });
+
+  it('uses one viewport pagination rule for desktop and Android WebView hosts', () => {
+    expect(adaptiveRulePageSize(912, 1290)).toBe(12);
+    expect(adaptiveRulePageSize(880, 620)).toBe(4);
+    // Inner portrait: desktop at Windows 150% and phone WebView agree on 5.
+    expect(adaptiveRulePageSize(608, 860)).toBe(5);
+    // Inner landscape and outer folded both use the tight 4-row touch layout.
+    expect(adaptiveRulePageSize(860, 608)).toBe(4);
+    expect(adaptiveRulePageSize(425, 623)).toBe(4);
+    expect(adaptiveRulePageSize(320, 480)).toBe(4);
+    expect(adaptiveRulePageSize(1200, 300)).toBe(4);
+    expect(adaptiveRulePageSize(1440, 1000)).toBe(12);
   });
 });

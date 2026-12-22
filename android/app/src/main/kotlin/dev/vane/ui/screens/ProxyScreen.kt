@@ -60,6 +60,8 @@ import dev.vane.data.OptimisticOverrides
 import dev.vane.data.RouteInspectDto
 import dev.vane.data.RouteProbeDto
 import dev.vane.data.RouteViewDto
+import dev.vane.data.RouteRulesPageDto
+import dev.vane.data.RpcEnvelope
 import dev.vane.data.SnapshotDto
 import dev.vane.data.TickDto
 import dev.vane.data.VaneFormatters
@@ -128,6 +130,10 @@ fun ProxyScreen(
         toastMessage: String?,
         onDone: (() -> Unit)?,
     ) -> Unit,
+    onRouteRules: suspend (index: Int, query: String, offset: Int, limit: Int) -> RouteRulesPageDto?,
+    onAddRouteRule: (index: Int, token: String) -> Unit,
+    onRemoveRouteRule: (index: Int, token: String) -> Unit,
+    onRuleRequest: suspend (method: String, payloadJson: String) -> RpcEnvelope,
     onRemoveRoute: (index: Int) -> Unit,
     onUpsertOutboundGroup: (id: String, name: String, type: String, mode: String, nodes: List<String>, onDone: (() -> Unit)?) -> Unit,
     onRemoveOutboundGroup: (id: String, onDone: (() -> Unit)?) -> Unit,
@@ -229,19 +235,7 @@ fun ProxyScreen(
                     contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
                 ) {
                     item(key = "routes_section", contentType = "routes") {
-                        RouteAssignmentsSection(
-                            snapshot = snapshot,
-                            onRemoveRoute = onRemoveRoute,
-                            onInspectRoute = { route ->
-                                sheetContext = null
-                                inspectingRouteIndex = route.index
-                            },
-                            onPickRouteTarget = { route ->
-                                inspectingRouteIndex = null
-                                sheetContext = OutboundSheetContext.RouteRule(route)
-                            },
-                            onOpenAddRoute = { group -> addRouteGroup = group; showAddRouteSheet = true },
-                        )
+                        SharedRuleTableWebView(onRuleRequest = onRuleRequest)
                     }
                 }
             }
@@ -298,19 +292,7 @@ fun ProxyScreen(
                     )
                 }
                 item(key = "routes_section", contentType = "routes") {
-                        RouteAssignmentsSection(
-                            snapshot = snapshot,
-                            onRemoveRoute = onRemoveRoute,
-                        onInspectRoute = { route ->
-                            sheetContext = null
-                            inspectingRouteIndex = route.index
-                        },
-                        onPickRouteTarget = { route ->
-                            inspectingRouteIndex = null
-                            sheetContext = OutboundSheetContext.RouteRule(route)
-                        },
-                            onOpenAddRoute = { group -> addRouteGroup = group; showAddRouteSheet = true },
-                    )
+                        SharedRuleTableWebView(onRuleRequest = onRuleRequest)
                 }
             }
         }
@@ -318,7 +300,6 @@ fun ProxyScreen(
 
     val activeCtx = sheetContext
     val currentEditingGroup = editingGroup
-    val activeInspectRoute = inspectingRouteIndex?.let { idx -> snapshot.routes.getOrNull(idx) }
 
     if (showCreateGroupSheet || currentEditingGroup != null) {
         OutboundGroupEditorSheet(
@@ -339,23 +320,6 @@ fun ProxyScreen(
                     showCreateGroupSheet = false
                     editingGroup = null
                 }
-            },
-        )
-    } else if (activeInspectRoute != null) {
-        RuleInspectorSheet(
-            route = activeInspectRoute,
-            snapshot = snapshot,
-            onDismiss = { inspectingRouteIndex = null },
-            onSwitchToTargetPicker = {
-                val targetRoute = activeInspectRoute
-                inspectingRouteIndex = null
-                sheetContext = OutboundSheetContext.RouteRule(targetRoute)
-            },
-            onInspectRoute = onInspectRoute,
-            onUpdateRouteRules = onUpdateRouteRules,
-            onDeleteRoute = { routeIndex ->
-                onRemoveRoute(routeIndex)
-                inspectingRouteIndex = null
             },
         )
     } else if (activeCtx != null) {

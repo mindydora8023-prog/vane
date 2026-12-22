@@ -321,6 +321,7 @@ func (s *Service) Snapshot() SnapshotView {
 		groups        []compiler.GroupView
 		nodes         []NodeStatusView
 		routes        []compiler.RouteView
+		ruleTable     *RuleTableSummary
 		warnings      []string
 		mainOut       = "direct"
 		tunEnabled    bool
@@ -368,10 +369,24 @@ func (s *Service) Snapshot() SnapshotView {
 			nodes[i] = nv
 		}
 
-		routes = make([]compiler.RouteView, len(plan.Routes))
-		for i, r := range plan.Routes {
-			r.Match = append(config.MatchList(nil), r.Match...)
-			routes[i] = r
+		if plan.FlatRules {
+			enabled := 0
+			for _, c := range plan.RuleTargets {
+				enabled += c.Count
+			}
+			ruleTable = &RuleTableSummary{Total: plan.RuleCount, Enabled: enabled, Targets: append([]compiler.RuleTargetCount(nil), plan.RuleTargets...)}
+		} else {
+			routes = make([]compiler.RouteView, len(plan.Routes))
+			for i, r := range plan.Routes {
+				if len(r.Match) <= 32 {
+					r.Match = append(config.MatchList(nil), r.Match...)
+				} else {
+					// Legacy compatibility only: large route group bodies are
+					// never pushed in snapshots either.
+					r.Match = nil
+				}
+				routes[i] = r
+			}
 		}
 	}
 
@@ -387,6 +402,17 @@ func (s *Service) Snapshot() SnapshotView {
 		syncStatus.LastError = lastErr
 	}
 
+	cfgView := *cfg
+	cfgView.Rules = nil
+	if len(cfgView.Routes) > 0 {
+		cfgView.Routes = append([]config.RouteRuleConfig(nil), cfgView.Routes...)
+		for i := range cfgView.Routes {
+			if len(cfgView.Routes[i].Match) > 32 {
+				cfgView.Routes[i].Match = nil
+				cfgView.Routes[i].Exclude = nil
+			}
+		}
+	}
 	return SnapshotView{
 		Version:       buildinfo.Version,
 		Platform:      s.platform,
@@ -399,11 +425,12 @@ func (s *Service) Snapshot() SnapshotView {
 		FakeIPEnabled: fakeIPEnabled,
 		TailscaleMode: tsMode,
 		Local:         local,
-		Config:        *cfg,
+		Config:        cfgView,
 		Providers:     providers,
 		Groups:        groups,
 		Nodes:         nodes,
 		Routes:        routes,
+		RuleTable:     ruleTable,
 		Warnings:      warnings,
 		Traffic:       s.engineMgr.Tracker().Snapshot(),
 		SysProxy:      sysStatus,
@@ -849,6 +876,10 @@ func (s *Service) UpsertRoute(ctx context.Context, match config.MatchList, to st
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
+	match, err := compiler.MaterializeMatchList(s.assetsDir, match)
+	if err != nil {
+		return err
+	}
 	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
 		cfg, err := config.ParseAndValidate(raw)
 		if err != nil {
@@ -879,6 +910,18 @@ func (s *Service) UpdateRouteRules(ctx context.Context, index int, match, exclud
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
+	expandedMatch, err := compiler.MaterializeMatchList(s.assetsDir, match)
+	if err != nil {
+		return err
+	}
+	match = expandedMatch
+	if len(exclude) > 0 {
+		expandedExclude, xerr := compiler.MaterializeMatchList(s.assetsDir, exclude)
+		if xerr != nil {
+			return xerr
+		}
+		exclude = expandedExclude
+	}
 	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
 		cfg, err := config.ParseAndValidate(raw)
 		if err != nil {
@@ -888,6 +931,61 @@ func (s *Service) UpdateRouteRules(ctx context.Context, index int, match, exclud
 			return config.ReplaceGroupRule(raw, index, config.GroupRuleConfig{Match: match, Exclude: exclude})
 		}
 		return config.UpdateRouteRules(raw, index, match, exclude)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.scheduleAutoSync()
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// AddRouteRule appends individual rules to routes[index].match. A ruleset
+// reference is accepted only as explicit import input and is immediately
+// replaced by its point-in-time snapshot; no reference is persisted.
+func (s *Service) AddRouteRule(ctx context.Context, index int, token string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	expanded, err := compiler.MaterializeMatchList(s.assetsDir, config.MatchList{token})
+	if err != nil {
+		return err
+	}
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.AppendRouteRules(raw, index, expanded)
+	}); err != nil {
+		return err
+	}
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.scheduleAutoSync()
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// RemoveRouteRule deletes one individual rule from routes[index].match. The
+// row's origin is irrelevant: imported snapshot rules and manually added rules
+// are removed by the same operation.
+func (s *Service) RemoveRouteRule(ctx context.Context, index int, token string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if kind, _, err := config.ParseMatchToken(token); err != nil {
+		return err
+	} else if kind == config.MatchRuleset {
+		return fmt.Errorf("app: ruleset references are not persisted rules and cannot be removed")
+	}
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.RemoveRouteRule(raw, index, token)
 	}); err != nil {
 		return err
 	}
@@ -917,6 +1015,214 @@ func (s *Service) InspectRoute(index int, query string, limit int) (compiler.Rou
 		}
 	}
 	return compiler.InspectRoute(plan, index, query, limit)
+}
+
+// RouteRules returns one bounded page of the individual rules stored in
+// routes[index]. Every row is user-owned and editable regardless of whether it
+// originally came from an imported rule-set snapshot or was typed later.
+func (s *Service) RouteRules(index int, query string, offset, limit int) (RouteRulesPage, error) {
+	cfg, err := s.yamlFile.Load()
+	if err != nil {
+		return RouteRulesPage{}, err
+	}
+	if cfg.Routing != nil {
+		return RouteRulesPage{}, fmt.Errorf("app: route %d not found in flat routes", index)
+	}
+	if index < 0 || index >= len(cfg.Routes) {
+		return RouteRulesPage{}, fmt.Errorf("%w: route index %d", config.ErrNotFound, index)
+	}
+	if limit <= 0 {
+		limit = 80
+	} else if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	r := cfg.Routes[index]
+	q := strings.ToLower(strings.TrimSpace(query))
+	page := RouteRulesPage{Index: index, Target: r.To, Total: len(r.Match), Query: strings.TrimSpace(query), Limit: limit}
+	if compiler.ContainsRulesetReference(r.Match) {
+		return RouteRulesPage{}, fmt.Errorf("app: route %d still contains unmaterialized ruleset references", index)
+	}
+	start := offset
+	seenMatched := 0
+	rules := make([]string, 0, limit)
+	for i, tok := range r.Match {
+		if q != "" && !strings.Contains(strings.ToLower(tok), q) {
+			continue
+		}
+		if seenMatched >= start && len(rules) < limit {
+			rules = append(rules, tok)
+		}
+		seenMatched++
+		if seenMatched >= start+limit {
+			page.Truncated = true
+			_ = i
+		}
+	}
+	// There may be more matches beyond the point where the page filled.
+	if !page.Truncated {
+		page.Truncated = start+len(rules) < seenMatched
+	}
+	if seenMatched < start {
+		start = seenMatched
+	}
+	page.Offset = start
+	page.Matched = seenMatched
+	page.Rules = rules
+	return page, nil
+}
+
+// RuleTable returns one bounded page of the single ordered rule table. Rows
+// carry their own target; target is an optional filter, not a group.
+func (s *Service) RuleTable(query, target string, offset, limit int) (RuleTablePage, error) {
+	cfg, err := s.yamlFile.Load()
+	if err != nil {
+		return RuleTablePage{}, err
+	}
+	if len(cfg.Routes) > 0 || cfg.Routing != nil {
+		return RuleTablePage{}, fmt.Errorf("app: policy still uses legacy rule groups; migrate to the ordered rules table first")
+	}
+	if limit <= 0 {
+		limit = 80
+	} else if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	tf := strings.ToLower(strings.TrimSpace(target))
+	page := RuleTablePage{Total: len(cfg.Rules), Query: strings.TrimSpace(query), Target: strings.TrimSpace(target), Limit: limit}
+	rows := make([]RuleRow, 0, limit)
+	matched := 0
+	for i, r := range cfg.Rules {
+		if tf != "" && strings.ToLower(r.To) != tf {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(r.Value), q) {
+			continue
+		}
+		if matched >= offset && len(rows) < limit {
+			rows = append(rows, RuleRow{Index: i, Value: r.Value, To: r.To, Disabled: r.Disabled})
+		}
+		matched++
+	}
+	page.Matched = matched
+	page.Offset = offset
+	if page.Offset > matched {
+		page.Offset = matched
+	}
+	page.Rules = rows
+	page.Truncated = page.Offset+len(rows) < matched
+	return page, nil
+}
+
+func (s *Service) finishRuleEditLocked(ctx context.Context) error {
+	if err := s.compileAndApplyLocked(ctx); err != nil {
+		return err
+	}
+	s.scheduleAutoSync()
+	s.emitEvent(Event{Type: EventSnapshot, Timestamp: time.Now().Unix()})
+	return nil
+}
+
+// AddRule appends one or more rows to the single ordered table. A ruleset
+// reference is accepted only as explicit import input and expands immediately
+// into individual rows that all carry to. Existing values are not duplicated.
+func (s *Service) AddRule(ctx context.Context, value, to string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	to = strings.TrimSpace(to)
+	if to == "" {
+		return fmt.Errorf("app: rule target cannot be empty")
+	}
+	expanded, err := compiler.MaterializeMatchList(s.assetsDir, config.MatchList{value})
+	if err != nil {
+		return err
+	}
+	cfg, err := s.yamlFile.Load()
+	if err != nil {
+		return err
+	}
+	if len(cfg.Routes) > 0 || cfg.Routing != nil {
+		return fmt.Errorf("app: legacy grouped policy must be migrated before adding ordered rules")
+	}
+	seen := make(map[string]struct{}, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		seen[strings.ToLower(r.Value)] = struct{}{}
+	}
+	rows := make([]config.IndividualRuleConfig, 0, len(expanded))
+	for _, tok := range expanded {
+		key := strings.ToLower(tok)
+		if strings.HasPrefix(key, config.MatchRegex+":") {
+			key = tok
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		rows = append(rows, config.IndividualRuleConfig{Value: tok, To: to})
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.AppendRules(raw, rows)
+	}); err != nil {
+		return err
+	}
+	return s.finishRuleEditLocked(ctx)
+}
+
+// RemoveRule deletes one row by global zero-based index.
+func (s *Service) RemoveRule(ctx context.Context, index int, expectedValue string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.RemoveRuleAt(raw, index, expectedValue)
+	}); err != nil {
+		return err
+	}
+	return s.finishRuleEditLocked(ctx)
+}
+
+// SetRuleTarget edits only the target column of one user rule row.
+func (s *Service) SetRuleTarget(ctx context.Context, index int, to string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.SetRuleTarget(raw, index, to)
+	}); err != nil {
+		return err
+	}
+	return s.finishRuleEditLocked(ctx)
+}
+
+// MoveRule moves a row one step earlier (-1) or later (+1), changing priority.
+func (s *Service) MoveRule(ctx context.Context, index, delta int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.yamlFile.Mutate(func(raw []byte) ([]byte, error) {
+		return config.MoveRule(raw, index, delta)
+	}); err != nil {
+		return err
+	}
+	return s.finishRuleEditLocked(ctx)
 }
 
 // RemoveRoute deletes routes[index] from vane.yaml (preserving comments) and
@@ -962,9 +1268,79 @@ func (s *Service) ValidateYAML(raw []byte) error {
 	return err
 }
 
+// materializeRawYAML replaces any legacy ruleset references in flat routes
+// with their individual rule snapshots. Already materialized policies pass
+// through byte-for-byte unchanged, so this is cheap and idempotent.
+func (s *Service) materializeRawYAML(raw []byte, requireAssets bool) ([]byte, error) {
+	cfg, err := config.ParseAndValidate(raw)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Routing != nil || len(cfg.Routes) == 0 {
+		return raw, nil
+	}
+	if !requireAssets && !rulesAssetsAvailable(s.assetsDir) {
+		// Minimal test profiles or a damaged install without the import catalog
+		// can still boot a legacy config in compatibility mode.
+		return raw, nil
+	}
+	out := raw
+	for i, r := range cfg.Routes {
+		match, exclude := r.Match, r.Exclude
+		changed := false
+		if compiler.ContainsRulesetReference(match) {
+			expanded, merr := compiler.MaterializeMatchList(s.assetsDir, match)
+			if merr != nil {
+				return nil, fmt.Errorf("app: materialize routes[%d].match: %w", i, merr)
+			}
+			match = expanded
+			changed = true
+		}
+		if compiler.ContainsRulesetReference(exclude) {
+			expanded, xerr := compiler.MaterializeMatchList(s.assetsDir, exclude)
+			if xerr != nil {
+				return nil, fmt.Errorf("app: materialize routes[%d].exclude: %w", i, xerr)
+			}
+			exclude = expanded
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		next, uerr := config.UpdateRouteRules(out, i, match, exclude)
+		if uerr != nil {
+			return nil, uerr
+		}
+		out = next
+	}
+	return out, nil
+}
+
+func rulesAssetsAvailable(assetsDir string) bool {
+	dir := strings.TrimSpace(assetsDir)
+	if dir == "" {
+		return false
+	}
+	for _, candidate := range []string{filepath.Join(dir, "rules"), dir} {
+		if entries, err := os.ReadDir(candidate); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".srs") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // SaveRawYAML validates raw vane.yaml, atomically persists it to disk, and
 // rebuilds sing-box.
 func (s *Service) SaveRawYAML(ctx context.Context, raw []byte) error {
+	normalized, err := s.materializeRawYAML(raw, true)
+	if err != nil {
+		return err
+	}
+	raw = normalized
 	if err := s.ValidateYAML(raw); err != nil {
 		return err
 	}
@@ -1390,6 +1766,11 @@ func (s *Service) MigrateV1(ctx context.Context, fromDir string, apply bool) (co
 		return report, migratedYAML, nil
 	}
 
+	normalized, err := s.materializeRawYAML(migratedYAML, false)
+	if err != nil {
+		return report, nil, err
+	}
+	migratedYAML = normalized
 	if err := s.ValidateYAML(migratedYAML); err != nil {
 		return report, nil, err
 	}
@@ -1519,6 +1900,17 @@ func (s *Service) compileAndApply(ctx context.Context) error {
 }
 
 func (s *Service) compileAndApplyLocked(ctx context.Context) error {
+	raw, err := s.yamlFile.LoadRaw()
+	if err != nil {
+		return err
+	}
+	if normalized, nerr := s.materializeRawYAML(raw, false); nerr != nil {
+		return nerr
+	} else if !bytes.Equal(raw, normalized) {
+		if err := s.yamlFile.SaveRaw(normalized); err != nil {
+			return err
+		}
+	}
 	cfg, err := s.yamlFile.Load()
 	if err != nil {
 		return err

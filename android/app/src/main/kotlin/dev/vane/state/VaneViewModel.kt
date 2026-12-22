@@ -13,9 +13,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.vane.data.ConnectionsViewDto
 import dev.vane.data.CoreEventDto
+import dev.vane.data.JsonArr
 import dev.vane.data.MainTab
 import dev.vane.data.OptimisticOverrides
 import dev.vane.data.RouteInspectDto
+import dev.vane.data.RouteRulesPageDto
+import dev.vane.data.RuleTablePageDto
 import dev.vane.data.RpcEnvelope
 import dev.vane.data.SnapshotDto
 import dev.vane.data.SyncConflictDto
@@ -585,6 +588,158 @@ class VaneViewModel(application: Application) : AndroidViewModel(application) {
                 onDone?.invoke()
             }
         }
+    }
+
+    suspend fun routeRules(index: Int, query: String, offset: Int, limit: Int = 80): RouteRulesPageDto? {
+        val env = invokeRpc(
+            "routeRules",
+            buildJsonObj {
+                put("index", index)
+                put("query", query.trim())
+                put("offset", offset)
+                put("limit", limit)
+            },
+        )
+        if (!env.ok) return null
+        return runCatching { RouteRulesPageDto.parse(env.resultJson) }.getOrNull()
+    }
+
+    fun addRouteRule(index: Int, token: String, toastMessage: String? = null, onDone: (() -> Unit)? = null) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "addRouteRule",
+                buildJsonObj {
+                    put("index", index)
+                    put("token", token.trim())
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+                if (!toastMessage.isNullOrBlank()) showBanner(toastMessage)
+                onDone?.invoke()
+            }
+        }
+    }
+
+    fun removeRouteRule(index: Int, token: String, toastMessage: String? = null, onDone: (() -> Unit)? = null) {
+        viewModelScope.launch {
+            val env = invokeRpc(
+                "removeRouteRule",
+                buildJsonObj {
+                    put("index", index)
+                    put("token", token.trim())
+                },
+            )
+            if (!env.ok) {
+                showBanner(env.error, isError = true)
+            } else {
+                refreshSnapshotAsync()
+                if (!toastMessage.isNullOrBlank()) showBanner(toastMessage)
+                onDone?.invoke()
+            }
+        }
+    }
+
+    suspend fun ruleTable(query: String, offset: Int, limit: Int = 8): RuleTablePageDto? {
+        val env = invokeRpc(
+            "ruleList",
+            buildJsonObj {
+                put("query", query.trim())
+                put("offset", offset)
+                put("limit", limit)
+            },
+        )
+        if (!env.ok) return null
+        return runCatching { RuleTablePageDto.parse(env.resultJson) }.getOrNull()
+    }
+
+    /**
+     * Single native entrypoint for the shared React rule table hosted in the
+     * Android WebView. Only the canonical user-rule RPCs are exposed.
+     */
+    suspend fun bridgeRuleRequest(method: String, payloadJson: String): RpcEnvelope {
+        if (method == "ruleBootstrap") {
+            val fresh = invokeRpc("snapshot", "{}")
+            if (!fresh.ok) return fresh
+            val snap = runCatching { SnapshotDto.parse(fresh.resultJson) }.getOrElse {
+                return RpcEnvelope.failure(it.message ?: "解析规则表状态失败")
+            }
+            val ids = (listOf("block", "proxy", "direct") + snap.groups.map { it.id } + snap.nodes.map { it.tag })
+                .filter { it.isNotBlank() }
+                .distinct()
+            val targets = JsonArr(ids.map { id ->
+                buildJsonObjVal {
+                    put("id", id)
+                    put("label", snap.displayTargetLabel(id))
+                }
+            })
+            val summary = snap.ruleTable?.let { s ->
+                buildJsonObjVal {
+                    put("total", s.total)
+                    put("enabled", s.enabled)
+                }
+            }
+            val obj = buildJsonObjVal {
+                put("targets", targets)
+                if (summary != null) put("summary", summary)
+                val configuration = getApplication<Application>().resources.configuration
+                put("viewport", buildJsonObjVal {
+                    put("width", configuration.screenWidthDp)
+                    put("height", configuration.screenHeightDp)
+                })
+            }
+            return RpcEnvelope.success(VaneJson.stringify(obj))
+        }
+        if (method !in setOf("ruleList", "ruleAdd", "ruleRemove", "ruleSetTarget", "ruleMove")) {
+            return RpcEnvelope.failure("共享规则前端不允许调用 $method")
+        }
+        val env = invokeRpc(method, payloadJson)
+        if (env.ok && method != "ruleList") {
+            refreshSnapshotAsync()
+        }
+        return env
+    }
+
+    suspend fun addRule(value: String, to: String): Boolean {
+        val env = invokeRpc("ruleAdd", buildJsonObj { put("value", value.trim()); put("to", to.trim()) })
+        if (!env.ok) {
+            showBanner(env.error, isError = true)
+            return false
+        }
+        refreshSnapshotAsync()
+        return true
+    }
+
+    suspend fun removeRule(index: Int, value: String): Boolean {
+        val env = invokeRpc("ruleRemove", buildJsonObj { put("index", index); put("value", value) })
+        if (!env.ok) {
+            showBanner(env.error, isError = true)
+            return false
+        }
+        refreshSnapshotAsync()
+        return true
+    }
+
+    suspend fun setRuleTarget(index: Int, to: String): Boolean {
+        val env = invokeRpc("ruleSetTarget", buildJsonObj { put("index", index); put("to", to) })
+        if (!env.ok) {
+            showBanner(env.error, isError = true)
+            return false
+        }
+        refreshSnapshotAsync()
+        return true
+    }
+
+    suspend fun moveRule(index: Int, delta: Int): Boolean {
+        val env = invokeRpc("ruleMove", buildJsonObj { put("index", index); put("delta", delta) })
+        if (!env.ok) {
+            showBanner(env.error, isError = true)
+            return false
+        }
+        refreshSnapshotAsync()
+        return true
     }
 
     fun removeRoute(index: Int) {

@@ -151,6 +151,8 @@ func (c *CLI) Run(ctx context.Context, rawArgs []string) int {
 		runErr = c.cmdSub(ctx, client, g, subArgs, stdout)
 	case "route":
 		runErr = c.cmdRoute(ctx, client, g, subArgs, stdout)
+	case "rule", "rules":
+		runErr = c.cmdRule(ctx, client, g, subArgs, stdout)
 	case "explain":
 		runErr = c.cmdExplain(ctx, client, g, subArgs, stdout)
 	case "dns":
@@ -441,9 +443,195 @@ func (c *CLI) cmdSub(ctx context.Context, client *ipc.Client, g globalOpts, args
 	}
 }
 
+func (c *CLI) cmdRule(ctx context.Context, client *ipc.Client, g globalOpts, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: vane rule <list|add|remove|set-target|move> ...")
+	}
+	action := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	printSnapSummary := func(snap app.SnapshotView) error {
+		if g.jsonOut {
+			return writeJSON(stdout, snap.RuleTable)
+		}
+		if snap.RuleTable != nil {
+			fmt.Fprintf(stdout, "规则表：%d 条（启用 %d）\n", snap.RuleTable.Total, snap.RuleTable.Enabled)
+		}
+		return nil
+	}
+	switch action {
+	case "list", "ls":
+		query, target := "", ""
+		offset, limit := 0, 80
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			switch {
+			case a == "--target" || a == "-target" || a == "--offset" || a == "-offset" || a == "--limit" || a == "-limit":
+				if i+1 >= len(rest) {
+					return fmt.Errorf("%s requires a value", a)
+				}
+				if strings.Contains(a, "target") {
+					target = rest[i+1]
+				} else {
+					n, err := strconv.Atoi(rest[i+1])
+					if err != nil || n < 0 {
+						return fmt.Errorf("invalid %s value %q", a, rest[i+1])
+					}
+					if strings.Contains(a, "offset") {
+						offset = n
+					} else {
+						limit = n
+					}
+				}
+				i++
+			case strings.HasPrefix(a, "--target=") || strings.HasPrefix(a, "--offset=") || strings.HasPrefix(a, "--limit="):
+				key, raw, _ := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+				if key == "target" {
+					target = raw
+					continue
+				}
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 {
+					return fmt.Errorf("invalid --%s value %q", key, raw)
+				}
+				if key == "offset" {
+					offset = n
+				} else {
+					limit = n
+				}
+			case strings.HasPrefix(a, "-"):
+				return fmt.Errorf("unknown flag %q", a)
+			default:
+				if query != "" {
+					return errors.New("usage: vane rule list [query] [--target <target>] [--offset <n>] [--limit <n>]")
+				}
+				query = a
+			}
+		}
+		page, err := client.RuleTable(ctx, query, target, offset, limit)
+		if err != nil {
+			return err
+		}
+		if g.jsonOut {
+			return writeJSON(stdout, page)
+		}
+		fmt.Fprintf(stdout, "有序规则表：共 %d 条", page.Total)
+		if page.Query != "" || page.Target != "" {
+			fmt.Fprintf(stdout, "，筛选后 %d 条", page.Matched)
+		}
+		fmt.Fprintf(stdout, "（从 %d 开始显示 %d 条；靠前者优先）\n", page.Offset, len(page.Rules))
+		for _, row := range page.Rules {
+			state := ""
+			if row.Disabled {
+				state = " [停用]"
+			}
+			fmt.Fprintf(stdout, "  [%d] %-60s -> %s%s\n", row.Index, row.Value, row.To, state)
+		}
+		if page.Truncated {
+			fmt.Fprintf(stdout, "  … 使用 --offset %d 继续\n", page.Offset+len(page.Rules))
+		}
+		return nil
+	case "add":
+		value, to := "", ""
+		for i := 0; i < len(rest); i++ {
+			a := rest[i]
+			switch {
+			case a == "--to" || a == "-to":
+				if i+1 >= len(rest) {
+					return errors.New("--to requires a target")
+				}
+				i++
+				to = strings.TrimSpace(rest[i])
+			case strings.HasPrefix(a, "--to="):
+				to = strings.TrimSpace(strings.TrimPrefix(a, "--to="))
+			case strings.HasPrefix(a, "-"):
+				return fmt.Errorf("unknown flag %q", a)
+			default:
+				if value != "" {
+					return errors.New("usage: vane rule add <value> --to <target>")
+				}
+				value = strings.TrimSpace(a)
+			}
+		}
+		if value == "" || to == "" {
+			return errors.New("usage: vane rule add <value> --to <target>")
+		}
+		snap, err := client.AddRule(ctx, value, to)
+		if err != nil {
+			return err
+		}
+		if !g.jsonOut {
+			fmt.Fprintf(stdout, "已追加 %s -> %s；规则集引用只在此刻展开为独立规则\n", value, to)
+		}
+		return printSnapSummary(snap)
+	case "remove", "rm", "delete":
+		if len(rest) < 1 || len(rest) > 2 {
+			return errors.New("usage: vane rule remove <index> [expected-value]")
+		}
+		idx, err := strconv.Atoi(rest[0])
+		if err != nil {
+			return fmt.Errorf("invalid rule index %q", rest[0])
+		}
+		expected := ""
+		if len(rest) == 2 {
+			expected = rest[1]
+		}
+		snap, err := client.RemoveRule(ctx, idx, expected)
+		if err != nil {
+			return err
+		}
+		if !g.jsonOut {
+			fmt.Fprintf(stdout, "已删除规则行 #%d\n", idx)
+		}
+		return printSnapSummary(snap)
+	case "set-target", "target":
+		if len(rest) != 2 {
+			return errors.New("usage: vane rule set-target <index> <target>")
+		}
+		idx, err := strconv.Atoi(rest[0])
+		if err != nil {
+			return fmt.Errorf("invalid rule index %q", rest[0])
+		}
+		snap, err := client.SetRuleTarget(ctx, idx, rest[1])
+		if err != nil {
+			return err
+		}
+		if !g.jsonOut {
+			fmt.Fprintf(stdout, "规则行 #%d 的目标已改为 %s\n", idx, rest[1])
+		}
+		return printSnapSummary(snap)
+	case "move":
+		if len(rest) != 2 {
+			return errors.New("usage: vane rule move <index> <up|down|earlier|later>")
+		}
+		idx, err := strconv.Atoi(rest[0])
+		if err != nil {
+			return fmt.Errorf("invalid rule index %q", rest[0])
+		}
+		delta := 0
+		switch strings.ToLower(rest[1]) {
+		case "up", "earlier", "-1":
+			delta = -1
+		case "down", "later", "+1", "1":
+			delta = 1
+		default:
+			return errors.New("move direction must be up/earlier or down/later")
+		}
+		snap, err := client.MoveRule(ctx, idx, delta)
+		if err != nil {
+			return err
+		}
+		if !g.jsonOut {
+			fmt.Fprintf(stdout, "已移动规则行 #%d\n", idx)
+		}
+		return printSnapSummary(snap)
+	default:
+		return fmt.Errorf("unknown rule action %q", action)
+	}
+}
+
 func (c *CLI) cmdRoute(ctx context.Context, client *ipc.Client, g globalOpts, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: vane route <list|inspect <index> [query] [--limit <n>]|set <index> <to>|add <match...> --to <target>|rm <index>>")
+		return errors.New("usage: vane route <list|rules <index> [query] [--offset <n>] [--limit <n>]|rule-add <index> <token>|rule-remove <index> <token>|inspect <index> [query] [--limit <n>]|set <index> <to>|add <match...> --to <target>|rm <index>>")
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
@@ -458,6 +646,110 @@ func (c *CLI) cmdRoute(ctx context.Context, client *ipc.Client, g globalOpts, ar
 			return writeJSON(stdout, snap.Routes)
 		}
 		renderRoutesText(stdout, snap.Routes)
+		return nil
+
+	case "rules":
+		if len(rest) < 1 {
+			return errors.New("usage: vane route rules <index> [query] [--offset <n>] [--limit <n>]")
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(rest[0]))
+		if err != nil {
+			return fmt.Errorf("invalid route index %q: %w", rest[0], err)
+		}
+		query := ""
+		offset, limit := 0, 80
+		for i := 1; i < len(rest); i++ {
+			a := rest[i]
+			switch {
+			case a == "--offset" || a == "-offset" || a == "--limit" || a == "-limit":
+				if i+1 >= len(rest) {
+					return fmt.Errorf("%s requires an integer", a)
+				}
+				n, perr := strconv.Atoi(rest[i+1])
+				if perr != nil || n < 0 {
+					return fmt.Errorf("invalid %s value %q", a, rest[i+1])
+				}
+				if strings.Contains(a, "offset") {
+					offset = n
+				} else {
+					limit = n
+				}
+				i++
+			case strings.HasPrefix(a, "--offset=") || strings.HasPrefix(a, "--limit="):
+				key, raw, _ := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+				n, perr := strconv.Atoi(raw)
+				if perr != nil || n < 0 {
+					return fmt.Errorf("invalid --%s value %q", key, raw)
+				}
+				if key == "offset" {
+					offset = n
+				} else {
+					limit = n
+				}
+			default:
+				if strings.HasPrefix(a, "-") {
+					return fmt.Errorf("unknown flag %q", a)
+				}
+				if query != "" {
+					return errors.New("usage: vane route rules <index> [query] [--offset <n>] [--limit <n>]")
+				}
+				query = a
+			}
+		}
+		page, err := client.RouteRules(ctx, idx, query, offset, limit)
+		if err != nil {
+			return err
+		}
+		if g.jsonOut {
+			return writeJSON(stdout, page)
+		}
+		fmt.Fprintf(stdout, "规则 #%d → %s：共 %d 条独立规则", page.Index, page.Target, page.Total)
+		if page.Query != "" {
+			fmt.Fprintf(stdout, "，匹配 %q 的 %d 条", page.Query, page.Matched)
+		}
+		fmt.Fprintf(stdout, "（从 %d 开始显示 %d 条）\n", page.Offset, len(page.Rules))
+		for i, tok := range page.Rules {
+			fmt.Fprintf(stdout, "  [%d] %s\n", page.Offset+i, tok)
+		}
+		if page.Truncated {
+			fmt.Fprintf(stdout, "  … 使用 --offset %d 继续\n", page.Offset+len(page.Rules))
+		}
+		return nil
+
+	case "rule-add", "add-rule":
+		if len(rest) != 2 {
+			return errors.New("usage: vane route rule-add <index> <token>")
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(rest[0]))
+		if err != nil {
+			return fmt.Errorf("invalid route index %q: %w", rest[0], err)
+		}
+		snap, err := client.AddRouteRule(ctx, idx, strings.TrimSpace(rest[1]))
+		if err != nil {
+			return err
+		}
+		if g.jsonOut {
+			return writeJSON(stdout, snap.Redacted().Routes)
+		}
+		fmt.Fprintf(stdout, "已向规则 #%d 添加 %s（规则集引用会立即展开为用户规则快照）\n", idx, rest[1])
+		return nil
+
+	case "rule-remove", "remove-rule", "rule-rm":
+		if len(rest) != 2 {
+			return errors.New("usage: vane route rule-remove <index> <token>")
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(rest[0]))
+		if err != nil {
+			return fmt.Errorf("invalid route index %q: %w", rest[0], err)
+		}
+		snap, err := client.RemoveRouteRule(ctx, idx, strings.TrimSpace(rest[1]))
+		if err != nil {
+			return err
+		}
+		if g.jsonOut {
+			return writeJSON(stdout, snap.Redacted().Routes)
+		}
+		fmt.Fprintf(stdout, "已从规则 #%d 删除 %s\n", idx, rest[1])
 		return nil
 
 	case "inspect":

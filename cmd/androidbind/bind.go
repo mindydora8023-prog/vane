@@ -692,6 +692,116 @@ func InvokeJSON(method, payloadJSON string) (string, error) {
 		}
 		return `{"ok":true}`, nil
 
+	case "addRouteRule":
+		var req struct {
+			Index int    `json:"index"`
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.AddRouteRule(ctx, req.Index, req.Token); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
+	case "removeRouteRule":
+		var req struct {
+			Index int    `json:"index"`
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.RemoveRouteRule(ctx, req.Index, req.Token); err != nil {
+			return "", err
+		}
+		return `{"ok":true}`, nil
+
+	case "routeRules":
+		var req struct {
+			Index  int    `json:"index"`
+			Query  string `json:"query"`
+			Offset int    `json:"offset"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		page, err := svc.RouteRules(req.Index, req.Query, req.Offset, req.Limit)
+		if err != nil {
+			return "", err
+		}
+		return marshalString(page)
+
+	case "ruleList":
+		var req struct {
+			Query  string `json:"query"`
+			Target string `json:"target"`
+			Offset int    `json:"offset"`
+			Limit  int    `json:"limit"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		page, err := svc.RuleTable(req.Query, req.Target, req.Offset, req.Limit)
+		if err != nil {
+			return "", err
+		}
+		return marshalString(page)
+
+	case "ruleAdd":
+		var req struct {
+			Value string `json:"value"`
+			To    string `json:"to"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.AddRule(ctx, req.Value, req.To); err != nil {
+			return "", err
+		}
+		return marshalString(svc.Snapshot())
+
+	case "ruleRemove":
+		var req struct {
+			Index int    `json:"index"`
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.RemoveRule(ctx, req.Index, req.Value); err != nil {
+			return "", err
+		}
+		return marshalString(svc.Snapshot())
+
+	case "ruleSetTarget":
+		var req struct {
+			Index int    `json:"index"`
+			To    string `json:"to"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.SetRuleTarget(ctx, req.Index, req.To); err != nil {
+			return "", err
+		}
+		return marshalString(svc.Snapshot())
+
+	case "ruleMove":
+		var req struct {
+			Index int `json:"index"`
+			Delta int `json:"delta"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return "", err
+		}
+		if err := svc.MoveRule(ctx, req.Index, req.Delta); err != nil {
+			return "", err
+		}
+		return marshalString(svc.Snapshot())
+
 	case "inspectRoute":
 		var req struct {
 			Index int    `json:"index"`

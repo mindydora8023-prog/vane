@@ -327,6 +327,54 @@ func (c *Client) UpdateRouteRules(ctx context.Context, index int, match, exclude
 	return snap, err
 }
 
+func (c *Client) AddRouteRule(ctx context.Context, index int, token string) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodRouteRuleAdd, RouteRuleParams{Index: index, Token: token}, &snap)
+	return snap, err
+}
+
+func (c *Client) RemoveRouteRule(ctx context.Context, index int, token string) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodRouteRuleRemove, RouteRuleParams{Index: index, Token: token}, &snap)
+	return snap, err
+}
+
+func (c *Client) RouteRules(ctx context.Context, index int, query string, offset, limit int) (app.RouteRulesPage, error) {
+	var page app.RouteRulesPage
+	err := c.Call(ctx, MethodRouteRulesList, RouteRulesListParams{Index: index, Query: query, Offset: offset, Limit: limit}, &page)
+	return page, err
+}
+
+func (c *Client) RuleTable(ctx context.Context, query, target string, offset, limit int) (app.RuleTablePage, error) {
+	var page app.RuleTablePage
+	err := c.Call(ctx, MethodRuleList, RuleListParams{Query: query, Target: target, Offset: offset, Limit: limit}, &page)
+	return page, err
+}
+
+func (c *Client) AddRule(ctx context.Context, value, to string) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodRuleAdd, RuleAddParams{Value: value, To: to}, &snap)
+	return snap, err
+}
+
+func (c *Client) RemoveRule(ctx context.Context, index int, value string) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodRuleRemove, RuleRemoveParams{Index: index, Value: value}, &snap)
+	return snap, err
+}
+
+func (c *Client) SetRuleTarget(ctx context.Context, index int, to string) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodRuleSetTarget, RuleSetTargetParams{Index: index, To: to}, &snap)
+	return snap, err
+}
+
+func (c *Client) MoveRule(ctx context.Context, index, delta int) (app.SnapshotView, error) {
+	var snap app.SnapshotView
+	err := c.Call(ctx, MethodRuleMove, RuleMoveParams{Index: index, Delta: delta}, &snap)
+	return snap, err
+}
+
 func (c *Client) InspectRoute(ctx context.Context, index int, query string, limit int) (compiler.RouteInspectView, error) {
 	var view compiler.RouteInspectView
 	err := c.Call(ctx, MethodRouteInspect, RouteInspectParams{

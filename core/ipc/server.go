@@ -443,6 +443,88 @@ func (s *Server) dispatch(ctx context.Context, req Request) Response {
 		}
 		return okResp(s.svc.Snapshot())
 
+	case MethodRouteRuleAdd:
+		var p RouteRuleParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.AddRouteRule(ctx, p.Index, p.Token); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
+	case MethodRouteRuleRemove:
+		var p RouteRuleParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.RemoveRouteRule(ctx, p.Index, p.Token); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
+	case MethodRouteRulesList:
+		var p RouteRulesListParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		page, err := s.svc.RouteRules(p.Index, p.Query, p.Offset, p.Limit)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(page)
+
+	case MethodRuleList:
+		var p RuleListParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		page, err := s.svc.RuleTable(p.Query, p.Target, p.Offset, p.Limit)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(page)
+
+	case MethodRuleAdd:
+		var p RuleAddParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.AddRule(ctx, p.Value, p.To); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
+	case MethodRuleRemove:
+		var p RuleRemoveParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.RemoveRule(ctx, p.Index, p.Value); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
+	case MethodRuleSetTarget:
+		var p RuleSetTargetParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.SetRuleTarget(ctx, p.Index, p.To); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
+	case MethodRuleMove:
+		var p RuleMoveParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.svc.MoveRule(ctx, p.Index, p.Delta); err != nil {
+			return errResp(err)
+		}
+		return okResp(s.svc.Snapshot())
+
 	case MethodRouteInspect:
 		var p RouteInspectParams
 		if err := decodeParams(req.Params, &p); err != nil {

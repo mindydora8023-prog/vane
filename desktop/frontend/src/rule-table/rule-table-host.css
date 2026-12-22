@@ -1,0 +1,66 @@
+.v-rule-host {
+  padding: 0;
+  background: transparent;
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+}
+
+.v-rule-host .v-sheet-sec-head__action {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.v-rule-host__toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 36px);
+  padding: 9px 16px;
+  border-radius: 999px;
+  z-index: 50;
+  background: var(--toast-bg);
+  color: var(--toast-text);
+  font-size: 13px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+
+.v-rule-host__toast.is-error {
+  background: var(--toast-err-bg);
+  color: var(--toast-err-text);
+}
+
+/* Narrow WebView: same shared controls reflow instead of being clipped. */
+@media (max-width: 520px) {
+  .v-rule-host .v-chip-btn {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+  .v-rule-host select {
+    max-width: 84px !important;
+  }
+}
+
+@media (max-width: 720px) {
+  .v-rule-table__hint {
+    display: none;
+  }
+  /* Same shared row reflows to two lines at narrow/touch widths. */
+  .v-rule-host .v-rule-row {
+    flex-wrap: wrap;
+    row-gap: 5px;
+    min-height: 0 !important;
+    padding-top: 8px !important;
+    padding-bottom: 8px !important;
+  }
+  .v-rule-host .v-rule-value {
+    flex: 1 1 calc(100% - 58px) !important;
+  }
+  .v-rule-host .v-rule-gap {
+    display: none;
+  }
+  .v-rule-host .v-rule-up {
+    margin-left: 48px;
+  }
+}

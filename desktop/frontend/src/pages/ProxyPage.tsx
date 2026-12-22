@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { backend } from '../bridge';
+import { RuleTablePanel } from '../components/RuleTablePanel';
 import {
   BottomSheet,
   ChevronRight,
   HeroTrafficSubtitleLeaf,
   RegionFlag,
   RegionOrSemanticLead,
-  SectionHeader,
   Segmented,
   TrafficSparklineCard,
   VaneButton,
@@ -20,7 +20,6 @@ import {
 import type {
   GroupView,
   NodeStatusView,
-  RouteInspectView,
   RouteProbeVerdict,
   RouteView,
   RoutingMode,
@@ -30,7 +29,6 @@ import type {
 import {
   computeActiveSources,
   effectiveNodeRegion,
-  formatIpCidrToken,
   formatLatency,
   formatStrategyGroupSubtitle,
   humanizeOutboundName,
@@ -224,51 +222,6 @@ export function nextChainGroupId(existingIds: Iterable<string>): string {
     const candidate = `chain-${seq}`;
     if (!taken.has(candidate)) return candidate;
   }
-}
-
-type RouteKind = 'suffix' | 'domain' | 'ruleset' | 'app' | 'cidr';
-type ManualOverrideKind = 'suffix' | 'domain' | 'app' | 'cidr';
-
-const ROUTE_KIND_OPTIONS: Array<{ value: RouteKind; label: string; placeholder: string }> = [
-  { value: 'suffix', label: '后缀', placeholder: '例如 claude.ai' },
-  { value: 'domain', label: '域名', placeholder: '例如 api.anthropic.com' },
-  { value: 'ruleset', label: '规则集', placeholder: '例如 ai、ads、steam-cn、telegram' },
-  { value: 'app', label: '应用', placeholder: '例如 org.telegram.messenger' },
-  { value: 'cidr', label: '网段', placeholder: '例如 160.79.104.0/21' },
-];
-
-const MANUAL_KIND_OPTIONS: Array<{
-  value: ManualOverrideKind;
-  label: string;
-  placeholder: string;
-}> = [
-  { value: 'suffix', label: '后缀', placeholder: '例如 new-ai.com' },
-  { value: 'domain', label: '域名', placeholder: '例如 api.example.com' },
-  { value: 'app', label: '应用', placeholder: '例如 com.openai.chatgpt' },
-  { value: 'cidr', label: '网段', placeholder: '例如 160.79.104.0/21' },
-];
-
-const EXPLICIT_MATCH_KINDS = new Set(['domain', 'suffix', 'keyword', 'cidr', 'ruleset', 'app']);
-
-function buildRouteTokens(raw: string, kind: RouteKind | ManualOverrideKind): string[] {
-  return raw
-    .split(/[\s,，;；]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((item) => {
-      const sep = item.indexOf(':');
-      if (sep > 0 && EXPLICIT_MATCH_KINDS.has(item.slice(0, sep).toLowerCase())) return item;
-      switch (kind) {
-        case 'cidr':
-          return formatIpCidrToken(item) ?? `cidr:${item}`;
-        case 'suffix':
-          return `suffix:${item.replace(/^[+*]?\.+/, '').toLowerCase()}`;
-        case 'domain':
-          return `domain:${item.toLowerCase()}`;
-        default:
-          return `${kind}:${item}`;
-      }
-    });
 }
 
 /**
@@ -1092,12 +1045,6 @@ export const ProxyPage: React.FC<{
   const nodesHeaderRef = useRef<HTMLDivElement | null>(null);
   const nodeRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
-  // AddRouteBottomSheet state (Screen 04)
-  const [addRouteOpen, setAddRouteOpen] = useState<boolean>(false);
-  const [quickInput, setQuickInput] = useState<string>('');
-  const [quickTarget, setQuickTarget] = useState<string>('proxy');
-  const [routeKind, setRouteKind] = useState<RouteKind>('suffix');
-
   // OutboundGroupEditorSheet state (Screens 06 & 07 & C3)
   const [groupEditor, setGroupEditor] = useState<{
     open: boolean;
@@ -1131,16 +1078,6 @@ export const ProxyPage: React.FC<{
     tags: [],
     saving: false,
   });
-
-  // RuleInspectorSheet state (Screens 08, 09, 18 & C4)
-  const [inspectingRouteIdx, setInspectingRouteIdx] = useState<number | null>(null);
-  const [inspectQuery, setInspectQuery] = useState<string>('');
-  const [inspectView, setInspectView] = useState<RouteInspectView | null>(null);
-  const [inspectLoading, setInspectLoading] = useState<boolean>(false);
-  const [showManualAdd, setShowManualAdd] = useState<boolean>(false);
-  const [manualMode, setManualMode] = useState<'add' | 'exclude'>('add');
-  const [manualKind, setManualKind] = useState<ManualOverrideKind>('suffix');
-  const [manualInput, setManualInput] = useState<string>('');
 
   const groups = snapshot?.groups ?? [];
   const nodes = snapshot?.nodes ?? [];
@@ -1378,88 +1315,12 @@ export const ProxyPage: React.FC<{
     });
   }, [nodes, picker, pickerSelectorGroup, effectivePickerSourceBadge, pickerSearch]);
 
-  // RuleInspectorSheet active route & 80-item unpacked inspection (ProxyScreen.kt:2150)
-  const inspectingRoute: RouteView | undefined =
-    inspectingRouteIdx !== null ? routes[inspectingRouteIdx] : undefined;
-
-  useEffect(() => {
-    if (inspectingRouteIdx === null || !inspectingRoute || !connected) {
-      setInspectView(null);
-      setInspectLoading(false);
-      return;
-    }
-    let cancelled = false;
-    const q = inspectQuery.trim();
-    const delayMs = q && inspectView ? 110 : 0;
-    const timer = window.setTimeout(() => {
-      setInspectLoading((prev) => prev || inspectView === null);
-      void backend
-        .inspectRoute(inspectingRoute.index, q, 80)
-        .then((res) => {
-          if (!cancelled && res) setInspectView(res);
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (!cancelled) setInspectLoading(false);
-        });
-    }, delayMs);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    inspectingRouteIdx,
-    inspectingRoute?.match.join(','),
-    (inspectingRoute?.exclude ?? []).join(','),
-    inspectQuery,
-    connected,
-  ]);
-
-  const routeCustomGroups = useMemo(
-    () =>
-      groups.filter(
-        (g) =>
-          !g.builtin &&
-          g.id.toLowerCase() !== 'proxy' &&
-          g.id.toLowerCase() !== 'auto' &&
-          (g.members?.length ?? 0) > 0,
-      ),
-    [groups],
-  );
-
   // --- Sheet Openers ---
 
   const openPickerForGroup = (groupId: string) => {
-    setInspectingRouteIdx(null);
     setPickerSearch('');
     setPickerSourceBadge('__all__');
     setPicker({ open: true, kind: 'group', groupId });
-  };
-
-  const openPickerForRoute = (route: RouteView) => {
-    setInspectingRouteIdx(null);
-    setPickerSearch('');
-    setPickerSourceBadge('__all__');
-    setPicker({ open: true, kind: 'route', routeIndex: route.index });
-  };
-
-  const openRuleInspector = (route: RouteView) => {
-    setPicker({ open: false });
-    setInspectingRouteIdx(route.index);
-    setInspectQuery('');
-    setInspectView(null);
-    setInspectLoading(true);
-    setShowManualAdd(false);
-    setManualMode('add');
-    setManualKind('suffix');
-    setManualInput('');
-  };
-
-  const openAddRouteSheet = () => {
-    setQuickInput('');
-    setQuickTarget('proxy');
-    setRouteKind('suffix');
-    setAddRouteOpen(true);
   };
 
   // --- Backend Actions (1:1 VaneViewModel.kt Toast & Sheet Dismissal Contracts) ---
@@ -1483,22 +1344,18 @@ export const ProxyPage: React.FC<{
     }
   };
 
+  // Legacy outbound picker still compiles its route-target variant for older
+  // daemons, but the current ordered rule table edits targets inline.
+  const openRuleInspector = (_route: RouteView) => {
+    setPicker({ open: false });
+  };
+
   const handleRouteTargetChange = async (route: RouteView, nextTarget: string) => {
     if (!snapshot || !connected) return;
     setPicker({ open: false });
-    const prev = structuredClone(snapshot);
-    const optimistic = structuredClone(snapshot);
-    if (optimistic.routes[route.index]) {
-      optimistic.routes[route.index].configuredTarget = nextTarget;
-      optimistic.routes[route.index].effectiveTarget = nextTarget;
-      optimistic.routes[route.index].action = nextTarget === 'block' ? 'reject' : 'route';
-      optimistic.routes[route.index].degraded = false;
-    }
-    onSnapshot(optimistic);
-
+    const prev = snapshot;
     try {
-      const updated = await backend.setRouteTarget(route.index, nextTarget);
-      onSnapshot(updated);
+      onSnapshot(await backend.setRouteTarget(route.index, nextTarget));
     } catch (err) {
       onSnapshot(prev);
       onToast(err instanceof Error ? err.message : String(err), true);
@@ -1507,59 +1364,12 @@ export const ProxyPage: React.FC<{
 
   const handleRemoveRoute = async (routeIndex: number) => {
     if (!snapshot || !connected) return;
-    const prev = structuredClone(snapshot);
-    const optimistic = structuredClone(snapshot);
-    optimistic.routes = optimistic.routes
-      .filter((_, idx) => idx !== routeIndex)
-      .map((r, idx) => ({ ...r, index: idx }));
     setPicker({ open: false });
-    if (inspectingRouteIdx === routeIndex) {
-      setInspectingRouteIdx(null);
-    }
-    onSnapshot(optimistic);
-
+    const prev = snapshot;
     try {
-      const updated = await backend.removeRoute(routeIndex);
-      onSnapshot(updated);
+      onSnapshot(await backend.removeRoute(routeIndex));
     } catch (err) {
       onSnapshot(prev);
-      onToast(err instanceof Error ? err.message : String(err), true);
-    }
-  };
-
-  const handleQuickAddRoute = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!snapshot || !connected) return;
-    const tokens = buildRouteTokens(quickInput, routeKind);
-    if (tokens.length === 0) {
-      onToast('请填写匹配规则（如 domain:claude.ai）', true);
-      return;
-    }
-
-    const prev = structuredClone(snapshot);
-    const savedInput = quickInput;
-    const optimistic = structuredClone(snapshot);
-    optimistic.routes = [
-      ...optimistic.routes,
-      {
-        index: optimistic.routes.length,
-        match: tokens,
-        configuredTarget: quickTarget,
-        effectiveTarget: quickTarget,
-        action: quickTarget === 'block' ? 'reject' : 'route',
-      },
-    ];
-    setQuickInput('');
-    setAddRouteOpen(false);
-    onSnapshot(optimistic);
-
-    try {
-      const updated = await backend.upsertRoute(tokens, quickTarget);
-      onSnapshot(updated);
-      onToast('已写入分流规则并保留注释');
-    } catch (err) {
-      onSnapshot(prev);
-      setQuickInput(savedInput);
       onToast(err instanceof Error ? err.message : String(err), true);
     }
   };
@@ -1839,139 +1649,6 @@ export const ProxyPage: React.FC<{
     }
   };
 
-  // --- RuleInspectorSheet Mutations (Screens 08, 09, 18) ---
-
-  const inspectingAddedRules = useMemo(
-    () =>
-      (inspectingRoute?.match ?? []).filter((raw) => {
-        const k = raw.split(':')[0]?.trim().toLowerCase() ?? '';
-        return k !== 'ruleset' && k !== 'geosite' && k !== 'geoip';
-      }),
-    [inspectingRoute?.match],
-  );
-
-  const inspectingExcludedRules = inspectingRoute?.exclude ?? [];
-
-  const applyRouteRulesMutation = async (
-    route: RouteView,
-    nextMatch: string[],
-    nextExclude: string[],
-    toastMsg: string,
-  ) => {
-    if (!connected || !snapshot) return;
-    if (nextMatch.length === 0) {
-      onToast('至少需要保留 1 项匹配条件', true);
-      return;
-    }
-    const prev = structuredClone(snapshot);
-    const optimistic = structuredClone(snapshot);
-    if (optimistic.routes[route.index]) {
-      optimistic.routes[route.index].match = nextMatch;
-      optimistic.routes[route.index].exclude = nextExclude.length > 0 ? nextExclude : undefined;
-    }
-    onSnapshot(optimistic);
-    try {
-      const updated = await backend.updateRouteRules(route.index, nextMatch, nextExclude);
-      onSnapshot(updated);
-      if (toastMsg) onToast(toastMsg);
-    } catch (err) {
-      onSnapshot(prev);
-      onToast(err instanceof Error ? err.message : String(err), true);
-    }
-  };
-
-  const handleAddSupplement = (route: RouteView, rawToken: string) => {
-    const tok = rawToken.trim();
-    if (!tok) return;
-    const exists = route.match.some((m) => m.toLowerCase() === tok.toLowerCase());
-    const nextMatch = exists ? route.match : [...route.match, tok];
-    const nextExclude = (route.exclude ?? []).filter(
-      (ex) => ex.toLowerCase() !== tok.toLowerCase(),
-    );
-    const friendly = humanizeRuleToken(tok).display;
-    void applyRouteRulesMutation(route, nextMatch, nextExclude, `已补充 ${friendly}`);
-  };
-
-  const handleRemoveSupplement = (route: RouteView, rawToken: string) => {
-    if (route.match.length <= 1) return;
-    const nextMatch = route.match.filter((m) => m.toLowerCase() !== rawToken.toLowerCase());
-    if (nextMatch.length === 0) return;
-    const friendly = humanizeRuleToken(rawToken).display;
-    void applyRouteRulesMutation(
-      route,
-      nextMatch,
-      route.exclude ?? [],
-      `已移除补充项 ${friendly}`,
-    );
-  };
-
-  const handleExemptToken = (route: RouteView, rawToken: string) => {
-    const tok = rawToken.split(' (')[0].trim();
-    if (!tok) return;
-    const isAdded = inspectingAddedRules.some((m) => m.toLowerCase() === tok.toLowerCase());
-    if (isAdded && route.match.length > 1) {
-      handleRemoveSupplement(route, tok);
-      return;
-    }
-    const curEx = route.exclude ?? [];
-    if (curEx.some((ex) => ex.toLowerCase() === tok.toLowerCase())) return;
-    const friendly = humanizeRuleToken(tok).display;
-    void applyRouteRulesMutation(route, route.match, [...curEx, tok], `已豁免 ${friendly}`);
-  };
-
-  const handleRestoreExempt = (route: RouteView, rawToken: string) => {
-    const tok = rawToken.trim();
-    const clean = tok.split(' (')[0].trim();
-    const curEx = route.exclude ?? [];
-    const nextExclude = curEx.filter(
-      (ex) => ex.toLowerCase() !== tok.toLowerCase() && ex.toLowerCase() !== clean.toLowerCase(),
-    );
-    if (nextExclude.length === curEx.length) return;
-    const friendly = humanizeRuleToken(clean).display;
-    void applyRouteRulesMutation(route, route.match, nextExclude, `已恢复 ${friendly}`);
-  };
-
-  const handleManualOverrideConfirm = () => {
-    if (!inspectingRoute || !manualInput.trim()) return;
-    const tokens = buildRouteTokens(manualInput, manualKind);
-    if (tokens.length === 0) return;
-    if (manualMode === 'add') {
-      const seen = new Set(inspectingRoute.match.map((m) => m.toLowerCase()));
-      const mergedMatch = [...inspectingRoute.match];
-      for (const t of tokens) {
-        if (!seen.has(t.toLowerCase())) {
-          seen.add(t.toLowerCase());
-          mergedMatch.push(t);
-        }
-      }
-      const addSet = new Set(tokens.map((t) => t.toLowerCase()));
-      const cleanedExcl = (inspectingRoute.exclude ?? []).filter(
-        (ex) => !addSet.has(ex.toLowerCase()),
-      );
-      setManualInput('');
-      setShowManualAdd(false);
-      void applyRouteRulesMutation(inspectingRoute, mergedMatch, cleanedExcl, '已补充进本组');
-    } else {
-      const curEx = inspectingRoute.exclude ?? [];
-      const seen = new Set(curEx.map((ex) => ex.toLowerCase()));
-      const mergedExcl = [...curEx];
-      for (const t of tokens) {
-        if (!seen.has(t.toLowerCase())) {
-          seen.add(t.toLowerCase());
-          mergedExcl.push(t);
-        }
-      }
-      setManualInput('');
-      setShowManualAdd(false);
-      void applyRouteRulesMutation(
-        inspectingRoute,
-        inspectingRoute.match,
-        mergedExcl,
-        '已加入本组豁免',
-      );
-    }
-  };
-
   // --- Derived Inspector & Picker Subtitles ---
 
   const heroTitle = !connected
@@ -1982,38 +1659,12 @@ export const ProxyPage: React.FC<{
         ? '已连接'
         : '未连接';
 
-  const inspectingSummary = useMemo(
-    () =>
-      inspectingRoute
-        ? summarizeRouteMatch(inspectingRoute.match, inspectingRoute.exclude)
-        : null,
-    [inspectingRoute],
-  );
-
-  const inspectorHeaderSubtitle = useMemo(() => {
-    if (!inspectingRoute) return '';
-    const total = inspectView?.builtinTotal ?? 0;
-    if (inspectLoading && total === 0) return '';
-    if (total > 0) {
-      const effective = Math.max(0, total + inspectingAddedRules.length - inspectingExcludedRules.length);
-      return `${effective} 条规则`;
-    }
-    return inspectingAddedRules.length > 0 ? `${inspectingAddedRules.length} 条规则` : '';
-  }, [
-    inspectingRoute,
-    inspectView?.builtinTotal,
-    inspectLoading,
-    inspectingAddedRules.length,
-    inspectingExcludedRules.length,
-  ]);
-
   const pickerRouteSummary = useMemo(
     () => (pickerRoute ? summarizeRouteMatch(pickerRoute.match, pickerRoute.exclude) : null),
     [pickerRoute],
   );
 
-  const showSelectionSheet = !groupEditor.open && !chainEditor.open && !inspectingRoute && picker.open;
-  const showInspectorSheet = !groupEditor.open && !chainEditor.open && Boolean(inspectingRoute);
+  const showSelectionSheet = !groupEditor.open && !chainEditor.open && picker.open;
 
   return (
     <div className="v-page-col">
@@ -2169,96 +1820,9 @@ export const ProxyPage: React.FC<{
         </div>
 
         <div className="v-split__col">
-          {/* Card 3: RouteAssignmentsSection (1:1 ProxyScreen.kt:615-735) */}
-          <section className="v-group-block" aria-label="分流指派">
-            {routes.length > 0 && routes.every((r) => !r.group) ? null : (
-              <SectionHeader
-                title="分流指派"
-                actionLabel="+ 添加"
-                actionDisabled={!connected}
-                onAction={openAddRouteSheet}
-              />
-            )}
-
-            <div className="v-surface">
-              {routes.length === 0 ? (
-                <div className="v-empty" style={{ padding: '20px 16px' }}>
-                  暂无自定义分流指派，轻触右上角「+ 添加」按域名、规则集或应用指派出口
-                </div>
-              ) : (
-                routes.map((route, idx) => {
-                  const summary = summarizeRouteMatch(route.match, route.exclude);
-                  const isCompactPolicyView = routes.length > 0 && routes.every((r) => !r.group);
-                  const displayTargetId =
-                    route.action.toLowerCase() === 'reject'
-                      ? 'block'
-                      : route.degraded
-                        ? route.effectiveTarget || route.configuredTarget
-                        : route.configuredTarget || route.effectiveTarget;
-                  const targetLabel = humanizeOutboundName(snapshot, displayTargetId);
-                  const targetLower = displayTargetId.toLowerCase();
-                  const targetColor =
-                    targetLower === 'block' || targetLower === 'reject'
-                      ? 'var(--danger)'
-                      : targetLower === 'direct'
-                        ? 'var(--text-secondary)'
-                        : 'var(--text-primary)';
-
-                  return (
-                    <React.Fragment key={`${route.index}-${route.match.join(',')}`}>
-                      {idx > 0 && <VaneInsetDivider startIndent={16} endIndent={16} />}
-                      <div className="v-split-row">
-                        <button
-                          type="button"
-                          className="v-split-row__main"
-                          onClick={() => openRuleInspector(route)}
-                        >
-                          <span className="v-route-inline">
-                            <span
-                              className="v-route-inline__title"
-                              style={route.skipped ? { color: 'var(--text-muted)' } : undefined}
-                            >
-                              {isCompactPolicyView
-                                ? targetLower === 'block' || targetLower === 'reject'
-                                  ? '拦截'
-                                  : targetLower === 'direct'
-                                    ? '直连'
-                                    : '住宅专属'
-                                : summary.primary}
-                            </span>
-                            {(isCompactPolicyView ? `${route.ruleCount ?? 0} 条规则` : summary.kindLabel) && (
-                              <span className="v-route-inline__kind tnum">
-                                {isCompactPolicyView ? `${route.ruleCount ?? 0} 条规则` : summary.kindLabel}
-                              </span>
-                            )}
-                            {route.degraded && (
-                              <span
-                                className="v-route-inline__kind"
-                                style={{ fontSize: '11px', color: 'var(--warning)' }}
-                              >
-                                已降级
-                              </span>
-                            )}
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          className="v-split-row__target"
-                          disabled={!connected}
-                          onClick={() => (isCompactPolicyView ? openRuleInspector(route) : openPickerForRoute(route))}
-                        >
-                          <span className="v-route-target-label" style={{ color: targetColor }}>
-                            {targetLabel}
-                          </span>
-                          <ChevronRight size={15} />
-                        </button>
-                      </div>
-                    </React.Fragment>
-                  );
-                })
-              )}
-            </div>
+          {/* The single ordered rule table. Every row carries its own target. */}
+          <section className="v-group-block" aria-label="有序规则表">
+            <RuleTablePanel snapshot={snapshot} connected={connected} onToast={onToast} onSnapshot={onSnapshot} />
           </section>
         </div>
       </div>
@@ -2534,505 +2098,6 @@ export const ProxyPage: React.FC<{
             </>
           )}
         </div>
-      </BottomSheet>
-
-      {/* Exclusive ModalBottomSheet #2: RuleInspectorSheet (Screens 08, 09, 18 & C4) */}
-      <BottomSheet
-        open={showInspectorSheet}
-        ariaLabel={inspectingSummary ? inspectingSummary.primary : '规则明细'}
-        heightMode="inspector"
-        fixedContent
-        noPadding
-        onClose={() => setInspectingRouteIdx(null)}
-      >
-        {inspectingRoute && inspectingSummary && (() => {
-          const displayTargetId =
-            inspectingRoute.action.toLowerCase() === 'reject'
-              ? 'block'
-              : inspectingRoute.degraded
-                ? inspectingRoute.effectiveTarget || inspectingRoute.configuredTarget
-                : inspectingRoute.configuredTarget || inspectingRoute.effectiveTarget;
-          const targetLabel = humanizeOutboundName(snapshot, displayTargetId);
-          const targetLower = displayTargetId.toLowerCase();
-          const targetColor =
-            targetLower === 'block' || targetLower === 'reject'
-              ? 'var(--danger)'
-              : targetLower === 'direct'
-                ? 'var(--text-secondary)'
-                : 'var(--accent)';
-
-          const customTotal = inspectingAddedRules.length;
-          const combinedOverrides: Array<{ isAdded: boolean; token: string }> = [
-            ...inspectingAddedRules.map((token) => ({ isAdded: true, token })),
-          ];
-
-          const builtinTotal = inspectView?.builtinTotal ?? 0;
-          const builtinItems = (inspectView?.builtinItems ?? []).filter((item) => !item.excluded);
-          const effectiveTotal = Math.max(0, builtinTotal - inspectingExcludedRules.length);
-          const shownCount = builtinItems.length;
-          const matchedCount = inspectView?.filteredTotal ?? shownCount;
-          const isQueryBlank = inspectQuery.trim().length === 0;
-          const countDesc = isQueryBlank
-            ? effectiveTotal > shownCount
-              ? `前 ${shownCount} / 共 ${effectiveTotal} 条`
-              : `${effectiveTotal} 条`
-            : matchedCount > shownCount
-              ? `前 ${shownCount} / 匹配 ${matchedCount} 条`
-              : `匹配 ${matchedCount} 条`;
-          const sources = inspectView?.sources ?? [];
-          const showSourceSub = sources.length >= 2;
-          const canSubmitManual = connected && manualInput.trim().length > 0;
-          const isCompactPolicyView = routes.length > 0 && routes.every((r) => !r.group);
-
-          return (
-            <>
-              <div style={{ padding: '0 18px', flexShrink: 0 }}>
-                <div className="v-sheet-bar">
-                  <div style={{ flex: 1, minWidth: 0 }}>
-            <h3 className="v-sheet-bar__title v-ellipsis">
-              {targetLower === 'block' || targetLower === 'reject'
-                ? '拦截'
-                : targetLower === 'direct'
-                  ? '直连'
-                  : isCompactPolicyView
-                    ? '住宅专属'
-                    : inspectingSummary.primary}
-            </h3>
-                    {inspectorHeaderSubtitle && (
-                      <div
-                        className="v-ellipsis tnum"
-                        style={{ marginTop: '2px', fontSize: '12px', color: 'var(--text-muted)' }}
-                      >
-                        {inspectorHeaderSubtitle}
-                      </div>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={!connected}
-                    style={{
-                      height: '30px',
-                      minHeight: '30px',
-                      padding: '0 10px',
-                      borderRadius: '8px',
-                      background: 'var(--bg-groove)',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '4px',
-                      flexShrink: 0,
-                    }}
-                    onClick={() => openPickerForRoute(inspectingRoute)}
-                  >
-                    <span
-                      className="v-ellipsis tnum"
-                      style={{
-                        maxWidth: '132px',
-                        fontSize: '13px',
-                        fontWeight: 500,
-                        color: targetColor,
-                      }}
-                    >
-                      {targetLabel}
-                    </span>
-                    <ChevronRight size={13} />
-                  </button>
-                </div>
-
-                <div style={{ height: '10px' }} aria-hidden="true" />
-                <VaneSearchBar
-                  query={inspectQuery}
-                  onQueryChange={setInspectQuery}
-                  placeholder="搜索规则，或输入域名 / IP 测试与增减"
-                  height={38}
-                />
-                <div style={{ height: '10px' }} aria-hidden="true" />
-              </div>
-
-              <div className="v-sheet-scroll" style={{ padding: '2px 18px 24px' }}>
-                {!isQueryBlank && inspectView?.probe && (
-                  <>
-                    <ProbeVerdictCard
-                      probe={inspectView.probe}
-                      canRemoveLastMatch={inspectingRoute.match.length > 1}
-                      addedRules={inspectingAddedRules}
-                      disabled={!connected}
-                      onAddSupplement={(tok) => handleAddSupplement(inspectingRoute, tok)}
-                      onExempt={(tok) => handleExemptToken(inspectingRoute, tok)}
-                      onRestore={(tok) => handleRestoreExempt(inspectingRoute, tok)}
-                    />
-                    <div style={{ height: '14px', flexShrink: 0 }} aria-hidden="true" />
-                  </>
-                )}
-
-                {(isQueryBlank || combinedOverrides.length > 0 || showManualAdd) && (
-                  <>
-                    {(customTotal > 0 || showManualAdd || builtinTotal === 0) && (
-                      <div
-                        style={{
-                          padding: '0 10px 6px 16px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          flexShrink: 0,
-                        }}
-                      >
-                        <span
-                          className="tnum"
-                          style={{
-                            fontSize: '12px',
-                            fontWeight: 500,
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          {customTotal > 0 ? `我添加的规则 (${customTotal})` : '自定义规则'}
-                        </span>
-                        <button
-                          type="button"
-                          className="v-sheet-sec-head__action"
-                          onClick={() => setShowManualAdd((v) => !v)}
-                        >
-                          {showManualAdd ? '收起' : '+ 添加规则'}
-                        </button>
-                      </div>
-                    )}
-
-                    {showManualAdd && (
-                      <>
-                        <div className="v-surface">
-                          <div
-                            style={{
-                              padding: '12px 14px',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: '8px',
-                            }}
-                          >
-                            <Segmented<'add' | 'exclude'>
-                              height={32}
-                              inCard
-                              fullWidth
-                              ariaLabel="手动增减模式"
-                              value={manualMode}
-                              onChange={setManualMode}
-                              options={[
-                                { value: 'add', label: '+ 补充进本组' },
-              { value: 'exclude', label: '- 删除规则' },
-                              ]}
-                            />
-                            <Segmented<ManualOverrideKind>
-                              height={32}
-                              inCard
-                              fullWidth
-                              ariaLabel="手动增减匹配类型"
-                              value={manualKind}
-                              onChange={setManualKind}
-                              options={MANUAL_KIND_OPTIONS.map(({ value, label }) => ({
-                                value,
-                                label,
-                              }))}
-                            />
-                          </div>
-                          <VaneInsetDivider startIndent={14} endIndent={14} />
-                          <VaneTextField
-                            value={manualInput}
-                            onValueChange={setManualInput}
-                            placeholder={
-                              MANUAL_KIND_OPTIONS.find((o) => o.value === manualKind)?.placeholder
-                            }
-                            height={44}
-                            horizontalPadding={16}
-                            asciiMono
-                            borderless
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && canSubmitManual) {
-                                e.preventDefault();
-                                handleManualOverrideConfirm();
-                              }
-                            }}
-                          />
-                          <VaneInsetDivider startIndent={14} endIndent={14} />
-                          <button
-                            type="button"
-                            disabled={!canSubmitManual}
-                            style={{
-                              width: '100%',
-                              height: '44px',
-                              minHeight: '44px',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              fontSize: '14px',
-                              fontWeight: 600,
-                              opacity: 1,
-                              color: canSubmitManual ? 'var(--accent)' : 'var(--text-muted)',
-                              cursor: canSubmitManual ? 'pointer' : 'not-allowed',
-                            }}
-                            onClick={handleManualOverrideConfirm}
-                          >
-              {manualMode === 'add' ? '添加' : '删除'}
-                          </button>
-                        </div>
-                        <div style={{ height: '10px', flexShrink: 0 }} aria-hidden="true" />
-                      </>
-                    )}
-
-                    {combinedOverrides.length > 0 ? (
-                      <>
-                        <div className="v-surface">
-                          {combinedOverrides.map(({ isAdded, token }, idx) => {
-                            const parsed = humanizeRuleToken(token);
-                            const canMutate = !isAdded || inspectingRoute.match.length > 1;
-                            return (
-                              <React.Fragment key={`${isAdded ? 'add' : 'ex'}-${token}`}>
-                                {idx > 0 && <VaneInsetDivider startIndent={16} endIndent={16} />}
-                                <div
-                                  style={{
-                                    height: '48px',
-                                    minHeight: '48px',
-                                    padding: '0 12px 0 16px',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                  }}
-                                >
-                                  <span
-                                    className={`v-override-badge ${
-                                      isAdded
-                                        ? 'v-override-badge--add'
-                                        : 'v-override-badge--exclude'
-                                    }`}
-                                  >
-              {isAdded ? '我添加的' : '已删除'}
-                                  </span>
-                                  <span style={{ width: '10px', flexShrink: 0 }} aria-hidden="true" />
-                                  <span
-                                    style={{
-                                      flex: 1,
-                                      minWidth: 0,
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                    }}
-                                  >
-                                    <span
-                                      className="v-ellipsis tnum"
-                                      style={{ fontSize: '14px', color: 'var(--text-primary)' }}
-                                    >
-                                      {parsed.display}
-                                    </span>
-                                    <span
-                                      className="tnum"
-                                      style={{
-                                        marginLeft: '6px',
-                                        fontSize: '11px',
-                                        color: 'var(--text-muted)',
-                                        whiteSpace: 'nowrap',
-                                        flexShrink: 0,
-                                      }}
-                                    >
-                                      {parsed.kindLabel}
-                                    </span>
-                                  </span>
-                                  {canMutate && (
-                                    <>
-                                      <span
-                                        style={{ width: '8px', flexShrink: 0 }}
-                                        aria-hidden="true"
-                                      />
-                                      <InspectorCompactActionChip
-            text={isAdded ? '删除' : '重新添加'}
-                                        tint={isAdded ? 'var(--danger)' : 'var(--accent)'}
-                                        enabled={connected}
-                                        onClick={() =>
-                                          isAdded
-                                            ? handleRemoveSupplement(inspectingRoute, token)
-                                            : handleRestoreExempt(inspectingRoute, token)
-                                        }
-                                      />
-                                    </>
-                                  )}
-                                </div>
-                              </React.Fragment>
-                            );
-                          })}
-                        </div>
-                        <div style={{ height: '14px', flexShrink: 0 }} aria-hidden="true" />
-                      </>
-                    ) : null}
-                  </>
-                )}
-
-                {builtinTotal > 0 && inspectView && (
-                  <>
-                    <div
-                      style={{
-                        padding: '0 10px 6px 16px',
-                        flexShrink: 0,
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        justifyContent: 'space-between',
-                        gap: '10px',
-                      }}
-                    >
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div
-                          className="tnum"
-                          style={{
-                            fontSize: '12px',
-                            fontWeight: 500,
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          {isQueryBlank
-                ? `规则明细 (${countDesc})`
-                : `匹配的规则 (${countDesc})`}
-                        </div>
-                        {showSourceSub && isQueryBlank && (
-                          <div
-                            className="tnum"
-                            style={{
-                              marginTop: '2px',
-                              fontSize: '11px',
-                              color: 'var(--text-muted)',
-                              display: '-webkit-box',
-                              WebkitLineClamp: 2,
-                              WebkitBoxOrient: 'vertical',
-                              overflow: 'hidden',
-                            }}
-                          >
-                            {sources.map((s) => `${s.name} ${s.count}`).join(' · ')}
-                          </div>
-                        )}
-                      </div>
-                      {isQueryBlank && customTotal === 0 && !showManualAdd && (
-                        <button
-                          type="button"
-                          className="v-sheet-sec-head__action"
-                          style={{ flexShrink: 0 }}
-                          onClick={() => setShowManualAdd(true)}
-                        >
-                          + 添加规则
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="v-surface">
-                      {builtinItems.length === 0 ? (
-                        <div
-                          style={{
-                            padding: '14px 16px',
-                            fontSize: '13px',
-                            color: 'var(--text-muted)',
-                          }}
-                        >
-            没有包含该词的规则
-                        </div>
-                      ) : (
-                        builtinItems.map((item, idx) => {
-                          const parsed = humanizeRuleToken(item.token);
-                          const directlyExcluded = inspectingExcludedRules.some(
-                            (ex) => ex.toLowerCase() === item.token.toLowerCase(),
-                          );
-                          return (
-                            <React.Fragment key={`${item.source}-${item.token}`}>
-                              {idx > 0 && <VaneInsetDivider startIndent={16} endIndent={16} />}
-                              <div
-                                style={{
-                                  minHeight: showSourceSub ? '50px' : '46px',
-                                  padding: '7px 12px 7px 16px',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '8px',
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    flex: 1,
-                                    minWidth: 0,
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    gap: '1px',
-                                  }}
-                                >
-                                  <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
-                                    <span
-                                      className="v-ellipsis tnum"
-                                      style={{
-                                        fontSize: '14px',
-                                        color: item.excluded
-                                          ? 'var(--text-muted)'
-                                          : 'var(--text-primary)',
-                                      }}
-                                    >
-                                      {parsed.display}
-                                    </span>
-                                    <span
-                                      className="tnum"
-                                      style={{
-                                        marginLeft: '6px',
-                                        fontSize: '11px',
-                                        color: 'var(--text-muted)',
-                                        whiteSpace: 'nowrap',
-                                        flexShrink: 0,
-                                      }}
-                                    >
-                                      {parsed.kindLabel}
-                                    </span>
-                                  </div>
-                                  {showSourceSub && item.source && (
-                                    <div
-                                      className="v-ellipsis tnum"
-                                      style={{ fontSize: '11px', color: 'var(--text-muted)' }}
-                                    >
-                                      {item.source}
-                                    </div>
-                                  )}
-                                </div>
-
-                                {item.excluded ? (
-                                  <InspectorCompactActionChip
-            text={directlyExcluded ? '重新添加' : '已删除'}
-                                    tint={
-                                      directlyExcluded ? 'var(--accent)' : 'var(--text-muted)'
-                                    }
-                                    enabled={connected && directlyExcluded}
-                                    onClick={() => handleRestoreExempt(inspectingRoute, item.token)}
-                                  />
-                                ) : (
-                                  <InspectorCompactActionChip
-            text="删除"
-                                    tint="var(--text-secondary)"
-                                    enabled={connected}
-                                    onClick={() => handleExemptToken(inspectingRoute, item.token)}
-                                  />
-                                )}
-                              </div>
-                            </React.Fragment>
-                          );
-                        })
-                      )}
-                    </div>
-                  </>
-                )}
-
-                {isQueryBlank && (
-                  <>
-                    <div style={{ height: '18px', flexShrink: 0 }} aria-hidden="true" />
-                    <div className="v-surface">
-                      <button
-                        type="button"
-                        className="v-sheet-danger-card-btn"
-                        disabled={!connected}
-                        onClick={() => void handleRemoveRoute(inspectingRoute.index)}
-                      >
-                        删除此分流规则
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            </>
-          );
-        })()}
       </BottomSheet>
 
       {/* Exclusive ModalBottomSheet #3: OutboundSelectionSheet (Screens 03 & 11 & C2) */}
@@ -3402,111 +2467,6 @@ export const ProxyPage: React.FC<{
         onProbeExit={(node) => void handleProbeExit(node)}
       />
 
-      {/* ModalBottomSheet #4: AddRouteBottomSheet (Screen 04) */}
-      <BottomSheet
-        open={addRouteOpen}
-        ariaLabel="添加分流指派"
-        onClose={() => setAddRouteOpen(false)}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <h3 className="v-sheet-bar__title">添加分流指派</h3>
-
-          <Segmented<RouteKind>
-            height={34}
-            fullWidth
-            ariaLabel="匹配类型"
-            value={routeKind}
-            onChange={setRouteKind}
-            options={ROUTE_KIND_OPTIONS.map(({ value, label }) => ({ value, label }))}
-          />
-
-          <form onSubmit={(e) => void handleQuickAddRoute(e)}>
-            <VaneTextField
-              id="v-add-route-input"
-              label="匹配目标"
-              value={quickInput}
-              onValueChange={setQuickInput}
-              placeholder={ROUTE_KIND_OPTIONS.find((o) => o.value === routeKind)?.placeholder}
-              asciiMono
-            />
-          </form>
-
-          <div>
-            <div
-              className="tnum"
-              style={{
-                padding: '0 0 6px 16px',
-                fontSize: '12px',
-                fontWeight: 500,
-                color: 'var(--text-secondary)',
-              }}
-            >
-              基础流向
-            </div>
-            <div className="v-surface">
-              {[
-                { id: 'proxy', label: '主出口' },
-                { id: 'direct', label: '直连' },
-                { id: 'block', label: '拦截' },
-              ].map((opt, idx) => (
-                <React.Fragment key={opt.id}>
-                  {idx > 0 && <VaneInsetDivider startIndent={46} endIndent={16} />}
-                  <StrategySheetRow
-                    targetId={opt.id}
-                    label={opt.label}
-                    selected={quickTarget.toLowerCase() === opt.id}
-                    onClick={() => setQuickTarget(opt.id)}
-                  />
-                </React.Fragment>
-              ))}
-            </div>
-          </div>
-
-          {routeCustomGroups.length > 0 && (
-            <div>
-              <div
-                className="tnum"
-                style={{
-                  padding: '0 0 6px 16px',
-                  fontSize: '12px',
-                  fontWeight: 500,
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                策略组
-              </div>
-              <div className="v-surface">
-                {routeCustomGroups.map((grp, idx) => (
-                  <React.Fragment key={grp.id}>
-                    {idx > 0 && <VaneInsetDivider startIndent={46} endIndent={16} />}
-                    <StrategySheetRow
-                      targetId={grp.id}
-                      label={stripLeadingFlagEmoji(grp.name || grp.id)}
-                      subtitle={formatStrategyGroupSubtitle(grp, snapshot)}
-                      selected={quickTarget.toLowerCase() === grp.id.toLowerCase()}
-                      onClick={() => setQuickTarget(grp.id)}
-                    />
-                  </React.Fragment>
-                ))}
-              </div>
-            </div>
-          )}
-
-          <div className="v-btn-row">
-            <VaneButton
-              variant="secondary"
-              text="取消"
-              onClick={() => setAddRouteOpen(false)}
-            />
-            <VaneButton
-              variant="primary"
-              text="添加规则"
-              disabled={!connected || !quickInput.trim()}
-              onClick={() => void handleQuickAddRoute()}
-            />
-          </div>
-        </div>
-      </BottomSheet>
     </div>
   );
 };

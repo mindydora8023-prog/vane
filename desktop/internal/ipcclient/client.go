@@ -370,6 +370,77 @@ func (c *Client) UpdateRouteRules(ctx context.Context, index int, match, exclude
 	return snap, err
 }
 
+func (c *Client) AddRouteRule(ctx context.Context, index int, token string) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodRouteRuleAdd, map[string]any{"index": index, "token": token}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
+func (c *Client) RemoveRouteRule(ctx context.Context, index int, token string) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodRouteRuleRemove, map[string]any{"index": index, "token": token}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
+func (c *Client) RouteRules(ctx context.Context, index int, query string, offset, limit int) (RouteRulesPage, error) {
+	var page RouteRulesPage
+	err := c.Call(ctx, MethodRouteRulesList, map[string]any{
+		"index":  index,
+		"query":  query,
+		"offset": offset,
+		"limit":  limit,
+	}, &page)
+	return page, err
+}
+
+func (c *Client) RuleTable(ctx context.Context, query, target string, offset, limit int) (RuleTablePage, error) {
+	var page RuleTablePage
+	err := c.Call(ctx, MethodRuleList, map[string]any{"query": query, "target": target, "offset": offset, "limit": limit}, &page)
+	return page, err
+}
+
+func (c *Client) AddRule(ctx context.Context, value, to string) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodRuleAdd, map[string]any{"value": value, "to": to}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
+func (c *Client) RemoveRule(ctx context.Context, index int, value string) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodRuleRemove, map[string]any{"index": index, "value": value}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
+func (c *Client) SetRuleTarget(ctx context.Context, index int, to string) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodRuleSetTarget, map[string]any{"index": index, "to": to}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
+func (c *Client) MoveRule(ctx context.Context, index, delta int) (SnapshotView, error) {
+	var snap SnapshotView
+	err := c.Call(ctx, MethodRuleMove, map[string]any{"index": index, "delta": delta}, &snap)
+	if err == nil {
+		snap.DecorateRedacted()
+	}
+	return snap, err
+}
+
 func (c *Client) InspectRoute(ctx context.Context, index int, query string, limit int) (RouteInspectView, error) {
 	var view RouteInspectView
 	err := c.Call(ctx, MethodRouteInspect, map[string]any{

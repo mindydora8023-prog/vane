@@ -65,7 +65,7 @@ export interface RouteView {
   index: number;
   group?: string;
   ruleCount?: number;
-  match: string[];
+  match?: string[];
   exclude?: string[];
   configuredTarget: string;
   effectiveTarget: string;
@@ -74,6 +74,47 @@ export interface RouteView {
   disabled?: boolean;
   skipped?: boolean;
   skipReason?: string;
+}
+
+export interface RouteRulesPage {
+  index: number;
+  target: string;
+  total: number;
+  matched: number;
+  offset: number;
+  limit: number;
+  query?: string;
+  rules: string[];
+  truncated: boolean;
+}
+
+export interface RuleSummaryTarget {
+  target: string;
+  count: number;
+}
+
+export interface RuleTableSummary {
+  total: number;
+  enabled: number;
+  targets?: RuleSummaryTarget[];
+}
+
+export interface RuleRow {
+  index: number;
+  value: string;
+  to: string;
+  disabled?: boolean;
+}
+
+export interface RuleTablePage {
+  total: number;
+  matched: number;
+  offset: number;
+  limit: number;
+  query?: string;
+  target?: string;
+  rules: RuleRow[];
+  truncated: boolean;
 }
 
 export interface RulesetSourceSummary {
@@ -246,6 +287,7 @@ export interface SnapshotView {
   groups: GroupView[];
   nodes: NodeStatusView[];
   routes: RouteView[];
+  ruleTable?: RuleTableSummary;
   warnings?: string[];
   traffic: TrafficSnapshot;
   sysProxy: SysProxyStatus;

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -157,9 +158,17 @@ func ExplainWithSelections(plan *CompilePlan, query ExplainQuery, liveSelections
 			}
 		}
 		if matched, desc := matchCompiledCondition(cr.cond, plan.Platform, domain, ip, hasIP, appRaw, srsMap, &inboundCtx); matched {
+			source := fmt.Sprintf("route#%d", cr.view.Index+1)
+			ruleIndex := cr.view.Index
+			if cr.flatIndexes != nil {
+				if gi, ok := cr.flatIndexes[desc]; ok {
+					source = fmt.Sprintf("rule#%d", gi+1)
+					ruleIndex = gi
+				}
+			}
 			return resolveResult(
-				fmt.Sprintf("route#%d", cr.view.Index+1),
-				cr.view.Index,
+				source,
+				ruleIndex,
 				desc,
 				cr.view.Action,
 				cr.view.ConfiguredTarget,
@@ -332,6 +341,11 @@ func matchCompiledCondition(
 		for _, kw := range cond.Keywords {
 			if strings.Contains(domain, kw) {
 				return true, "keyword:" + kw
+			}
+		}
+		for _, expr := range cond.Regexes {
+			if matched, err := regexp.MatchString(expr, domain); err == nil && matched {
+				return true, "regex:" + expr
 			}
 		}
 	}

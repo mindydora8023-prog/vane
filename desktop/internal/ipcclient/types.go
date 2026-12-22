@@ -42,6 +42,14 @@ const (
 	MethodRouteSetTarget      = "route.set_target"
 	MethodRouteUpsert         = "route.upsert"
 	MethodRouteUpdateRules    = "route.update_rules"
+	MethodRouteRuleAdd        = "route.rule_add"
+	MethodRouteRuleRemove     = "route.rule_remove"
+	MethodRouteRulesList      = "route.rules_list"
+	MethodRuleList            = "rule.list"
+	MethodRuleAdd             = "rule.add"
+	MethodRuleRemove          = "rule.remove"
+	MethodRuleSetTarget       = "rule.set_target"
+	MethodRuleMove            = "rule.move"
 	MethodRouteInspect        = "route.inspect"
 	MethodRouteRemove         = "route.remove"
 	MethodRouteExplain        = "route.explain"
@@ -149,7 +157,7 @@ type RouteView struct {
 	Index            int              `json:"index"`
 	Group            string           `json:"group,omitempty"`
 	RuleCount        int              `json:"ruleCount,omitempty"`
-	Match            config.MatchList `json:"match"`
+	Match            config.MatchList `json:"match,omitempty"`
 	Exclude          []string         `json:"exclude,omitempty"`
 	ConfiguredTarget string           `json:"configuredTarget"`
 	EffectiveTarget  string           `json:"effectiveTarget"`
@@ -158,6 +166,48 @@ type RouteView struct {
 	Disabled         bool             `json:"disabled,omitempty"`
 	Skipped          bool             `json:"skipped,omitempty"`
 	SkipReason       string           `json:"skipReason,omitempty"`
+}
+
+// RouteRulesPage is a bounded page of individually stored rules.
+type RouteRulesPage struct {
+	Index     int      `json:"index"`
+	Target    string   `json:"target"`
+	Total     int      `json:"total"`
+	Matched   int      `json:"matched"`
+	Offset    int      `json:"offset"`
+	Limit     int      `json:"limit"`
+	Query     string   `json:"query,omitempty"`
+	Rules     []string `json:"rules"`
+	Truncated bool     `json:"truncated"`
+}
+
+type RuleSummaryTarget struct {
+	Target string `json:"target"`
+	Count  int    `json:"count"`
+}
+
+type RuleTableSummary struct {
+	Total   int                 `json:"total"`
+	Enabled int                 `json:"enabled"`
+	Targets []RuleSummaryTarget `json:"targets,omitempty"`
+}
+
+type RuleRow struct {
+	Index    int    `json:"index"`
+	Value    string `json:"value"`
+	To       string `json:"to"`
+	Disabled bool   `json:"disabled,omitempty"`
+}
+
+type RuleTablePage struct {
+	Total     int       `json:"total"`
+	Matched   int       `json:"matched"`
+	Offset    int       `json:"offset"`
+	Limit     int       `json:"limit"`
+	Query     string    `json:"query,omitempty"`
+	Target    string    `json:"target,omitempty"`
+	Rules     []RuleRow `json:"rules"`
+	Truncated bool      `json:"truncated"`
 }
 
 // RulesetSourceSummary summarizes one logical or binary rule-set source inside a route.
@@ -235,6 +285,7 @@ type SnapshotView struct {
 	Groups        []GroupView          `json:"groups"`
 	Nodes         []NodeStatusView     `json:"nodes"`
 	Routes        []RouteView          `json:"routes"`
+	RuleTable     *RuleTableSummary    `json:"ruleTable,omitempty"`
 	Warnings      []string             `json:"warnings,omitempty"`
 	Traffic       TrafficSnapshot      `json:"traffic"`
 	SysProxy      sysproxy.Status      `json:"sysProxy"`

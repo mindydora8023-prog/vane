@@ -182,6 +182,21 @@ foreach ($srs in $srsFiles) {
 }
 Write-Host ("  synced manifest.json + {0} .srs files -> android/app/src/main/assets/vane/" -f $srsFiles.Count) -ForegroundColor DarkGray
 
+# --- 1b. Build the shared desktop/Android rule-table frontend bundle --------
+Write-Host 'building shared rule-table frontend for Android WebView' -ForegroundColor Cyan
+Push-Location (Join-Path $root 'desktop\frontend')
+try {
+    & npm run build:rule-table
+    if ($LASTEXITCODE -ne 0) { throw 'shared rule-table frontend build failed' }
+}
+finally {
+    Pop-Location
+}
+$sharedRuleEntry = Join-Path $root 'android\app\src\main\assets\rule-table\rule-table.html'
+if (-not (Test-Path -LiteralPath $sharedRuleEntry)) {
+    throw "shared rule-table bundle missing: $sharedRuleEntry"
+}
+
 # --- 2. Build gomobile bind AAR (arm64-v8a, 16 KB page alignment) ------------
 $gobindDir = Join-Path $root 'android\gobind'
 $libsDir = Join-Path $root 'android\app\libs'

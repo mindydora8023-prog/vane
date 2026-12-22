@@ -27,6 +27,14 @@ const (
 	MethodRouteSetTarget      = "route.set_target"
 	MethodRouteUpsert         = "route.upsert"
 	MethodRouteUpdateRules    = "route.update_rules"
+	MethodRouteRuleAdd        = "route.rule_add"
+	MethodRouteRuleRemove     = "route.rule_remove"
+	MethodRouteRulesList      = "route.rules_list"
+	MethodRuleList            = "rule.list"
+	MethodRuleAdd             = "rule.add"
+	MethodRuleRemove          = "rule.remove"
+	MethodRuleSetTarget       = "rule.set_target"
+	MethodRuleMove            = "rule.move"
 	MethodRouteInspect        = "route.inspect"
 	MethodRouteRemove         = "route.remove"
 	MethodRouteExplain        = "route.explain"
@@ -123,6 +131,47 @@ type RouteUpdateRulesParams struct {
 	Index   int      `json:"index"`
 	Match   []string `json:"match"`
 	Exclude []string `json:"exclude,omitempty"`
+}
+
+// RouteRuleParams addresses one individual rule inside a route.
+type RouteRuleParams struct {
+	Index int    `json:"index"`
+	Token string `json:"token"`
+}
+
+// RouteRulesListParams pages/filter the individual rules of one route.
+type RouteRulesListParams struct {
+	Index  int    `json:"index"`
+	Query  string `json:"query,omitempty"`
+	Offset int    `json:"offset,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+type RuleListParams struct {
+	Query  string `json:"query,omitempty"`
+	Target string `json:"target,omitempty"`
+	Offset int    `json:"offset,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+type RuleAddParams struct {
+	Value string `json:"value"`
+	To    string `json:"to"`
+}
+
+type RuleRemoveParams struct {
+	Index int    `json:"index"`
+	Value string `json:"value,omitempty"`
+}
+
+type RuleSetTargetParams struct {
+	Index int    `json:"index"`
+	To    string `json:"to"`
+}
+
+type RuleMoveParams struct {
+	Index int `json:"index"`
+	Delta int `json:"delta"`
 }
 
 type RouteInspectParams struct {

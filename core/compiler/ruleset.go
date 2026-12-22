@@ -86,22 +86,18 @@ var (
 	}
 
 	// Curated zero-false-positive domestic AdX/SSP/DSP SDKs, OEM ad endpoints, and
-	// background PCDN upload-leeching domains absent from geosite-category-ads-all.srs.
+	// background PCDN upload-leeching domains. Every entry must add coverage beyond
+	// geosite-category-ads-all.srs: exact duplicates and narrower rules already
+	// covered by a broader bundled suffix belong upstream, not in this list.
 	adsSupplement = rulesetSupplement{
 		Suffixes: []string{
 			"anythinktech.com",
 			"toponad.com",
 			"tradplusad.com",
-			"pangolin-sdk-toutiao.com",
-			"pangolin-sdk-toutiao-b.com",
-			"pangolin-sdk-toutiao1.com",
 			"pangolin-sdk-toutiao2.com",
 			"pangolin-sdk-toutiao3.com",
 			"pangolin-sdk-toutiao4.com",
 			"pangolin-sdk-toutiao5.com",
-			"pglstatp-toutiao.com",
-			"csjplatform.com",
-			"adkwai.com",
 			"adsmoloco.com",
 			"aiclk.com",
 			"advlion.com",
@@ -126,11 +122,8 @@ var (
 			"chinaliftoff.io",
 			"chinaliftoff-creatives.io",
 			"liftoff-creatives.io",
-			"ads-pixiv.net",
 			"teads.tv",
-			"moatads.com",
 			"outbrainimg.com",
-			"ad.xiaomi.com",
 			"ads.heytapmobi.com",
 			"ads.oppomobile.com",
 			"ad.gameley.com",
@@ -138,8 +131,6 @@ var (
 		},
 		Domains: []string{
 			// OEM & app splash/feed ad endpoints (strictly isolated from functional APIs)
-			"adv.sec.miui.com",
-			"adv.sec.intl.miui.com",
 			"adsfs.oppomobile.com",
 			"adsfs.heytapimage.com",
 			"adsfs-sdkconfig.heytapimage.com",
@@ -149,20 +140,13 @@ var (
 			"adxlog-adnet.vivo.com.cn",
 			"ads-marketing-vivofs.vivo.com.cn",
 			"wxsnsad.tc.qq.com",
-			"ad.tencentmusic.com",
 			"adcdn.tencentmusic.com",
 			"adclick.tencentmusic.com",
 			"adexpo.tencentmusic.com",
-			"adstats.tencentmusic.com",
-			"ad.toutiao.com",
 			"dm.toutiao.com",
 			"ad.zijieapi.com",
-			"ads3-normal.zijieapi.com",
-			"ads3-normal-hl.zijieapi.com",
 			"ads3-normal-lf.zijieapi.com",
 			"ads3-normal-lq.zijieapi.com",
-			"ads5-normal.zijieapi.com",
-			"ads5-normal-hl.zijieapi.com",
 			"ads5-normal-lf.zijieapi.com",
 			"ads5-normal-lq.zijieapi.com",
 			"ads.tiktok.com",
@@ -181,10 +165,7 @@ var (
 			"v2-ad.video.yximgs.com",
 			"v3-ad.video.yximgs.com",
 			"ad.weibo.com",
-			"adimg.uve.weibo.com",
-			"adstrategy.biz.weibo.com",
 			"ad.ximalaya.com",
-			"adse.ximalaya.com",
 			"adsebs.ximalaya.com",
 			"mobilead.kuwo.cn",
 			"ykad-gateway.youku.com",
@@ -194,10 +175,6 @@ var (
 			"ccc-x.jd.com",
 			"t-dsp.pinduoduo.com",
 			"video-dsp.pddpic.com",
-			"optimus-ads.amap.com",
-			"mobads.baidu.com",
-			"mobads-logs.baidu.com",
-			"cpro.baidustatic.com",
 			// Background PCDN upload-leeching endpoints
 			"apd-pcdnwxlogin.teg.tencent-cloud.net",
 			"apd-pcdnwxnat.teg.tencent-cloud.net",
@@ -224,6 +201,7 @@ var (
 
 	// Domestic & unblocked Steam content/workshop download CDNs (keeping Steam Store
 	// and Community domains out so store/community browsing still routes via proxy).
+	// Entries already covered by the bundled CN suffix/IP rule-sets are omitted.
 	steamCNSupplement = rulesetSupplement{
 		Suffixes: []string{
 			"steamcontent.com",
@@ -231,10 +209,7 @@ var (
 			"steamcdn-a.akamaihd.net",
 			"steamchina.com",
 			"wmsjsteam.com",
-			"dl.steam.clngaa.com",
-			"st.dl.eccdnx.com",
 			"st.dl.pinyuncloud.com",
-			"st.dl.bscstorage.net",
 			"cdn.steam.tools",
 		},
 		Domains: []string{

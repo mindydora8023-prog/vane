@@ -1,0 +1,13 @@
+/* Android WebView entry only: let the embedded page grow inside its host. */
+html,
+body,
+#root {
+  width: 100%;
+  height: auto;
+  min-height: 100%;
+  overflow: visible;
+  background: transparent;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+}

@@ -151,6 +151,12 @@ func extractHeadlessRuleTokens(hr option.HeadlessRule, emit func(string)) {
 			emit("keyword:" + clean)
 		}
 	}
+	for _, expr := range d.DomainRegex {
+		clean := strings.TrimSpace(expr)
+		if clean != "" {
+			emit("regex:" + clean)
+		}
+	}
 	if d.IPSet != nil {
 		for _, pfx := range d.IPSet.Prefixes() {
 			emit("cidr:" + pfx.String())

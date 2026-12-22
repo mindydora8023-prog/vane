@@ -148,6 +148,7 @@ object UiHumanizers {
             "suffix", "domain_suffix" -> value to "后缀"
             "domain", "full" -> value to "域名"
             "keyword", "domain_keyword" -> value to "关键词"
+            "regex", "domain_regex" -> value to "正则"
             "cidr", "ip", "ip_cidr" -> value to "网段"
             "app", "package", "package_name", "process", "process_name" -> value to "应用"
             "port" -> "端口 $value" to "端口"

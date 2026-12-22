@@ -305,6 +305,84 @@ data class RouteInspectDto(
     }
 }
 
+/** One bounded page of individually stored user rules; origin is irrelevant to editing. */
+data class RouteRulesPageDto(
+    val index: Int = 0,
+    val target: String = "",
+    val total: Int = 0,
+    val matched: Int = 0,
+    val offset: Int = 0,
+    val limit: Int = 80,
+    val query: String = "",
+    val rules: List<String> = emptyList(),
+    val truncated: Boolean = false,
+) {
+    companion object {
+        fun parse(raw: String): RouteRulesPageDto {
+            val o = VaneJson.parseObj(raw)
+            return RouteRulesPageDto(
+                index = o.int("index"),
+                target = o.str("target"),
+                total = o.int("total"),
+                matched = o.int("matched"),
+                offset = o.int("offset"),
+                limit = o.int("limit", 80),
+                query = o.str("query"),
+                rules = o.stringList("rules"),
+                truncated = o.bool("truncated"),
+            )
+        }
+    }
+}
+
+data class RuleSummaryTargetDto(val target: String = "", val count: Int = 0)
+
+data class RuleTableSummaryDto(
+    val total: Int = 0,
+    val enabled: Int = 0,
+    val targets: List<RuleSummaryTargetDto> = emptyList(),
+) {
+    companion object {
+        fun fromJson(o: JsonObj?): RuleTableSummaryDto? {
+            if (o == null) return null
+            return RuleTableSummaryDto(
+                total = o.int("total"),
+                enabled = o.int("enabled"),
+                targets = o.arr("targets")?.objects()?.map { RuleSummaryTargetDto(it.str("target"), it.int("count")) } ?: emptyList(),
+            )
+        }
+    }
+}
+
+data class RuleRowDto(val index: Int = 0, val value: String = "", val to: String = "", val disabled: Boolean = false)
+
+data class RuleTablePageDto(
+    val total: Int = 0,
+    val matched: Int = 0,
+    val offset: Int = 0,
+    val limit: Int = 80,
+    val query: String = "",
+    val rules: List<RuleRowDto> = emptyList(),
+    val truncated: Boolean = false,
+) {
+    companion object {
+        fun parse(raw: String): RuleTablePageDto {
+            val o = VaneJson.parseObj(raw)
+            return RuleTablePageDto(
+                total = o.int("total"),
+                matched = o.int("matched"),
+                offset = o.int("offset"),
+                limit = o.int("limit", 80),
+                query = o.str("query"),
+                rules = o.arr("rules")?.objects()?.map {
+                    RuleRowDto(it.int("index"), it.str("value"), it.str("to"), it.bool("disabled"))
+                } ?: emptyList(),
+                truncated = o.bool("truncated"),
+            )
+        }
+    }
+}
+
 data class TailscaleLocalDto(
     val enabled: Boolean = false,
     val hostname: String = "vane-phone",
@@ -482,6 +560,7 @@ data class SnapshotDto(
     val groups: List<GroupViewDto> = emptyList(),
     val nodes: List<NodeStatusDto> = emptyList(),
     val routes: List<RouteViewDto> = emptyList(),
+    val ruleTable: RuleTableSummaryDto? = null,
     val warnings: List<String> = emptyList(),
     val traffic: TrafficSnapshotDto = TrafficSnapshotDto(),
     val sync: SyncStateDto = SyncStateDto(),
@@ -537,6 +616,7 @@ data class SnapshotDto(
                 groups = o.arr("groups")?.objects()?.map { GroupViewDto.fromJson(it) } ?: emptyList(),
                 nodes = o.arr("nodes")?.objects()?.map { NodeStatusDto.fromJson(it) } ?: emptyList(),
                 routes = o.arr("routes")?.objects()?.map { RouteViewDto.fromJson(it) } ?: emptyList(),
+                ruleTable = RuleTableSummaryDto.fromJson(o.obj("ruleTable")),
                 warnings = o.stringList("warnings"),
                 traffic = TrafficSnapshotDto.fromJson(o.obj("traffic")),
                 sync = SyncStateDto.fromJson(o.obj("sync")),

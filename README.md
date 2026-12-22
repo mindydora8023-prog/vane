@@ -1,5 +1,10 @@
 # Vane 2.0
 
+> [!WARNING]
+> **项目状态：未完成 / 已停止开发，仅作归档开源参考。**
+>
+> **Status: Unfinished & Discontinued.** Active development has stopped; this repository is published as-is for reference only and is no longer maintained.
+
 Single-core, dual-device (`Windows 11 2560×1600 @ 150%` + `Xiaomi 18 Fold arm64-v8a`) proxy workstation powered by an **in-process embedded `sing-box v1.14.9` engine**, a comment-preserving **`vane.yaml`** multi-source node & routing config, and a dual-platform pure-Go core (`core/*`, `cmd/vaned`, `cmd/vane`, `cmd/androidbind`).
 
 > Legacy `v0.6.0` (Tauri + external `mihomo` + JNI `c-shared`) is archived intact under tag `v0.6.0` and branch `v1-archive`.
@@ -118,11 +123,14 @@ vane --dev sub add <id> <url> [--name "主力"] [--badge "主力"] [--update 24h
 vane --dev sub refresh [id...]
 vane --dev sub <enable|disable|rm> <id>
 
-# Manage & simulate routing rules
-vane --dev route list
-vane --dev route add domain:claude.ai suffix:anthropic.com --to us-auto
-vane --dev route set <index> <target>
-vane --dev route rm <index>
+# Manage the single ordered rule table & simulate routing
+vane --dev rule list                         # rows: value + own target, in priority order
+vane --dev rule add suffix:claude.ai --to proxy
+vane --dev rule add ruleset:ads --to block  # explicit import: expand once into independent rows
+vane --dev rule list ooklaserver             # page/search the same table
+vane --dev rule set-target 0 direct          # edit one row's target
+vane --dev rule move 5 up                    # reorder one row (higher/lower priority)
+vane --dev rule remove 5 'suffix:foo.com'    # remove any row, imported or manual, by index
 vane --dev explain claude.ai [--app chrome.exe]
 
 # Live DNS lookup / cache.db flush, latency & exit IP probes, and active connections
@@ -138,3 +146,26 @@ vane --dev migrate-v1 [--from <v1DataDir>] [--out <yamlPath> | --apply]
 # Launch zero-leak stdio MCP server (NDJSON & Content-Length framing)
 vane --dev mcp
 ```
+
+## User-owned individual rules
+
+`vane.yaml` has exactly one ordered rule table:
+
+```yaml
+rules:
+  - value: suffix:anythinktech.com
+    to: block
+  - value: suffix:workbuddy.ai
+    to: proxy
+  - value: suffix:baidu.com
+    to: direct
+```
+
+Each row is one match value carrying its own target. Earlier rows win; unmatched traffic goes to the main outbound. There are no block/proxy/direct group rows and no persisted `exclude`. Bundled `.srs` files and curated supplements form an **import catalog**, not a runtime policy: `ruleset:<name>` is accepted by `rule add` only as explicit import input and immediately expands into individual `{value,to}` rows.
+
+- Imported rows and manually added rows share the same table, index space, target column, pagination, add/remove/retarget/move operations. Nothing is privileged after import.
+- `rule.list`, `rule.add`, `rule.remove`, `rule.set_target`, `rule.move` are the canonical RPCs (`RuleTable`, `AddRule`, `RemoveRule`, `SetRuleTarget`, `MoveRule` in Go). `AppendRules`, `RemoveRuleAt`, `SetRuleTarget`, `MoveRule` edit the YAML AST while preserving comments.
+- Rules never follow upstream updates. Upgrading a binary does not touch stored rows; only an explicit re-import reads the current catalog into new rows, and existing values are not silently changed.
+- `domain_regex` is a first-class match kind (`regex:<pattern>`), so import is lossless for sets containing regular expressions. Compile/Explain evaluate the same inline conditions and Explain reports the exact global `rule#N`.
+- To keep the engine fast, compilation coalesces only adjacent rows with the same target into one OR matcher. That is an internal optimization; persistence, API and UI remain one flat ordered table.
+- State pushes carry only `ruleTable` totals (`total`, `enabled`, counts per target for status). Desktop and Android read 8–12-row pages through `rule.list`. Legacy `routes:`, `routing:`, `route.*` and `exclude:` remain parser/compiler compatibility for migration only and are never emitted by the new UI.

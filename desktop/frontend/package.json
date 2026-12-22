@@ -7,7 +7,8 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && vite build",
+    "build:rule-table": "vite build --config vite.rule-table.config.ts"
   },
   "dependencies": {
     "react": "^18.3.1",

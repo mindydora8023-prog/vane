@@ -73,6 +73,7 @@ type SnapshotView struct {
 	Groups        []compiler.GroupView   `json:"groups"`
 	Nodes         []NodeStatusView       `json:"nodes"`
 	Routes        []compiler.RouteView   `json:"routes"`
+	RuleTable     *RuleTableSummary      `json:"ruleTable,omitempty"`
 	Warnings      []string               `json:"warnings,omitempty"`
 	Traffic       engine.TrafficSnapshot `json:"traffic"`
 	SysProxy      sysproxy.Status        `json:"sysProxy"`
@@ -145,6 +146,48 @@ type TickView struct {
 	TodayUp     int64 `json:"todayUp"`
 	TodayDown   int64 `json:"todayDown"`
 	ActiveConns int   `json:"activeConns"`
+}
+
+// RouteRulesPage is one bounded page of an individual-rule route. Imported
+// snapshots and manually added rules are returned from the same user-owned list.
+type RouteRulesPage struct {
+	Index     int      `json:"index"`
+	Target    string   `json:"target"`
+	Total     int      `json:"total"`
+	Matched   int      `json:"matched"`
+	Offset    int      `json:"offset"`
+	Limit     int      `json:"limit"`
+	Query     string   `json:"query,omitempty"`
+	Rules     []string `json:"rules"`
+	Truncated bool     `json:"truncated"`
+}
+
+// RuleTableSummary is the lightweight status projection of the single ordered
+// rule table. No rule bodies or route groups are pushed in snapshots.
+type RuleTableSummary struct {
+	Total   int                        `json:"total"`
+	Enabled int                        `json:"enabled"`
+	Targets []compiler.RuleTargetCount `json:"targets,omitempty"`
+}
+
+// RuleRow is one ordered user-owned rule carrying its own target.
+type RuleRow struct {
+	Index    int    `json:"index"`
+	Value    string `json:"value"`
+	To       string `json:"to"`
+	Disabled bool   `json:"disabled,omitempty"`
+}
+
+// RuleTablePage is one bounded page of the global ordered rule table.
+type RuleTablePage struct {
+	Total     int       `json:"total"`
+	Matched   int       `json:"matched"`
+	Offset    int       `json:"offset"`
+	Limit     int       `json:"limit"`
+	Query     string    `json:"query,omitempty"`
+	Target    string    `json:"target,omitempty"`
+	Rules     []RuleRow `json:"rules"`
+	Truncated bool      `json:"truncated"`
 }
 
 // Event represents a server-pushed state or 1Hz telemetry notification on Subscribe().

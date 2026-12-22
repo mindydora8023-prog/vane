@@ -10,6 +10,9 @@
 # AIDL Binder contracts shared between MainActivity and the :vpn process.
 -keep class dev.vane.vpn.IVane* { *; }
 -keep class dev.vane.vpn.IVane*$* { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
 -keepclasseswithmembernames,includedescriptorclasses class * {

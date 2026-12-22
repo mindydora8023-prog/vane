@@ -10,6 +10,9 @@ import type {
   ProviderView,
   RouteInspectView,
   RouteProbeVerdict,
+  RouteRulesPage,
+  RuleRow,
+  RuleTablePage,
   RoutingMode,
   SnapshotView,
   SyncConfigInput,
@@ -39,6 +42,14 @@ interface WailsDesktopAPI {
   UpsertRoute(match: string[], to: string): Promise<SnapshotView>;
   InspectRoute(index: number, query: string, limit: number): Promise<RouteInspectView>;
   UpdateRouteRules(index: number, match: string[], exclude: string[]): Promise<SnapshotView>;
+  AddRouteRule(index: number, token: string): Promise<SnapshotView>;
+  RemoveRouteRule(index: number, token: string): Promise<SnapshotView>;
+  RouteRules(index: number, query: string, offset: number, limit: number): Promise<RouteRulesPage>;
+  RuleTable(query: string, target: string, offset: number, limit: number): Promise<RuleTablePage>;
+  AddRule(value: string, to: string): Promise<SnapshotView>;
+  RemoveRule(index: number, value: string): Promise<SnapshotView>;
+  SetRuleTarget(index: number, to: string): Promise<SnapshotView>;
+  MoveRule(index: number, delta: number): Promise<SnapshotView>;
   RemoveRoute(index: number): Promise<SnapshotView>;
   GetConnections(): Promise<ConnectionsView>;
   CloseConnection(id: string): Promise<boolean>;
@@ -749,6 +760,32 @@ function previewTokenMatchesQuery(ruleToken: string, rawQuery: string): boolean 
 
 // --- Unified API surface ---
 
+let previewRuleRows: RuleRow[] | null = null;
+
+function previewRows(snapshot: SnapshotView): RuleRow[] {
+  if (!previewRuleRows) {
+    previewRuleRows = [];
+    for (const route of snapshot.routes ?? []) {
+      for (const value of route.match ?? []) {
+        previewRuleRows.push({ index: previewRuleRows.length, value, to: route.configuredTarget });
+      }
+    }
+  }
+  return previewRuleRows;
+}
+
+function syncPreviewSummary(snapshot: SnapshotView, rows: RuleRow[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (!row.disabled) counts.set(row.to, (counts.get(row.to) ?? 0) + 1);
+  }
+  snapshot.ruleTable = {
+    total: rows.length,
+    enabled: rows.filter((r) => !r.disabled).length,
+    targets: Array.from(counts.entries()).map(([target, count]) => ({ target, count })),
+  };
+}
+
 export const backend = {
   async getBootstrapState(): Promise<BootstrapState> {
     const app = getWailsApp();
@@ -982,7 +1019,7 @@ export const backend = {
     const allBuiltin: BuiltinRuleItem[] = [];
     const sourceMap = new Map<string, number>();
 
-    for (const tok of route.match) {
+    for (const tok of route.match ?? []) {
       const lower = tok.toLowerCase();
       if (lower.startsWith('ruleset:')) {
         baseRulesets.push(lower);
@@ -1043,7 +1080,7 @@ export const backend = {
 
     return {
       index,
-      match: [...route.match],
+      match: [...(route.match ?? [])],
       baseRulesets,
       addedRules,
       excludedRules,
@@ -1066,6 +1103,128 @@ export const backend = {
       r.exclude = exclude.length > 0 ? [...exclude] : undefined;
     }
     return structuredClone(p.boot.snapshot!);
+  },
+
+  async addRouteRule(index: number, token: string): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.AddRouteRule(index, token);
+    const p = ensurePreview();
+    const r = p.boot.snapshot!.routes[index];
+    if (!r) throw new Error(`未找到分流规则 #${index}`);
+    const match = [...(r.match ?? [])];
+    if (!match.some((m) => m.toLowerCase() === token.toLowerCase())) {
+      match.push(token);
+    }
+    r.match = match;
+    r.ruleCount = match.length - (r.exclude?.length ?? 0);
+    return structuredClone(p.boot.snapshot!);
+  },
+
+  async removeRouteRule(index: number, token: string): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.RemoveRouteRule(index, token);
+    const p = ensurePreview();
+    const r = p.boot.snapshot!.routes[index];
+    if (!r) throw new Error(`未找到分流规则 #${index}`);
+    const current = r.match ?? [];
+    const next = current.filter((m) => m.toLowerCase() !== token.toLowerCase());
+    if (next.length === current.length) throw new Error(`规则不存在：${token}`);
+    if (next.length === 0) throw new Error('至少需要保留 1 条规则');
+    r.match = next;
+    r.ruleCount = next.length - (r.exclude?.length ?? 0);
+    return structuredClone(p.boot.snapshot!);
+  },
+
+  async routeRules(index: number, query: string, offset: number, limit: number): Promise<RouteRulesPage> {
+    const app = getWailsApp();
+    if (app) return app.RouteRules(index, query, offset, limit);
+    const p = ensurePreview();
+    const r = p.boot.snapshot!.routes[index];
+    if (!r) throw new Error(`未找到分流规则 #${index}`);
+    const all = r.match ?? [];
+    const needle = query.trim().toLowerCase();
+    const matched = needle ? all.filter((tok) => tok.toLowerCase().includes(needle)) : all;
+    const rules = matched.slice(offset, offset + limit);
+    return {
+      index,
+      target: r.configuredTarget,
+      total: all.length,
+      matched: matched.length,
+      offset,
+      limit,
+      query: query.trim() || undefined,
+      rules,
+      truncated: offset + rules.length < matched.length,
+    };
+  },
+
+  async ruleTable(query: string, target: string, offset: number, limit: number): Promise<RuleTablePage> {
+    const app = getWailsApp();
+    if (app) return app.RuleTable(query, target, offset, limit);
+    const snap = ensurePreview().boot.snapshot!;
+    const all = previewRows(snap);
+    const q = query.trim().toLowerCase();
+    const t = target.trim().toLowerCase();
+    const matched = all.filter((r) => (!q || r.value.toLowerCase().includes(q)) && (!t || r.to.toLowerCase() === t));
+    const rules = matched.slice(offset, offset + limit);
+    return {
+      total: all.length,
+      matched: matched.length,
+      offset,
+      limit,
+      query: query.trim() || undefined,
+      target: target.trim() || undefined,
+      rules,
+      truncated: offset + rules.length < matched.length,
+    };
+  },
+
+  async addRule(value: string, to: string): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.AddRule(value, to);
+    const snap = structuredClone(ensurePreview().boot.snapshot!);
+    const rows = previewRows(snap);
+    if (!rows.some((r) => r.value.toLowerCase() === value.toLowerCase())) {
+      rows.push({ index: rows.length, value, to });
+    }
+    syncPreviewSummary(snap, rows);
+    return snap;
+  },
+
+  async removeRule(index: number, value: string): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.RemoveRule(index, value);
+    const snap = structuredClone(ensurePreview().boot.snapshot!);
+    const rows = previewRows(snap);
+    if (rows[index]?.value !== value) throw new Error(`规则行 #${index} 已变化`);
+    rows.splice(index, 1);
+    rows.forEach((r, i) => { r.index = i; });
+    syncPreviewSummary(snap, rows);
+    return snap;
+  },
+
+  async setRuleTarget(index: number, to: string): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.SetRuleTarget(index, to);
+    const snap = structuredClone(ensurePreview().boot.snapshot!);
+    const rows = previewRows(snap);
+    if (!rows[index]) throw new Error(`规则行 #${index} 不存在`);
+    rows[index].to = to;
+    syncPreviewSummary(snap, rows);
+    return snap;
+  },
+
+  async moveRule(index: number, delta: number): Promise<SnapshotView> {
+    const app = getWailsApp();
+    if (app) return app.MoveRule(index, delta);
+    const snap = structuredClone(ensurePreview().boot.snapshot!);
+    const rows = previewRows(snap);
+    const target = index + delta;
+    if (!rows[index] || !rows[target]) throw new Error('无法移动');
+    [rows[index], rows[target]] = [rows[target], rows[index]];
+    rows.forEach((r, i) => { r.index = i; });
+    syncPreviewSummary(snap, rows);
+    return snap;
   },
 
   async removeRoute(index: number): Promise<SnapshotView> {

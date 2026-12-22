@@ -761,4 +761,5 @@ class VaneAndroidUnitTest {
         assertTrue(proguardText.contains("-keep class dev.vane.vpn.IVane*"))
         assertTrue(proguardText.contains("implements dev.vane.core.vane.PlatformBridge"))
     }
+
 }

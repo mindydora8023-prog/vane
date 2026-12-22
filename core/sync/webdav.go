@@ -26,7 +26,11 @@ var (
 	webdavDialTimeout           = 8 * time.Second
 	webdavTLSHandshakeTimeout   = 10 * time.Second
 	webdavResponseHeaderTimeout = 12 * time.Second
-	webdavDirectFallbackTimeout = 12 * time.Second
+	// Materialized user rule snapshots are multi-megabyte encrypted objects.
+	// A 12s whole-request cap aborted large downloads mid-body even though the
+	// control connection was healthy; keep the fallback bounded but allow slow
+	// residential links to finish reading the snapshot.
+	webdavDirectFallbackTimeout = 60 * time.Second
 )
 
 // WebDAVConfig defines connection parameters for a WebDAV endpoint.

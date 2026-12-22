@@ -174,6 +174,11 @@ func renderRoutesText(w io.Writer, routes []compiler.RouteView) {
 			suffix = " (" + strings.Join(notes, ", ") + ")"
 		}
 		matchLabel := strings.Join(r.Match, ", ")
+		if len(r.Match) > 6 {
+			matchLabel = fmt.Sprintf("%s …（共 %d 条独立规则）", strings.Join(r.Match[:3], ", "), r.RuleCount)
+		} else if len(r.Match) == 0 && r.RuleCount > 0 {
+			matchLabel = fmt.Sprintf("%d 条独立规则", r.RuleCount)
+		}
 		if len(r.Exclude) > 0 {
 			matchLabel += fmt.Sprintf(" [豁免: %s]", strings.Join(r.Exclude, ", "))
 		}

@@ -1307,6 +1307,94 @@ func (a *DesktopApp) UpdateRouteRules(index int, match []string, exclude []strin
 	return snap, nil
 }
 
+// AddRouteRule appends one individually stored rule. Importing a ruleset
+// token expands it immediately into a user-owned snapshot on the daemon.
+func (a *DesktopApp) AddRouteRule(index int, token string) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	snap, err := a.client.AddRouteRule(ctx, index, token)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
+// RemoveRouteRule deletes one individually stored rule.
+func (a *DesktopApp) RemoveRouteRule(index int, token string) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	snap, err := a.client.RemoveRouteRule(ctx, index, token)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
+// RouteRules returns one bounded page of the user-owned rule table.
+func (a *DesktopApp) RouteRules(index int, query string, offset int, limit int) (ipcclient.RouteRulesPage, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return a.client.RouteRules(ctx, index, strings.TrimSpace(query), offset, limit)
+}
+
+// RuleTable returns a bounded page of the single ordered rule table.
+func (a *DesktopApp) RuleTable(query, target string, offset, limit int) (ipcclient.RuleTablePage, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return a.client.RuleTable(ctx, strings.TrimSpace(query), strings.TrimSpace(target), offset, limit)
+}
+
+// AddRule appends one input rule (or a one-time expanded ruleset snapshot) to
+// the ordered table with its own target.
+func (a *DesktopApp) AddRule(value, to string) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	snap, err := a.client.AddRule(ctx, value, to)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
+// RemoveRule deletes one row by its global index.
+func (a *DesktopApp) RemoveRule(index int, value string) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	snap, err := a.client.RemoveRule(ctx, index, value)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
+// SetRuleTarget changes one row's own target.
+func (a *DesktopApp) SetRuleTarget(index int, to string) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	snap, err := a.client.SetRuleTarget(ctx, index, to)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
+// MoveRule moves one row earlier (-1) or later (+1).
+func (a *DesktopApp) MoveRule(index, delta int) (ipcclient.SnapshotView, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	snap, err := a.client.MoveRule(ctx, index, delta)
+	if err != nil {
+		return ipcclient.SnapshotView{}, err
+	}
+	a.applySnapshot(snap, false)
+	return snap, nil
+}
+
 // GetConnections fetches active and recent closed connections for the Connections tab.
 func (a *DesktopApp) GetConnections() (ipcclient.ConnectionsView, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)

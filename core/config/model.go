@@ -30,6 +30,7 @@ const (
 	MatchDomain  = "domain"
 	MatchSuffix  = "suffix"
 	MatchKeyword = "keyword"
+	MatchRegex   = "regex"
 	MatchCIDR    = "cidr"
 	MatchRuleset = "ruleset"
 	MatchApp     = "app"
@@ -73,7 +74,22 @@ type Config struct {
 	// Routing assigns every installed rule to exactly one of three exits.
 	// It is mutually exclusive with the legacy flat routes list.
 	Routing *RoutingGroupsConfig `yaml:"routing,omitempty" json:"routing,omitempty"`
-	Routes  []RouteRuleConfig    `yaml:"routes,omitempty" json:"routes,omitempty"`
+	// Rules is the single ordered, user-owned rule table. Every row carries
+	// exactly one match value and its own target; there is no grouping layer.
+	Rules []IndividualRuleConfig `yaml:"rules,omitempty" json:"rules,omitempty"`
+	// Routes and Routing are legacy migration inputs only. New writes never
+	// persist them; see IndividualRuleConfig and config.MigrateLegacyPolicy.
+	Routes []RouteRuleConfig `yaml:"routes,omitempty" json:"-"`
+}
+
+// IndividualRuleConfig is one row of the ordered rule table. Priority is its
+// position in Config.Rules (earlier rows win). Value is one canonical token
+// such as suffix:example.com, regex:^ads?, domain:..., keyword:..., cidr:... or
+// app:...; ruleset references are import syntax, never stored rows.
+type IndividualRuleConfig struct {
+	Value    string `yaml:"value" json:"value"`
+	To       string `yaml:"to" json:"to"`
+	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 }
 
 // ProxyFailClosedEnabled reports whether proxy-intended traffic must be
@@ -287,8 +303,9 @@ func (m *MatchList) UnmarshalYAML(value *yaml.Node) error {
 	}
 }
 
-// MarshalYAML encodes single-element MatchLists as a plain scalar string and
-// multi-element MatchLists as a flow string sequence.
+// MarshalYAML encodes single-element MatchLists as a plain scalar string,
+// small lists as compact flow sequences, and materialized rule snapshots as
+// block sequences so a large user-owned rule table stays readable and diffable.
 func (m MatchList) MarshalYAML() (any, error) {
 	if len(m) == 1 {
 		return m[0], nil
@@ -297,6 +314,9 @@ func (m MatchList) MarshalYAML() (any, error) {
 		Kind:  yaml.SequenceNode,
 		Tag:   "!!seq",
 		Style: yaml.FlowStyle,
+	}
+	if len(m) > 8 {
+		node.Style = 0
 	}
 	for _, item := range m {
 		node.Content = append(node.Content, &yaml.Node{
@@ -311,6 +331,10 @@ func (m MatchList) MarshalYAML() (any, error) {
 // UnmarshalJSON accepts either a single "<kind>:<value>" JSON string or a JSON
 // array of strings.
 func (m *MatchList) UnmarshalJSON(data []byte) error {
+	if strings.TrimSpace(string(data)) == "null" {
+		*m = nil
+		return nil
+	}
 	var single string
 	if err := json.Unmarshal(data, &single); err == nil {
 		kind, val, err := ParseMatchToken(single)
@@ -341,7 +365,7 @@ func (m *MatchList) UnmarshalJSON(data []byte) error {
 
 // ParseMatchToken validates and normalizes a "<kind>:<value>" route match token.
 // Supported kinds (case-insensitive, normalized to lowercase):
-// domain, suffix, keyword, cidr, ruleset, app.
+// domain, suffix, keyword, regex, cidr, ruleset, app.
 func ParseMatchToken(token string) (kind, value string, err error) {
 	trimmed := strings.TrimSpace(token)
 	rawKind, rawVal, ok := strings.Cut(trimmed, ":")
@@ -350,9 +374,9 @@ func ParseMatchToken(token string) (kind, value string, err error) {
 	}
 	kind = strings.ToLower(strings.TrimSpace(rawKind))
 	switch kind {
-	case MatchDomain, MatchSuffix, MatchKeyword, MatchCIDR, MatchRuleset, MatchApp:
+	case MatchDomain, MatchSuffix, MatchKeyword, MatchRegex, MatchCIDR, MatchRuleset, MatchApp:
 	default:
-		return "", "", fmt.Errorf("invalid match kind %q in %q: allowed kinds are domain, suffix, keyword, cidr, ruleset, app", rawKind, token)
+		return "", "", fmt.Errorf("invalid match kind %q in %q: allowed kinds are domain, suffix, keyword, regex, cidr, ruleset, app", rawKind, token)
 	}
 	value = strings.TrimSpace(rawVal)
 	if value == "" {
@@ -401,20 +425,18 @@ nodes: []
 # 3. 自定义出站组与链式代理（type 支持 auto | select | detour | chain）
 outbounds: []
 
-# 4. 显式分流策略（默认没有任何内置策略；下面列出的是可选模板，按需取消注释）
-#    explicit_routing: true 时，编译器不会自动附加广告、国内直连或 Google Play 例外。
-#    每个出口只执行本文件明确写出的规则；自上而下首条命中，未命中走主出口。
+# 4. 唯一的用户规则表：有序数组，每行一条规则并自带目标。没有规则组，也没有运行时规则集引用。
+#    自上而下首条命中；未命中走主出口。规则集只用于显式导入，立即展开为一条条 {value,to} 快照。
 explicit_routing: true
 # 代理失败策略：代理不可用时，只拒绝原本走代理的流量和代理 DNS，绝不降级直连；
 # 原本走直连的规则继续直连。设为 false 可恢复旧的"空节点池把代理路由降级为直连"行为。
 proxy_fail_closed: true
-routes: []
-#  - match: ruleset:ads
+rules: []
+#  - value: suffix:ads.example.com
 #    to: block
-#  - match: ruleset:steam-cn
-#    to: direct
-#  - match: ruleset:cn
-#    exclude: [suffix:workbuddy.ai, suffix:codebuddy.ai]
+#  - value: regex:^tracker-[0-9]+\\.example\\.net$
+#    to: block
+#  - value: suffix:direct.example.com
 #    to: direct
 `)
 }
@@ -601,6 +623,28 @@ func ParseAndValidate(raw []byte) (*Config, error) {
 		}
 	}
 
+	if len(cfg.Rules) > 0 {
+		if len(cfg.Routes) > 0 || cfg.Routing != nil {
+			return nil, fmt.Errorf("config: rules cannot be combined with legacy routes or routing")
+		}
+		cfg.ExplicitRouting = true
+		for i := range cfg.Rules {
+			r := &cfg.Rules[i]
+			kind, val, err := ParseMatchToken(r.Value)
+			if err != nil {
+				return nil, fmt.Errorf("config: rules[%d]: %w", i, err)
+			}
+			if kind == MatchRuleset {
+				return nil, fmt.Errorf("config: rules[%d] uses unexpanded template reference %q; rule sets are import-only", i, r.Value)
+			}
+			r.Value = kind + ":" + val
+			r.To = strings.TrimSpace(r.To)
+			if r.To == "" {
+				return nil, fmt.Errorf("config: rules[%d].to cannot be empty", i)
+			}
+		}
+	}
+
 	if cfg.Routing != nil {
 		if len(cfg.Routes) > 0 {
 			return nil, fmt.Errorf("config: routing groups and legacy routes cannot be used together")
@@ -672,6 +716,7 @@ func (c Config) Redacted() Config {
 		Providers:       make([]ProviderConfig, len(c.Providers)),
 		Nodes:           make([]InlineNodeConfig, len(c.Nodes)),
 		Outbounds:       make([]OutboundGroupConfig, len(c.Outbounds)),
+		Rules:           append([]IndividualRuleConfig(nil), c.Rules...),
 		Routes:          make([]RouteRuleConfig, len(c.Routes)),
 	}
 	if c.ProxyFailClosed != nil {

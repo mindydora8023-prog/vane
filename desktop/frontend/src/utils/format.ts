@@ -7,7 +7,7 @@ import type {
   SnapshotView,
 } from '../types';
 
-const ALLOWED_MATCH_KINDS = new Set(['domain', 'suffix', 'keyword', 'cidr', 'ruleset', 'app']);
+const ALLOWED_MATCH_KINDS = new Set(['domain', 'suffix', 'keyword', 'regex', 'cidr', 'ruleset', 'app']);
 
 export const VALID_ISO_REGION_CODES = new Set<string>([
   'AD', 'AE', 'AF', 'AG', 'AI', 'AL', 'AM', 'AO', 'AQ', 'AR',
@@ -643,6 +643,10 @@ export function humanizeRuleToken(rawToken: string): {
     case 'domain_keyword':
       kindLabel = '关键词';
       break;
+    case 'regex':
+    case 'domain_regex':
+      kindLabel = '正则';
+      break;
     case 'cidr':
     case 'ip':
     case 'ip_cidr':
@@ -672,6 +676,23 @@ export function humanizeRuleToken(rawToken: string): {
   };
 }
 
+/**
+ * ONE pagination rule for every Vane frontend host: Windows Wails WebView and
+ * the Android WebView both execute this exact function. Touch-sized viewports
+ * (outer folded, inner portrait, inner landscape) get conservative row caps;
+ * large desktop viewports use the available height with a 12-row ceiling.
+ */
+export function adaptiveRulePageSize(viewportWidth: number, viewportHeight: number): number {
+  const width = Math.max(0, viewportWidth);
+  const height = Math.max(0, viewportHeight);
+  if (width <= 480) return height < 720 ? 4 : 5;
+  if (width > height && width < 1024) return height < 720 ? 4 : 6;
+  if (height < 800) return 4;
+  if (height < 900) return 5;
+  if (width < 720) return 6;
+  return Math.max(4, Math.min(12, Math.floor((height - 230) / 54)));
+}
+
 const STEAM_DOWNLOAD_HINTS = [
   'steamcontent.com',
   'steamserver.net',
@@ -685,7 +706,7 @@ const STEAM_DOWNLOAD_HINTS = [
  * ruleset-anchored routes yield `规则集 · +1 / 豁免 1`; plain routes yield `域名 +1 · 豁免 1`.
  */
 export function summarizeRouteMatch(
-  match: string[],
+  match?: string[],
   exclude?: string[],
 ): {
   kindLabel: string;

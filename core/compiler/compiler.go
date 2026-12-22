@@ -139,7 +139,7 @@ type RouteView struct {
 	Index            int              `json:"index"`
 	Group            string           `json:"group,omitempty"`     // "block" | "direct" | "proxy" for grouped policies
 	RuleCount        int              `json:"ruleCount,omitempty"` // effective entries when the source can be expanded
-	Match            config.MatchList `json:"match"`
+	Match            config.MatchList `json:"match,omitempty"`
 	Exclude          config.MatchList `json:"exclude,omitempty"`
 	ConfiguredTarget string           `json:"configuredTarget"`
 	EffectiveTarget  string           `json:"effectiveTarget"`
@@ -154,6 +154,7 @@ type compiledCondition struct {
 	Domains      []string
 	Suffixes     []string
 	Keywords     []string
+	Regexes      []string
 	CIDRs        []string
 	RuleSets     []string
 	DNSRuleSets  []string
@@ -165,6 +166,7 @@ func (c compiledCondition) isEmpty() bool {
 	return len(c.Domains) == 0 &&
 		len(c.Suffixes) == 0 &&
 		len(c.Keywords) == 0 &&
+		len(c.Regexes) == 0 &&
 		len(c.CIDRs) == 0 &&
 		len(c.RuleSets) == 0 &&
 		len(c.ProcessNames) == 0 &&
@@ -172,17 +174,27 @@ func (c compiledCondition) isEmpty() bool {
 }
 
 func (c compiledCondition) hasDestination() bool {
-	return len(c.Domains) > 0 || len(c.Suffixes) > 0 || len(c.Keywords) > 0 || len(c.CIDRs) > 0
+	return len(c.Domains) > 0 || len(c.Suffixes) > 0 || len(c.Keywords) > 0 || len(c.Regexes) > 0 || len(c.CIDRs) > 0
 }
 
 func (c compiledCondition) hasDNSDomain() bool {
-	return len(c.Domains) > 0 || len(c.Suffixes) > 0 || len(c.Keywords) > 0
+	return len(c.Domains) > 0 || len(c.Suffixes) > 0 || len(c.Keywords) > 0 || len(c.Regexes) > 0
 }
 
 type compiledUserRoute struct {
 	view        RouteView
 	cond        compiledCondition
 	excludeCond compiledCondition
+	// flatIndexes maps canonical token -> zero-based row in Config.Rules for
+	// policies compiled from the single ordered table. Buckets only coalesce
+	// adjacent same-target rows for engine efficiency and are never persisted.
+	flatIndexes map[string]int
+}
+
+// RuleTargetCount is an aggregate for status display, not a persisted group.
+type RuleTargetCount struct {
+	Target string `json:"target"`
+	Count  int    `json:"count"`
 }
 
 // CompilePlan holds the engine-verified sing-box Options, raw JSON, structured
@@ -201,6 +213,9 @@ type CompilePlan struct {
 	Nodes           []NodeView        `json:"nodes"`
 	Groups          []GroupView       `json:"groups"`
 	Routes          []RouteView       `json:"routes"`
+	FlatRules       bool              `json:"flatRules,omitempty"`
+	RuleCount       int               `json:"ruleCount,omitempty"`
+	RuleTargets     []RuleTargetCount `json:"ruleTargets,omitempty"`
 	RuleSets        []RuleSetView     `json:"ruleSets,omitempty"`
 	Selections      map[string]string `json:"selections,omitempty"`
 	Warnings        []string          `json:"warnings,omitempty"`
@@ -1097,9 +1112,49 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 
 	// 6. Compile user routes (platform-filtered app:, verified .srs rulesets,
 	// empty-condition skip safeguard, and dangling target fallback).
-	effectiveRoutes := cfg.Routes
-	if cfg.Routing != nil {
-		effectiveRoutes = cfg.Routing.Flatten()
+	flatPolicy := len(cfg.Rules) > 0
+	var (
+		effectiveRoutes []config.RouteRuleConfig
+		routeFlatMaps   []map[string]int
+		targetCounts    []RuleTargetCount
+	)
+	if flatPolicy {
+		// User data is one flat ordered table. Coalesce only adjacent enabled
+		// rows with the same target into one OR matcher for sing-box; row order
+		// and per-row targets remain the source of truth and Explain reports the
+		// exact original row number.
+		for i, row := range cfg.Rules {
+			if row.Disabled {
+				continue
+			}
+			last := len(effectiveRoutes) - 1
+			if last < 0 || effectiveRoutes[last].To != row.To {
+				effectiveRoutes = append(effectiveRoutes, config.RouteRuleConfig{Match: config.MatchList{row.Value}, To: row.To})
+				routeFlatMaps = append(routeFlatMaps, make(map[string]int))
+				last++
+			} else {
+				effectiveRoutes[last].Match = append(effectiveRoutes[last].Match, row.Value)
+			}
+			if _, seen := routeFlatMaps[last][row.Value]; !seen {
+				routeFlatMaps[last][row.Value] = i
+			}
+			found := false
+			for ti := range targetCounts {
+				if targetCounts[ti].Target == row.To {
+					targetCounts[ti].Count++
+					found = true
+					break
+				}
+			}
+			if !found {
+				targetCounts = append(targetCounts, RuleTargetCount{Target: row.To, Count: 1})
+			}
+		}
+	} else {
+		effectiveRoutes = cfg.Routes
+		if cfg.Routing != nil {
+			effectiveRoutes = cfg.Routing.Flatten()
+		}
 	}
 	routeViews := make([]RouteView, 0, len(effectiveRoutes))
 	var compiledUserRoutes []compiledUserRoute
@@ -1193,10 +1248,15 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 			Degraded:         deg,
 		}
 		routeViews = append(routeViews, rv)
+		var flatIdx map[string]int
+		if flatPolicy && idx < len(routeFlatMaps) {
+			flatIdx = routeFlatMaps[idx]
+		}
 		compiledUserRoutes = append(compiledUserRoutes, compiledUserRoute{
 			view:        rv,
 			cond:        cond,
 			excludeCond: excludeCond,
+			flatIndexes: flatIdx,
 		})
 	}
 
@@ -1757,6 +1817,9 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 		Nodes:           nodeViews,
 		Groups:          groupViews,
 		Routes:          routeViews,
+		FlatRules:       flatPolicy,
+		RuleCount:       len(cfg.Rules),
+		RuleTargets:     targetCounts,
 		RuleSets:        rsReg.ordered,
 		Selections:      selections,
 		Warnings:        warnings,
@@ -1771,6 +1834,16 @@ func Compile(ctx context.Context, in CompileInput) (*CompilePlan, error) {
 	// exit row never counts configuration containers instead of real rules.
 	for i, rv := range plan.Routes {
 		if rv.Disabled || rv.Skipped {
+			continue
+		}
+		if !ContainsRulesetReference(rv.Match) {
+			// Materialized policies are already flat user-owned rows. Count them
+			// directly instead of building the legacy white-box expansion view.
+			count := len(rv.Match) - len(rv.Exclude)
+			if count < 0 {
+				count = 0
+			}
+			plan.Routes[i].RuleCount = count
 			continue
 		}
 		if inspected, ierr := InspectRoute(plan, i, "", 1); ierr == nil {
@@ -2101,6 +2174,17 @@ func compileMatchList(
 	warnings *[]string,
 	ruleIdx int,
 ) (cond compiledCondition, hadOtherPlatformApp bool) {
+	// Materialized policies can contain six-figure counts of individual rules.
+	// Keep canonicalization O(n) instead of scanning the growing slices.
+	seen := make(map[string]struct{}, len(list))
+	add := func(kind, value string, dst *[]string) {
+		key := kind + "\x00" + value
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		*dst = append(*dst, value)
+	}
 	for _, rawTok := range list {
 		kind, val, err := config.ParseMatchToken(rawTok)
 		if err != nil {
@@ -2111,7 +2195,7 @@ func compileMatchList(
 		case config.MatchDomain:
 			d := strings.ToLower(strings.Trim(strings.TrimSpace(val), "."))
 			if d != "" {
-				cond.Domains = appendUniqueString(cond.Domains, d)
+				add("domain", d, &cond.Domains)
 			}
 		case config.MatchSuffix:
 			// Strip leading '.' or '+.' so sing-box domain_suffix matches both
@@ -2120,12 +2204,21 @@ func compileMatchList(
 			s = strings.TrimPrefix(s, "+.")
 			s = strings.Trim(s, ".")
 			if s != "" {
-				cond.Suffixes = appendUniqueString(cond.Suffixes, s)
+				add("suffix", s, &cond.Suffixes)
 			}
 		case config.MatchKeyword:
 			kw := strings.ToLower(strings.TrimSpace(val))
 			if kw != "" {
-				cond.Keywords = appendUniqueString(cond.Keywords, kw)
+				add("keyword", kw, &cond.Keywords)
+			}
+		case config.MatchRegex:
+			expr := strings.TrimSpace(val)
+			if expr != "" {
+				if _, rerr := regexp.Compile(expr); rerr != nil {
+					*warnings = append(*warnings, fmt.Sprintf("routes[%d] invalid regex %q skipped: %v", ruleIdx, expr, rerr))
+					continue
+				}
+				add("regex", expr, &cond.Regexes)
 			}
 		case config.MatchCIDR:
 			cidr, cerr := normalizeCIDR(val)
@@ -2133,7 +2226,7 @@ func compileMatchList(
 				*warnings = append(*warnings, fmt.Sprintf("routes[%d] invalid cidr %q skipped: %v", ruleIdx, val, cerr))
 				continue
 			}
-			cond.CIDRs = appendUniqueString(cond.CIDRs, cidr)
+			add("cidr", cidr, &cond.CIDRs)
 		case config.MatchRuleset:
 			tags := rsReg.resolve(val, true)
 			for _, t := range tags {
@@ -2172,6 +2265,9 @@ func buildRouteConditionNode(cond compiledCondition) map[string]any {
 		}
 		if len(cond.Keywords) > 0 {
 			b["domain_keyword"] = cond.Keywords
+		}
+		if len(cond.Regexes) > 0 {
+			b["domain_regex"] = cond.Regexes
 		}
 		if len(cond.CIDRs) > 0 {
 			b["ip_cidr"] = cond.CIDRs
@@ -2238,6 +2334,9 @@ func buildDNSConditionNode(cond compiledCondition) (map[string]any, bool) {
 		}
 		if len(cond.Keywords) > 0 {
 			b["domain_keyword"] = cond.Keywords
+		}
+		if len(cond.Regexes) > 0 {
+			b["domain_regex"] = cond.Regexes
 		}
 		branches = append(branches, b)
 	}

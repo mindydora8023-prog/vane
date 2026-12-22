@@ -327,6 +327,115 @@ func UpdateRouteRules(raw []byte, index int, match MatchList, exclude MatchList)
 	return encodeAndValidateAST(doc)
 }
 
+// AppendRouteRule adds one individual rule token to routes[index].match. It is
+// the same persisted field for imported snapshots and manually entered rules;
+// adding an existing token is a no-op. Ruleset references must be materialized
+// by the caller before they reach this storage-layer function.
+func AppendRouteRule(raw []byte, index int, token string) ([]byte, error) {
+	return AppendRouteRules(raw, index, []string{token})
+}
+
+// AppendRouteRules appends a batch of individual rules with one YAML encode
+// and validation pass. It is used when an explicit import materializes a large
+// rule-set snapshot and by the single-rule add path.
+func AppendRouteRules(raw []byte, index int, tokens []string) ([]byte, error) {
+	doc, root, current, err := loadRouteMatchForEdit(raw, index)
+	if err != nil {
+		return nil, err
+	}
+	next := append(MatchList(nil), current...)
+	seen := make(map[string]struct{}, len(current)+len(tokens))
+	for _, existing := range current {
+		key := strings.ToLower(existing)
+		if strings.HasPrefix(strings.ToLower(existing), MatchRegex+":") {
+			key = existing
+		}
+		seen[key] = struct{}{}
+	}
+	changed := false
+	for _, token := range tokens {
+		kind, val, perr := ParseMatchToken(token)
+		if perr != nil {
+			return nil, perr
+		}
+		if kind == MatchRuleset {
+			return nil, fmt.Errorf("config: ruleset references must be imported as individual rules")
+		}
+		canon := kind + ":" + val
+		key := strings.ToLower(canon)
+		if kind == MatchRegex {
+			key = canon
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		next = append(next, canon)
+		changed = true
+	}
+	if !changed {
+		return raw, nil
+	}
+	item := findMappingValue(root, "routes").Content[index]
+	upsertRouteMatchYAMLNode(item, "match", next, "")
+	return encodeAndValidateAST(doc)
+}
+
+// RemoveRouteRule deletes one individual rule token from routes[index].match.
+// It applies identically to previously imported rules and later-added rules.
+// Removing the final remaining matcher is refused so a route never becomes an
+// implicit match-all; remove the route itself to drop the whole policy.
+func RemoveRouteRule(raw []byte, index int, token string) ([]byte, error) {
+	kind, val, err := ParseMatchToken(token)
+	if err != nil {
+		return nil, err
+	}
+	doc, root, current, err := loadRouteMatchForEdit(raw, index)
+	if err != nil {
+		return nil, err
+	}
+	canon := kind + ":" + val
+	next := make(MatchList, 0, len(current))
+	removed := false
+	for _, existing := range current {
+		if !removed && strings.EqualFold(existing, canon) {
+			removed = true
+			continue
+		}
+		next = append(next, existing)
+	}
+	if !removed {
+		return nil, fmt.Errorf("%w: rule %q not found in route %d", ErrNotFound, canon, index)
+	}
+	if len(next) == 0 {
+		return nil, fmt.Errorf("config: route %d cannot become empty; remove the route instead", index)
+	}
+	item := findMappingValue(root, "routes").Content[index]
+	upsertRouteMatchYAMLNode(item, "match", next, "")
+	return encodeAndValidateAST(doc)
+}
+
+func loadRouteMatchForEdit(raw []byte, index int) (*yaml.Node, *yaml.Node, MatchList, error) {
+	doc, root, err := parseYAMLRoot(raw)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	seq := findMappingValue(root, "routes")
+	if seq == nil || seq.Kind != yaml.SequenceNode || index < 0 || index >= len(seq.Content) {
+		return nil, nil, nil, fmt.Errorf("%w: route index %d", ErrNotFound, index)
+	}
+	item := seq.Content[index]
+	matchNode := findMappingValue(item, "match")
+	if matchNode == nil {
+		return nil, nil, nil, fmt.Errorf("config: routes[%d] has no match field", index)
+	}
+	var current MatchList
+	if err := current.UnmarshalYAML(matchNode); err != nil {
+		return nil, nil, nil, err
+	}
+	return doc, root, current, nil
+}
+
 func dedupeNormalizedMatchList(list MatchList, allowEmpty bool) (MatchList, error) {
 	if len(list) == 0 {
 		if allowEmpty {
@@ -856,6 +965,9 @@ func buildMatchYAMLNode(match MatchList) *yaml.Node {
 		Kind:  yaml.SequenceNode,
 		Tag:   "!!seq",
 		Style: yaml.FlowStyle,
+	}
+	if len(match) > 8 {
+		seq.Style = 0
 	}
 	for _, tok := range match {
 		seq.Content = append(seq.Content, &yaml.Node{
